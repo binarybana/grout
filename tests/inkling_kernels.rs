@@ -11,7 +11,7 @@ use cutile::cuda_core::{Context, Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use cutile::tile_kernel::TileKernel;
 use grout::inkling::kernels::{
-    attention, attention_prefill, moe_up_mxfp8, moe_up_nvfp4, q_post, route_topk,
+    attention_merge, attention_prefill, attention_split, moe_up_mxfp8, moe_up_nvfp4, q_post, route_topk,
 };
 use std::sync::Arc;
 
@@ -129,52 +129,86 @@ fn host_attention(
 fn attention_window_bias_and_sinks_match_host() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     // Queries at positions 1490..1493: the window excludes keys < p - 1023,
-    // and the relative bias only covers the last 1024 keys.
-    let (t_len, pos0, max_seq) = (3usize, 1490usize, 1536usize);
+    // and the relative bias only covers the last 1024 keys. Positions 2..5
+    // leave all but the first split empty.
+    let (t_len, max_seq) = (3usize, 1536usize);
     let q = round16(&lcg(1, t_len * NH * HD, 0.6));
     let k = round16(&lcg(2, NKV * max_seq * HD, 0.6));
     let v = round16(&lcg(3, NKV * max_seq * HD, 1.0));
     let rel = lcg(4, t_len * NH * REL, 2.0);
     let qs = lcg(5, t_len * QS_COLS, 3.0);
-    for window in [1024usize, 0] {
-        let out = Arc::new(api::zeros::<f16>(&[t_len, NH * HD]).sync_on(&s)?);
-        unsafe {
-            attention(
-                out.clone(),
-                up(&s, f16v(&q), &[t_len, NH, HD])?,
-                up(&s, f16v(&k), &[NKV, max_seq, HD])?,
-                up(&s, f16v(&v), &[NKV, max_seq, HD])?,
-                up(&s, rel.clone(), &[t_len, NH, REL])?,
-                up(&s, qs.clone(), &[t_len, QS_COLS])?,
-                up(&s, vec![pos0 as i32], &[1])?,
-                window as i32,
-                (NH / NKV) as i32,
-                NH as i32,
-                REL as i32,
-                (QS_GATE / HD) as i32,
-                QS_SINK as i32,
-                1.0 / (HD as f32).sqrt(),
-            )
-            .generics(vec!["64".to_string()])
-            .grid((t_len as u32, NH as u32, 1))
-            .sync_on(&s)?;
-        }
-        let got: Vec<f32> = out
-            .to_host_vec()
-            .sync_on(&s)?
-            .iter()
-            .map(|x| x.to_f32())
-            .collect();
-        let mut want = Vec::new();
-        for t in 0..t_len {
-            for h in 0..NH {
-                want.extend(host_attention(
-                    &q, &k, &v, &rel, &qs, max_seq, t, h, pos0, window,
-                ));
+    let (qd, kd, vd) = (
+        up(&s, f16v(&q), &[t_len, NH, HD])?,
+        up(&s, f16v(&k), &[NKV, max_seq, HD])?,
+        up(&s, f16v(&v), &[NKV, max_seq, HD])?,
+    );
+    let (reld, qsd) = (
+        up(&s, rel.clone(), &[t_len, NH, REL])?,
+        up(&s, qs.clone(), &[t_len, QS_COLS])?,
+    );
+    for pos0 in [1490usize, 2] {
+        for splits in [1usize, 4, 16] {
+            for window in [1024usize, 0] {
+                let rows = t_len * NH;
+                let acc = Arc::new(api::zeros::<f32>(&[rows * splits, HD]).sync_on(&s)?);
+                let m = Arc::new(api::zeros::<f32>(&[rows, splits]).sync_on(&s)?);
+                let l = Arc::new(api::zeros::<f32>(&[rows, splits]).sync_on(&s)?);
+                let out = Arc::new(api::zeros::<f16>(&[t_len, NH * HD]).sync_on(&s)?);
+                let posd = up(&s, vec![pos0 as i32], &[1])?;
+                unsafe {
+                    attention_split(
+                        acc.clone(),
+                        m.clone(),
+                        l.clone(),
+                        qd.clone(),
+                        kd.clone(),
+                        vd.clone(),
+                        reld.clone(),
+                        posd,
+                        window as i32,
+                        (NH / NKV) as i32,
+                        NH as i32,
+                        REL as i32,
+                        1.0 / (HD as f32).sqrt(),
+                    )
+                    .generics(vec!["64".to_string(), splits.to_string()])
+                    .grid((t_len as u32, NH as u32, splits as u32))
+                    .sync_on(&s)?;
+                    attention_merge(
+                        out.clone(),
+                        acc,
+                        m,
+                        l,
+                        qsd.clone(),
+                        NH as i32,
+                        (QS_GATE / HD) as i32,
+                        QS_SINK as i32,
+                    )
+                    .generics(vec![splits.to_string()])
+                    .grid((t_len as u32, NH as u32, 1))
+                    .sync_on(&s)?;
+                }
+                let got: Vec<f32> = out
+                    .to_host_vec()
+                    .sync_on(&s)?
+                    .iter()
+                    .map(|x| x.to_f32())
+                    .collect();
+                let mut want = Vec::new();
+                for t in 0..t_len {
+                    for h in 0..NH {
+                        want.extend(host_attention(
+                            &q, &k, &v, &rel, &qs, max_seq, t, h, pos0, window,
+                        ));
+                    }
+                }
+                let err = max_abs_diff(&got, &want);
+                assert!(
+                    err < 2e-3,
+                    "pos0={pos0} splits={splits} window={window}: max abs err {err}"
+                );
             }
         }
-        let err = max_abs_diff(&got, &want);
-        assert!(err < 2e-3, "window={window}: max abs err {err}");
     }
     Ok(())
 }

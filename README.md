@@ -146,20 +146,31 @@ fly. Prefill chunks sort the routed tokens by expert and run expert-grouped
 tensor-core MoE kernels (NVFP4 dequantizes exactly to f16; MXFP8 applies
 its power-of-two block scale in f32 after each 32-wide MMA) and a
 tensor-core flash-attention variant with the gathered relative bias.
+Decode (and any chunk under 16 tokens) uses split-K attention instead: each
+(token, head) splits its key range into `GROUT_INKLING_ATTN_SPLITS` runs
+processed by separate CTAs (CUDA-core f32), and a merge kernel combines them
+with the sink logit and output gate, so decode attention stays cheap as the
+context grows.
 
-Measured on an RTX 5090 (greedy, after one warmup generation):
+Measured on an RTX 5090 with `inkling_bench` (`cargo build --release
+--features benchmarks --bin inkling_bench`), which follows `llama-bench`:
+`ppN` prefills N random tokens, `tgN` runs N decode steps, `@ dD` first
+fills D tokens of context. Each test runs in a fresh process:
 
-| Prompt | Prefill | Decode |
-|---|---|---|
-| 26 tokens | ~310 tok/s | ~86 tok/s |
-| 2630 tokens | ~3600 tok/s | ~73 tok/s |
+| Test | t/s |
+|---|---|
+| pp512 / pp2048 | ~3540 / ~3790 |
+| pp2048 @ d4096 | ~3690 |
+| tg128 | ~87 |
+| tg128 @ d4096 | ~81 |
+| tg128 @ d16384 | ~70 |
 
-Decode attention is a CUDA-core kernel without split-K, so decode slows
-gradually with context length. Inkling-only environment variables:
+Inkling-only environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
 | `GROUT_INKLING_MOE_{UP,DOWN}_{BR,BK}` | `32`/`128` | Decode expert-GEMV tile shape (rows x K per step) |
+| `GROUT_INKLING_ATTN_SPLITS` | `32` | Key splits per (token, head) for decode attention (power of two <= 64) |
 
 ### Validating against transformers
 

@@ -534,34 +534,37 @@ pub mod inkling_kernels {
         }
     }
 
-    /// `Inkling2LoopSlidingAttention` / `Inkling2LoopFullAttention` core for
-    /// one (token, head): scaled dot products, relative position bias for
-    /// distances `< 1024`, optional sliding window, a per-token sink logit
-    /// with zero value, and the sigmoid output gate. CUDA-core online softmax
-    /// over BN-key tiles. Grid: (T, heads).
-    ///
-    /// `qs` row t holds the gate pre-activations at column chunk
-    /// `gate_chunk0 + h` (128 wide) and the sink logits at `sink_col + h`.
+    /// Split-K (flash-decoding) partial for `Inkling2LoopSlidingAttention` /
+    /// `Inkling2LoopFullAttention`, used for decode and other short chunks.
+    /// Grid: (T, heads, SPLITS). Block (t, h, s) covers the s-th of SPLITS
+    /// equal runs of the BN-key tiles in the query's range `[start, p]`
+    /// (window start, or 0 for global layers): scaled dot products plus the
+    /// relative position bias for distances `< rel_extent`, with a CUDA-core
+    /// online softmax. It writes the unnormalized running max `m`, sum `l`
+    /// and value accumulator to row `(t * heads + h) * SPLITS + s` of
+    /// `part_acc` and to `[t * heads + h, s]` of `part_m` / `part_l`; a split
+    /// with no tiles writes `m = -1e30, l = 0, acc = 0`. `attention_merge`
+    /// combines the splits with the sink logit and output gate.
     #[cutile::entry(print_ir = false)]
-    unsafe fn attention<const BN: i32>(
-        out: &Tensor<f16, { [-1, -1] }>,
+    unsafe fn attention_split<const BN: i32, const SPLITS: i32>(
+        part_acc: &Tensor<f32, { [-1, -1] }>,
+        part_m: &Tensor<f32, { [-1, -1] }>,
+        part_l: &Tensor<f32, { [-1, -1] }>,
         q: &Tensor<f16, { [-1, -1, -1] }>,
         kc: &Tensor<f16, { [-1, -1, -1] }>,
         vc: &Tensor<f16, { [-1, -1, -1] }>,
         rel: &Tensor<f32, { [-1, -1, -1] }>,
-        qs: &Tensor<f32, { [-1, -1] }>,
         pos: &Tensor<i32, { [-1] }>,
         window: i32,
         group: i32,
         num_heads: i32,
         rel_extent: i32,
-        gate_chunk0: i32,
-        sink_col: i32,
         scale: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let h: i32 = pid.1;
+        let split: i32 = pid.2;
         let kvh: i32 = h / group;
         let p: i32 = load_pos(pos) + t;
         let mut start: i32 = 0i32;
@@ -570,8 +573,13 @@ pub mod inkling_kernels {
                 max_tile(scalar_to_tile(p - window + 1i32), scalar_to_tile(0i32));
             start = tile_to_scalar(s_t);
         }
-        let jt0: i32 = start / BN;
-        let jt1: i32 = p / BN + 1i32;
+        let tile0: i32 = start / BN;
+        let tile_end: i32 = p / BN + 1i32;
+        let per: i32 = (tile_end - tile0 + SPLITS - 1i32) / SPLITS;
+        let jt0: i32 = tile0 + split * per;
+        let jt1_t: Tile<i32, { [] }> =
+            min_tile(scalar_to_tile(jt0 + per), scalar_to_tile(tile_end));
+        let jt1: i32 = tile_to_scalar(jt1_t);
 
         let q16: Tile<f16, { [1, 1, 128] }> =
             q.partition(const_shape![1, 1, 128]).load([t, h, 0i32]);
@@ -648,16 +656,65 @@ pub mod inkling_kernels {
             acc = acc * alphab + pv.reshape(const_shape![1, 128]);
             m = mx;
         }
+        let row: i32 = t * num_heads + h;
+        let mut ap = unsafe { part_acc.partition_full_mut(const_shape![1, 128]) };
+        ap.store(acc, [row * SPLITS + split, 0i32]);
+        let m_t: Tile<f32, { [1, 1] }> = scalar_to_tile(m).reshape(const_shape![1, 1]);
+        let mut mp = unsafe { part_m.partition_full_mut(const_shape![1, 1]) };
+        mp.store(m_t, [row, split]);
+        let l_t: Tile<f32, { [1, 1] }> = scalar_to_tile(l).reshape(const_shape![1, 1]);
+        let mut lp = unsafe { part_l.partition_full_mut(const_shape![1, 1]) };
+        lp.store(l_t, [row, split]);
+    }
+
+    /// Combines `attention_split` partials for one (token, head) with the
+    /// per-token sink logit (zero value) and applies the sigmoid output
+    /// gate. Grid: (T, heads); SPLITS must match the producer.
+    ///
+    /// `qs` row t holds the gate pre-activations at column chunk
+    /// `gate_chunk0 + h` (128 wide) and the sink logits at `sink_col + h`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn attention_merge<const SPLITS: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        part_acc: &Tensor<f32, { [-1, -1] }>,
+        part_m: &Tensor<f32, { [-1, -1] }>,
+        part_l: &Tensor<f32, { [-1, -1] }>,
+        qs: &Tensor<f32, { [-1, -1] }>,
+        num_heads: i32,
+        gate_chunk0: i32,
+        sink_col: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let h: i32 = pid.1;
+        let row: i32 = t * num_heads + h;
+        let m2: Tile<f32, { [1, SPLITS] }> =
+            part_m.partition(const_shape![1, SPLITS]).load([row, 0i32]);
+        let ms: Tile<f32, { [SPLITS] }> = m2.reshape(const_shape![SPLITS]);
+        let l2: Tile<f32, { [1, SPLITS] }> =
+            part_l.partition(const_shape![1, SPLITS]).load([row, 0i32]);
+        let ls: Tile<f32, { [SPLITS] }> = l2.reshape(const_shape![SPLITS]);
+        let accs: Tile<f32, { [SPLITS, 128] }> =
+            part_acc.partition(const_shape![SPLITS, 128]).load([row, 0i32]);
+
         let sk_t: Tile<f32, { [1, 1] }> = qs.partition(const_shape![1, 1]).load([t, sink_col + h]);
         let sk: f32 = tile_to_scalar(sk_t.reshape(const_shape![]));
-        let mf_t: Tile<f32, { [] }> = max_tile(scalar_to_tile(m), scalar_to_tile(sk));
+        let mmax: Tile<f32, { [1] }> = reduce_max(ms, 0i32);
+        let mmax: f32 = tile_to_scalar(mmax.reshape(const_shape![]));
+        let mf_t: Tile<f32, { [] }> = max_tile(scalar_to_tile(mmax), scalar_to_tile(sk));
         let mf: f32 = tile_to_scalar(mf_t);
-        let a_t: Tile<f32, { [] }> = exp(scalar_to_tile(m - mf));
-        let a: f32 = tile_to_scalar(a_t);
+        let mfb: Tile<f32, { [SPLITS] }> = broadcast_scalar(mf, const_shape![SPLITS]);
+        let w: Tile<f32, { [SPLITS] }> = exp(ms - mfb);
+        let lw: Tile<f32, { [1] }> = reduce_sum(ls * w, 0i32);
+        let lw: f32 = tile_to_scalar(lw.reshape(const_shape![]));
         let es_t: Tile<f32, { [] }> = exp(scalar_to_tile(sk - mf));
         let es: f32 = tile_to_scalar(es_t);
-        let lt: f32 = l * a + es;
-        let norm: f32 = a / lt;
+        let norm: f32 = 1.0f32 / (lw + es);
+        let w2: Tile<f32, { [SPLITS, 1] }> = w.reshape(const_shape![SPLITS, 1]);
+        let wacc: Tile<f32, { [SPLITS, 128] }> = accs * w2.broadcast(const_shape![SPLITS, 128]);
+        let acc: Tile<f32, { [128] }> = reduce_sum(wacc, 0i32);
+        let acc: Tile<f32, { [1, 128] }> = acc.reshape(const_shape![1, 128]);
+
         let gate: Tile<f32, { [1, 128] }> = qs
             .partition(const_shape![1, 128])
             .load([t, gate_chunk0 + h]);
@@ -671,11 +728,11 @@ pub mod inkling_kernels {
         op.store(o16, [t, h]);
     }
 
-    /// Tensor-core variant of `attention` for prefill: one CTA per (BM-query
-    /// block, head) with `mma` for QK^T and PV and an online softmax.
-    /// Semantics match `attention` (relative bias by distance, optional
-    /// window, zero-value sink logit, sigmoid output gate); P is rounded to
-    /// f16 for the PV product, as in standard flash attention.
+    /// Tensor-core attention for prefill: one CTA per (BM-query block, head)
+    /// with `mma` for QK^T and PV and an online softmax. Semantics match
+    /// `attention_split` + `attention_merge` (relative bias by distance,
+    /// optional window, zero-value sink logit, sigmoid output gate); P is
+    /// rounded to f16 for the PV product, as in standard flash attention.
     /// Grid: (ceil(T / BM), heads).
     #[cutile::entry(print_ir = false)]
     unsafe fn attention_prefill<const BM: i32, const BN: i32>(

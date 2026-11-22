@@ -26,7 +26,7 @@ use super::config::{
     NUM_HEADS, NUM_KV_HEADS, Q_DIM, REL_EXTENT, TOP_K,
 };
 use super::kernels::{
-    attention, attention_prefill, conv_state_update, depth_attn, embed_norm, hidden_conv,
+    attention_merge, attention_prefill, attention_split, conv_state_update, depth_attn, embed_norm, hidden_conv,
     kv_conv_cache, moe_combine, moe_down_grouped_mxfp8, moe_down_grouped_nvfp4, moe_down_mxfp8,
     moe_down_nvfp4, moe_up_grouped_mxfp8, moe_up_grouped_nvfp4, moe_up_mxfp8, moe_up_nvfp4,
     msg_gate_apply, msg_gate_prep, q_post, rel_table, rms_norm_f16out, route_topk,
@@ -124,8 +124,26 @@ impl MoeTiles {
     }
 }
 
+fn attn_splits_from_env() -> Result<usize> {
+    let splits = match std::env::var("GROUT_INKLING_ATTN_SPLITS") {
+        Ok(v) => v
+            .parse()
+            .with_context(|| format!("GROUT_INKLING_ATTN_SPLITS={v} is not a number"))?,
+        Err(_) => ATTN_SPLITS_DEFAULT,
+    };
+    ensure!(
+        splits.is_power_of_two() && splits <= 64,
+        "GROUT_INKLING_ATTN_SPLITS={splits} must be a power of two <= 64"
+    );
+    Ok(splits)
+}
+
 const ATTN_BN: usize = 64;
-/// Chunks of at least this many tokens use the tensor-core prefill attention.
+/// Default key splits for the split-K attention used by decode and short
+/// chunks (`GROUT_INKLING_ATTN_SPLITS` overrides; a power of two <= 64).
+const ATTN_SPLITS_DEFAULT: usize = 32;
+/// Chunks of at least this many tokens use the tensor-core prefill attention;
+/// shorter ones use split-K `attention_split` + `attention_merge`.
 const PREFILL_ATTN_MIN_TOKENS: usize = 16;
 const PREFILL_ATTN_BM: usize = 64;
 const PREFILL_ATTN_BN: usize = 64;
@@ -207,6 +225,13 @@ struct Buffers {
     q16: DTensor<f16>,
     rel: DTensor<f32>,
     attn16: DTensor<f16>,
+    /// Split-K attention partials for chunks shorter than
+    /// `PREFILL_ATTN_MIN_TOKENS`: `[rows * splits, HEAD_DIM]` value
+    /// accumulators and `[rows, splits]` running max / sum, where
+    /// `rows = (PREFILL_ATTN_MIN_TOKENS - 1) * NUM_HEADS`.
+    attn_acc: DTensor<f32>,
+    attn_m: DTensor<f32>,
+    attn_l: DTensor<f32>,
     router_logits: DTensor<f32>,
     topk_idx: DTensor<i32>,
     topk_idx_flat: DTensor<i32>,
@@ -293,6 +318,7 @@ pub struct InklingEngine {
     decode_warm: bool,
     use_cuda_graphs: bool,
     moe_tiles: MoeTiles,
+    attn_splits: usize,
 }
 
 impl InklingEngine {
@@ -363,6 +389,8 @@ impl InklingEngine {
         let topk_idx_flat = topk_idx
             .reinterpret::<i32>(&[t_max * TOP_K])
             .map_err(|e| anyhow!("{e:?}"))?;
+        let attn_splits = attn_splits_from_env()?;
+        let attn_rows = (PREFILL_ATTN_MIN_TOKENS - 1) * NUM_HEADS;
         let b = Buffers {
             st,
             st3,
@@ -375,6 +403,9 @@ impl InklingEngine {
             q16: zeros_f16(&[t_max, NUM_HEADS, HEAD_DIM])?,
             rel: zeros_f32(&[t_max, NUM_HEADS, REL_EXTENT])?,
             attn16: zeros_f16(&[t_max, Q_DIM])?,
+            attn_acc: zeros_f32(&[attn_rows * attn_splits, HEAD_DIM])?,
+            attn_m: zeros_f32(&[attn_rows, attn_splits])?,
+            attn_l: zeros_f32(&[attn_rows, attn_splits])?,
             router_logits: zeros_f32(&[t_max, NUM_EXPERTS])?,
             topk_idx,
             topk_idx_flat,
@@ -443,6 +474,7 @@ impl InklingEngine {
             decode_warm: false,
             use_cuda_graphs: true,
             moe_tiles: MoeTiles::from_env()?,
+            attn_splits,
         };
         engine.upload_order(&engine.identity_order)?;
         engine.sync()?;
@@ -930,28 +962,44 @@ impl InklingEngine {
             }
             .map_err(kerr("attention_prefill"))?;
         } else {
+            let splits = self.attn_splits.to_string();
             unsafe {
-                attention(
-                    &*self.b.attn16,
+                attention_split(
+                    &*self.b.attn_acc,
+                    &*self.b.attn_m,
+                    &*self.b.attn_l,
                     &*self.b.q16,
                     &**kc,
                     &**vc,
                     &*self.b.rel,
-                    &*self.b.qs,
                     &*self.b.pos,
                     window,
                     group,
                     NUM_HEADS as i32,
                     REL_EXTENT as i32,
-                    (QS_GATE / HEAD_DIM) as i32,
-                    QS_SINK as i32,
                     scale,
                 )
-                .generics(vec![ATTN_BN.to_string()])
+                .generics(vec![ATTN_BN.to_string(), splits.clone()])
+                .grid((t as u32, NUM_HEADS as u32, self.attn_splits as u32))
+                .execute(ctx)
+            }
+            .map_err(kerr("attention_split"))?;
+            unsafe {
+                attention_merge(
+                    &*self.b.attn16,
+                    &*self.b.attn_acc,
+                    &*self.b.attn_m,
+                    &*self.b.attn_l,
+                    &*self.b.qs,
+                    NUM_HEADS as i32,
+                    (QS_GATE / HEAD_DIM) as i32,
+                    QS_SINK as i32,
+                )
+                .generics(vec![splits])
                 .grid((t as u32, NUM_HEADS as u32, 1))
                 .execute(ctx)
             }
-            .map_err(kerr("attention"))?;
+            .map_err(kerr("attention_merge"))?;
         }
         let tmp_ptr = dptr(&self.b.st) + (SLOT_TMP * self.t_max * HIDDEN * 4) as u64;
         self.gemm(ctx, &a.o_proj, HIDDEN, Q_DIM, &self.b.attn16, 0, t, tmp_ptr)?;

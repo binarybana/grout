@@ -39,6 +39,11 @@ name = "grout_autotune"
 path = "benchmarks/src/bin/grout_autotune.rs"
 required-features = ["benchmarks"]
 
+[[bin]]
+name = "inkling_bench"
+path = "benchmarks/src/bin/inkling_bench.rs"
+required-features = ["benchmarks"]
+
 
 [[bin]]
 name = "attention_microbench"
