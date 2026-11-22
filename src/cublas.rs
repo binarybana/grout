@@ -452,7 +452,7 @@ pub fn gemv_f16_op(
 
     Ok(with_context(move |ctx| {
         let launch_status = (|| {
-            ctx.device()
+            ctx.context()
                 .bind_to_thread()
                 .map_err(|e| anyhow!("failed to bind CUDA context: {e:?}"))?;
             let stream = ctx.get_cuda_stream().cu_stream() as cublas_sys::cudaStream_t;
@@ -493,7 +493,7 @@ pub fn gemm_f16_op(
 
     Ok(with_context(move |ctx| {
         let launch_status = (|| {
-            ctx.device()
+            ctx.context()
                 .bind_to_thread()
                 .map_err(|e| anyhow!("failed to bind CUDA context: {e:?}"))?;
             let stream = ctx.get_cuda_stream().cu_stream() as cublas_sys::cudaStream_t;
@@ -542,7 +542,7 @@ pub fn gemm_f16_row_slice_op(
 
     Ok(with_context(move |ctx| {
         let launch_status = (|| {
-            ctx.device()
+            ctx.context()
                 .bind_to_thread()
                 .map_err(|e| anyhow!("failed to bind CUDA context: {e:?}"))?;
             let stream = ctx.get_cuda_stream().cu_stream() as cublas_sys::cudaStream_t;
@@ -590,7 +590,7 @@ impl DeviceOp for GemvInPlace<'_> {
         ctx: &cutile::cuda_async::device_operation::ExecutionContext,
     ) -> Result<(), DeviceError> {
         unsafe {
-            ctx.device()
+            ctx.context()
                 .bind_to_thread()
                 .map_err(|e| DeviceError::Internal(format!("bind failed: {e:?}")))?;
             let stream = ctx.get_cuda_stream().cu_stream() as cublas_sys::cudaStream_t;
@@ -640,7 +640,7 @@ impl DeviceOp for GemmInPlace<'_> {
         ctx: &cutile::cuda_async::device_operation::ExecutionContext,
     ) -> Result<(), DeviceError> {
         unsafe {
-            ctx.device()
+            ctx.context()
                 .bind_to_thread()
                 .map_err(|e| DeviceError::Internal(format!("bind failed: {e:?}")))?;
             let stream = ctx.get_cuda_stream().cu_stream() as cublas_sys::cudaStream_t;
@@ -668,4 +668,57 @@ impl std::future::IntoFuture for GemmInPlace<'_> {
             "GemmInPlace is only for graph capture, not standalone execution".into(),
         ))
     }
+}
+
+/// `C[n, m] = B[n, k] · A[m, k]^T` (all row-major) with f16 inputs, f32
+/// output and f32 accumulation (`CUBLAS_COMPUTE_32F`), for callers that keep
+/// activations in f32 between ops (the Inkling engine). Unlike
+/// `launch_gemm_f16`, this never selects fp16 accumulation.
+///
+/// # Safety
+/// `a_ptr`, `b_ptr` and `c_ptr` must be device pointers to at least `m*k`
+/// f16, `n*k` f16 and `n*m` f32 elements respectively, valid until the GEMM
+/// completes on the context's stream.
+pub unsafe fn gemm_f16_f32out_raw(
+    ctx: &cutile::cuda_async::device_operation::ExecutionContext,
+    a_ptr: u64,
+    b_ptr: u64,
+    c_ptr: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    ensure!(m > 0 && n > 0 && k > 0, "gemm requires positive dims, got m={m}, n={n}, k={k}");
+    ensure!(
+        m <= i32::MAX as usize && n <= i32::MAX as usize && k <= i32::MAX as usize,
+        "gemm dims too large for cuBLAS: m={m}, n={n}, k={k}"
+    );
+    let device_id = ctx.get_device_id();
+    let stream = ctx.get_cuda_stream().cu_stream() as cublas_sys::cudaStream_t;
+    let handle = unsafe { get_or_create_handle(device_id, stream)? };
+    let scalars = unsafe { get_or_create_device_scalars((device_id, stream as usize), stream)? };
+    unsafe {
+        cublas_result::gemm_ex(
+            handle,
+            cublas_sys::cublasOperation_t::CUBLAS_OP_T,
+            cublas_sys::cublasOperation_t::CUBLAS_OP_N,
+            m as i32,
+            n as i32,
+            k as i32,
+            scalars.alpha_f32 as usize as *const c_void,
+            a_ptr as usize as *const c_void,
+            cublas_sys::cudaDataType_t::CUDA_R_16F,
+            k as i32,
+            b_ptr as usize as *const c_void,
+            cublas_sys::cudaDataType_t::CUDA_R_16F,
+            k as i32,
+            scalars.beta_f32 as usize as *const c_void,
+            c_ptr as usize as *mut c_void,
+            cublas_sys::cudaDataType_t::CUDA_R_32F,
+            m as i32,
+            cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        )
+    }
+    .map_err(|e| anyhow!("cublasGemmEx f16->f32 failed (m={m}, n={n}, k={k}): {e:?}"))
 }

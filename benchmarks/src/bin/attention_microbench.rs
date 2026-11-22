@@ -141,7 +141,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow!("failed to get CUDA stream: {e:?}"))?;
     stream
-        .device()
+        .context()
         .bind_to_thread()
         .map_err(|e| anyhow!("failed to bind CUDA context: {e:?}"))?;
 

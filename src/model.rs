@@ -6493,7 +6493,6 @@ fn concat_weight_rows_2d(
     let total_bytes = total_elements * size_of::<f16>();
 
     // Allocate the merged tensor and copy each source into it.
-    let ctx = cutile::cuda_async::device_operation::ExecutionContext::new(stream.clone());
     let dst_ptr = unsafe { cutile::cuda_core::malloc_async(total_bytes, stream) }
         .map_err(|e| anyhow::anyhow!("malloc_async({total_bytes} B) failed: {e:?}"))?;
     let mut offset_bytes = 0u64;
@@ -6512,7 +6511,7 @@ fn concat_weight_rows_2d(
         Tensor::<f16>::from_raw_parts(
             dst_ptr,
             total_bytes,
-            ctx.get_device_id(),
+            stream.clone(),
             vec![total_rows as i32, cols as i32],
             vec![cols as i32, 1],
         )

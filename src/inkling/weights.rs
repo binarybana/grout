@@ -1,0 +1,593 @@
+//! Inkling-2-Mini checkpoint loading.
+//!
+//! Tensor names are the original checkpoint's (`model.llm.*`); the mapping to
+//! transformers' module names is in `conversion_mapping.py`
+//! (`inkling2_loop_text`). bf16 weights are converted to f16 for cuBLAS,
+//! fp32-kept parameters (attention-residual queries, router bias, message
+//! gate up-projections, convolutions) are uploaded as f32, and the routed
+//! experts stay packed: NVFP4 (E2M1 + e4m3 scale per 16 + per-expert fp32
+//! factor) or MXFP8 (e4m3 + e8m0 scale per 32).
+
+use super::config::{
+    CONV_K, D_REL, GATE_RANK, HEAD_DIM, HIDDEN, INTERMEDIATE, InklingConfig, KV_DIM, NUM_EXPERTS,
+    NUM_HEADS, Q_DIM, REL_EXTENT,
+};
+use anyhow::{Context, Result, bail, ensure};
+use cutile::api;
+use cutile::core::{bf16, f16};
+use cutile::cuda_async::device_operation::DeviceOp;
+use cutile::cuda_core::bytemuck::AnyBitPattern;
+use cutile::cuda_core::{Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
+use cutile::tensor::{Reshape, Tensor};
+use memmap2::{Mmap, MmapOptions};
+use rayon::prelude::*;
+use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+/// Column layout of the fused q-side projection (`[Q_SIDE_ROWS, H]`): the
+/// query, relative-position states, output gate and sink logits all read the
+/// same (query) input, so they share one GEMM.
+pub const QS_Q: usize = 0;
+pub const QS_REL: usize = Q_DIM;
+pub const QS_GATE: usize = QS_REL + NUM_HEADS * D_REL;
+pub const QS_SINK: usize = QS_GATE + Q_DIM;
+pub const Q_SIDE_ROWS: usize = QS_SINK + NUM_HEADS;
+/// Key/value projections; global layers append the dynamic conv taps
+/// (`kv_heads * CONV_K` columns) after the `KV_DIM` linear outputs.
+pub const KV_DYN_COLS: usize = super::config::NUM_KV_HEADS * CONV_K;
+pub const KV_SIDE_ROWS_MAX: usize = KV_DIM + KV_DYN_COLS;
+
+/// Column stride of each half of the message-gate down projection input.
+pub const MESSAGE_GATE_HALF: usize = HIDDEN.next_power_of_two();
+
+pub type DTensor<T> = Arc<Tensor<T>>;
+
+pub struct AttnWeights {
+    /// `[Q_SIDE_ROWS, H]` f16: wq | wr | gate | sink.
+    pub q_side: DTensor<f16>,
+    /// `[KV_DIM (+ KV_DYN_COLS), H]` f16: wk (| k weight_proj).
+    pub k_side: DTensor<f16>,
+    pub v_side: DTensor<f16>,
+    pub kv_rows: usize,
+    /// `[H, Q_DIM]` f16 output projection (`wo_ud`).
+    pub o_proj: DTensor<f16>,
+    pub q_scale: DTensor<f16>,
+    pub rel_scale: DTensor<f16>,
+    pub rel_proj: DTensor<f16>,
+    /// Lag-major conv weights `[CONV_K, KV_DIM]` f32 (lag 0 = current token).
+    pub k_conv: DTensor<f32>,
+    pub v_conv: DTensor<f32>,
+    pub dynamic_conv: bool,
+}
+
+pub enum ExpertWeights {
+    Nvfp4 {
+        /// `[E * 2I, H / 2]` packed, rows interleaved (gate_i, up_i).
+        w13: DTensor<f4e2m1fnx2>,
+        s13: DTensor<f8e4m3fn>,
+        g13: DTensor<f32>,
+        /// `[E * H, I / 2]` packed.
+        w2: DTensor<f4e2m1fnx2>,
+        s2: DTensor<f8e4m3fn>,
+        g2: DTensor<f32>,
+    },
+    Mxfp8 {
+        w13: DTensor<f8e4m3fn>,
+        s13: DTensor<f8e8m0fnu>,
+        w2: DTensor<f8e4m3fn>,
+        s2: DTensor<f8e8m0fnu>,
+    },
+}
+
+pub struct MessageGate {
+    /// `[GATE_RANK, 2 * MESSAGE_GATE_HALF]` f16, each `H`-column half zero-padded.
+    pub down: DTensor<f16>,
+    /// `[H, GATE_RANK]` f32.
+    pub forget: DTensor<f32>,
+    pub gain: DTensor<f32>,
+}
+
+pub struct LayerWeights {
+    /// `[nq, H]` f32 depth-attention queries for the attention input (1 for
+    /// sliding layers, 3 for global q/k/v); `None` for layer 0.
+    pub attn_queries: Option<DTensor<f32>>,
+    pub mlp_query: DTensor<f32>,
+    /// One input norm (sliding) or q/k/v norms (global).
+    pub input_norms: Vec<DTensor<f16>>,
+    pub post_attn_norm: DTensor<f16>,
+    pub attn: AttnWeights,
+    /// Lag-major `[CONV_K, H]` f32.
+    pub post_attn_conv: DTensor<f32>,
+    pub post_mlp_conv: DTensor<f32>,
+    pub router: DTensor<f16>,
+    pub router_bias: DTensor<f32>,
+    pub experts: ExpertWeights,
+    /// q, k, v, mlp message gates (loop layers only).
+    pub message_gates: Option<[MessageGate; 4]>,
+}
+
+pub struct ModelWeights {
+    pub embed: DTensor<f16>,
+    pub embed_norm: DTensor<f16>,
+    pub final_norm: DTensor<f16>,
+    pub final_query: DTensor<f32>,
+    /// `[unpadded_vocab, H]` f16.
+    pub unembed: DTensor<f16>,
+    /// Per loop layer `[4, H]` f32 message queries (q, k, v, mlp).
+    pub message_queries: Vec<DTensor<f32>>,
+    pub layers: Vec<LayerWeights>,
+}
+
+struct Checkpoint<'a> {
+    tensors: HashMap<String, TensorView<'a>>,
+}
+
+impl<'a> Checkpoint<'a> {
+    fn get(&self, name: &str) -> Result<&TensorView<'a>> {
+        self.tensors
+            .get(name)
+            .with_context(|| format!("tensor `{name}` not found in checkpoint"))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    fn expect_shape(&self, name: &str, shape: &[usize]) -> Result<&TensorView<'a>> {
+        let view = self.get(name)?;
+        ensure!(
+            view.shape() == shape,
+            "`{name}`: expected shape {shape:?}, got {:?}",
+            view.shape()
+        );
+        Ok(view)
+    }
+}
+
+fn to_f32_vec(view: &TensorView<'_>) -> Result<Vec<f32>> {
+    let data = view.data();
+    Ok(match view.dtype() {
+        Dtype::BF16 => data
+            .par_chunks_exact(2)
+            .map(|b| bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        Dtype::F16 => data
+            .par_chunks_exact(2)
+            .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32())
+            .collect(),
+        Dtype::F32 => data
+            .par_chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+        other => bail!("cannot convert {other:?} to f32"),
+    })
+}
+
+fn to_f16_vec(view: &TensorView<'_>) -> Result<Vec<f16>> {
+    let data = view.data();
+    Ok(match view.dtype() {
+        Dtype::BF16 => data
+            .par_chunks_exact(2)
+            .map(|b| f16::from_f32(bf16::from_bits(u16::from_le_bytes([b[0], b[1]])).to_f32()))
+            .collect(),
+        Dtype::F16 => data
+            .par_chunks_exact(2)
+            .map(|b| f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+            .collect(),
+        Dtype::F32 => data
+            .par_chunks_exact(4)
+            .map(|b| f16::from_f32(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+            .collect(),
+        other => bail!("cannot convert {other:?} to f16"),
+    })
+}
+
+struct Uploader<'s> {
+    stream: &'s Arc<Stream>,
+    bytes: usize,
+}
+
+impl Uploader<'_> {
+    fn upload<T: cutile::DType + Send + Sync + Clone + 'static>(
+        &mut self,
+        host: Vec<T>,
+        shape: &[usize],
+    ) -> Result<DTensor<T>> {
+        ensure!(
+            host.len() == shape.iter().product::<usize>(),
+            "upload shape {shape:?} mismatch"
+        );
+        self.bytes += host.len() * size_of::<T>();
+        let t = api::copy_host_vec_to_device(&Arc::new(host))
+            .sync_on(self.stream)
+            .map_err(|e| anyhow::anyhow!("H2D copy failed: {e:?}"))?;
+        let t = t
+            .reshape(shape)
+            .map_err(|e| anyhow::anyhow!("reshape failed: {e:?}"))?;
+        Ok(Arc::new(t))
+    }
+
+    /// Raw checkpoint bytes, reinterpreted on the device as `T` with `shape`.
+    fn upload_bytes_as<T: cutile::DType + AnyBitPattern>(
+        &mut self,
+        view: &TensorView<'_>,
+        shape: &[usize],
+    ) -> Result<DTensor<T>> {
+        let bytes: Vec<u8> = view.data().to_vec();
+        let n = bytes.len();
+        let raw = self.upload::<u8>(bytes, &[n])?;
+        raw.reinterpret::<T>(shape)
+            .map_err(|e| anyhow::anyhow!("reinterpret failed: {e:?}"))
+    }
+
+    fn f16(&mut self, ck: &Checkpoint, name: &str, shape: &[usize]) -> Result<DTensor<f16>> {
+        let view = ck.expect_shape(name, shape)?;
+        self.upload(to_f16_vec(view)?, shape)
+    }
+
+    fn f32(&mut self, ck: &Checkpoint, name: &str, shape: &[usize]) -> Result<DTensor<f32>> {
+        let view = ck.expect_shape(name, shape)?;
+        self.upload(to_f32_vec(view)?, shape)
+    }
+}
+
+/// `nn.Conv1d` weight `[C, 1, K]` (out[t] = sum_j w[c, j] * x[t - (K-1) + j])
+/// to lag-major `[K, C]` (lag 0 = current token).
+fn static_conv_lag_major(w: &[f32], channels: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; CONV_K * channels];
+    for c in 0..channels {
+        for j in 0..CONV_K {
+            out[(CONV_K - 1 - j) * channels + c] = w[c * CONV_K + j];
+        }
+    }
+    out
+}
+
+fn concat_rows(parts: &[Vec<f16>]) -> Vec<f16> {
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+    for p in parts {
+        out.extend_from_slice(p);
+    }
+    out
+}
+
+pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Result<ModelWeights> {
+    let index_path = model_dir.join("model.safetensors.index.json");
+    let index_text = std::fs::read_to_string(&index_path)
+        .with_context(|| format!("failed to read {}", index_path.display()))?;
+    let index: crate::config::SafetensorsIndex = serde_json::from_str(&index_text)
+        .with_context(|| format!("failed to parse {}", index_path.display()))?;
+    let shard_names: Vec<String> = index
+        .weight_map
+        .values()
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mmaps: Vec<Mmap> = shard_names
+        .iter()
+        .map(|name| {
+            let path = model_dir.join(name);
+            let file = std::fs::File::open(&path)
+                .with_context(|| format!("failed to open {}", path.display()))?;
+            unsafe { MmapOptions::new().map(&file) }
+                .with_context(|| format!("failed to mmap {}", path.display()))
+        })
+        .collect::<Result<_>>()?;
+    let mut tensors = HashMap::new();
+    for (name, mmap) in shard_names.iter().zip(&mmaps) {
+        let st = SafeTensors::deserialize(&mmap[..])
+            .with_context(|| format!("failed to parse {name}"))?;
+        for (tname, view) in st.tensors() {
+            tensors.insert(tname, view);
+        }
+    }
+    let ck = Checkpoint { tensors };
+    let mut up = Uploader { stream, bytes: 0 };
+    let t = &cfg.text;
+    let h = HIDDEN;
+    let p = "model.llm";
+
+    let embed = up.f16(&ck, &format!("{p}.embed.weight"), &[t.vocab_size, h])?;
+    let embed_norm = up.f16(&ck, &format!("{p}.embed_norm.weight"), &[h])?;
+    let final_norm = up.f16(&ck, &format!("{p}.norm.weight"), &[h])?;
+    let final_query = up.f32(&ck, &format!("{p}.attn_res.output_query"), &[h])?;
+    let final_query = final_query
+        .reinterpret::<f32>(&[1, h])
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    // transformers' Inkling2UnpadVocab keeps the first `unpadded_vocab_size` rows.
+    let unembed = {
+        let view = ck.expect_shape(&format!("{p}.unembed.weight"), &[t.vocab_size, h])?;
+        let mut v = to_f16_vec(view)?;
+        v.truncate(t.unpadded_vocab_size * h);
+        up.upload(v, &[t.unpadded_vocab_size, h])?
+    };
+
+    // Inkling2LoopMergeMessageQueries: `middle_cycle_cross_pass_queries` holds
+    // (query, mlp) per loop layer and `..._kv_queries` holds (key, value).
+    let num_loop = cfg.num_loop_layers();
+    let mq = to_f32_vec(ck.expect_shape(
+        &format!("{p}.middle_cycle_cross_pass_queries"),
+        &[2 * num_loop, h],
+    )?)?;
+    let mkv = to_f32_vec(ck.expect_shape(
+        &format!("{p}.middle_cycle_cross_pass_kv_queries"),
+        &[2 * num_loop, h],
+    )?)?;
+    let mut message_queries = Vec::with_capacity(num_loop);
+    for j in 0..num_loop {
+        let row = |src: &[f32], r: usize| src[r * h..(r + 1) * h].to_vec();
+        let merged = [
+            row(&mq, 2 * j),
+            row(&mkv, 2 * j),
+            row(&mkv, 2 * j + 1),
+            row(&mq, 2 * j + 1),
+        ]
+        .concat();
+        message_queries.push(up.upload(merged, &[4, h])?);
+    }
+
+    let mut layers = Vec::with_capacity(t.num_hidden_layers);
+    for l in 0..t.num_hidden_layers {
+        let lp = format!("{p}.layers.{l}");
+        let sliding = cfg.is_sliding(l);
+
+        // Inkling2IndexOffsetWeightRename: attn_queries.{i} belongs to layer i + 1.
+        let attn_queries = if l == 0 {
+            None
+        } else {
+            let name = format!("{p}.attn_res.attn_queries.{}", l - 1);
+            let nq = if sliding { 1 } else { 3 };
+            let shape: &[usize] = if sliding { &[h] } else { &[3, h] };
+            let v = to_f32_vec(ck.expect_shape(&name, shape)?)?;
+            Some(up.upload(v, &[nq, h])?)
+        };
+        let mlp_query = {
+            let v = to_f32_vec(ck.expect_shape(&format!("{p}.attn_res.mlp_queries.{l}"), &[h])?)?;
+            up.upload(v, &[1, h])?
+        };
+        let input_norms = if sliding {
+            vec![up.f16(&ck, &format!("{lp}.attn_norm.weight"), &[h])?]
+        } else {
+            ["q", "k", "v"]
+                .iter()
+                .map(|n| up.f16(&ck, &format!("{lp}.{n}_input_norm.weight"), &[h]))
+                .collect::<Result<_>>()?
+        };
+        let post_attn_norm = up.f16(&ck, &format!("{lp}.mlp_norm.weight"), &[h])?;
+
+        let a = format!("{lp}.attn");
+        let q_side = {
+            let parts = [
+                to_f16_vec(ck.expect_shape(&format!("{a}.wq_du.weight"), &[Q_DIM, h])?)?,
+                to_f16_vec(
+                    ck.expect_shape(&format!("{a}.wr_du.weight"), &[NUM_HEADS * D_REL, h])?,
+                )?,
+                to_f16_vec(ck.expect_shape(&format!("{a}.gate_attn.weight"), &[Q_DIM, h])?)?,
+                to_f16_vec(
+                    ck.expect_shape(&format!("{a}.attn_sink_proj.weight"), &[NUM_HEADS, h])?,
+                )?,
+            ];
+            up.upload(concat_rows(&parts), &[Q_SIDE_ROWS, h])?
+        };
+        let dynamic_conv = !sliding;
+        let kv_rows = if dynamic_conv {
+            KV_SIDE_ROWS_MAX
+        } else {
+            KV_DIM
+        };
+        let mut kv_side = |which: &str| -> Result<(DTensor<f16>, DTensor<f32>)> {
+            let lin =
+                to_f16_vec(ck.expect_shape(&format!("{a}.w{which}_dv.weight"), &[KV_DIM, h])?)?;
+            if dynamic_conv {
+                let proj = to_f16_vec(
+                    ck.expect_shape(&format!("{a}.{which}_sconv.weight_proj"), &[KV_DYN_COLS, h])?,
+                )?;
+                // Dynamic conv: static_weight is already lag-major [K, C].
+                let stat = to_f32_vec(
+                    ck.expect_shape(&format!("{a}.{which}_sconv.static_w"), &[CONV_K, KV_DIM])?,
+                )?;
+                Ok((
+                    up.upload(concat_rows(&[lin, proj]), &[KV_SIDE_ROWS_MAX, h])?,
+                    up.upload(stat, &[CONV_K, KV_DIM])?,
+                ))
+            } else {
+                let w = to_f32_vec(
+                    ck.expect_shape(&format!("{a}.{which}_sconv.weight"), &[KV_DIM, 1, CONV_K])?,
+                )?;
+                Ok((
+                    up.upload(lin, &[KV_DIM, h])?,
+                    up.upload(static_conv_lag_major(&w, KV_DIM), &[CONV_K, KV_DIM])?,
+                ))
+            }
+        };
+        let (k_side, k_conv) = kv_side("k")?;
+        let (v_side, v_conv) = kv_side("v")?;
+        let attn = AttnWeights {
+            q_side,
+            k_side,
+            v_side,
+            kv_rows,
+            o_proj: up.f16(&ck, &format!("{a}.wo_ud.weight"), &[h, Q_DIM])?,
+            q_scale: up.f16(&ck, &format!("{a}.q_l2_clip.scale"), &[NUM_HEADS, HEAD_DIM])?,
+            rel_scale: up.f16(&ck, &format!("{a}.rel_l2_clip.scale"), &[NUM_HEADS, D_REL])?,
+            rel_proj: up.f16(
+                &ck,
+                &format!("{a}.rel_logits_proj.proj"),
+                &[D_REL, REL_EXTENT],
+            )?,
+            k_conv,
+            v_conv,
+            dynamic_conv,
+        };
+
+        let hconv = |up: &mut Uploader, name: &str| -> Result<DTensor<f32>> {
+            let w = to_f32_vec(ck.expect_shape(&format!("{lp}.{name}.weight"), &[h, 1, CONV_K])?)?;
+            up.upload(static_conv_lag_major(&w, h), &[CONV_K, h])
+        };
+        let post_attn_conv = hconv(&mut up, "attn_sconv")?;
+        let post_mlp_conv = hconv(&mut up, "mlp_sconv")?;
+
+        let router = up.f16(&ck, &format!("{lp}.mlp.gate.weight"), &[NUM_EXPERTS, h])?;
+        let router_bias = up.f32(&ck, &format!("{lp}.mlp.gate.bias"), &[NUM_EXPERTS])?;
+
+        let ex = format!("{lp}.mlp.experts");
+        let rows13 = NUM_EXPERTS * 2 * INTERMEDIATE;
+        let rows2 = NUM_EXPERTS * h;
+        let experts = if ck.has(&format!("{ex}.w13_weight_amax")) {
+            let factor = |name: &str| -> Result<Vec<f32>> {
+                let amax = to_f32_vec(
+                    ck.expect_shape(&format!("{ex}.{name}_weight_amax"), &[NUM_EXPERTS])?,
+                )?;
+                let den = to_f32_vec(
+                    ck.expect_shape(&format!("{ex}.{name}_weight_outer_scale_denominator"), &[1])?,
+                )?;
+                Ok(amax.iter().map(|a| a / den[0]).collect())
+            };
+            let w13v = ck.expect_shape(
+                &format!("{ex}.w13_weight"),
+                &[NUM_EXPERTS, 2 * INTERMEDIATE, h / 2],
+            )?;
+            let s13v = ck.expect_shape(
+                &format!("{ex}.w13_weight_scale"),
+                &[NUM_EXPERTS, 2 * INTERMEDIATE, h / 16],
+            )?;
+            let w2v = ck.expect_shape(
+                &format!("{ex}.w2_weight"),
+                &[NUM_EXPERTS, h, INTERMEDIATE / 2],
+            )?;
+            let s2v = ck.expect_shape(
+                &format!("{ex}.w2_weight_scale"),
+                &[NUM_EXPERTS, h, INTERMEDIATE / 16],
+            )?;
+            ensure!(
+                w13v.dtype() == Dtype::U8 && s13v.dtype() == Dtype::F8_E4M3,
+                "unexpected NVFP4 dtypes in {ex}"
+            );
+            ExpertWeights::Nvfp4 {
+                w13: up.upload_bytes_as(w13v, &[rows13, h / 2])?,
+                s13: up.upload_bytes_as(s13v, &[rows13, h / 16])?,
+                g13: up.upload(factor("w13")?, &[NUM_EXPERTS])?,
+                w2: up.upload_bytes_as(w2v, &[rows2, INTERMEDIATE / 2])?,
+                s2: up.upload_bytes_as(s2v, &[rows2, INTERMEDIATE / 16])?,
+                g2: up.upload(factor("w2")?, &[NUM_EXPERTS])?,
+            }
+        } else {
+            let w13v = ck.expect_shape(
+                &format!("{ex}.w13_weight"),
+                &[NUM_EXPERTS, 2 * INTERMEDIATE, h],
+            )?;
+            let s13v = ck.expect_shape(
+                &format!("{ex}.w13_weight_scale"),
+                &[NUM_EXPERTS, 2 * INTERMEDIATE, h / 32],
+            )?;
+            let w2v =
+                ck.expect_shape(&format!("{ex}.w2_weight"), &[NUM_EXPERTS, h, INTERMEDIATE])?;
+            let s2v = ck.expect_shape(
+                &format!("{ex}.w2_weight_scale"),
+                &[NUM_EXPERTS, h, INTERMEDIATE / 32],
+            )?;
+            ensure!(
+                w13v.dtype() == Dtype::F8_E4M3 && s13v.dtype() == Dtype::U8,
+                "unexpected MXFP8 dtypes in {ex}"
+            );
+            ExpertWeights::Mxfp8 {
+                w13: up.upload_bytes_as(w13v, &[rows13, h])?,
+                s13: up.upload_bytes_as(s13v, &[rows13, h / 32])?,
+                w2: up.upload_bytes_as(w2v, &[rows2, INTERMEDIATE])?,
+                s2: up.upload_bytes_as(s2v, &[rows2, INTERMEDIATE / 32])?,
+            }
+        };
+
+        let message_gates = if cfg.is_loop_layer(l) {
+            // controllers.{attn,k,v,mlp} -> {q,k,v,mlp}_message_gate
+            let gate = |up: &mut Uploader, name: &str| -> Result<MessageGate> {
+                let c = format!("{lp}.controllers.{name}");
+                Ok(MessageGate {
+                    down: {
+                        // Pad each half of the `[rank, 2H]` down projection to
+                        // `MESSAGE_GATE_HALF` columns to match the engine's
+                        // tile-aligned gate input layout (padding columns are zero).
+                        let v = to_f16_vec(
+                            ck.expect_shape(&format!("{c}.down_weight"), &[GATE_RANK, 2 * h])?,
+                        )?;
+                        let mut padded = vec![f16::ZERO; GATE_RANK * 2 * MESSAGE_GATE_HALF];
+                        for r in 0..GATE_RANK {
+                            for half in 0..2 {
+                                let src = &v[r * 2 * h + half * h..][..h];
+                                padded[r * 2 * MESSAGE_GATE_HALF + half * MESSAGE_GATE_HALF..][..h]
+                                    .copy_from_slice(src);
+                            }
+                        }
+                        up.upload(padded, &[GATE_RANK, 2 * MESSAGE_GATE_HALF])?
+                    },
+                    forget: up.f32(&ck, &format!("{c}.forget_weight"), &[h, GATE_RANK])?,
+                    gain: up.f32(&ck, &format!("{c}.gain_weight"), &[h, GATE_RANK])?,
+                })
+            };
+            Some([
+                gate(&mut up, "attn")?,
+                gate(&mut up, "k")?,
+                gate(&mut up, "v")?,
+                gate(&mut up, "mlp")?,
+            ])
+        } else {
+            None
+        };
+
+        layers.push(LayerWeights {
+            attn_queries,
+            mlp_query,
+            input_norms,
+            post_attn_norm,
+            attn,
+            post_attn_conv,
+            post_mlp_conv,
+            router,
+            router_bias,
+            experts,
+            message_gates,
+        });
+    }
+    eprintln!(
+        "inkling: uploaded {:.2} GiB of weights",
+        up.bytes as f64 / (1u64 << 30) as f64
+    );
+    Ok(ModelWeights {
+        embed,
+        embed_norm,
+        final_norm,
+        final_query,
+        unembed,
+        message_queries,
+        layers,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_conv_is_reversed_into_lag_major() {
+        // channel 0: taps [w0, w1, w2, w3] multiply x[t-3], x[t-2], x[t-1], x[t]
+        let w = vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let lag = static_conv_lag_major(&w, 2);
+        // lag 0 (current token) = w3
+        assert_eq!(&lag[0..2], &[4.0, 40.0]);
+        assert_eq!(&lag[6..8], &[1.0, 10.0]);
+    }
+
+    #[test]
+    fn q_side_layout_is_contiguous() {
+        assert_eq!(QS_REL, 3072);
+        assert_eq!(QS_GATE, 3456);
+        assert_eq!(QS_SINK, 6528);
+        assert_eq!(Q_SIDE_ROWS, 6552);
+        // Kernels index these as tile chunks.
+        assert_eq!(QS_REL % D_REL, 0);
+        assert_eq!(QS_GATE % HEAD_DIM, 0);
+    }
+}

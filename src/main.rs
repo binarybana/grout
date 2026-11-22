@@ -1,10 +1,12 @@
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use clap::Parser;
+use grout::inkling::InklingEngine;
+use grout::inkling::engine::SamplingParams;
 use grout::model::Qwen3Engine;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Qwen3 inference engine on cutile-rs")]
+#[command(author, version, about = "Qwen3 and Inkling-2-Mini inference engine on cutile-rs")]
 struct Args {
     #[arg(long)]
     model: PathBuf,
@@ -37,11 +39,91 @@ struct Args {
     /// to see cold-start numbers.
     #[arg(long, default_value_t = 1)]
     warmup_reps: usize,
+
+    /// Inkling only: thinking effort for the chat template (none, minimal,
+    /// low, medium, high, xhigh, max, or a number in [0, 0.99]).
+    #[arg(long, default_value = "high")]
+    reasoning_effort: String,
+
+    /// Inkling only: prefill chunk size (tokens per forward pass; also sizes
+    /// the activation buffers, about 0.5 GB at 1024).
+    #[arg(long, default_value_t = 1024)]
+    prefill_chunk: usize,
+
+    /// Inkling only: sampling temperature (with --sample).
+    #[arg(long, default_value_t = 1.0)]
+    temperature: f32,
+
+    /// Inkling only: top-k cutoff for sampling (0 disables).
+    #[arg(long, default_value_t = 0)]
+    top_k: usize,
+
+    /// Inkling only: nucleus cutoff for sampling.
+    #[arg(long, default_value_t = 1.0)]
+    top_p: f32,
+}
+
+fn model_type(model_dir: &Path) -> Result<String> {
+    let path = model_dir.join("config.json");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))?;
+    Ok(v.get("model_type").and_then(|m| m.as_str()).unwrap_or("").to_string())
+}
+
+/// Named levels from Inkling's chat template (`effort_map`).
+fn parse_reasoning_effort(raw: &str) -> Result<f32> {
+    Ok(match raw.trim() {
+        "none" => 0.0,
+        "minimal" => 0.1,
+        "low" => 0.2,
+        "medium" => 0.7,
+        "high" => 0.9,
+        "xhigh" | "max" => 0.99,
+        other => other.parse::<f32>().with_context(|| format!("unknown reasoning effort `{other}`"))?,
+    })
+}
+
+fn run_inkling(args: &Args) -> Result<()> {
+    let max_seq = args.max_seq_len.unwrap_or(8192);
+    let mut engine = InklingEngine::load(&args.model, max_seq, args.prefill_chunk)?;
+    engine.set_chat_template_enabled(!args.raw_prompt);
+    engine.set_reasoning_effort(parse_reasoning_effort(&args.reasoning_effort)?)?;
+    if args.sample {
+        engine.set_sampling(Some(SamplingParams { temperature: args.temperature, top_k: args.top_k, top_p: args.top_p }));
+    }
+    if args.device_argmax || args.profile {
+        eprintln!("note: --device-argmax and --profile apply to the Qwen3 engine only");
+    }
+    println!("Loaded Inkling-2-Mini from {}", engine.model_dir().display());
+    println!("Prompt: {}", args.prompt);
+    println!("Generating {} tokens...", args.max_new_tokens);
+    let warmup_tokens = args.max_new_tokens.min(8);
+    for _ in 0..args.warmup_reps {
+        let _ = engine.generate(&args.prompt, warmup_tokens)?;
+    }
+    let out = engine.generate(&args.prompt, args.max_new_tokens)?;
+    println!();
+    println!("{}", out.text);
+    println!(
+        "t/s: {:.2} prompt, {:.2} decode (prompt_tokens={}, generated_tokens={}, prompt_s={:.3}, decode_s={:.3})",
+        out.prompt_tps(),
+        out.decode_tps(),
+        out.prompt_tokens,
+        out.token_ids.len(),
+        out.prompt_elapsed.as_secs_f64(),
+        out.decode_elapsed.as_secs_f64(),
+    );
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    match model_type(&args.model)?.as_str() {
+        "inkling2_loop" => return run_inkling(&args),
+        "qwen3" | "" => {}
+        other => bail!("unsupported model_type `{other}` (expected qwen3 or inkling2_loop)"),
+    }
     let mut engine = Qwen3Engine::load(&args.model, args.max_seq_len).await?;
     engine.set_sampling_enabled(args.sample);
     engine.set_chat_template_enabled(!args.raw_prompt);

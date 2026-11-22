@@ -20,7 +20,7 @@ tokenizers = "0.20.4"
 
 cudarc = { version = "0.19.2", default-features = false, features = ["std", "cublas", "dynamic-loading", "cuda-13010"] }
 
-cutile = { version = "0.4.0", features = ["experimental-tune"] }
+cutile = { version = "0.5.0", features = ["experimental-tune"] }
 
 [features]
 benchmarks = []

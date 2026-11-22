@@ -1,0 +1,521 @@
+//! Inkling-2-Mini kernels against direct host implementations on synthetic
+//! data, covering paths a short end-to-end prompt never reaches: attention
+//! beyond the 1024-token window / relative-bias extent, log-scaled queries
+//! past 8192 positions, routing, and NVFP4 / MXFP8 expert dequantization.
+
+use anyhow::Result;
+use cutile::api;
+use cutile::core::f16;
+use cutile::cuda_async::device_operation::DeviceOp;
+use cutile::cuda_core::{Context, Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
+use cutile::tensor::{Reshape, Tensor, ToHostVec};
+use cutile::tile_kernel::TileKernel;
+use grout::inkling::kernels::{
+    attention, attention_prefill, moe_up_mxfp8, moe_up_nvfp4, q_post, route_topk,
+};
+use std::sync::Arc;
+
+const H: usize = 2304;
+const HD: usize = 128;
+const NH: usize = 24;
+const NKV: usize = 8;
+const REL: usize = 1024;
+const QS_COLS: usize = 6552;
+const QS_GATE: usize = 3456;
+const QS_SINK: usize = 6528;
+
+fn gpu() -> Option<Arc<Stream>> {
+    match Context::device_count() {
+        Ok(n) if n > 0 => Some(Context::new(0).ok()?.new_stream().ok()?),
+        _ => {
+            eprintln!("skipping: no CUDA device");
+            None
+        }
+    }
+}
+
+/// Deterministic values in [-scale, scale).
+fn lcg(seed: u32, n: usize, scale: f32) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(2654435761).wrapping_add(12345);
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((x >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn up<T: cutile::DType + Send + Sync + Clone + 'static>(
+    s: &Arc<Stream>,
+    v: Vec<T>,
+    shape: &[usize],
+) -> Result<Arc<Tensor<T>>> {
+    let t = api::copy_host_vec_to_device(&Arc::new(v)).sync_on(s)?;
+    Ok(Arc::new(
+        t.reshape(shape).map_err(|e| anyhow::anyhow!("{e:?}"))?,
+    ))
+}
+
+fn f16v(v: &[f32]) -> Vec<f16> {
+    v.iter().map(|&x| f16::from_f32(x)).collect()
+}
+
+fn round16(v: &[f32]) -> Vec<f32> {
+    v.iter().map(|&x| f16::from_f32(x).to_f32()).collect()
+}
+
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Host attention for one (token, head): window, relative bias for
+/// distances < REL, zero-value sink logit, sigmoid output gate.
+#[allow(clippy::too_many_arguments)]
+fn host_attention(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    rel: &[f32],
+    qs: &[f32],
+    max_seq: usize,
+    t: usize,
+    h: usize,
+    pos0: usize,
+    window: usize,
+) -> Vec<f32> {
+    let p = pos0 + t;
+    let kvh = h / (NH / NKV);
+    let start = if window > 0 {
+        p.saturating_sub(window - 1)
+    } else {
+        0
+    };
+    let qv = &q[(t * NH + h) * HD..][..HD];
+    let mut scores = Vec::new();
+    for j in start..=p {
+        let kv = &k[(kvh * max_seq + j) * HD..][..HD];
+        let mut s: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() / (HD as f32).sqrt();
+        let d = p - j;
+        if d < REL {
+            s += rel[(t * NH + h) * REL + d];
+        }
+        scores.push(s);
+    }
+    let sink = qs[t * QS_COLS + QS_SINK + h];
+    let m = scores.iter().cloned().fold(sink, f32::max);
+    let z: f32 = scores.iter().map(|s| (s - m).exp()).sum::<f32>() + (sink - m).exp();
+    let mut out = vec![0f32; HD];
+    for (i, j) in (start..=p).enumerate() {
+        let w = (scores[i] - m).exp() / z;
+        let vv = &v[(kvh * max_seq + j) * HD..][..HD];
+        for d in 0..HD {
+            out[d] += w * vv[d];
+        }
+    }
+    for (d, o) in out.iter_mut().enumerate() {
+        *o *= sigmoid(qs[t * QS_COLS + QS_GATE + h * HD + d]);
+    }
+    out
+}
+
+#[test]
+fn attention_window_bias_and_sinks_match_host() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    // Queries at positions 1490..1493: the window excludes keys < p - 1023,
+    // and the relative bias only covers the last 1024 keys.
+    let (t_len, pos0, max_seq) = (3usize, 1490usize, 1536usize);
+    let q = round16(&lcg(1, t_len * NH * HD, 0.6));
+    let k = round16(&lcg(2, NKV * max_seq * HD, 0.6));
+    let v = round16(&lcg(3, NKV * max_seq * HD, 1.0));
+    let rel = lcg(4, t_len * NH * REL, 2.0);
+    let qs = lcg(5, t_len * QS_COLS, 3.0);
+    for window in [1024usize, 0] {
+        let out = Arc::new(api::zeros::<f16>(&[t_len, NH * HD]).sync_on(&s)?);
+        unsafe {
+            attention(
+                out.clone(),
+                up(&s, f16v(&q), &[t_len, NH, HD])?,
+                up(&s, f16v(&k), &[NKV, max_seq, HD])?,
+                up(&s, f16v(&v), &[NKV, max_seq, HD])?,
+                up(&s, rel.clone(), &[t_len, NH, REL])?,
+                up(&s, qs.clone(), &[t_len, QS_COLS])?,
+                up(&s, vec![pos0 as i32], &[1])?,
+                window as i32,
+                (NH / NKV) as i32,
+                NH as i32,
+                REL as i32,
+                (QS_GATE / HD) as i32,
+                QS_SINK as i32,
+                1.0 / (HD as f32).sqrt(),
+            )
+            .generics(vec!["64".to_string()])
+            .grid((t_len as u32, NH as u32, 1))
+            .sync_on(&s)?;
+        }
+        let got: Vec<f32> = out
+            .to_host_vec()
+            .sync_on(&s)?
+            .iter()
+            .map(|x| x.to_f32())
+            .collect();
+        let mut want = Vec::new();
+        for t in 0..t_len {
+            for h in 0..NH {
+                want.extend(host_attention(
+                    &q, &k, &v, &rel, &qs, max_seq, t, h, pos0, window,
+                ));
+            }
+        }
+        let err = max_abs_diff(&got, &want);
+        assert!(err < 2e-3, "window={window}: max abs err {err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn prefill_attention_matches_host() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    // 70 queries (a partial second 64-row block) at positions 1460..1530:
+    // windows start mid-tile and rows straddle the relative-bias extent.
+    let (t_len, t_max, pos0, max_seq) = (70usize, 128usize, 1460usize, 1600usize);
+    let q = round16(&lcg(41, t_max * NH * HD, 0.6));
+    let k = round16(&lcg(42, NKV * max_seq * HD, 0.6));
+    let v = round16(&lcg(43, NKV * max_seq * HD, 1.0));
+    let rel = lcg(44, t_max * NH * REL, 2.0);
+    let qs = lcg(45, t_max * QS_COLS, 3.0);
+    for window in [1024usize, 0] {
+        let out = Arc::new(api::zeros::<f16>(&[t_max, NH * HD]).sync_on(&s)?);
+        unsafe {
+            attention_prefill(
+                out.clone(),
+                up(&s, f16v(&q), &[t_max, NH, HD])?,
+                up(&s, f16v(&k), &[NKV, max_seq, HD])?,
+                up(&s, f16v(&v), &[NKV, max_seq, HD])?,
+                up(&s, rel.clone(), &[t_max, NH, REL])?,
+                up(&s, qs.clone(), &[t_max, QS_COLS])?,
+                up(&s, vec![pos0 as i32], &[1])?,
+                t_len as i32,
+                window as i32,
+                (NH / NKV) as i32,
+                NH as i32,
+                REL as i32,
+                (QS_GATE / HD) as i32,
+                QS_SINK as i32,
+                1.0 / (HD as f32).sqrt(),
+            )
+            .generics(vec!["64".to_string(), "64".to_string()])
+            .grid((t_len.div_ceil(64) as u32, NH as u32, 1))
+            .sync_on(&s)?;
+        }
+        let got: Vec<f32> = out
+            .to_host_vec()
+            .sync_on(&s)?
+            .iter()
+            .map(|x| x.to_f32())
+            .collect();
+        let mut worst = 0f32;
+        for t in 0..t_len {
+            for h in 0..NH {
+                let want = host_attention(&q, &k, &v, &rel, &qs, max_seq, t, h, pos0, window);
+                let g = &got[(t * NH + h) * HD..][..HD];
+                worst = worst.max(max_abs_diff(g, &want));
+            }
+        }
+        // P is rounded to f16 for the PV MMA.
+        assert!(worst < 5e-3, "window={window}: max abs err {worst}");
+    }
+    Ok(())
+}
+
+#[test]
+fn q_post_clips_and_log_scales_past_n_floor() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let (t_len, pos0) = (2usize, 20000usize);
+    let (thr, alpha, n_floor) = (22.627417f32, 0.1f32, 8192f32);
+    let qs = lcg(7, t_len * QS_COLS, 4.0);
+    let scale = round16(
+        &lcg(8, NH * HD, 1.0)
+            .iter()
+            .map(|x| 1.0 + x * 0.5)
+            .collect::<Vec<_>>(),
+    );
+    for log_scale in [0, 1] {
+        let out = Arc::new(api::zeros::<f16>(&[t_len, NH, HD]).sync_on(&s)?);
+        unsafe {
+            q_post(
+                out.clone(),
+                up(&s, qs.clone(), &[t_len, QS_COLS])?,
+                up(&s, f16v(&scale), &[NH, HD])?,
+                up(&s, vec![pos0 as i32], &[1])?,
+                log_scale,
+                thr,
+                alpha,
+                1.0 / n_floor,
+            )
+            .grid((t_len as u32, NH as u32, 1))
+            .sync_on(&s)?;
+        }
+        let got: Vec<f32> = out
+            .to_host_vec()
+            .sync_on(&s)?
+            .iter()
+            .map(|x| x.to_f32())
+            .collect();
+        for t in 0..t_len {
+            let tau = 1.0 + alpha * (((pos0 + t + 1) as f32 / n_floor).max(1.0)).ln();
+            for h in 0..NH {
+                let y: Vec<f32> = (0..HD)
+                    .map(|d| qs[t * QS_COLS + h * HD + d] * scale[h * HD + d])
+                    .collect();
+                let norm = y.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let mut f = (thr / (norm + 1e-6)).min(1.0);
+                if log_scale == 1 {
+                    f *= tau;
+                }
+                for d in 0..HD {
+                    let want = y[d] * f;
+                    let g = got[(t * NH + h) * HD + d];
+                    assert!(
+                        (g - want).abs() <= 2e-3 * want.abs().max(1.0),
+                        "t={t} h={h} d={d}: {g} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn route_topk_matches_host() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let t_len = 4usize;
+    let logits = lcg(11, t_len * 128, 4.0);
+    let bias = lcg(12, 128, 0.3);
+    let idx = Arc::new(api::zeros::<i32>(&[t_len, 8]).sync_on(&s)?);
+    let w = Arc::new(api::zeros::<f32>(&[t_len, 8]).sync_on(&s)?);
+    unsafe {
+        route_topk(
+            idx.clone(),
+            w.clone(),
+            up(&s, logits.clone(), &[t_len, 128])?,
+            up(&s, bias.clone(), &[128])?,
+            8.0,
+        )
+        .grid((t_len as u32, 1, 1))
+        .sync_on(&s)?;
+    }
+    let got_idx = idx.to_host_vec().sync_on(&s)?;
+    let got_w = w.to_host_vec().sync_on(&s)?;
+    for t in 0..t_len {
+        let scores: Vec<f32> = logits[t * 128..(t + 1) * 128]
+            .iter()
+            .map(|&l| sigmoid(l))
+            .collect();
+        let mut order: Vec<usize> = (0..128).collect();
+        order.sort_by(|&a, &b| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])));
+        let top = &order[..8];
+        let sum: f32 = top.iter().map(|&e| scores[e]).sum();
+        for k in 0..8 {
+            assert_eq!(got_idx[t * 8 + k] as usize, top[k], "token {t} slot {k}");
+            let want = scores[top[k]] / sum * 8.0;
+            assert!(
+                (got_w[t * 8 + k] - want).abs() < 1e-5,
+                "token {t} slot {k} weight"
+            );
+        }
+    }
+    Ok(())
+}
+
+const E2M1: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+fn host_swiglu(gate_up: &[f32]) -> Vec<f32> {
+    gate_up
+        .chunks_exact(2)
+        .map(|p| {
+            let (g, u) = (p[0], p[1]);
+            (g / 4.0).tanh() * 4.0 * sigmoid(g) * (u / 25.0).tanh() * 25.0
+        })
+        .collect()
+}
+
+#[test]
+fn moe_up_nvfp4_matches_host_dequant() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let (experts, rows, k) = (3usize, 2 * 1152usize, H);
+    // Two tokens, top-2 routing; expert ids picked to hit all experts.
+    let (t_len, top_k) = (2usize, 2usize);
+    let idx: Vec<i32> = vec![2, 0, 1, 2];
+    let order: Vec<i32> = (0..(t_len * top_k) as i32).collect();
+    let bytes: Vec<u8> = lcg(21, experts * rows * k / 2, 1.0)
+        .iter()
+        .map(|x| ((x + 1.0) * 127.9) as u8)
+        .collect();
+    // e4m3 scales from {0.5, 0.75, 1.0, 2.0}.
+    let scale_codes = [0x30u8, 0x34, 0x38, 0x40];
+    let scale_vals = [0.5f32, 0.75, 1.0, 2.0];
+    let sidx: Vec<usize> = lcg(22, experts * rows * k / 16, 1.0)
+        .iter()
+        .map(|x| (((x + 1.0) * 1.999) as usize).min(3))
+        .collect();
+    let g: Vec<f32> = vec![0.01, 0.02, 0.015];
+    let x = round16(&lcg(23, t_len * k, 1.0));
+
+    let w_dev = up(&s, bytes.clone(), &[bytes.len()])?
+        .reinterpret::<f4e2m1fnx2>(&[experts * rows, k / 2])?;
+    let s_dev = up(
+        &s,
+        sidx.iter().map(|&i| scale_codes[i]).collect::<Vec<u8>>(),
+        &[sidx.len()],
+    )?
+    .reinterpret::<f8e4m3fn>(&[experts * rows, k / 16])?;
+    let act = Arc::new(api::zeros::<f16>(&[t_len * top_k, rows / 2]).sync_on(&s)?);
+    let (br, bk) = (32usize, 128usize);
+    unsafe {
+        moe_up_nvfp4(
+            act.clone(),
+            up(&s, f16v(&x), &[t_len, k])?,
+            up(&s, order, &[t_len * top_k])?,
+            up(&s, idx.clone(), &[t_len * top_k])?,
+            w_dev,
+            s_dev,
+            up(&s, g.clone(), &[experts])?,
+            top_k as i32,
+            (rows / br) as i32,
+            (k / bk) as i32,
+            4.0,
+            25.0,
+        )
+        .generics(vec![
+            br.to_string(),
+            (br / 2).to_string(),
+            bk.to_string(),
+            (bk / 2).to_string(),
+            (bk / 16).to_string(),
+        ])
+        .grid(((t_len * top_k) as u32, (rows / br) as u32, 1))
+        .sync_on(&s)?;
+    }
+    let got: Vec<f32> = act
+        .to_host_vec()
+        .sync_on(&s)?
+        .iter()
+        .map(|v| v.to_f32())
+        .collect();
+    for a in 0..t_len * top_k {
+        let (t, e) = (a / top_k, idx[a] as usize);
+        let mut gate_up = vec![0f32; rows];
+        for r in 0..rows {
+            let row = e * rows + r;
+            let mut acc = 0f32;
+            for c in 0..k {
+                let byte = bytes[row * k / 2 + c / 2];
+                let code = if c % 2 == 0 { byte & 0xF } else { byte >> 4 };
+                let w = E2M1[code as usize] * scale_vals[sidx[row * k / 16 + c / 16]];
+                acc += w * x[t * k + c];
+            }
+            gate_up[r] = acc * g[e];
+        }
+        let want = host_swiglu(&gate_up);
+        let err = max_abs_diff(&got[a * rows / 2..(a + 1) * rows / 2], &want);
+        let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(
+            err <= 2e-3 * peak.max(1.0),
+            "assignment {a}: max abs err {err} (peak {peak})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn moe_up_mxfp8_matches_host_dequant() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let (experts, rows, k) = (2usize, 2 * 1152usize, H);
+    let (t_len, top_k) = (1usize, 2usize);
+    let idx: Vec<i32> = vec![1, 0];
+    let order: Vec<i32> = vec![0, 1];
+    // e4m3 weights from a small exact set; e8m0 scales 2^(b-127) for b in 120..=127.
+    let w_codes = [0x38u8, 0x30, 0xB8, 0x40, 0x00, 0xB0];
+    let w_vals = [1.0f32, 0.5, -1.0, 2.0, 0.0, -0.5];
+    let widx: Vec<usize> = lcg(31, experts * rows * k, 1.0)
+        .iter()
+        .map(|x| (((x + 1.0) * 2.999) as usize).min(5))
+        .collect();
+    let sbytes: Vec<u8> = lcg(32, experts * rows * k / 32, 1.0)
+        .iter()
+        .map(|x| 120 + ((x + 1.0) * 3.999) as u8)
+        .collect();
+    let x = round16(&lcg(33, t_len * k, 0.2));
+
+    let w_dev = up(
+        &s,
+        widx.iter().map(|&i| w_codes[i]).collect::<Vec<u8>>(),
+        &[widx.len()],
+    )?
+    .reinterpret::<f8e4m3fn>(&[experts * rows, k])?;
+    let s_dev = up(&s, sbytes.clone(), &[sbytes.len()])?
+        .reinterpret::<f8e8m0fnu>(&[experts * rows, k / 32])?;
+    let act = Arc::new(api::zeros::<f16>(&[t_len * top_k, rows / 2]).sync_on(&s)?);
+    let (br, bk) = (32usize, 128usize);
+    unsafe {
+        moe_up_mxfp8(
+            act.clone(),
+            up(&s, f16v(&x), &[t_len, k])?,
+            up(&s, order, &[t_len * top_k])?,
+            up(&s, idx.clone(), &[t_len * top_k])?,
+            w_dev,
+            s_dev,
+            top_k as i32,
+            (rows / br) as i32,
+            (k / bk) as i32,
+            4.0,
+            25.0,
+        )
+        .generics(vec![
+            br.to_string(),
+            (br / 2).to_string(),
+            bk.to_string(),
+            (bk / 32).to_string(),
+        ])
+        .grid(((t_len * top_k) as u32, (rows / br) as u32, 1))
+        .sync_on(&s)?;
+    }
+    let got: Vec<f32> = act
+        .to_host_vec()
+        .sync_on(&s)?
+        .iter()
+        .map(|v| v.to_f32())
+        .collect();
+    for a in 0..t_len * top_k {
+        let (t, e) = (a / top_k, idx[a] as usize);
+        let mut gate_up = vec![0f32; rows];
+        for r in 0..rows {
+            let row = e * rows + r;
+            gate_up[r] = (0..k)
+                .map(|c| {
+                    let w = w_vals[widx[row * k + c]]
+                        * 2f32.powi(sbytes[row * k / 32 + c / 32] as i32 - 127);
+                    w * x[t * k + c]
+                })
+                .sum();
+        }
+        let want = host_swiglu(&gate_up);
+        let err = max_abs_diff(&got[a * rows / 2..(a + 1) * rows / 2], &want);
+        let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(
+            err <= 2e-3 * peak.max(1.0),
+            "assignment {a}: max abs err {err} (peak {peak})"
+        );
+    }
+    Ok(())
+}

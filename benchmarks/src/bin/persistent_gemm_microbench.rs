@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(|e| anyhow!("failed to get CUDA stream: {e:?}"))?;
     stream
-        .device()
+        .context()
         .bind_to_thread()
         .map_err(|e| anyhow!("failed to bind CUDA context: {e:?}"))?;
     let sms = num_sms(&stream)?;
@@ -536,7 +536,7 @@ fn num_sms(stream: &Arc<Stream>) -> Result<usize> {
         cu_sys::cuDeviceGetAttribute(
             &mut sms,
             cu_sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-            stream.device().cu_device(),
+            stream.context().cu_device(),
         )
     }
     .result()

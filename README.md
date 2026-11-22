@@ -1,7 +1,8 @@
 # Grout
 
-Qwen3 inference engine built on
-[cuTile Rust](https://github.com/NVlabs/cutile-rs) 0.4.0.
+Qwen3 and Inkling-2-Mini inference engine built on
+[cuTile Rust](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs) 0.5.0
+(now developed in NVIDIA's `cuda-rust` repository).
 
 ## Requirements
 
@@ -21,6 +22,7 @@ parent/
   hf_models/
     qwen3_4b/   # RTX 5090 / sm_120 benchmark model
     qwen3_32b/  # B200 / sm_100 benchmark model
+    inkling_2_mini/  # thinkingmachines/Inkling-2-Mini (see below)
 ```
 
 Environment is configured via `.cargo/config.toml`:
@@ -69,6 +71,111 @@ The first run compiles all cuTile kernels (MLIR -> PTX -> CUBIN). Subsequent run
 | `GROUT_TUNING_RECORD_DIR` | `benchmarks/tuning` | Root of the per-arch tuning records (`<root>/sm_<xy>/*.json`); a missing arch directory warns and falls back to built-in defaults |
 | `GROUT_DEBUG_POOL_ALLOC` | `0` | `1` = log tensor pool fallback allocations |
 
+## Inkling-2-Mini
+
+[`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+(`model_type = "inkling2_loop"`) is a looped MoE transformer: 24 decoder
+layers, of which layers 6-17 run three times with shared weights (48 layer
+applications per token), 128 routed experts (top-8) per layer, and a hybrid
+of sliding-window (1024) and global attention. `grout` detects it from
+`config.json` and runs the text decoder; the vision tower and the
+multi-token-prediction head are not used.
+
+Download the checkpoint (about 20 GB; `mtp.safetensors` is not needed):
+
+```bash
+uvx --from 'huggingface_hub[hf_xet]' hf download thinkingmachines/Inkling-2-Mini \
+  --exclude mtp.safetensors --local-dir ../hf_models/inkling_2_mini
+```
+
+Run it:
+
+```bash
+cargo run --release -- --model ../hf_models/inkling_2_mini \
+  --prompt "Explain in one sentence why the sky is usually blue." \
+  --max-new-tokens 256 --reasoning-effort low
+```
+
+The prompt goes through the model's chat template (a system line with the
+thinking-effort level, then the user turn); the model answers with a
+`<|content_thinking|>` block followed by the reply, and stops at
+`<|content_model_end_sampling|>`. The output is printed with special tokens.
+
+Inkling-only flags:
+
+| Flag | Default | Description |
+|---|---|---|
+| `--reasoning-effort <L>` | `high` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99] |
+| `--prefill-chunk <N>` | `1024` | Tokens per prefill forward pass (also sizes activation buffers, ~0.5 GB at 1024) |
+| `--max-seq-len <N>` | `8192` | KV-cache capacity (48 caches of 8 heads x 128 dims, f16) |
+| `--temperature`, `--top-k`, `--top-p` | `1.0`, `0`, `1.0` | Sampling parameters (with `--sample`) |
+
+The model fits a 32 GB GPU because the experts stay in their checkpoint
+formats (NVFP4 for layers 0-19, MXFP8 for 20-23) and are dequantized inside
+the MoE kernels; the remaining weights are converted from bf16 to f16.
+
+### What the engine implements
+
+Every block follows transformers' `modeling_inkling2_loop.py`:
+
+- **Attention-residual depth attention** instead of plain residuals: learned
+  queries attend over the RMS-normalized inputs of the block-boundary layers
+  (every 6th layer) plus the current state, for each layer's attention and
+  MLP input and the final output.
+- **Loop passes 2 and 3** restart from the pre-loop state and gate their
+  q/k/v/MLP inputs with *messages* from the previous pass (depth attention
+  over its last block state and final hidden state, then a rank-64
+  tanh forget/gain gate). Each (layer, pass) has its own KV cache and conv
+  states.
+- **Attention** has no RoPE. Position comes from a hidden-state-conditioned
+  relative bias (16-dim per-head states mixing a bank of 1024 distance
+  profiles), causal short convolutions on keys/values (dynamic, per-token
+  taps on global layers), and log-scaled queries past 8192 tokens. Queries
+  and keys are L2-clipped, values RMS-normalized, each head has a per-token
+  sink logit, and the output is sigmoid-gated.
+- **MoE**: sigmoid router with a correction bias, top-8 renormalized and
+  scaled by 8, softcapped SwiGLU (`softcap(g, 4) * sigmoid(g) * softcap(u, 25)`),
+  plus causal short convolutions after attention and after the MLP.
+
+Activations stay in f32 between ops (GEMMs are cuBLAS with f16 inputs and
+f32 accumulation/output); every other op is a cuTile kernel in
+`src/inkling/kernels.rs`. Decode replays two captured CUDA graphs (one per
+conv-state ping-pong parity; token id and position are read from device
+memory), and uses per-assignment GEMVs that dequantize the experts on the
+fly. Prefill chunks sort the routed tokens by expert and run expert-grouped
+tensor-core MoE kernels (NVFP4 dequantizes exactly to f16; MXFP8 applies
+its power-of-two block scale in f32 after each 32-wide MMA) and a
+tensor-core flash-attention variant with the gathered relative bias.
+
+Measured on an RTX 5090 (greedy, after one warmup generation):
+
+| Prompt | Prefill | Decode |
+|---|---|---|
+| 26 tokens | ~310 tok/s | ~86 tok/s |
+| 2630 tokens | ~3600 tok/s | ~73 tok/s |
+
+Decode attention is a CUDA-core kernel without split-K, so decode slows
+gradually with context length. Inkling-only environment variables:
+
+| Variable | Default | Description |
+|---|---|---|
+| `GROUT_INKLING_MOE_{UP,DOWN}_{BR,BK}` | `32`/`128` | Decode expert-GEMV tile shape (rows x K per step) |
+
+### Validating against transformers
+
+`scripts/inkling_reference.py` runs transformers' own `Inkling2LoopForCausalLM`
+on the same checkpoint (keeping the experts quantized, so it fits a 32 GB
+GPU) and dumps token ids, per-layer hidden states and logits. The ignored
+`inkling_reference` test compares the engine against that dump:
+
+```bash
+uv run scripts/inkling_reference.py --model ../hf_models/inkling_2_mini \
+  --prompt "Explain in one sentence why the sky is usually blue." \
+  --steps 24 --out /tmp/inkling_ref.safetensors          # add --dtype float32 for an fp32 reference
+GROUT_INKLING_REF=/tmp/inkling_ref.safetensors \
+  cargo test --release --test inkling_reference -- --ignored --nocapture
+```
+
 ## Architecture
 
 ```
@@ -78,6 +185,7 @@ loader.rs       SafeTensors weight loading (mmap -> fp16 -> GPU)
 kernels.rs      cuTile Rust GPU kernels (#[cutile::module])
 cublas.rs       cuBLAS GEMM/GEMV wrapper (via cudarc)
 model.rs        Qwen3Engine: StepGraph IR, forward pass, generation loop
+inkling/        Inkling-2-Mini: config, weight loading, cuTile kernels, engine
 ```
 
 ### Execution model

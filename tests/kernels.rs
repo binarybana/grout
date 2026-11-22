@@ -1,6 +1,6 @@
 use anyhow::Result;
 use cutile::cuda_async::device_operation::{DeviceOp, value};
-use cutile::cuda_core::Device;
+use cutile::cuda_core::Context;
 use cutile::api::{self, DeviceOpReshape};
 use cutile::core::f16;
 use cutile::tensor::{IntoPartition, PartitionMut as _, ToHostVec};
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 #[test]
 fn add_2d_kernel_compiles_and_executes() -> Result<()> {
-    match Device::device_count() {
+    match Context::device_count() {
         Ok(count) if count > 0 => {}
         Ok(_) => {
             eprintln!("skipping CUDA kernel integration test: no CUDA devices found");
@@ -24,7 +24,7 @@ fn add_2d_kernel_compiles_and_executes() -> Result<()> {
 
     const BLOCK: usize = 4;
 
-    let device = Device::new(0)?;
+    let device = Context::new(0)?;
     let stream = device.new_stream()?;
 
     let lhs_host = Arc::new(vec![
@@ -65,7 +65,7 @@ fn add_2d_kernel_compiles_and_executes() -> Result<()> {
 
 #[test]
 fn add_rms_norm_decode_bounded_matches_raw() -> Result<()> {
-    match Device::device_count() {
+    match Context::device_count() {
         Ok(count) if count > 0 => {}
         _ => {
             eprintln!("skipping: no CUDA device");
@@ -76,7 +76,7 @@ fn add_rms_norm_decode_bounded_matches_raw() -> Result<()> {
 
     const N: usize = 2560;
     const BS: usize = 512;
-    let device = Device::new(0)?;
+    let device = Context::new(0)?;
     let stream = device.new_stream()?;
 
     // Deterministic pseudo-random inputs spanning sign/magnitude range.
@@ -168,14 +168,14 @@ fn add_rms_norm_decode_bounded_matches_raw() -> Result<()> {
 /// owned-axis acceptance spec; the derived-fact design closed it.
 #[test]
 fn rowwise_bounded_spec_jit_error() -> Result<()> {
-    match Device::device_count() {
+    match Context::device_count() {
         Ok(count) if count > 0 => {}
         _ => return Ok(()),
     }
     use grout::kernels::add_rms_norm_rows_bounded_spec_f16;
     const N: usize = 2560;
     const BS: usize = 512;
-    let device = Device::new(0)?;
+    let device = Context::new(0)?;
     let stream = device.new_stream()?;
     let z = |shape: &[usize]| api::zeros::<f16>(shape);
     let residual = Arc::new(z(&[4, N]).sync_on(&stream)?);
@@ -201,7 +201,7 @@ fn rowwise_bounded_spec_jit_error() -> Result<()> {
 /// outputs (and leave unwritten cache slots untouched).
 #[test]
 fn qk_norm_rope_kv_decode_safe_matches_reference() -> Result<()> {
-    match Device::device_count() {
+    match Context::device_count() {
         Ok(count) if count > 0 => {}
         _ => return Ok(()),
     }
@@ -215,7 +215,7 @@ fn qk_norm_rope_kv_decode_safe_matches_reference() -> Result<()> {
     let total = NQ + NKV;
     let qkv_len = (NQ + 2 * NKV) * D;
 
-    let device = Device::new(0)?;
+    let device = Context::new(0)?;
     let stream = device.new_stream()?;
     let gen_f16 = |seed: u32, n: usize| -> Arc<Vec<f16>> {
         let mut v = Vec::with_capacity(n);
@@ -338,7 +338,7 @@ fn qk_norm_rope_kv_decode_safe_matches_reference() -> Result<()> {
 /// slots outside the written range stay exactly zero.
 #[test]
 fn qk_norm_rope_kv_prefill_safe_matches_reference() -> Result<()> {
-    match Device::device_count() {
+    match Context::device_count() {
         Ok(count) if count > 0 => {}
         _ => return Ok(()),
     }
@@ -355,7 +355,7 @@ fn qk_norm_rope_kv_prefill_safe_matches_reference() -> Result<()> {
     const POS0: usize = 4;
     let total = NQ + NKV;
 
-    let device = Device::new(0)?;
+    let device = Context::new(0)?;
     let stream = device.new_stream()?;
     let gen_f16 = |seed: u32, n: usize| -> Arc<Vec<f16>> {
         let mut v = Vec::with_capacity(n);
@@ -529,7 +529,7 @@ fn qk_norm_rope_kv_prefill_safe_matches_reference() -> Result<()> {
 /// same inputs must agree bitwise on the covered prefix.
 #[test]
 fn q_norm_rope_prefill_wide_prefix_coverage_semantics() -> Result<()> {
-    match Device::device_count() {
+    match Context::device_count() {
         Ok(count) if count > 0 => {}
         _ => return Ok(()),
     }
@@ -541,7 +541,7 @@ fn q_norm_rope_prefill_wide_prefix_coverage_semantics() -> Result<()> {
     const BM: usize = 2;
     const POS0: usize = 5;
 
-    let device = Device::new(0)?;
+    let device = Context::new(0)?;
     let stream = device.new_stream()?;
     let gen_f16 = |seed: u32, n: usize| -> Arc<Vec<f16>> {
         let mut v = Vec::with_capacity(n);
@@ -610,7 +610,7 @@ fn q_norm_rope_prefill_wide_prefix_coverage_semantics() -> Result<()> {
 /// kv_heads=2), which is the bug this test pins closed.
 #[test]
 fn fmha_prefill_lpt_checked_matches_and_fixes_strides() -> Result<()> {
-    match Device::device_count() {
+    match Context::device_count() {
         Ok(count) if count > 0 => {}
         _ => return Ok(()),
     }
@@ -634,7 +634,7 @@ fn fmha_prefill_lpt_checked_matches_and_fixes_strides() -> Result<()> {
         M_EFF.to_string(), "1".into(), "1".into(), "2".into(), "1".into(), "0".into(),
     ];
 
-    let device = Device::new(0)?;
+    let device = Context::new(0)?;
     let stream = device.new_stream()?;
     let gen_f16 = |seed: u32, n: usize| -> Arc<Vec<f16>> {
         let mut v = Vec::with_capacity(n);
