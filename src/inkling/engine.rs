@@ -26,23 +26,26 @@ use super::config::{
     NUM_HEADS, NUM_KV_HEADS, Q_DIM, REL_EXTENT, TOP_K,
 };
 use super::kernels::{
-    attention_merge, attention_prefill, attention_split, conv_state_update, depth_attn, embed_norm, hidden_conv,
+    attention_merge_grouped, attention_prefill, attention_split_grouped, conv_state_update, depth_attn, embed_norm, gemv_q8,
+    hidden_conv,
     kv_conv_cache, moe_combine, moe_down_grouped_mxfp8, moe_down_grouped_nvfp4, moe_down_mxfp8,
     moe_down_nvfp4, moe_up_grouped_mxfp8, moe_up_grouped_nvfp4, moe_up_mxfp8, moe_up_nvfp4,
-    msg_gate_apply, msg_gate_prep, q_post, rel_table, rms_norm_f16out, route_topk,
+    logits_select, msg_gate_apply, msg_gate_down, msg_gate_prep, q_post, rel_table, rms_norm_f16out, route_topk,
+    select_reduce,
 };
 use super::weights::{
     self, DTensor, ExpertWeights, KV_SIDE_ROWS_MAX, LayerWeights, MessageGate, ModelWeights,
-    Q_SIDE_ROWS, QS_GATE, QS_REL, QS_SINK,
+    Q8Weight, Q_SIDE_ROWS, QS_GATE, QS_REL, QS_SINK,
 };
 use crate::cublas::gemm_f16_f32out_raw;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::api;
 use cutile::core::f16;
-use cutile::cuda_async::cuda_graph::CudaGraph;
-use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext, GraphNode};
-use cutile::cuda_async::error::DeviceError;
-use cutile::cuda_core::{Context, Stream, memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async};
+use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
+use cutile::cuda_core::{IntoResult, sys as cu_sys};
+use cutile::cuda_core::{
+    Context, PinnedHostBuffer, Stream, memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async,
+};
 use cutile::tensor::Tensor;
 use cutile::tile_kernel::TileKernel;
 use rand::Rng;
@@ -56,6 +59,12 @@ const CHUNK: usize = 256;
 const NCH: i32 = (HIDDEN / CHUNK) as i32;
 /// Single-tile row width (>= H) for per-row RMS norms: one load per row.
 const ROW_CH: usize = weights::MESSAGE_GATE_HALF;
+/// Message gate (decode): down-projection rows and hidden columns per CTA.
+const MSG_GATE_ROWS: usize = 4;
+/// Chunks shorter than this use the fused `msg_gate_down`, which re-reads
+/// the projection per token; longer ones norm into `gcat` and run a GEMM.
+const MSG_GATE_FUSED_MAX_TOKENS: usize = 16;
+const MSG_APPLY_COLS: usize = 64;
 /// Chunk width for depth attention, which holds 8 block states per chunk.
 const DEPTH_CH: usize = 1024;
 
@@ -89,6 +98,8 @@ struct MoeTiles {
     up_bk: usize,
     down_br: usize,
     down_bk: usize,
+    /// `load_pipelined` latency hint for the weight/scale loads.
+    latency: usize,
 }
 
 impl MoeTiles {
@@ -102,11 +113,18 @@ impl MoeTiles {
             }
         };
         let tiles = Self {
-            up_br: get("GROUT_INKLING_MOE_UP_BR", 32)?,
-            up_bk: get("GROUT_INKLING_MOE_UP_BK", 128)?,
-            down_br: get("GROUT_INKLING_MOE_DOWN_BR", 32)?,
-            down_bk: get("GROUT_INKLING_MOE_DOWN_BK", 128)?,
+            // Tuned end to end on an RTX 5090 (tg128): taller tiles keep
+            // more weight bytes in flight per CTA; 32 x 128 ran ~20% slower.
+            up_br: get("GROUT_INKLING_MOE_UP_BR", 64)?,
+            up_bk: get("GROUT_INKLING_MOE_UP_BK", 256)?,
+            down_br: get("GROUT_INKLING_MOE_DOWN_BR", 128)?,
+            down_bk: get("GROUT_INKLING_MOE_DOWN_BK", 64)?,
+            latency: get("GROUT_INKLING_MOE_LATENCY", 2)?,
         };
+        ensure!(
+            (1..=10).contains(&tiles.latency),
+            "GROUT_INKLING_MOE_LATENCY must be in 1..=10"
+        );
         for (what, br, bk, rows, k) in [
             ("up", tiles.up_br, tiles.up_bk, 2 * INTERMEDIATE, HIDDEN),
             ("down", tiles.down_br, tiles.down_bk, HIDDEN, INTERMEDIATE),
@@ -124,26 +142,52 @@ impl MoeTiles {
     }
 }
 
-fn attn_splits_from_env() -> Result<usize> {
-    let splits = match std::env::var("GROUT_INKLING_ATTN_SPLITS") {
-        Ok(v) => v
-            .parse()
-            .with_context(|| format!("GROUT_INKLING_ATTN_SPLITS={v} is not a number"))?,
-        Err(_) => ATTN_SPLITS_DEFAULT,
-    };
-    ensure!(
-        splits.is_power_of_two() && splits <= 64,
-        "GROUT_INKLING_ATTN_SPLITS={splits} must be a power of two <= 64"
-    );
-    Ok(splits)
+/// Key splits of the split-K attention used by decode and short chunks,
+/// separately for global and sliding-window layers (powers of two <= 64;
+/// `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` override). The decode graph fixes
+/// the grid, so the split count is an upper bound: each split takes at least
+/// `min_tiles` key tiles (`GROUT_INKLING_ATTN_MIN_TILES`) and the splits past
+/// the last tile exit immediately.
+#[derive(Debug, Clone, Copy)]
+struct AttnSplits {
+    global: usize,
+    sliding: usize,
+    min_tiles: usize,
+}
+
+impl AttnSplits {
+    fn from_env() -> Result<Self> {
+        let get = |name: &str, default: usize| -> Result<usize> {
+            match std::env::var(name) {
+                Ok(v) => v
+                    .parse()
+                    .with_context(|| format!("{name}={v} is not a number")),
+                Err(_) => Ok(default),
+            }
+        };
+        let splits = Self {
+            global: get("GROUT_INKLING_ATTN_SPLITS", 32)?,
+            sliding: get("GROUT_INKLING_ATTN_SPLITS_SLIDING", 16)?,
+            min_tiles: get("GROUT_INKLING_ATTN_MIN_TILES", 1)?,
+        };
+        for n in [splits.global, splits.sliding] {
+            ensure!(
+                n.is_power_of_two() && n <= ATTN_MAX_SPLITS,
+                "attention split count {n} must be a power of two <= {ATTN_MAX_SPLITS}"
+            );
+        }
+        ensure!(splits.min_tiles >= 1, "GROUT_INKLING_ATTN_MIN_TILES must be >= 1");
+        Ok(splits)
+    }
 }
 
 const ATTN_BN: usize = 64;
-/// Default key splits for the split-K attention used by decode and short
-/// chunks (`GROUT_INKLING_ATTN_SPLITS` overrides; a power of two <= 64).
-const ATTN_SPLITS_DEFAULT: usize = 32;
+const ATTN_MAX_SPLITS: usize = 64;
+/// Row tiles of `attention_split_grouped`: `t * group` rows padded to one of
+/// these (chunks shorter than `PREFILL_ATTN_MIN_TOKENS`).
+const ATTN_GROUP_BMS: [usize; 3] = [16, 32, 64];
 /// Chunks of at least this many tokens use the tensor-core prefill attention;
-/// shorter ones use split-K `attention_split` + `attention_merge`.
+/// shorter ones use split-K `attention_split_grouped` + `attention_merge_grouped`.
 const PREFILL_ATTN_MIN_TOKENS: usize = 16;
 const PREFILL_ATTN_BM: usize = 64;
 const PREFILL_ATTN_BN: usize = 64;
@@ -157,6 +201,13 @@ const MOE_GROUP: usize = 16;
 const MOE_GROUPED_BR: usize = 64;
 const MOE_GROUPED_BK: usize = 64;
 
+/// `gemv_q8` K step (divides every Q8_0 weight's K) and load latency hint.
+const Q8_BK: usize = 256;
+const Q8_LATENCY: usize = 2;
+
+/// Vocabulary entries per CTA in the first next-token selection stage.
+const SELECT_BS: usize = 1024;
+
 fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
     t.device_pointer().cu_deviceptr()
 }
@@ -165,41 +216,88 @@ fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Err
     move |e| anyhow!("kernel `{name}` failed: {e:?}")
 }
 
-/// Records a closure that enqueues work on the capture context's stream as
-/// one `CudaGraph::scope` node (same pattern as the Qwen3 decode graph).
-struct KernelGraphOp<F>(F);
-
-impl<F: FnOnce(&ExecutionContext) -> Result<(), DeviceError> + Send> GraphNode
-    for KernelGraphOp<F>
-{
+/// A CUDA graph captured and replayed through the driver API directly.
+///
+/// `cuda_async`'s `CudaGraph::launch` re-acquires an access lease on every
+/// buffer the graph touches on each replay (about a thousand allocations
+/// here: activations plus every weight tensor), which cost ~0.3 ms of host
+/// time per decode step. The engine owns all of those buffers for its whole
+/// lifetime and runs everything on one stream, so it does not need that
+/// tracking.
+struct RawGraph {
+    graph: cu_sys::CUgraph,
+    exec: cu_sys::CUgraphExec,
 }
 
-impl<F: FnOnce(&ExecutionContext) -> Result<(), DeviceError> + Send> DeviceOp for KernelGraphOp<F> {
-    type Output = ();
-    unsafe fn execute(self, ctx: &ExecutionContext) -> Result<(), DeviceError> {
-        (self.0)(ctx)
+// SAFETY: opaque driver handles; the driver API is thread safe.
+unsafe impl Send for RawGraph {}
+unsafe impl Sync for RawGraph {}
+
+impl RawGraph {
+    /// Captures the work `record` enqueues on `stream`. The work does not run.
+    fn capture(
+        stream: &Arc<Stream>,
+        record: impl FnOnce(&ExecutionContext) -> Result<()>,
+    ) -> Result<Self> {
+        let ctx = ExecutionContext::new(stream.clone());
+        unsafe {
+            stream
+                .begin_capture(cu_sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED)
+                .map_err(|e| anyhow!("begin capture failed: {e:?}"))?;
+        }
+        let recorded = record(&ctx);
+        let ended = unsafe { stream.end_capture() };
+        let graph = match (recorded, ended) {
+            (Ok(()), Ok(g)) if !g.is_null() => g,
+            (Ok(()), Ok(_)) => bail!("cuStreamEndCapture returned a null graph"),
+            (Err(e), Ok(g)) => {
+                if !g.is_null() {
+                    unsafe {
+                        let _ = cu_sys::cuGraphDestroy(g);
+                    }
+                }
+                return Err(e.context("decode graph capture failed"));
+            }
+            (Err(e), Err(_)) => return Err(e.context("decode graph capture failed")),
+            (Ok(()), Err(e)) => bail!("end capture failed: {e:?}"),
+        };
+        let mut exec = std::mem::MaybeUninit::<cu_sys::CUgraphExec>::uninit();
+        unsafe {
+            if let Err(e) = cu_sys::cuGraphInstantiateWithFlags(exec.as_mut_ptr(), graph, 0).result() {
+                let _ = cu_sys::cuGraphDestroy(graph);
+                bail!("graph instantiate failed: {e:?}");
+            }
+        }
+        let g = Self {
+            graph,
+            exec: unsafe { exec.assume_init() },
+        };
+        unsafe { cu_sys::cuGraphUpload(g.exec, stream.cu_stream()).result() }
+            .map_err(|e| anyhow!("graph upload failed: {e:?}"))?;
+        stream
+            .synchronize()
+            .map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
+        // Idle stream: dropping the context releases its capture-time leases.
+        drop(ctx);
+        Ok(g)
+    }
+
+    /// # Safety
+    /// Every buffer the graph references must still be alive.
+    unsafe fn launch(&self, stream: &Stream) -> Result<()> {
+        unsafe { cu_sys::cuGraphLaunch(self.exec, stream.cu_stream()).result() }
+            .map_err(|e| anyhow!("graph launch failed: {e:?}"))
     }
 }
 
-impl<F: FnOnce(&ExecutionContext) -> Result<(), DeviceError> + Send> std::future::IntoFuture
-    for KernelGraphOp<F>
-{
-    type Output = Result<(), DeviceError>;
-    type IntoFuture = cutile::cuda_async::device_future::DeviceFuture<(), Self>;
-    fn into_future(self) -> Self::IntoFuture {
-        cutile::cuda_async::device_future::DeviceFuture::failed(DeviceError::Internal(
-            "KernelGraphOp is only for graph capture".into(),
-        ))
+impl Drop for RawGraph {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = cu_sys::cuGraphExecDestroy(self.exec);
+            let _ = cu_sys::cuGraphDestroy(self.graph);
+        }
     }
 }
-
-/// Lets the capture closure borrow the engine. `CudaGraph::scope` runs the
-/// closure synchronously on the calling thread while the borrow is live, so
-/// the reference never actually crosses threads.
-#[derive(Clone, Copy)]
-struct AssertSendSync<'a>(&'a InklingEngine);
-unsafe impl Send for AssertSendSync<'_> {}
-unsafe impl Sync for AssertSendSync<'_> {}
 
 struct ConvStates {
     /// Ping-pong pairs indexed by `parity`; `[3, C]` f32 each.
@@ -226,12 +324,11 @@ struct Buffers {
     rel: DTensor<f32>,
     attn16: DTensor<f16>,
     /// Split-K attention partials for chunks shorter than
-    /// `PREFILL_ATTN_MIN_TOKENS`: `[rows * splits, HEAD_DIM]` value
-    /// accumulators and `[rows, splits]` running max / sum, where
-    /// `rows = (PREFILL_ATTN_MIN_TOKENS - 1) * NUM_HEADS`.
-    attn_acc: DTensor<f32>,
-    attn_m: DTensor<f32>,
-    attn_l: DTensor<f32>,
+    /// `PREFILL_ATTN_MIN_TOKENS`, one set of views per `ATTN_GROUP_BMS` row
+    /// tile: `[KV heads * ATTN_MAX_SPLITS, BM, HEAD_DIM]`
+    /// value accumulators and `[KV heads * ATTN_MAX_SPLITS, BM]` running
+    /// max / sum.
+    attn_parts: Vec<AttnParts>,
     router_logits: DTensor<f32>,
     topk_idx: DTensor<i32>,
     topk_idx_flat: DTensor<i32>,
@@ -244,14 +341,41 @@ struct Buffers {
     groups: DTensor<i32>,
     act16: DTensor<f16>,
     expert_out: DTensor<f32>,
-    /// `[t_max, 2 * ROW_CH]` f16 message-gate input: `rms(h)` and
-    /// `rms(message)` each zero-padded to `ROW_CH` columns.
+    /// `[t_max, 2 * ROW_CH]` f16 message-gate GEMM input (prefill): `rms(h)`
+    /// and `rms(message)` each zero-padded to `ROW_CH` columns.
     gcat: DTensor<f16>,
     g64: DTensor<f32>,
     ids: DTensor<u32>,
     /// `[1]` position of the chunk's first token (read by the kernels).
     pos: DTensor<i32>,
+    /// Last token's logits, softcapped in place by `logits_select`; `logits1`
+    /// is the same storage as `[vocab]`.
     logits: DTensor<f32>,
+    logits1: DTensor<f32>,
+    /// Next-token selection: per-block winners, `[inv_temp bits, seed]`, and
+    /// the selected token id.
+    sel_val: DTensor<f32>,
+    sel_idx: DTensor<i32>,
+    samp: DTensor<i32>,
+    next: DTensor<u32>,
+}
+
+struct AttnParts {
+    bm: usize,
+    acc: DTensor<f32>,
+    m: DTensor<f32>,
+    l: DTensor<f32>,
+}
+
+/// Page-locked staging buffers, so per-step copies are truly asynchronous.
+/// Each is rewritten only after the stream has synchronized past the copy
+/// that last read or wrote it (every public engine call ends synchronized).
+struct HostStaging {
+    ids: PinnedHostBuffer<u32>,
+    pos: PinnedHostBuffer<i32>,
+    samp: PinnedHostBuffer<i32>,
+    next: PinnedHostBuffer<u32>,
+    logits: PinnedHostBuffer<f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -297,7 +421,6 @@ pub struct InklingEngine {
     tokenizer: Tokenizer,
     model_dir: PathBuf,
     stream: Arc<Stream>,
-    ctx: ExecutionContext,
     t_max: usize,
     max_seq: usize,
     b: Buffers,
@@ -310,15 +433,17 @@ pub struct InklingEngine {
     reasoning_effort: f32,
     chat_template: bool,
     identity_order: Vec<i32>,
-    /// Host staging for `b.pos`.
-    pos_host: Vec<i32>,
+    host: HostStaging,
+    /// `logits_select` blocks and the power-of-two `select_reduce` width.
+    sel_blocks: usize,
+    sel_nb: usize,
     /// Decode CUDA graphs indexed by conv-state parity (captured lazily).
-    decode_graphs: Vec<CudaGraph<()>>,
+    decode_graphs: Vec<RawGraph>,
     /// Set once an eager decode step has JIT-compiled every decode kernel.
     decode_warm: bool,
     use_cuda_graphs: bool,
     moe_tiles: MoeTiles,
-    attn_splits: usize,
+    attn_splits: AttnSplits,
 }
 
 impl InklingEngine {
@@ -351,7 +476,6 @@ impl InklingEngine {
         let stream = device
             .new_stream()
             .map_err(|e| anyhow!("stream creation failed: {e:?}"))?;
-        let ctx = ExecutionContext::new(stream.clone());
 
         let t0 = Instant::now();
         let w = weights::load(model_dir, &cfg, &stream)?;
@@ -389,8 +513,31 @@ impl InklingEngine {
         let topk_idx_flat = topk_idx
             .reinterpret::<i32>(&[t_max * TOP_K])
             .map_err(|e| anyhow!("{e:?}"))?;
-        let attn_splits = attn_splits_from_env()?;
-        let attn_rows = (PREFILL_ATTN_MIN_TOKENS - 1) * NUM_HEADS;
+        let attn_splits = AttnSplits::from_env()?;
+        let part_rows = NUM_KV_HEADS * ATTN_MAX_SPLITS;
+        let bm_max = *ATTN_GROUP_BMS.last().unwrap();
+        ensure!(
+            (PREFILL_ATTN_MIN_TOKENS - 1) * (NUM_HEADS / NUM_KV_HEADS) <= bm_max,
+            "grouped attention row tile too small"
+        );
+        let attn_parts = ATTN_GROUP_BMS
+            .iter()
+            .map(|&bm| {
+                Ok(AttnParts {
+                    bm,
+                    acc: zeros_f32(&[part_rows, bm, HEAD_DIM])?,
+                    m: zeros_f32(&[part_rows, bm])?,
+                    l: zeros_f32(&[part_rows, bm])?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let vocab = cfg.text.unpadded_vocab_size;
+        let sel_blocks = vocab.div_ceil(SELECT_BS);
+        let sel_nb = sel_blocks.next_power_of_two();
+        let logits = zeros_f32(&[1, vocab])?;
+        let logits1 = logits
+            .reinterpret::<f32>(&[vocab])
+            .map_err(|e| anyhow!("{e:?}"))?;
         let b = Buffers {
             st,
             st3,
@@ -403,9 +550,7 @@ impl InklingEngine {
             q16: zeros_f16(&[t_max, NUM_HEADS, HEAD_DIM])?,
             rel: zeros_f32(&[t_max, NUM_HEADS, REL_EXTENT])?,
             attn16: zeros_f16(&[t_max, Q_DIM])?,
-            attn_acc: zeros_f32(&[attn_rows * attn_splits, HEAD_DIM])?,
-            attn_m: zeros_f32(&[attn_rows, attn_splits])?,
-            attn_l: zeros_f32(&[attn_rows, attn_splits])?,
+            attn_parts,
             router_logits: zeros_f32(&[t_max, NUM_EXPERTS])?,
             topk_idx,
             topk_idx_flat,
@@ -423,7 +568,25 @@ impl InklingEngine {
                     .map_err(|e| anyhow!("alloc: {e:?}"))?,
             ),
             pos: zeros_i32(&[1])?,
-            logits: zeros_f32(&[1, cfg.text.unpadded_vocab_size])?,
+            logits,
+            logits1,
+            sel_val: zeros_f32(&[sel_nb])?,
+            sel_idx: zeros_i32(&[sel_nb])?,
+            samp: zeros_i32(&[2])?,
+            next: Arc::new(
+                api::zeros::<u32>(&[1])
+                    .sync_on(&stream)
+                    .map_err(|e| anyhow!("alloc: {e:?}"))?,
+            ),
+        };
+        let pinned_err = |e| anyhow!("pinned host alloc failed: {e:?}");
+        let cu = stream.context();
+        let host = HostStaging {
+            ids: PinnedHostBuffer::zeroed(cu, t_max).map_err(pinned_err)?,
+            pos: PinnedHostBuffer::zeroed(cu, 1).map_err(pinned_err)?,
+            samp: PinnedHostBuffer::zeroed(cu, 2).map_err(pinned_err)?,
+            next: PinnedHostBuffer::zeroed(cu, 1).map_err(pinned_err)?,
+            logits: PinnedHostBuffer::zeroed(cu, vocab).map_err(pinned_err)?,
         };
 
         let n_cache = cfg.num_cache_layers();
@@ -457,7 +620,6 @@ impl InklingEngine {
             tokenizer,
             model_dir: model_dir.to_path_buf(),
             stream,
-            ctx,
             t_max,
             max_seq,
             b,
@@ -469,7 +631,9 @@ impl InklingEngine {
             reasoning_effort: 0.9,
             chat_template: true,
             identity_order,
-            pos_host: vec![0],
+            host,
+            sel_blocks,
+            sel_nb,
             decode_graphs: Vec::new(),
             decode_warm: false,
             use_cuda_graphs: true,
@@ -612,6 +776,60 @@ impl InklingEngine {
         unsafe { gemm_f16_f32out_raw(ctx, dptr(w), x_ptr, out_ptr, m, n, k) }
     }
 
+    /// `out[out_row0 + i, :] = x[x_row0 + i, :] · w^T` for `i < n`: the Q8_0
+    /// GEMV for a single token (decode), cuBLAS on the f16 weights otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn proj(
+        &self,
+        ctx: &ExecutionContext,
+        w16: Option<&Tensor<f16>>,
+        q8: &Q8Weight,
+        x: &Tensor<f16>,
+        x_row0: usize,
+        n: usize,
+        out: &Tensor<f32>,
+        out_row0: usize,
+    ) -> Result<()> {
+        let (m, k) = (q8.rows, q8.cols);
+        debug_assert_eq!(x.shape()[1] as usize, k);
+        debug_assert_eq!(out.shape()[1] as usize, m);
+        if n == 1 || w16.is_none() {
+            ensure!(n == 1, "Q8_0-only weight used for {n} rows");
+            // Rows per CTA, measured on an RTX 5090 (`inkling_gemv_bench`):
+            // k/v (1056 rows) 8, o_proj (2304) 16, q_side (6552) 64,
+            // unembedding (200K) 32.
+            let br = match m {
+                0..=2047 => 8,
+                2048..=4095 => 16,
+                4096..=65535 => 64,
+                _ => 32,
+            };
+            unsafe {
+                gemv_q8(
+                    out,
+                    x,
+                    &*q8.q,
+                    &*q8.s,
+                    x_row0 as i32,
+                    out_row0 as i32,
+                    (k / Q8_BK) as i32,
+                )
+                .generics(vec![
+                    br.to_string(),
+                    Q8_BK.to_string(),
+                    (Q8_BK / 32).to_string(),
+                    Q8_LATENCY.to_string(),
+                ])
+                .grid((m.div_ceil(br) as u32, 1, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("gemv_q8"))?;
+            return Ok(());
+        }
+        let out_ptr = dptr(out) + (out_row0 * m * 4) as u64;
+        self.gemm(ctx, w16.unwrap(), m, k, x, x_row0, n, out_ptr)
+    }
+
     fn depth_attn(
         &self,
         ctx: &ExecutionContext,
@@ -679,32 +897,55 @@ impl InklingEngine {
         out_slot: usize,
         t: usize,
     ) -> Result<()> {
-        unsafe {
-            msg_gate_prep(
-                &*self.b.gcat,
-                &*self.b.st,
-                self.slot_row0(h_slot),
-                self.slot_row0(m_slot),
-                chunks(ROW_CH),
-                1.0 / HIDDEN as f32,
-                self.cfg.text.rms_norm_eps,
-            )
-            .generics(vec![ROW_CH.to_string()])
-            .grid((t as u32, 1, 1))
-            .execute(ctx)
-        }
-        .map_err(kerr("msg_gate_prep"))?;
         let rank = super::config::GATE_RANK;
-        self.gemm(
-            ctx,
-            &gate.down,
-            rank,
-            2 * ROW_CH,
-            &self.b.gcat,
-            0,
-            t,
-            dptr(&self.b.g64),
-        )?;
+        if t < MSG_GATE_FUSED_MAX_TOKENS {
+            unsafe {
+                msg_gate_down(
+                    &*self.b.g64,
+                    &*self.b.st,
+                    &*gate.down,
+                    self.slot_row0(h_slot),
+                    self.slot_row0(m_slot),
+                    NCH,
+                    (ROW_CH / CHUNK) as i32,
+                    1.0 / HIDDEN as f32,
+                    self.cfg.text.rms_norm_eps,
+                )
+                .generics(vec![MSG_GATE_ROWS.to_string()])
+                .grid((t as u32, (rank / MSG_GATE_ROWS) as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("msg_gate_down"))?;
+        } else {
+            unsafe {
+                msg_gate_prep(
+                    &*self.b.gcat,
+                    &*self.b.st,
+                    self.slot_row0(h_slot),
+                    self.slot_row0(m_slot),
+                    chunks(ROW_CH),
+                    1.0 / HIDDEN as f32,
+                    self.cfg.text.rms_norm_eps,
+                )
+                .generics(vec![ROW_CH.to_string()])
+                .grid((t as u32, 1, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("msg_gate_prep"))?;
+            self.gemm(
+                ctx,
+                &gate.down,
+                rank,
+                2 * ROW_CH,
+                &self.b.gcat,
+                0,
+                t,
+                dptr(&self.b.g64),
+            )?;
+        }
+        // Narrow column tiles spread a decode token over more CTAs; prefill
+        // has enough tokens and prefers wide ones.
+        let apply_cols = if t < MSG_GATE_FUSED_MAX_TOKENS { MSG_APPLY_COLS } else { CHUNK };
         unsafe {
             msg_gate_apply(
                 &*self.b.st,
@@ -716,7 +957,8 @@ impl InklingEngine {
                 self.slot_row0(m_slot),
                 self.slot_row0(out_slot),
             )
-            .grid((t as u32, NCH as u32, 1))
+            .generics(vec![apply_cols.to_string()])
+            .grid((t as u32, (HIDDEN / apply_cols) as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("msg_gate_apply"))?;
@@ -819,42 +1061,17 @@ impl InklingEngine {
 
         // --- projections
         let a = &lw.attn;
-        self.gemm(
-            ctx,
-            &a.q_side,
-            Q_SIDE_ROWS,
-            HIDDEN,
-            &self.b.xin,
-            0,
-            t,
-            dptr(&self.b.qs),
-        )?;
+        debug_assert_eq!(a.q_side_q8.rows, Q_SIDE_ROWS);
+        self.proj(ctx, Some(&a.q_side), &a.q_side_q8, &self.b.xin, 0, t, &self.b.qs, 0)?;
         let (ks, vs) = if a.dynamic_conv {
             (&self.b.ks_dynamic, &self.b.vs_dynamic)
         } else {
             (&self.b.ks_static, &self.b.vs_static)
         };
         debug_assert_eq!(ks.shape()[1] as usize, a.kv_rows);
-        self.gemm(
-            ctx,
-            &a.k_side,
-            a.kv_rows,
-            HIDDEN,
-            &self.b.xin,
-            k_block * self.t_max,
-            t,
-            dptr(ks),
-        )?;
-        self.gemm(
-            ctx,
-            &a.v_side,
-            a.kv_rows,
-            HIDDEN,
-            &self.b.xin,
-            v_block * self.t_max,
-            t,
-            dptr(vs),
-        )?;
+        let (xk_row, xv_row) = (k_block * self.t_max, v_block * self.t_max);
+        self.proj(ctx, Some(&a.k_side), &a.k_side_q8, &self.b.xin, xk_row, t, ks, 0)?;
+        self.proj(ctx, Some(&a.v_side), &a.v_side_q8, &self.b.xin, xv_row, t, vs, 0)?;
 
         let log_scale = if sliding { 0i32 } else { 1i32 };
         let inv_n_floor = 1.0 / tc.log_scaling_n_floor;
@@ -962,47 +1179,63 @@ impl InklingEngine {
             }
             .map_err(kerr("attention_prefill"))?;
         } else {
-            let splits = self.attn_splits.to_string();
+            let splits = if sliding {
+                self.attn_splits.sliding
+            } else {
+                self.attn_splits.global
+            };
+            let parts = self
+                .b
+                .attn_parts
+                .iter()
+                .find(|p| p.bm >= t * group as usize)
+                .context("no grouped-attention row tile fits the chunk")?;
             unsafe {
-                attention_split(
-                    &*self.b.attn_acc,
-                    &*self.b.attn_m,
-                    &*self.b.attn_l,
+                attention_split_grouped(
+                    &*parts.acc,
+                    &*parts.m,
+                    &*parts.l,
                     &*self.b.q16,
                     &**kc,
                     &**vc,
                     &*self.b.rel,
                     &*self.b.pos,
+                    t as i32,
                     window,
                     group,
                     NUM_HEADS as i32,
                     REL_EXTENT as i32,
+                    self.attn_splits.min_tiles as i32,
                     scale,
                 )
-                .generics(vec![ATTN_BN.to_string(), splits.clone()])
-                .grid((t as u32, NUM_HEADS as u32, self.attn_splits as u32))
+                .generics(vec![
+                    parts.bm.to_string(),
+                    ATTN_BN.to_string(),
+                    splits.to_string(),
+                ])
+                .grid((NUM_KV_HEADS as u32, splits as u32, 1))
                 .execute(ctx)
             }
-            .map_err(kerr("attention_split"))?;
+            .map_err(kerr("attention_split_grouped"))?;
             unsafe {
-                attention_merge(
+                attention_merge_grouped(
                     &*self.b.attn16,
-                    &*self.b.attn_acc,
-                    &*self.b.attn_m,
-                    &*self.b.attn_l,
+                    &*parts.acc,
+                    &*parts.m,
+                    &*parts.l,
                     &*self.b.qs,
-                    NUM_HEADS as i32,
+                    group,
                     (QS_GATE / HEAD_DIM) as i32,
                     QS_SINK as i32,
                 )
-                .generics(vec![splits])
+                .generics(vec![splits.to_string(), parts.bm.to_string()])
                 .grid((t as u32, NUM_HEADS as u32, 1))
                 .execute(ctx)
             }
-            .map_err(kerr("attention_merge"))?;
+            .map_err(kerr("attention_merge_grouped"))?;
         }
-        let tmp_ptr = dptr(&self.b.st) + (SLOT_TMP * self.t_max * HIDDEN * 4) as u64;
-        self.gemm(ctx, &a.o_proj, HIDDEN, Q_DIM, &self.b.attn16, 0, t, tmp_ptr)?;
+        let tmp_row = SLOT_TMP * self.t_max;
+        self.proj(ctx, Some(&a.o_proj), &a.o_proj_q8, &self.b.attn16, 0, t, &self.b.st, tmp_row)?;
 
         // --- post-attention conv; boundary layers stash their input as a block
         let resid = if boundary { -1 } else { self.slot_row0(h_slot) };
@@ -1300,7 +1533,11 @@ impl InklingEngine {
                 g2,
             } => {
                 let mut gen_up = g_up.clone();
-                gen_up.extend([(mt.up_bk / 2).to_string(), (mt.up_bk / 16).to_string()]);
+                gen_up.extend([
+                    (mt.up_bk / 2).to_string(),
+                    (mt.up_bk / 16).to_string(),
+                    mt.latency.to_string(),
+                ]);
                 unsafe {
                     moe_up_nvfp4(
                         &*self.b.act16,
@@ -1326,6 +1563,7 @@ impl InklingEngine {
                     mt.down_bk.to_string(),
                     (mt.down_bk / 2).to_string(),
                     (mt.down_bk / 16).to_string(),
+                    mt.latency.to_string(),
                 ];
                 unsafe {
                     moe_down_nvfp4(
@@ -1347,7 +1585,7 @@ impl InklingEngine {
             }
             ExpertWeights::Mxfp8 { w13, s13, w2, s2 } => {
                 let mut gen_up = g_up.clone();
-                gen_up.push((mt.up_bk / 32).to_string());
+                gen_up.extend([(mt.up_bk / 32).to_string(), mt.latency.to_string()]);
                 unsafe {
                     moe_up_mxfp8(
                         &*self.b.act16,
@@ -1371,6 +1609,7 @@ impl InklingEngine {
                     mt.down_br.to_string(),
                     mt.down_bk.to_string(),
                     (mt.down_bk / 32).to_string(),
+                    mt.latency.to_string(),
                 ];
                 unsafe {
                     moe_down_mxfp8(
@@ -1413,15 +1652,17 @@ impl InklingEngine {
             self.pos + t,
             self.max_seq
         );
-        self.pos_host[0] = self.pos as i32;
+        self.host.ids[..t].copy_from_slice(tokens);
+        self.host.pos[0] = self.pos as i32;
+        // Pinned sources: the copies are asynchronous, and the staging
+        // buffers are not touched again until the step has synchronized.
         unsafe {
-            memcpy_htod_async(dptr(&self.b.ids), tokens.as_ptr(), t, &self.stream)
+            memcpy_htod_async(dptr(&self.b.ids), self.host.ids.as_ptr(), t, &self.stream)
                 .map_err(|e| anyhow!("token H2D failed: {e:?}"))?;
-            memcpy_htod_async(dptr(&self.b.pos), self.pos_host.as_ptr(), 1, &self.stream)
+            memcpy_htod_async(dptr(&self.b.pos), self.host.pos.as_ptr(), 1, &self.stream)
                 .map_err(|e| anyhow!("position H2D failed: {e:?}"))?;
         }
-        // The host slices must outlive the async copies.
-        self.sync()
+        Ok(())
     }
 
     /// The whole forward pass for `t` tokens already uploaded by
@@ -1512,26 +1753,50 @@ impl InklingEngine {
             .execute(ctx)
         }
         .map_err(kerr("rms_norm_f16out"))?;
-        self.gemm(
-            ctx,
-            &self.w.unembed,
-            tc.unpadded_vocab_size,
-            HIDDEN,
-            &self.b.xin,
-            0,
-            1,
-            dptr(&self.b.logits),
-        )
+        self.proj(ctx, None, &self.w.unembed, &self.b.xin, 0, 1, &self.b.logits, 0)?;
+        self.select_next(ctx)
     }
 
-    /// Copies the last token's logits to the host and applies
-    /// `final_logit_softcapping`.
-    fn read_logits(&self) -> Result<Vec<f32>> {
+    /// Softcaps `b.logits` in place and writes the selected next token
+    /// (greedy or Gumbel-max sampling, per `b.samp`) to `b.next`.
+    fn select_next(&self, ctx: &ExecutionContext) -> Result<()> {
+        unsafe {
+            logits_select(
+                &*self.b.logits1,
+                &*self.b.sel_val,
+                &*self.b.sel_idx,
+                &*self.b.samp,
+                &*self.b.pos,
+                self.cfg.text.unpadded_vocab_size as i32,
+                self.cfg.text.final_logit_softcapping,
+            )
+            .generics(vec![SELECT_BS.to_string()])
+            .grid((self.sel_blocks as u32, 1, 1))
+            .execute(ctx)
+        }
+        .map_err(kerr("logits_select"))?;
+        unsafe {
+            select_reduce(
+                &*self.b.next,
+                &*self.b.sel_val,
+                &*self.b.sel_idx,
+                self.sel_blocks as i32,
+            )
+            .generics(vec![self.sel_nb.to_string()])
+            .grid((1, 1, 1))
+            .execute(ctx)
+        }
+        .map_err(kerr("select_reduce"))?;
+        Ok(())
+    }
+
+    /// Copies the last fed token's (softcapped) logits into the pinned
+    /// staging buffer.
+    fn fetch_logits(&mut self) -> Result<&[f32]> {
         let vocab = self.cfg.text.unpadded_vocab_size;
-        let mut logits = vec![0f32; vocab];
         unsafe {
             memcpy_dtoh_async(
-                logits.as_mut_ptr(),
+                self.host.logits.as_mut_ptr(),
                 dptr(&self.b.logits),
                 vocab,
                 &self.stream,
@@ -1539,28 +1804,39 @@ impl InklingEngine {
             .map_err(|e| anyhow!("logits D2H failed: {e:?}"))?;
         }
         self.sync()?;
-        let cap = self.cfg.text.final_logit_softcapping;
-        for x in logits.iter_mut() {
-            *x = (*x / cap).tanh() * cap;
-        }
-        Ok(logits)
+        Ok(&self.host.logits[..])
     }
 
-    /// Eager forward of up to `t_max` tokens at the current position; returns
-    /// the softcapped logits of the last token. With `hidden_dump`, also
-    /// returns the hidden state after every applied layer
+    /// Enqueues the copy of `b.next` into pinned memory (read after a sync).
+    fn enqueue_next_copy(&mut self) -> Result<()> {
+        unsafe {
+            memcpy_dtoh_async(self.host.next.as_mut_ptr(), dptr(&self.b.next), 1, &self.stream)
+                .map_err(|e| anyhow!("next-token D2H failed: {e:?}"))
+        }
+    }
+
+    /// Eager forward of up to `t_max` tokens at the current position. With
+    /// `hidden_dump`, also returns the hidden state after every applied layer
     /// (`[applied_layers + 1][t * H]`, like transformers' `output_hidden_states`).
     fn forward_chunk(
         &mut self,
         tokens: &[u32],
         hidden_dump: Option<&mut Vec<Vec<f32>>>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         self.upload_inputs(tokens)?;
-        self.forward_body(&self.ctx, tokens.len(), hidden_dump)?;
-        let logits = self.read_logits()?;
+        // A fresh context per chunk: an `ExecutionContext` holds an access
+        // lease on every buffer each launch touches until it is dropped, and
+        // each allocation scans its live leases on every new access. A
+        // long-lived context made every later launch (graph replays included)
+        // slower in proportion to how much eager work the process had done.
+        let ctx = ExecutionContext::new(self.stream.clone());
+        self.forward_body(&ctx, tokens.len(), hidden_dump)?;
+        self.sync()?;
+        // Dropped with the stream idle, so the leases are released here.
+        drop(ctx);
         self.pos += tokens.len();
         self.parity ^= 1;
-        Ok(logits)
+        Ok(())
     }
 
     /// Captures the single-token forward as CUDA graphs, one per conv-state
@@ -1572,17 +1848,14 @@ impl InklingEngine {
         let mut graphs = Vec::with_capacity(2);
         for parity in 0..2 {
             self.parity = parity;
-            let engine = AssertSendSync(&*self);
-            let graph = CudaGraph::scope(&self.stream, |s| {
-                s.record(KernelGraphOp(move |ctx: &ExecutionContext| {
-                    engine
-                        .0
-                        .forward_body(ctx, 1, None)
-                        .map_err(|e| DeviceError::Internal(format!("{e:#}")))
-                }))
-            })
-            .map_err(|e| anyhow!("decode graph capture failed: {e:?}"))?;
-            graphs.push(graph);
+            let graph = RawGraph::capture(&self.stream, |ctx| self.forward_body(ctx, 1, None));
+            match graph {
+                Ok(g) => graphs.push(g),
+                Err(e) => {
+                    self.parity = saved;
+                    return Err(e);
+                }
+            }
         }
         self.parity = saved;
         self.decode_graphs = graphs;
@@ -1590,27 +1863,33 @@ impl InklingEngine {
     }
 
     /// One decode step: replays the captured graph for the current parity
-    /// (capturing on first use, after an eager step has compiled every kernel).
-    fn decode_step(&mut self, token: u32) -> Result<Vec<f32>> {
-        if !self.use_cuda_graphs {
-            return self.forward_chunk(&[token], None);
+    /// (capturing on first use, after an eager step has compiled every
+    /// kernel), and returns the selected next token. One host sync per step:
+    /// token/position upload, graph, and the 4-byte token readback are all
+    /// asynchronous on the stream.
+    fn decode_step(&mut self, token: u32) -> Result<u32> {
+        if !self.use_cuda_graphs || (self.decode_graphs.is_empty() && !self.decode_warm) {
+            self.decode_warm = true;
+            self.forward_chunk(&[token], None)?;
+            return self.next_token();
         }
         if self.decode_graphs.is_empty() {
-            if !self.decode_warm {
-                self.decode_warm = true;
-                return self.forward_chunk(&[token], None);
-            }
             self.capture_decode_graphs()?;
         }
+        ensure!(
+            self.pos < self.max_seq,
+            "sequence length {} exceeds max_seq {}",
+            self.pos + 1,
+            self.max_seq
+        );
         self.upload_inputs(&[token])?;
-        self.decode_graphs[self.parity]
-            .launch()
-            .sync_on(&self.stream)
-            .map_err(|e| anyhow!("decode graph launch failed: {e:?}"))?;
-        let logits = self.read_logits()?;
+        // SAFETY: the graph only references engine-owned buffers.
+        unsafe { self.decode_graphs[self.parity].launch(&self.stream)? };
+        self.enqueue_next_copy()?;
+        self.sync()?;
         self.pos += 1;
         self.parity ^= 1;
-        Ok(logits)
+        Ok(self.host.next[0])
     }
 
     /// Disables CUDA-graph replay for decode (every step runs eagerly).
@@ -1633,15 +1912,34 @@ impl InklingEngine {
         Ok(out)
     }
 
-    /// Feeds `tokens` (any length, chunked by `t_max`) and returns the last
-    /// token's logits.
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+    /// Feeds `tokens` (any length, chunked by `t_max`) without reading
+    /// anything back; see [`Self::logits`] and [`Self::next_token`].
+    pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
         ensure!(!tokens.is_empty(), "prefill needs at least one token");
-        let mut logits = Vec::new();
         for chunk in tokens.chunks(self.t_max) {
-            logits = self.forward_chunk(chunk, None)?;
+            self.forward_chunk(chunk, None)?;
         }
-        Ok(logits)
+        Ok(())
+    }
+
+    /// Feeds `tokens` and returns the last token's logits.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.feed(tokens)?;
+        self.logits()
+    }
+
+    /// Softcapped logits of the last fed token.
+    pub fn logits(&mut self) -> Result<Vec<f32>> {
+        Ok(self.fetch_logits()?.to_vec())
+    }
+
+    /// The next token the device selected after the last fed token: the
+    /// argmax, or a temperature sample during [`Self::generate`] when only a
+    /// temperature is set.
+    pub fn next_token(&mut self) -> Result<u32> {
+        self.enqueue_next_copy()?;
+        self.sync()?;
+        Ok(self.host.next[0])
     }
 
     /// Single-chunk prefill that also returns per-layer hidden states, for
@@ -1651,55 +1949,31 @@ impl InklingEngine {
         tokens: &[u32],
     ) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         let mut dump = Vec::new();
-        let logits = self.forward_chunk(tokens, Some(&mut dump))?;
-        Ok((logits, dump))
+        self.forward_chunk(tokens, Some(&mut dump))?;
+        Ok((self.logits()?, dump))
     }
 
+    /// One decode step; returns the token's logits.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.decode_step(token)?;
+        self.logits()
+    }
+
+    /// One decode step; returns the device-selected next token without
+    /// copying the logits back.
+    pub fn decode(&mut self, token: u32) -> Result<u32> {
         self.decode_step(token)
     }
 
-    fn pick(&self, logits: &[f32], rng: &mut impl Rng) -> u32 {
-        let Some(sp) = self.sampling else {
-            return argmax(logits) as u32;
-        };
-        if sp.temperature <= 0.0 {
-            return argmax(logits) as u32;
+    /// Writes `[inv_temp bits, seed]` for the device-side selection.
+    fn upload_selection(&mut self, inv_temp: f32, seed: i32) -> Result<()> {
+        self.host.samp[0] = inv_temp.to_bits() as i32;
+        self.host.samp[1] = seed;
+        unsafe {
+            memcpy_htod_async(dptr(&self.b.samp), self.host.samp.as_ptr(), 2, &self.stream)
+                .map_err(|e| anyhow!("sampling params H2D failed: {e:?}"))?;
         }
-        let mut cand: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
-        cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-        if sp.top_k > 0 {
-            cand.truncate(sp.top_k);
-        }
-        let max = cand[0].1;
-        let mut probs: Vec<f32> = cand
-            .iter()
-            .map(|(_, l)| ((l - max) / sp.temperature).exp())
-            .collect();
-        let total: f32 = probs.iter().sum();
-        probs.iter_mut().for_each(|p| *p /= total);
-        if sp.top_p < 1.0 {
-            let mut acc = 0.0;
-            let mut keep = probs.len();
-            for (i, p) in probs.iter().enumerate() {
-                acc += p;
-                if acc >= sp.top_p {
-                    keep = i + 1;
-                    break;
-                }
-            }
-            probs.truncate(keep);
-            let s: f32 = probs.iter().sum();
-            probs.iter_mut().for_each(|p| *p /= s);
-        }
-        let mut r: f32 = rng.r#gen();
-        for (i, p) in probs.iter().enumerate() {
-            r -= p;
-            if r <= 0.0 {
-                return cand[i].0 as u32;
-            }
-        }
-        cand[probs.len() - 1].0 as u32
+        self.sync()
     }
 
     /// Generates up to `max_new_tokens` from `prompt` (chat template applied
@@ -1713,13 +1987,26 @@ impl InklingEngine {
         ensure!(max_new_tokens > 0, "max_new_tokens must be positive");
         self.reset()?;
         let mut rng = rand::thread_rng();
+        // Greedy and plain temperature sampling select on the device; top-k /
+        // top-p sampling reads the logits back and picks on the host.
+        let host_sampling = self
+            .sampling
+            .filter(|sp| sp.temperature > 0.0 && (sp.top_k > 0 || sp.top_p < 1.0));
+        let inv_temp = match self.sampling {
+            Some(sp) if sp.temperature > 0.0 && host_sampling.is_none() => 1.0 / sp.temperature,
+            _ => 0.0,
+        };
+        self.upload_selection(inv_temp, rng.r#gen())?;
         let t0 = Instant::now();
-        let mut logits = self.prefill(ids)?;
+        self.feed(ids)?;
+        let mut next = match host_sampling {
+            Some(sp) => pick(sp, self.fetch_logits()?, &mut rng),
+            None => self.next_token()?,
+        };
         let prompt_elapsed = t0.elapsed();
         let t1 = Instant::now();
         let mut out = Vec::with_capacity(max_new_tokens);
         loop {
-            let next = self.pick(&logits, &mut rng);
             out.push(next);
             if next == self.cfg.eos_token_id || out.len() >= max_new_tokens {
                 break;
@@ -1727,7 +2014,11 @@ impl InklingEngine {
             if self.pos >= self.max_seq {
                 bail!("reached max_seq {} during generation", self.max_seq);
             }
-            logits = self.step(next)?;
+            let device_next = self.decode_step(next)?;
+            next = match host_sampling {
+                Some(sp) => pick(sp, self.fetch_logits()?, &mut rng),
+                None => device_next,
+            };
         }
         let decode_elapsed = t1.elapsed();
         let text = self
@@ -1742,6 +2033,58 @@ impl InklingEngine {
             decode_elapsed,
         })
     }
+}
+
+
+/// Host-side sampling with top-k / top-p from softcapped logits.
+fn pick(sp: SamplingParams, logits: &[f32], rng: &mut impl Rng) -> u32 {
+    if sp.temperature <= 0.0 {
+        return argmax(logits) as u32;
+    }
+    // Tokens more than 40 temperatures below the max have relative
+    // probability < e^-40; dropping them before sorting changes nothing
+    // measurable and avoids sorting the whole vocabulary.
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let floor = max - 40.0 * sp.temperature;
+    let mut cand: Vec<(usize, f32)> = logits
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, l)| l >= floor)
+        .collect();
+    cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    if sp.top_k > 0 {
+        cand.truncate(sp.top_k);
+    }
+    let max = cand[0].1;
+    let mut probs: Vec<f32> = cand
+        .iter()
+        .map(|(_, l)| ((l - max) / sp.temperature).exp())
+        .collect();
+    let total: f32 = probs.iter().sum();
+    probs.iter_mut().for_each(|p| *p /= total);
+    if sp.top_p < 1.0 {
+        let mut acc = 0.0;
+        let mut keep = probs.len();
+        for (i, p) in probs.iter().enumerate() {
+            acc += p;
+            if acc >= sp.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        probs.truncate(keep);
+        let s: f32 = probs.iter().sum();
+        probs.iter_mut().for_each(|p| *p /= s);
+    }
+    let mut r: f32 = rng.r#gen();
+    for (i, p) in probs.iter().enumerate() {
+        r -= p;
+        if r <= 0.0 {
+            return cand[i].0 as u32;
+        }
+    }
+    cand[probs.len() - 1].0 as u32
 }
 
 /// Sorts expert assignments by expert id and splits each expert's run into

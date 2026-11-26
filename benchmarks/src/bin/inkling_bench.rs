@@ -3,6 +3,8 @@
 //! Mirrors `llama-bench` semantics so the numbers compare directly:
 //! - `ppN`: prefill N uniformly random token ids, timed end to end.
 //! - `tgN`: N single-token decode steps on random token ids (EOS ignored).
+//!   Each step selects a next token on the device (as generation does) but
+//!   does not copy the logits back.
 //! - `@ dD`: D random tokens are prefilled (untimed) before the test.
 //!
 //! Each test runs `--warmup` discarded repetitions, then `--reps` measured
@@ -59,7 +61,7 @@ fn random_tokens(rng: &mut StdRng, n: usize, vocab: usize) -> Vec<u32> {
 fn seed_context(engine: &mut InklingEngine, rng: &mut StdRng, depth: usize, vocab: usize) -> Result<()> {
     engine.reset()?;
     if depth > 0 {
-        engine.prefill(&random_tokens(rng, depth, vocab))?;
+        engine.feed(&random_tokens(rng, depth, vocab))?;
     }
     Ok(())
 }
@@ -68,7 +70,7 @@ fn run_pp(engine: &mut InklingEngine, rng: &mut StdRng, depth: usize, n: usize, 
     seed_context(engine, rng, depth, vocab)?;
     let tokens = random_tokens(rng, n, vocab);
     let t0 = Instant::now();
-    engine.prefill(&tokens)?;
+    engine.feed(&tokens)?;
     Ok(n as f64 / t0.elapsed().as_secs_f64())
 }
 
@@ -79,7 +81,8 @@ fn run_tg(engine: &mut InklingEngine, rng: &mut StdRng, depth: usize, n: usize, 
     let tokens = random_tokens(rng, n, vocab);
     let t0 = Instant::now();
     for &t in &tokens {
-        engine.step(t)?;
+        // The device selects the next token; the logits stay on the GPU.
+        engine.decode(t)?;
     }
     Ok(n as f64 / t0.elapsed().as_secs_f64())
 }

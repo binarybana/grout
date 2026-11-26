@@ -1,0 +1,345 @@
+//! Decode GEMV microbenchmark for Inkling-2-Mini's dense projections:
+//! the Q8_0 `gemv_q8` kernel (several tilings) against cuBLAS on the f16
+//! weights, at the model's shapes. Launches are captured into a CUDA graph
+//! so host launch overhead does not hide kernel time.
+//!
+//! ```text
+//! cargo build --release --features benchmarks --bin inkling_gemv_bench
+//! flock /tmp/gpu.lock ./target/release/inkling_gemv_bench --configs 8:256:0,16:256:2
+//! ```
+
+use anyhow::{Result, anyhow, bail};
+use clap::Parser;
+use cutile::api;
+use cutile::core::f16;
+use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
+use cutile::cuda_core::{Context, IntoResult, Stream, memcpy_dtoh_async, sys as cu_sys};
+use cutile::tensor::Tensor;
+use cutile::tile_kernel::TileKernel;
+use cutile::cuda_core::{f4e2m1fnx2, f8e4m3fn};
+use grout::inkling::kernels::{gemv_q8, moe_down_nvfp4, moe_up_nvfp4, quantize_q8};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[path = "../../../src/cublas.rs"]
+#[allow(dead_code)]
+mod cublas;
+
+#[derive(Parser, Debug)]
+struct Args {
+    /// `name:M:K` shapes (default: the model's decode projections).
+    #[arg(long, value_delimiter = ',')]
+    shapes: Vec<String>,
+    /// `BR:BK:LATENCY` gemv_q8 tilings (LATENCY 0 = no pipelining hint).
+    #[arg(long, value_delimiter = ',', default_value = "8:256:2,16:256:2,32:256:2,16:256:4,16:128:4")]
+    configs: Vec<String>,
+    /// Launches per captured graph.
+    #[arg(long, default_value_t = 100)]
+    iters: usize,
+    /// Benchmark the NVFP4 MoE GEMVs (decode: 8 assignments) instead, with
+    /// `--configs` as `BR:BK:LATENCY` for both gate_up and down.
+    #[arg(long)]
+    moe: bool,
+    /// Total size of rotated weight copies, to defeat the 96 MB L2.
+    #[arg(long, default_value_t = 512)]
+    l2_flush_mb: usize,
+}
+
+type T<E> = Arc<Tensor<E>>;
+
+fn dptr<E: cutile::DType>(t: &Tensor<E>) -> u64 {
+    t.device_pointer().cu_deviceptr()
+}
+
+fn upload<E: cutile::DType + Send + Sync + Clone + 'static>(
+    s: &Arc<Stream>,
+    v: Vec<E>,
+    shape: &[usize],
+) -> Result<T<E>> {
+    use cutile::tensor::Reshape;
+    let t = api::copy_host_vec_to_device(&Arc::new(v)).sync_on(s)?;
+    Ok(Arc::new(t.reshape(shape).map_err(|e| anyhow!("{e:?}"))?))
+}
+
+fn zeros<E: cutile::DType + Send + Sync + Clone + 'static + Default>(
+    s: &Arc<Stream>,
+    shape: &[usize],
+) -> Result<T<E>> {
+    upload(s, vec![E::default(); shape.iter().product()], shape)
+}
+
+fn lcg(seed: u32, n: usize) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(2654435761).wrapping_add(12345);
+    (0..n)
+        .map(|_| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            (x >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
+        })
+        .collect()
+}
+
+fn download<E: cutile::DType + Default + Clone>(s: &Arc<Stream>, t: &Tensor<E>, n: usize) -> Result<Vec<E>> {
+    let mut v = vec![E::default(); n];
+    unsafe { memcpy_dtoh_async(v.as_mut_ptr(), dptr(t), n, s) }.map_err(|e| anyhow!("{e:?}"))?;
+    s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+    Ok(v)
+}
+
+/// Captures `record` into a graph, replays it, and returns µs per launch.
+fn time_graph(
+    s: &Arc<Stream>,
+    iters: usize,
+    record: impl Fn(&ExecutionContext, usize) -> Result<()>,
+) -> Result<f64> {
+    // Warm up (JIT) eagerly first.
+    let ctx = ExecutionContext::new(s.clone());
+    record(&ctx, 0)?;
+    s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+    drop(ctx);
+    let ctx = ExecutionContext::new(s.clone());
+    unsafe {
+        s.begin_capture(cu_sys::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED)
+            .map_err(|e| anyhow!("{e:?}"))?;
+    }
+    for i in 0..iters {
+        record(&ctx, i)?;
+    }
+    let graph = unsafe { s.end_capture() }.map_err(|e| anyhow!("{e:?}"))?;
+    let mut exec = std::mem::MaybeUninit::<cu_sys::CUgraphExec>::uninit();
+    unsafe { cu_sys::cuGraphInstantiateWithFlags(exec.as_mut_ptr(), graph, 0).result() }
+        .map_err(|e| anyhow!("{e:?}"))?;
+    let exec = unsafe { exec.assume_init() };
+    let launch = || -> Result<()> {
+        unsafe { cu_sys::cuGraphLaunch(exec, s.cu_stream()).result() }.map_err(|e| anyhow!("{e:?}"))?;
+        s.synchronize().map_err(|e| anyhow!("{e:?}"))
+    };
+    launch()?;
+    let reps = 5;
+    let t0 = Instant::now();
+    for _ in 0..reps {
+        launch()?;
+    }
+    let us = t0.elapsed().as_secs_f64() * 1e6 / (reps * iters) as f64;
+    unsafe {
+        let _ = cu_sys::cuGraphExecDestroy(exec);
+        let _ = cu_sys::cuGraphDestroy(graph);
+    }
+    drop(ctx);
+    Ok(us)
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let shapes: Vec<(String, usize, usize)> = if args.shapes.is_empty() {
+        vec![
+            ("q_side".into(), 6552, 2304),
+            ("kv_side".into(), 1056, 2304),
+            ("o_proj".into(), 2304, 3072),
+            ("router".into(), 128, 2304),
+            ("lm_head".into(), 200058, 2304),
+        ]
+    } else {
+        args.shapes
+            .iter()
+            .map(|s| {
+                let p: Vec<&str> = s.split(':').collect();
+                if p.len() != 3 {
+                    bail!("shape `{s}` is not name:M:K");
+                }
+                Ok((p[0].to_string(), p[1].parse()?, p[2].parse()?))
+            })
+            .collect::<Result<_>>()?
+    };
+    let configs: Vec<(usize, usize, usize)> = args
+        .configs
+        .iter()
+        .map(|c| {
+            let p: Vec<usize> = c.split(':').map(|v| v.parse()).collect::<Result<_, _>>()?;
+            if p.len() != 3 {
+                bail!("config `{c}` is not BR:BK:LATENCY");
+            }
+            Ok((p[0], p[1], p[2]))
+        })
+        .collect::<Result<_>>()?;
+
+    let s = Context::new(0).map_err(|e| anyhow!("{e:?}"))?.new_stream().map_err(|e| anyhow!("{e:?}"))?;
+    if args.moe {
+        return moe_bench(&s, &configs, args.iters);
+    }
+    println!("| shape | M x K | kernel | us | GB/s | max rel err |");
+    println!("| --- | --- | --- | --: | --: | --: |");
+    for (name, m, k) in &shapes {
+        let (m, k) = (*m, *k);
+        let wf: Vec<f16> = lcg(1, m * k).into_iter().map(|v| f16::from_f32(v * 0.05)).collect();
+        let xf: Vec<f16> = lcg(2, k).into_iter().map(|v| f16::from_f32(v)).collect();
+        // Rotate through enough weight copies that they cannot stay in L2.
+        let copies = (args.l2_flush_mb * (1 << 20)).div_ceil(m * k * 2).max(1);
+        let mut w16s = Vec::new();
+        let mut qs = Vec::new();
+        let mut scs = Vec::new();
+        for _ in 0..copies {
+            let w16 = upload(&s, wf.clone(), &[m, k])?;
+            let q = zeros::<i8>(&s, &[m, k])?;
+            let sc = zeros::<f16>(&s, &[m, k / 32])?;
+            let ctx = ExecutionContext::new(s.clone());
+            unsafe {
+                quantize_q8(&*q, &*sc, &*w16)
+                    .grid((m as u32, (k / 256) as u32, 1))
+                    .execute(&ctx)
+            }
+            .map_err(|e| anyhow!("quantize_q8: {e:?}"))?;
+            s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+            drop(ctx);
+            w16s.push(w16);
+            qs.push(q);
+            scs.push(sc);
+        }
+        let (q, sc) = (qs[0].clone(), scs[0].clone());
+        let x = upload(&s, xf.clone(), &[1, k])?;
+        let out = zeros::<f32>(&s, &[1, m])?;
+
+        // Host reference from the dequantized Q8_0 weights.
+        let qh: Vec<i8> = download(&s, &q, m * k)?;
+        let sh: Vec<f16> = download(&s, &sc, m * k / 32)?;
+        let reference: Vec<f32> = (0..m)
+            .map(|r| {
+                (0..k)
+                    .map(|c| qh[r * k + c] as f32 * sh[r * k / 32 + c / 32].to_f32() * xf[c].to_f32())
+                    .sum()
+            })
+            .collect();
+        let rel = |got: &[f32]| -> f32 {
+            let scale = reference.iter().map(|v| v.abs()).fold(0.0, f32::max).max(1e-6);
+            got.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) / scale
+        };
+
+        let f16_bytes = (m * k * 2) as f64;
+        let q8_bytes = (m * k + m * k / 32 * 2) as f64;
+        let us = time_graph(&s, args.iters, |ctx, i| unsafe {
+            cublas::gemm_f16_f32out_raw(ctx, dptr(&w16s[i % copies]), dptr(&x), dptr(&out), m, 1, k)
+        })?;
+        let got: Vec<f32> = download(&s, &out, m)?;
+        println!(
+            "| {name} | {m} x {k} | cuBLAS f16 | {us:.2} | {:.0} | {:.1e} |",
+            f16_bytes / us / 1e3,
+            rel(&got)
+        );
+        for &(br, bk, lat) in &configs {
+            if k % bk != 0 || bk % 32 != 0 {
+                continue;
+            }
+            let gens = vec![br.to_string(), bk.to_string(), (bk / 32).to_string(), lat.to_string()];
+            let _ = (&q, &sc);
+            let grid = (m.div_ceil(br) as u32, 1, 1);
+            let res = time_graph(&s, args.iters, |ctx, i| {
+                let (q, sc) = (&qs[i % copies], &scs[i % copies]);
+                unsafe {
+                    gemv_q8(&*out, &*x, &**q, &**sc, 0i32, 0i32, (k / bk) as i32)
+                        .generics(gens.clone())
+                        .grid(grid)
+                        .execute(ctx)
+                }
+                .map_err(|e| anyhow!("gemv_q8: {e:?}"))?;
+                Ok(())
+            });
+            match res {
+                Ok(us) => {
+                    let got: Vec<f32> = download(&s, &out, m)?;
+                    println!(
+                        "| {name} | {m} x {k} | q8 {br}x{bk} lat{lat} | {us:.2} | {:.0} | {:.1e} |",
+                        q8_bytes / us / 1e3,
+                        rel(&got)
+                    );
+                }
+                Err(e) => println!("| {name} | {m} x {k} | q8 {br}x{bk} lat{lat} | failed: {e} | | |"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// NVFP4 expert GEMVs at decode shape: 8 assignments of one token, routed to
+/// a different random expert set on every launch (so weights come from DRAM).
+fn moe_bench(s: &Arc<Stream>, configs: &[(usize, usize, usize)], iters: usize) -> Result<()> {
+    const E: usize = 128;
+    const H: usize = 2304;
+    const I: usize = 1152;
+    const TOPK: usize = 8;
+    let bytes = |n: usize, seed: u32| -> Vec<u8> {
+        lcg(seed, n).into_iter().map(|v| ((v + 1.0) * 127.5) as u8).collect()
+    };
+    let as_t = |t: T<u8>, shape: &[usize]| -> Result<T<f4e2m1fnx2>> {
+        t.reinterpret::<f4e2m1fnx2>(shape).map_err(|e| anyhow!("{e:?}"))
+    };
+    let as_s = |t: T<u8>, shape: &[usize]| -> Result<T<f8e4m3fn>> {
+        t.reinterpret::<f8e4m3fn>(shape).map_err(|e| anyhow!("{e:?}"))
+    };
+    let (up_rows, dn_rows) = (2 * I, H);
+    let w13 = as_t(upload(s, bytes(E * up_rows * H / 2, 1), &[E * up_rows * H / 2])?, &[E * up_rows, H / 2])?;
+    // e4m3 0x38 = 1.0: finite scales.
+    let s13 = as_s(upload(s, vec![0x38u8; E * up_rows * H / 16], &[E * up_rows * H / 16])?, &[E * up_rows, H / 16])?;
+    let w2 = as_t(upload(s, bytes(E * dn_rows * I / 2, 2), &[E * dn_rows * I / 2])?, &[E * dn_rows, I / 2])?;
+    let s2 = as_s(upload(s, vec![0x38u8; E * dn_rows * I / 16], &[E * dn_rows * I / 16])?, &[E * dn_rows, I / 16])?;
+    let g = upload(s, vec![1.0f32; E], &[E])?;
+    let x = upload(s, lcg(3, H).into_iter().map(f16::from_f32).collect(), &[1, H])?;
+    let order = upload(s, (0..TOPK as i32).collect::<Vec<_>>(), &[TOPK])?;
+    let idx_sets: Vec<T<i32>> = (0..16)
+        .map(|j| upload(s, (0..TOPK).map(|i| ((j * 37 + i * 13) % E) as i32).collect(), &[TOPK]))
+        .collect::<Result<_>>()?;
+    let act = zeros::<f16>(s, &[TOPK, I])?;
+    let eout = zeros::<f32>(s, &[TOPK, H])?;
+    let up_bytes = (TOPK * up_rows * (H / 2 + H / 16)) as f64;
+    let dn_bytes = (TOPK * dn_rows * (I / 2 + I / 16)) as f64;
+    println!("| kernel | BR x BK lat | us | GB/s |");
+    println!("| --- | --- | --: | --: |");
+    for &(br, bk, lat) in configs {
+        if up_rows % br == 0 && H % bk == 0 {
+            let gens = vec![
+                br.to_string(),
+                (br / 2).to_string(),
+                bk.to_string(),
+                (bk / 2).to_string(),
+                (bk / 16).to_string(),
+                lat.to_string(),
+            ];
+            let us = time_graph(s, iters, |ctx, i| {
+                unsafe {
+                    moe_up_nvfp4(
+                        &*act, &*x, &*order, &*idx_sets[i % 16], &*w13, &*s13, &*g, TOPK as i32,
+                        (up_rows / br) as i32, (H / bk) as i32, 4.0, 25.0,
+                    )
+                    .generics(gens.clone())
+                    .grid((TOPK as u32, (up_rows / br) as u32, 1))
+                    .execute(ctx)
+                }
+                .map_err(|e| anyhow!("moe_up_nvfp4: {e:?}"))?;
+                Ok(())
+            })?;
+            println!("| moe_up_nvfp4 | {br} x {bk} lat{lat} | {us:.2} | {:.0} |", up_bytes / us / 1e3);
+        }
+        if dn_rows % br == 0 && I % bk == 0 {
+            let gens = vec![
+                br.to_string(),
+                bk.to_string(),
+                (bk / 2).to_string(),
+                (bk / 16).to_string(),
+                lat.to_string(),
+            ];
+            let us = time_graph(s, iters, |ctx, i| {
+                unsafe {
+                    moe_down_nvfp4(
+                        &*eout, &*act, &*order, &*idx_sets[i % 16], &*w2, &*s2, &*g,
+                        (dn_rows / br) as i32, (I / bk) as i32,
+                    )
+                    .generics(gens.clone())
+                    .grid((TOPK as u32, (dn_rows / br) as u32, 1))
+                    .execute(ctx)
+                }
+                .map_err(|e| anyhow!("moe_down_nvfp4: {e:?}"))?;
+                Ok(())
+            })?;
+            println!("| moe_down_nvfp4 | {br} x {bk} lat{lat} | {us:.2} | {:.0} |", dn_bytes / us / 1e3);
+        }
+    }
+    Ok(())
+}

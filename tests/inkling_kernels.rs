@@ -11,7 +11,8 @@ use cutile::cuda_core::{Context, Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use cutile::tile_kernel::TileKernel;
 use grout::inkling::kernels::{
-    attention_merge, attention_prefill, attention_split, moe_up_mxfp8, moe_up_nvfp4, q_post, route_topk,
+    attention_merge_grouped, attention_prefill, attention_split_grouped, logits_select, moe_up_mxfp8,
+    moe_up_nvfp4, q_post, route_topk, select_reduce,
 };
 use std::sync::Arc;
 
@@ -146,17 +147,20 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
         up(&s, rel.clone(), &[t_len, NH, REL])?,
         up(&s, qs.clone(), &[t_len, QS_COLS])?,
     );
+    // The grouped kernel's CTA covers the t_len * 3 (token, head) rows of a
+    // KV head, padded to BM = 16.
+    let bm = 16usize;
     for pos0 in [1490usize, 2] {
-        for splits in [1usize, 4, 16] {
+        for (splits, min_tiles) in [(1usize, 1i32), (4, 1), (16, 1), (16, 4)] {
             for window in [1024usize, 0] {
-                let rows = t_len * NH;
-                let acc = Arc::new(api::zeros::<f32>(&[rows * splits, HD]).sync_on(&s)?);
-                let m = Arc::new(api::zeros::<f32>(&[rows, splits]).sync_on(&s)?);
-                let l = Arc::new(api::zeros::<f32>(&[rows, splits]).sync_on(&s)?);
+                let rows = NKV * splits;
+                let acc = Arc::new(api::zeros::<f32>(&[rows, bm, HD]).sync_on(&s)?);
+                let m = Arc::new(api::zeros::<f32>(&[rows, bm]).sync_on(&s)?);
+                let l = Arc::new(api::zeros::<f32>(&[rows, bm]).sync_on(&s)?);
                 let out = Arc::new(api::zeros::<f16>(&[t_len, NH * HD]).sync_on(&s)?);
                 let posd = up(&s, vec![pos0 as i32], &[1])?;
                 unsafe {
-                    attention_split(
+                    attention_split_grouped(
                         acc.clone(),
                         m.clone(),
                         l.clone(),
@@ -165,26 +169,28 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
                         vd.clone(),
                         reld.clone(),
                         posd,
+                        t_len as i32,
                         window as i32,
                         (NH / NKV) as i32,
                         NH as i32,
                         REL as i32,
+                        min_tiles,
                         1.0 / (HD as f32).sqrt(),
                     )
-                    .generics(vec!["64".to_string(), splits.to_string()])
-                    .grid((t_len as u32, NH as u32, splits as u32))
+                    .generics(vec![bm.to_string(), "64".to_string(), splits.to_string()])
+                    .grid((NKV as u32, splits as u32, 1))
                     .sync_on(&s)?;
-                    attention_merge(
+                    attention_merge_grouped(
                         out.clone(),
                         acc,
                         m,
                         l,
                         qsd.clone(),
-                        NH as i32,
+                        (NH / NKV) as i32,
                         (QS_GATE / HD) as i32,
                         QS_SINK as i32,
                     )
-                    .generics(vec![splits.to_string()])
+                    .generics(vec![splits.to_string(), bm.to_string()])
                     .grid((t_len as u32, NH as u32, 1))
                     .sync_on(&s)?;
                 }
@@ -205,7 +211,7 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
                 let err = max_abs_diff(&got, &want);
                 assert!(
                     err < 2e-3,
-                    "pos0={pos0} splits={splits} window={window}: max abs err {err}"
+                    "pos0={pos0} splits={splits} min_tiles={min_tiles} window={window}: max abs err {err}"
                 );
             }
         }
@@ -436,6 +442,7 @@ fn moe_up_nvfp4_matches_host_dequant() -> Result<()> {
             bk.to_string(),
             (bk / 2).to_string(),
             (bk / 16).to_string(),
+            "2".to_string(),
         ])
         .grid(((t_len * top_k) as u32, (rows / br) as u32, 1))
         .sync_on(&s)?;
@@ -520,6 +527,7 @@ fn moe_up_mxfp8_matches_host_dequant() -> Result<()> {
             (br / 2).to_string(),
             bk.to_string(),
             (bk / 32).to_string(),
+            "2".to_string(),
         ])
         .grid(((t_len * top_k) as u32, (rows / br) as u32, 1))
         .sync_on(&s)?;
@@ -551,5 +559,71 @@ fn moe_up_mxfp8_matches_host_dequant() -> Result<()> {
             "assignment {a}: max abs err {err} (peak {peak})"
         );
     }
+    Ok(())
+}
+
+/// Runs the two selection stages on `logits` and returns the chosen token.
+fn select_token(
+    s: &Arc<Stream>,
+    logits: &[f32],
+    inv_temp: f32,
+    seed: i32,
+    pos: i32,
+) -> Result<(u32, Vec<f32>)> {
+    const BS: usize = 1024;
+    let vocab = logits.len();
+    let blocks = vocab.div_ceil(BS);
+    let nb = blocks.next_power_of_two();
+    let ld = up(s, logits.to_vec(), &[vocab])?;
+    let bv = Arc::new(api::zeros::<f32>(&[nb]).sync_on(s)?);
+    let bi = Arc::new(api::zeros::<i32>(&[nb]).sync_on(s)?);
+    let out = Arc::new(api::zeros::<u32>(&[1]).sync_on(s)?);
+    let samp = up(s, vec![inv_temp.to_bits() as i32, seed], &[2])?;
+    let posd = up(s, vec![pos], &[1])?;
+    unsafe {
+        logits_select(ld.clone(), bv.clone(), bi.clone(), samp, posd, vocab as i32, 30.0)
+            .generics(vec![BS.to_string()])
+            .grid((blocks as u32, 1, 1))
+            .sync_on(s)?;
+        select_reduce(out.clone(), bv, bi, blocks as i32)
+            .generics(vec![nb.to_string()])
+            .grid((1, 1, 1))
+            .sync_on(s)?;
+    }
+    let tok = out.to_host_vec().sync_on(s)?[0];
+    let capped = ld.to_host_vec().sync_on(s)?;
+    Ok((tok, capped))
+}
+
+#[test]
+fn logits_select_softcaps_and_samples() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    // Vocabulary not a multiple of the block; the max sits in the last block.
+    let vocab = 5000usize;
+    let mut logits = lcg(7, vocab, 8.0);
+    logits[4321] = 40.0;
+    logits[17] = 39.5;
+    let (tok, capped) = select_token(&s, &logits, 0.0, 0, 0)?;
+    assert_eq!(tok, 4321, "greedy selection");
+    let want: Vec<f32> = logits.iter().map(|x| (x / 30.0).tanh() * 30.0).collect();
+    assert!(max_abs_diff(&capped, &want) < 1e-4, "softcap");
+
+    // Two live tokens: z0 - z1 = 1 after capping (rescaled so it holds
+    // exactly); temperature 1 samples token a with p = 1 / (1 + e^-1).
+    let mut two = vec![-30.0f32; vocab];
+    let (a, b) = (3usize, 4500usize);
+    let za = 1.0f32;
+    two[a] = (za / 30.0).atanh() * 30.0;
+    two[b] = 0.0;
+    let n = 2000;
+    let mut hits = 0usize;
+    for i in 0..n {
+        let (tok, _) = select_token(&s, &two, 1.0, 12345, i as i32)?;
+        assert!(tok as usize == a || tok as usize == b, "sampled a dead token {tok}");
+        hits += (tok as usize == a) as usize;
+    }
+    let p = hits as f64 / n as f64;
+    let want = 1.0 / (1.0 + (-1.0f64).exp());
+    assert!((p - want).abs() < 0.04, "sampled p(a) = {p}, want {want}");
     Ok(())
 }
