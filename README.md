@@ -78,14 +78,16 @@ The first run compiles all cuTile kernels (MLIR -> PTX -> CUBIN). Subsequent run
 layers, of which layers 6-17 run three times with shared weights (48 layer
 applications per token), 128 routed experts (top-8) per layer, and a hybrid
 of sliding-window (1024) and global attention. `grout` detects it from
-`config.json` and runs the text decoder; the vision tower and the
-multi-token-prediction head are not used.
+`config.json` and runs the text decoder, plus (with `--mtp`) the checkpoint's
+multi-token-prediction head for speculative decoding; the vision tower is
+not used.
 
-Download the checkpoint (about 20 GB; `mtp.safetensors` is not needed):
+Download the checkpoint (about 20 GB, plus 0.6 GB for `mtp.safetensors`,
+which only `--mtp` needs):
 
 ```bash
 uvx --from 'huggingface_hub[hf_xet]' hf download thinkingmachines/Inkling-2-Mini \
-  --exclude mtp.safetensors --local-dir ../hf_models/inkling_2_mini
+  --local-dir ../hf_models/inkling_2_mini
 ```
 
 Run it:
@@ -109,6 +111,7 @@ Inkling-only flags:
 | `--prefill-chunk <N>` | `1024` | Tokens per prefill forward pass (also sizes activation buffers, ~0.5 GB at 1024) |
 | `--max-seq-len <N>` | `8192` | KV-cache capacity (48 caches of 8 heads x 128 dims, f16) |
 | `--temperature`, `--top-k`, `--top-p` | `1.0`, `0`, `1.0` | Sampling parameters (with `--sample`) |
+| `--mtp` | off | Speculative greedy decoding with the DSpark draft head (see below); ignored with `--sample` |
 
 The model fits a 32 GB GPU because the experts stay in their checkpoint
 formats (NVFP4 for layers 0-19, MXFP8 for 20-23) and are dequantized inside
@@ -137,20 +140,22 @@ Every block follows transformers' `modeling_inkling2_loop.py`:
   scaled by 8, softcapped SwiGLU (`softcap(g, 4) * sigmoid(g) * softcap(u, 25)`),
   plus causal short convolutions after attention and after the MLP.
 
-Activations stay in f32 between ops (GEMMs are cuBLAS with f16 inputs and
-f32 accumulation/output); every other op is a cuTile kernel in
+Activations stay in f32 between ops; every op but the prefill GEMMs
+(cuBLAS, f16 inputs, f32 accumulation) is a cuTile kernel in
 `src/inkling/kernels.rs`. Decode replays two captured CUDA graphs (one per
 conv-state ping-pong parity; token id and position are read from device
-memory), and uses per-assignment GEMVs that dequantize the experts on the
-fly. Prefill chunks sort the routed tokens by expert and run expert-grouped
+memory) and copies back only the next token, which the graph selects
+(softcap, then argmax or Gumbel-max sampling for a plain temperature). Its
+dense projections and the unembedding are Q8_0 GEMVs (int8 + an f16 scale
+per 32 inputs, as in llama.cpp), and the experts run as per-assignment GEMVs
+that dequantize on the fly. Prefill chunks sort the routed tokens by expert and run expert-grouped
 tensor-core MoE kernels (NVFP4 dequantizes exactly to f16; MXFP8 applies
 its power-of-two block scale in f32 after each 32-wide MMA) and a
 tensor-core flash-attention variant with the gathered relative bias.
-Decode (and any chunk under 16 tokens) uses split-K attention instead: each
-(token, head) splits its key range into `GROUT_INKLING_ATTN_SPLITS` runs
-processed by separate CTAs (CUDA-core f32), and a merge kernel combines them
-with the sink logit and output gate, so decode attention stays cheap as the
-context grows.
+Decode (and any chunk under 16 tokens) uses split-K attention instead: one
+CTA per (KV head, key split) handles every query head of the GQA group on
+tensor cores, and a merge kernel combines the splits with the sink logit and
+output gate, so decode attention stays cheap as the context grows.
 
 Measured on an RTX 5090 with `inkling_bench` (`cargo build --release
 --features benchmarks --bin inkling_bench`), which follows `llama-bench`:
@@ -159,18 +164,58 @@ fills D tokens of context. Each test runs in a fresh process:
 
 | Test | t/s |
 |---|---|
-| pp512 / pp2048 | ~3540 / ~3790 |
-| pp2048 @ d4096 | ~3690 |
-| tg128 | ~87 |
-| tg128 @ d4096 | ~81 |
-| tg128 @ d16384 | ~70 |
+| pp512 / pp2048 | ~3500 / ~3750 |
+| tg128 | ~140 |
+| tg128 @ d4096 | ~134 |
+| tg128 @ d16384 | ~126 |
 
 Inkling-only environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
-| `GROUT_INKLING_MOE_{UP,DOWN}_{BR,BK}` | `32`/`128` | Decode expert-GEMV tile shape (rows x K per step) |
-| `GROUT_INKLING_ATTN_SPLITS` | `32` | Key splits per (token, head) for decode attention (power of two <= 64) |
+| `GROUT_INKLING_MOE_{UP,DOWN}_{BR,BK}` | `64`/`256`, `128`/`64` | Decode expert-GEMV tile shape (rows x K per step) |
+| `GROUT_INKLING_MOE_LATENCY` | `2` | Load-pipelining hint of the decode expert GEMVs |
+| `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` | `32`, `16` | Key splits of decode attention for global / sliding layers (powers of two <= 64) |
+| `GROUT_INKLING_ATTN_MIN_TILES` | `1` | Minimum 64-key tiles per split |
+| `GROUT_INKLING_VERIFY_MOE` | `grouped` | `gemv` runs `--mtp` verify chunks on the per-assignment expert GEMVs instead |
+| `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
+
+### Speculative decoding (`--mtp`)
+
+`mtp.safetensors` is not a DeepSeek-style chained MTP head but a
+DSpark/DFlare block drafter (`src/inkling/dspark.rs`, after vLLM's
+`vllm/models/inkling2/nvidia/dspark.py`). Each round drafts 7 tokens in a
+single forward of 3 small dense layers: the last committed token plus 7 mask
+embeddings attend bidirectionally to each other and to context K/V that
+every draft layer builds from four target features ("taps": the partial
+block state at layer visits 5, 23 and 41 and the final-norm output) of every
+committed position. A rank-256 recurrent head then corrects the 7 rows'
+logits one at a time, conditioned on the previously drafted token.
+
+The target verifies the anchor and the 7 drafts in one 8-token forward that
+does not advance it: every row gets logits and a device argmax, and the conv
+states are not advanced but their inputs are recorded, so `commit(k + 1)`
+can rebuild the state after any accepted prefix with one kernel. The verify
+MoE groups the routed tokens by expert on the device, and its dense
+projections and unembedding use the same Q8_0 weights as decode (8-row
+tensor-core GEMM), so verify logits stay within ~3e-4 of decode's. The
+commit, draft and verify phases each replay a captured CUDA graph, with one
+small upload and one readback per round. Greedy output matches plain greedy
+decoding except where MoE-routing near-ties flip a token.
+
+Greedy decode on an RTX 5090 (CLI, 256 new tokens, one warmup run, fresh
+process each; acceptance depends on the text):
+
+| Prompt | ctx | tokens/round | plain tok/s | `--mtp` tok/s |
+|---|--:|--:|--:|--:|
+| sky (one sentence) | 26 | 2.97 | 140 | 155 |
+| Python Fibonacci function | 35 | 3.16 | 140 | 160 |
+| three facts about the Moon | 22 | 2.36 | 140 | 121 |
+| translate to French | 44 | 2.23 | 140 | 114 |
+
+A verify round costs ~19 ms of GPU time against ~7 ms for a decode step,
+mostly because 8 tokens route to ~51 distinct experts per layer (8 for one
+token), so `--mtp` only pays off above ~2.8 accepted tokens per round.
 
 ### Validating against transformers
 
@@ -187,6 +232,22 @@ GROUT_INKLING_REF=/tmp/inkling_ref.safetensors \
   cargo test --release --test inkling_reference -- --ignored --nocapture
 ```
 
+transformers has no DSpark implementation. `scripts/inkling_dspark_reference.py`
+is a plain-torch fp32 port of the draft that takes grout's own taps from
+`examples/inkling_mtp_dump.rs`, so it checks the draft kernels in isolation
+(context K/V, draft hidden state, base logits and the 7 sequential drafts).
+The ignored `inkling_mtp` tests check that verify + commit continue exactly
+like decode steps (logit error and argmax), and that `--mtp` output matches
+plain greedy output up to near-ties:
+
+```bash
+cargo run --release --example inkling_mtp_dump -- ../hf_models/inkling_2_mini /tmp/mtp_dump.safetensors
+uv run scripts/inkling_dspark_reference.py --model ../hf_models/inkling_2_mini \
+  --dump /tmp/mtp_dump.safetensors
+GROUT_INKLING_MODEL=../hf_models/inkling_2_mini \
+  cargo test --release --test inkling_mtp -- --ignored --nocapture --test-threads 1
+```
+
 ## Architecture
 
 ```
@@ -196,7 +257,8 @@ loader.rs       SafeTensors weight loading (mmap -> fp16 -> GPU)
 kernels.rs      cuTile Rust GPU kernels (#[cutile::module])
 cublas.rs       cuBLAS GEMM/GEMV wrapper (via cudarc)
 model.rs        Qwen3Engine: StepGraph IR, forward pass, generation loop
-inkling/        Inkling-2-Mini: config, weight loading, cuTile kernels, engine
+inkling/        Inkling-2-Mini: config, weight loading, cuTile kernels, engine,
+                DSpark speculative decoding (dspark.rs, dspark_kernels.rs)
 ```
 
 ### Execution model

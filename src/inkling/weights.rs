@@ -623,6 +623,148 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
     })
 }
 
+/// One dense layer of the DSpark draft (`mtp.safetensors` `layers.{i}`).
+pub struct MtpLayerWeights {
+    pub input_norm: DTensor<f16>,
+    pub post_attn_norm: DTensor<f16>,
+    /// Tap-mix norm for this layer's context K/V.
+    pub dflare_norm: DTensor<f16>,
+    /// `[Q_DIM + 2 * KV_DIM, H]`: q | k | v.
+    pub wqkv: DTensor<f16>,
+    /// `[2 * KV_DIM, H]`: k_ctx | v_ctx.
+    pub wkv_ctx: DTensor<f16>,
+    /// `[H, Q_DIM]`.
+    pub o_proj: DTensor<f16>,
+    pub q_norm: DTensor<f16>,
+    pub k_norm: DTensor<f16>,
+    pub k_norm_ctx: DTensor<f16>,
+    /// `[2 * MTP_INTERMEDIATE, H]`: gate rows, then up rows.
+    pub gate_up: DTensor<f16>,
+    /// `[H, MTP_INTERMEDIATE]`.
+    pub down: DTensor<f16>,
+}
+
+/// The DSpark draft head. The embedding and LM head are the target's.
+pub struct MtpWeights {
+    /// `fuse_weight` `[MTP_LAYERS + 1, MTP_TAPS]` row-major (raw, before the
+    /// softmax).
+    pub fuse_weight: Vec<f32>,
+    pub mask_embed: DTensor<f16>,
+    pub norm: DTensor<f16>,
+    pub layers: Vec<MtpLayerWeights>,
+    /// `markov_w1` `[padded_vocab, MTP_RANK]`: embedding of the previous token.
+    pub markov_w1: DTensor<f16>,
+    /// `rnn_proj` columns for `[state ; w1[prev]]`: `[3 * MTP_RANK, 2 * MTP_RANK]`.
+    pub rnn_wa: DTensor<f16>,
+    /// `rnn_proj` columns for `[hidden ; f_rnn]`: `[3 * MTP_RANK, 2 * H]`.
+    pub rnn_wb: DTensor<f16>,
+    pub rnn_bias: DTensor<f32>,
+    pub markov_norm: DTensor<f16>,
+    /// `hidden_out.weight` transposed to `[MTP_RANK, H]`, and its bias as
+    /// `[1, H]`, for folding into the LM head at load time.
+    pub hidden_out_t: DTensor<f16>,
+    pub hidden_out_bias: DTensor<f16>,
+}
+
+/// Loads `mtp.safetensors` (the DSpark draft) from `model_dir`.
+pub fn load_mtp(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Result<MtpWeights> {
+    use super::config::{MTP_INTERMEDIATE, MTP_LAYERS, MTP_RANK, MTP_TAPS};
+    cfg.validate_mtp()?;
+    let path = model_dir.join("mtp.safetensors");
+    let file = std::fs::File::open(&path).with_context(|| {
+        format!(
+            "failed to open {} (download it with `hf download thinkingmachines/Inkling-2-Mini \
+             mtp.safetensors --local-dir {}`)",
+            path.display(),
+            model_dir.display()
+        )
+    })?;
+    let mmap = unsafe { MmapOptions::new().map(&file) }
+        .with_context(|| format!("failed to mmap {}", path.display()))?;
+    let st = SafeTensors::deserialize(&mmap[..])
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let ck = Checkpoint {
+        tensors: st.tensors().into_iter().collect(),
+    };
+    let mut up = Uploader { stream, bytes: 0 };
+    let h = HIDDEN;
+    let (i, r) = (MTP_INTERMEDIATE, MTP_RANK);
+    let vpad = cfg.text.vocab_size;
+
+    let fuse_weight = to_f32_vec(ck.expect_shape("fuse_weight", &[MTP_LAYERS + 1, MTP_TAPS])?)?;
+    let mask_embed = up.f16(&ck, "mask_embed", &[h])?;
+    let norm = up.f16(&ck, "norm.weight", &[h])?;
+    let mut layers = Vec::with_capacity(MTP_LAYERS);
+    for l in 0..MTP_LAYERS {
+        let lp = format!("layers.{l}");
+        let a = format!("{lp}.self_attn");
+        let rows = |name: &str, shape: &[usize]| -> Result<Vec<f16>> {
+            to_f16_vec(ck.expect_shape(&format!("{a}.{name}.weight"), shape)?)
+        };
+        let wqkv = concat_rows(&[
+            rows("q_proj", &[Q_DIM, h])?,
+            rows("k_proj", &[KV_DIM, h])?,
+            rows("v_proj", &[KV_DIM, h])?,
+        ]);
+        let wkv_ctx = concat_rows(&[
+            rows("k_proj_ctx", &[KV_DIM, h])?,
+            rows("v_proj_ctx", &[KV_DIM, h])?,
+        ]);
+        let gate_up = concat_rows(&[
+            to_f16_vec(ck.expect_shape(&format!("{lp}.mlp.gate_proj.weight"), &[i, h])?)?,
+            to_f16_vec(ck.expect_shape(&format!("{lp}.mlp.up_proj.weight"), &[i, h])?)?,
+        ]);
+        layers.push(MtpLayerWeights {
+            input_norm: up.f16(&ck, &format!("{lp}.input_layernorm.weight"), &[h])?,
+            post_attn_norm: up.f16(&ck, &format!("{lp}.post_attention_layernorm.weight"), &[h])?,
+            dflare_norm: up.f16(&ck, &format!("{lp}.dflare_norm.weight"), &[h])?,
+            wqkv: up.upload(wqkv, &[Q_DIM + 2 * KV_DIM, h])?,
+            wkv_ctx: up.upload(wkv_ctx, &[2 * KV_DIM, h])?,
+            o_proj: up.f16(&ck, &format!("{a}.o_proj.weight"), &[h, Q_DIM])?,
+            q_norm: up.f16(&ck, &format!("{a}.q_norm.weight"), &[HEAD_DIM])?,
+            k_norm: up.f16(&ck, &format!("{a}.k_norm.weight"), &[HEAD_DIM])?,
+            k_norm_ctx: up.f16(&ck, &format!("{a}.k_norm_ctx.weight"), &[HEAD_DIM])?,
+            gate_up: up.upload(gate_up, &[2 * i, h])?,
+            down: up.f16(&ck, &format!("{lp}.mlp.down_proj.weight"), &[h, i])?,
+        });
+    }
+    let m = "markov_head";
+    let markov_w1 = up.f16(&ck, &format!("{m}.markov_w1.weight"), &[vpad, r])?;
+    let rnn = to_f16_vec(ck.expect_shape(&format!("{m}.rnn_proj.weight"), &[3 * r, 2 * r + 2 * h])?)?;
+    let width = 2 * r + 2 * h;
+    let (mut wa, mut wb) = (Vec::with_capacity(3 * r * 2 * r), Vec::with_capacity(3 * r * 2 * h));
+    for row in rnn.chunks_exact(width) {
+        wa.extend_from_slice(&row[..2 * r]);
+        wb.extend_from_slice(&row[2 * r..]);
+    }
+    let rnn_bias = up.f32(&ck, &format!("{m}.rnn_proj.bias"), &[3 * r])?;
+    let hw = to_f16_vec(ck.expect_shape(&format!("{m}.hidden_out.weight"), &[h, r])?)?;
+    let mut hw_t = vec![f16::from_f32(0.0); r * h];
+    for (row, chunk) in hw.chunks_exact(r).enumerate() {
+        for (col, &v) in chunk.iter().enumerate() {
+            hw_t[col * h + row] = v;
+        }
+    }
+    let weights = MtpWeights {
+        fuse_weight,
+        mask_embed,
+        norm,
+        layers,
+        markov_w1,
+        rnn_wa: up.upload(wa, &[3 * r, 2 * r])?,
+        rnn_wb: up.upload(wb, &[3 * r, 2 * h])?,
+        rnn_bias,
+        markov_norm: up.f16(&ck, &format!("{m}.dflare_norm.weight"), &[h])?,
+        hidden_out_t: up.upload(hw_t, &[r, h])?,
+        hidden_out_bias: up.f16(&ck, &format!("{m}.hidden_out.bias"), &[h])?,
+    };
+    eprintln!(
+        "inkling: DSpark draft loaded ({:.2} GiB)",
+        up.bytes as f64 / (1u64 << 30) as f64
+    );
+    Ok(weights)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

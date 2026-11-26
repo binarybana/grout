@@ -1,7 +1,7 @@
 //! `config.json` for Inkling-2-Mini (`model_type = "inkling2_loop"`).
 //!
-//! Only the text decoder is read; the vision tower and the multi-token
-//! prediction head are not used by this engine.
+//! Only the text decoder and the DSpark draft head (`mtp_config`, see
+//! `dspark.rs`) are read; the vision tower is not used by this engine.
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -58,17 +58,43 @@ pub struct InklingTextConfig {
     pub o_bias: bool,
 }
 
+/// `mtp_config`: the DSpark/DFlare block drafter in `mtp.safetensors`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MtpConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_size: usize,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f64,
+    pub local_layer_ids: Vec<usize>,
+    pub sliding_window_size: usize,
+    pub block_size: usize,
+    pub markov_rank: usize,
+    pub markov_head_type: String,
+    pub target_layer_ids: Vec<usize>,
+    #[serde(default)]
+    pub q_bias: bool,
+    #[serde(default)]
+    pub o_bias: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct RawConfig {
     model_type: String,
     eos_token_id: u32,
     text_config: InklingTextConfig,
+    #[serde(default)]
+    mtp_config: Option<MtpConfig>,
 }
 
 #[derive(Debug, Clone)]
 pub struct InklingConfig {
     pub text: InklingTextConfig,
     pub eos_token_id: u32,
+    pub mtp: Option<MtpConfig>,
 }
 
 impl InklingConfig {
@@ -86,6 +112,7 @@ impl InklingConfig {
         let cfg = Self {
             text: raw.text_config,
             eos_token_id: raw.eos_token_id,
+            mtp: raw.mtp_config,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -171,6 +198,49 @@ impl InklingConfig {
         Ok(())
     }
 
+    /// Checks `mtp_config` against the shapes `dspark.rs` is specialized for.
+    pub fn validate_mtp(&self) -> Result<&MtpConfig> {
+        let m = self.mtp.as_ref().context("config.json has no mtp_config")?;
+        ensure!(
+            m.markov_head_type == "rnn_hidden",
+            "markov_head_type {} is not supported",
+            m.markov_head_type
+        );
+        ensure!(m.block_size == MTP_BLOCK, "mtp block_size must be {MTP_BLOCK}");
+        ensure!(m.hidden_size == HIDDEN, "mtp hidden_size must be {HIDDEN}");
+        ensure!(
+            m.num_hidden_layers == MTP_LAYERS,
+            "mtp num_hidden_layers must be {MTP_LAYERS}"
+        );
+        ensure!(
+            m.num_attention_heads == NUM_HEADS
+                && m.num_key_value_heads == NUM_KV_HEADS
+                && m.head_dim == HEAD_DIM,
+            "mtp attention shape must be {NUM_HEADS}/{NUM_KV_HEADS} heads of {HEAD_DIM}"
+        );
+        ensure!(
+            m.intermediate_size == MTP_INTERMEDIATE,
+            "mtp intermediate_size must be {MTP_INTERMEDIATE}"
+        );
+        ensure!(m.markov_rank == MTP_RANK, "markov_rank must be {MTP_RANK}");
+        ensure!(!m.q_bias && !m.o_bias, "mtp attention biases are not supported");
+        let taps = &m.target_layer_ids;
+        ensure!(
+            taps.len() == MTP_TAPS && taps.windows(2).all(|w| w[0] < w[1]),
+            "target_layer_ids must be {MTP_TAPS} sorted layer visits"
+        );
+        ensure!(
+            taps[MTP_TAPS - 1] == self.num_cache_layers(),
+            "the last target_layer_id must be the final-norm output ({})",
+            self.num_cache_layers()
+        );
+        ensure!(
+            m.local_layer_ids.iter().all(|&l| l < MTP_LAYERS),
+            "bad mtp local_layer_ids"
+        );
+        Ok(m)
+    }
+
     pub fn is_sliding(&self, layer: usize) -> bool {
         self.text.local_layer_ids.contains(&layer)
     }
@@ -222,6 +292,13 @@ pub const TOP_K: usize = 8;
 pub const INTERMEDIATE: usize = 1152;
 pub const GATE_RANK: usize = 64;
 pub const MAX_BLOCK_SLOTS: usize = 8;
+/// DSpark draft (`mtp_config`): anchor + 7 masks per block, 3 dense layers,
+/// 4 target taps, rank-256 recurrent Markov head.
+pub const MTP_BLOCK: usize = 8;
+pub const MTP_LAYERS: usize = 3;
+pub const MTP_TAPS: usize = 4;
+pub const MTP_INTERMEDIATE: usize = 9216;
+pub const MTP_RANK: usize = 256;
 
 #[cfg(test)]
 mod tests {
@@ -233,9 +310,18 @@ mod tests {
         let cfg = InklingConfig {
             text: raw.text_config,
             eos_token_id: raw.eos_token_id,
+            mtp: raw.mtp_config,
         };
         cfg.validate().unwrap();
         cfg
+    }
+
+    #[test]
+    fn mtp_config_validates() {
+        let c = cfg();
+        let m = c.validate_mtp().unwrap();
+        assert_eq!(m.target_layer_ids, vec![5, 23, 41, 48]);
+        assert_eq!(m.local_layer_ids, vec![0, 2]);
     }
 
     #[test]

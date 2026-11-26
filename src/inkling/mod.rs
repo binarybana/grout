@@ -5,8 +5,12 @@
 //! - `weights`: checkpoint loading (bf16 -> f16, NVFP4/MXFP8 experts kept packed)
 //! - `kernels`: cuTile kernels for every non-GEMM op
 //! - `engine`:  the forward pass, caches, and generation loop
+//! - `dspark`:  speculative decoding with the checkpoint's DSpark draft head
+//!   (`mtp.safetensors`), with its kernels in `dspark_kernels`
 
 pub mod config;
+pub mod dspark;
+pub mod dspark_kernels;
 pub mod engine;
 pub mod kernels;
 pub mod weights;

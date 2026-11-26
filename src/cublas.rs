@@ -688,7 +688,26 @@ pub unsafe fn gemm_f16_f32out_raw(
     n: usize,
     k: usize,
 ) -> Result<()> {
+    unsafe { gemm_f16_f32out_ld_raw(ctx, a_ptr, b_ptr, c_ptr, m, n, k, k) }
+}
+
+/// `gemm_f16_f32out_raw` with an explicit row stride `ldb >= k` (in
+/// elements) for `B`, so `B` can be a column block of a wider matrix.
+///
+/// # Safety
+/// As `gemm_f16_f32out_raw`, with `B` spanning `(n - 1) * ldb + k` f16.
+pub unsafe fn gemm_f16_f32out_ld_raw(
+    ctx: &cutile::cuda_async::device_operation::ExecutionContext,
+    a_ptr: u64,
+    b_ptr: u64,
+    c_ptr: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+    ldb: usize,
+) -> Result<()> {
     ensure!(m > 0 && n > 0 && k > 0, "gemm requires positive dims, got m={m}, n={n}, k={k}");
+    ensure!(ldb >= k, "gemm ldb {ldb} < k {k}");
     ensure!(
         m <= i32::MAX as usize && n <= i32::MAX as usize && k <= i32::MAX as usize,
         "gemm dims too large for cuBLAS: m={m}, n={n}, k={k}"
@@ -711,7 +730,7 @@ pub unsafe fn gemm_f16_f32out_raw(
             k as i32,
             b_ptr as usize as *const c_void,
             cublas_sys::cudaDataType_t::CUDA_R_16F,
-            k as i32,
+            ldb as i32,
             scalars.beta_f32 as usize as *const c_void,
             c_ptr as usize as *mut c_void,
             cublas_sys::cudaDataType_t::CUDA_R_32F,

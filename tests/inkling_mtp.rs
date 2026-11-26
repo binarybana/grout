@@ -1,0 +1,167 @@
+//! Speculative-decoding checks for the Inkling-2-Mini engine (needs a GPU and
+//! the checkpoint, so `#[ignore]`d):
+//!
+//! ```text
+//! GROUT_INKLING_MODEL=../hf_models/inkling_2_mini \
+//!     flock /tmp/gpu.lock cargo test --release --test inkling_mtp -- --ignored --nocapture --test-threads 1
+//! ```
+//!
+//! Exact equality is impossible: verify runs 8 tokens per forward (grouped
+//! MoE, other kernel paths) while decode runs one, and the model has MoE
+//! routing near-ties. So the gates are logit error and argmax agreement.
+
+use anyhow::{Context, Result, ensure};
+use grout::inkling::InklingEngine;
+use std::path::PathBuf;
+
+const PROMPT: &str = "Explain in one sentence why the sky is usually blue.";
+
+fn engine() -> Result<InklingEngine> {
+    let model = PathBuf::from(
+        std::env::var("GROUT_INKLING_MODEL").context("set GROUT_INKLING_MODEL to the checkpoint")?,
+    );
+    InklingEngine::load(&model, 4096, 1024)
+}
+
+fn argmax(xs: &[f32]) -> u32 {
+    xs.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .unwrap()
+        .0 as u32
+}
+
+fn rel_err(a: &[f32], b: &[f32]) -> f64 {
+    let (mut num, mut den) = (0f64, 0f64);
+    for (x, y) in a.iter().zip(b) {
+        num += ((x - y) as f64).powi(2);
+        den += (*y as f64).powi(2);
+    }
+    (num / den.max(1e-30)).sqrt()
+}
+
+/// Greedy prefix + per-step logits from plain decode steps.
+fn sequential(e: &mut InklingEngine, ids: &[u32], steps: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+    e.reset()?;
+    let mut logits = e.prefill(ids)?;
+    let mut toks = Vec::new();
+    let mut all = Vec::new();
+    for _ in 0..steps {
+        let t = argmax(&logits);
+        toks.push(t);
+        logits = e.step(t)?;
+        all.push(logits.clone());
+    }
+    Ok((toks, all))
+}
+
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint"]
+fn verify_and_commit_match_sequential_decode() -> Result<()> {
+    let mut e = engine()?;
+    let ids = e.encode(&e.render_prompt(PROMPT))?;
+    // toks[j] is the greedy token after the prompt and toks[..j]; seq[j] the
+    // logits after feeding toks[j].
+    let (toks, seq) = sequential(&mut e, &ids, 16)?;
+
+    // verify(toks[0..8]) row j must match the logits after feeding toks[j].
+    e.reset()?;
+    e.prefill(&ids)?;
+    let vids = e.verify(&toks[..8])?;
+    let rows = e.verify_logits()?;
+    let mut worst = 0f64;
+    for j in 0..8 {
+        let err = rel_err(&rows[j], &seq[j]);
+        worst = worst.max(err);
+        println!("verify row {j}: rel err {err:.3e}, argmax {} vs {}", vids[j], argmax(&seq[j]));
+        ensure!(vids[j] == argmax(&rows[j]), "device argmax disagrees with the logits in row {j}");
+        ensure!(vids[j] == argmax(&seq[j]), "verify row {j} argmax differs from decode");
+    }
+    ensure!(worst < 0.03, "verify logits rel err {worst:.3e} >= 0.03");
+
+    // verify + commit(k + 1), then plain decode, must continue like decode.
+    for k in [0usize, 3, 7] {
+        e.reset()?;
+        e.prefill(&ids)?;
+        e.verify(&toks[..8])?;
+        e.commit(k + 1)?;
+        for j in k + 1..k + 5 {
+            let l = e.step(toks[j])?;
+            let err = rel_err(&l, &seq[j]);
+            println!("commit {}: step {j} rel err {err:.3e}", k + 1);
+            ensure!(argmax(&l) == argmax(&seq[j]), "commit {} step {j}: argmax differs", k + 1);
+            ensure!(err < 0.03, "commit {} step {j}: rel err {err:.3e}", k + 1);
+        }
+    }
+
+    // Two verify rounds back to back (the speculative loop's pattern).
+    e.reset()?;
+    e.prefill(&ids)?;
+    e.verify(&toks[..8])?;
+    e.commit(3)?;
+    let v2 = e.verify(&toks[3..11])?;
+    let rows2 = e.verify_logits()?;
+    for j in 0..8 {
+        let err = rel_err(&rows2[j], &seq[3 + j]);
+        println!("second verify row {j}: rel err {err:.3e}");
+        ensure!(v2[j] == argmax(&seq[3 + j]), "second verify row {j} argmax differs");
+        ensure!(err < 0.03, "second verify row {j}: rel err {err:.3e}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint with mtp.safetensors"]
+fn speculative_greedy_matches_plain_greedy() -> Result<()> {
+    let mut e = engine()?;
+    let prompts = [
+        PROMPT,
+        "Write a Python function that returns the n-th Fibonacci number.",
+        "List three facts about the Moon.",
+    ];
+    let n = 96;
+    let mut plain = Vec::new();
+    for p in prompts {
+        plain.push(e.generate(p, n)?);
+    }
+    e.load_mtp()?;
+    let mut margins = Vec::new();
+    for (p, base) in prompts.iter().zip(&plain) {
+        let spec = e.generate(p, n)?;
+        let same = spec
+            .token_ids
+            .iter()
+            .zip(&base.token_ids)
+            .take_while(|(a, b)| a == b)
+            .count();
+        println!(
+            "{p:?}: {same}/{} tokens match, {:.2} tokens/round, {:.1} vs {:.1} tok/s",
+            base.token_ids.len(),
+            spec.mean_accepted_len().unwrap_or(0.0),
+            spec.decode_tps(),
+            base.decode_tps(),
+        );
+        ensure!(spec.spec_rounds > 0, "no speculative rounds ran");
+        if same < base.token_ids.len().min(spec.token_ids.len()) {
+            // A divergence must be a near-tie in plain decode's own logits.
+            margins.push((p.to_string(), same, base.token_ids.clone()));
+        }
+    }
+    for (p, i, base_ids) in margins {
+        let ids = e.encode(&e.render_prompt(&p))?;
+        e.reset()?;
+        let mut logits = e.prefill(&ids)?;
+        for &t in &base_ids[..i] {
+            logits = e.step(t)?;
+        }
+        let mut sorted = logits.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let margin = sorted[0] - sorted[1];
+        println!("{p:?}: diverges at token {i}; plain top-2 margin there {margin:.4}");
+        ensure!(
+            margin < 0.25,
+            "{p:?} diverges at token {i} where plain decode has a clear margin {margin:.4}"
+        );
+    }
+    Ok(())
+}

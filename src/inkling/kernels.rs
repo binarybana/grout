@@ -1274,12 +1274,15 @@ pub mod inkling_kernels {
 
     /// One expert group from `groups[g] = (expert, start, count, _)`: the
     /// expert id, the group's assignment ids `order[start..start + count]`
-    /// (lanes past `count` read assignment 0), and the lane mask.
+    /// (lanes past `count` read assignment 0), the lane mask, and `k_tiles`,
+    /// or 0 for an empty group (device-built group tables are padded with
+    /// `count = 0` rows, which then load no weights).
     unsafe fn load_group<const TG: i32>(
         groups: &Tensor<i32, { [-1, -1] }>,
         order: &Tensor<i32, { [-1] }>,
         g: i32,
-    ) -> (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>) {
+        k_tiles: i32,
+    ) -> (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) {
         let row: Tile<i32, { [1, 4] }> = groups.partition(const_shape![1, 4]).load([g, 0i32]);
         let row: Tile<i32, { [4] }> = row.reshape(const_shape![4]);
         let e: i32 = pick4(row, 0i32);
@@ -1306,7 +1309,11 @@ pub mod inkling_kernels {
                 Latency::<0>,
             )
         };
-        (e, a, valid)
+        let mut kt: i32 = 0i32;
+        if count > 0i32 {
+            kt = k_tiles;
+        }
+        (e, a, valid, kt)
     }
 
     /// `out[j, c] = base[rows[j] * ld + col0 + c]` for a `[TG, BK]` tile.
@@ -1454,8 +1461,8 @@ pub mod inkling_kernels {
         up_cap: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let (e, a, valid): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>) =
-            unsafe { load_group::<TG>(groups, order, pid.0) };
+        let (e, a, valid, k_tiles): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) =
+            unsafe { load_group::<TG>(groups, order, pid.0, k_tiles) };
         let topk_t: Tile<i32, { [TG] }> = broadcast_scalar(top_k, const_shape![TG]);
         let tok: Tile<i32, { [TG] }> = a / topk_t;
         let rt: i32 = e * row_tiles_per_expert + pid.1;
@@ -1501,8 +1508,8 @@ pub mod inkling_kernels {
         inter: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let (e, a, valid): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>) =
-            unsafe { load_group::<TG>(groups, order, pid.0) };
+        let (e, a, valid, k_tiles): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) =
+            unsafe { load_group::<TG>(groups, order, pid.0, k_tiles) };
         let rt: i32 = e * row_tiles_per_expert + pid.1;
         let wp = w.partition(const_shape![BR, BKP]);
         let sp = s.partition(const_shape![BR, BKS]);
@@ -1554,8 +1561,8 @@ pub mod inkling_kernels {
         up_cap: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let (e, a, valid): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>) =
-            unsafe { load_group::<TG>(groups, order, pid.0) };
+        let (e, a, valid, k_tiles): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) =
+            unsafe { load_group::<TG>(groups, order, pid.0, k_tiles) };
         let topk_t: Tile<i32, { [TG] }> = broadcast_scalar(top_k, const_shape![TG]);
         let tok: Tile<i32, { [TG] }> = a / topk_t;
         let rt: i32 = e * row_tiles_per_expert + pid.1;
@@ -1589,8 +1596,8 @@ pub mod inkling_kernels {
         inter: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let (e, a, valid): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>) =
-            unsafe { load_group::<TG>(groups, order, pid.0) };
+        let (e, a, valid, k_tiles): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) =
+            unsafe { load_group::<TG>(groups, order, pid.0, k_tiles) };
         let rt: i32 = e * row_tiles_per_expert + pid.1;
         let wp = w.partition(const_shape![BR, 32]);
         let sp = s.partition(const_shape![BR, 1]);
@@ -1694,6 +1701,66 @@ pub mod inkling_kernels {
         let y: Tile<f32, { [BR] }> = reduce_sum(acc, 1i32);
         let mut op = unsafe { out.partition_full_mut(const_shape![1, BR]) };
         op.store(y.reshape(const_shape![1, BR]), [out_row, pid.0]);
+    }
+
+    /// Q8_0 GEMM for a few rows (speculative verify / draft unembedding):
+    /// `out[r, m] = sum_k w[m, k] * s[m, k / 32] * x[r, k]` for NR rows,
+    /// starting at row `x_tile * NR` of `x` and `out_tile * NR` of `out`,
+    /// reading each weight tile once. The weight
+    /// tile is dequantized to f16 and multiplied on tensor cores
+    /// (`[BR, BK] x [BK, NR]`). Rows of `out` past its extent are masked;
+    /// rows of `x` past the caller's row count produce ignored output rows.
+    /// Grid: (ceil(M / BR),).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn gemm_q8_rows<const BR: i32, const BK: i32, const BKS: i32, const NR: i32>(
+        out: &Tensor<f32, { [-1, -1] }>,
+        x: &Tensor<f16, { [-1, -1] }>,
+        w: &Tensor<i8, { [-1, -1] }>,
+        s: &Tensor<f16, { [-1, -1] }>,
+        x_tile: i32,
+        out_tile: i32,
+        k_tiles: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let wp = w.partition(const_shape![BR, BK]);
+        let sp = s.partition(const_shape![BR, BKS]);
+        let xp = x.partition(const_shape![NR, BK]);
+        let mut acc: Tile<f32, { [BR, NR] }> = constant(0.0f32, const_shape![BR, NR]);
+        for kk in 0i32..k_tiles {
+            let w8: Tile<i8, { [BR, BK] }> = wp.load_pipelined::<2>([pid.0, kk]);
+            let wv: Tile<f32, { [BR, BK] }> = convert_tile(w8);
+            let s16: Tile<f16, { [BR, BKS] }> = sp.load_pipelined::<2>([pid.0, kk]);
+            let sc: Tile<f32, { [BR, BKS] }> = convert_tile(s16);
+            let sc3: Tile<f32, { [BR, BKS, 1] }> = sc.reshape(const_shape![BR, BKS, 1]);
+            let w3: Tile<f32, { [BR, BKS, 32] }> = wv.reshape(const_shape![BR, BKS, 32]);
+            let w3: Tile<f32, { [BR, BKS, 32] }> = w3 * sc3.broadcast(const_shape![BR, BKS, 32]);
+            let wd: Tile<f32, { [BR, BK] }> = w3.reshape(const_shape![BR, BK]);
+            let wd16: Tile<f16, { [BR, BK] }> = convert_tile(wd);
+            let x16: Tile<f16, { [NR, BK] }> = xp.load([x_tile, kk]);
+            acc = mma(wd16, x16.transpose(), acc);
+        }
+        let mut op = unsafe { out.partition_full_mut(const_shape![NR, BR]) };
+        op.store(acc.transpose(), [out_tile, pid.0]);
+    }
+
+    /// Q8_0 back to f16 (`w = q * s`). Grid: (rows, cols / 256).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn dequantize_q8(
+        w: &Tensor<f16, { [-1, -1] }>,
+        q: &Tensor<i8, { [-1, -1] }>,
+        s: &Tensor<f16, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let q8: Tile<i8, { [1, 256] }> = q.partition(const_shape![1, 256]).load([pid.0, pid.1]);
+        let qv: Tile<f32, { [1, 256] }> = convert_tile(q8);
+        let s16: Tile<f16, { [1, 8] }> = s.partition(const_shape![1, 8]).load([pid.0, pid.1]);
+        let sc: Tile<f32, { [1, 8] }> = convert_tile(s16);
+        let sc2: Tile<f32, { [8, 1] }> = sc.reshape(const_shape![8, 1]);
+        let q2: Tile<f32, { [8, 32] }> = qv.reshape(const_shape![8, 32]);
+        let y: Tile<f32, { [8, 32] }> = q2 * sc2.broadcast(const_shape![8, 32]);
+        let y16: Tile<f16, { [8, 32] }> = convert_tile(y);
+        let mut wp = unsafe { w.partition_full_mut(const_shape![1, 256]) };
+        wp.store(y16.reshape(const_shape![1, 256]), [pid.0, pid.1]);
     }
 
     /// `lowbias32` integer hash (Chris Wellons), for counter-based noise, on

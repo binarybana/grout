@@ -61,6 +61,11 @@ struct Args {
     /// Inkling only: nucleus cutoff for sampling.
     #[arg(long, default_value_t = 1.0)]
     top_p: f32,
+
+    /// Inkling only: speculative greedy decoding with the checkpoint's DSpark
+    /// draft head (`mtp.safetensors`). Ignored with --sample.
+    #[arg(long, default_value_t = false)]
+    mtp: bool,
 }
 
 fn model_type(model_dir: &Path) -> Result<String> {
@@ -94,6 +99,13 @@ fn run_inkling(args: &Args) -> Result<()> {
     if args.device_argmax || args.profile {
         eprintln!("note: --device-argmax and --profile apply to the Qwen3 engine only");
     }
+    if args.mtp {
+        if args.sample {
+            eprintln!("note: --mtp only applies to greedy decoding; ignored with --sample");
+        } else {
+            engine.load_mtp()?;
+        }
+    }
     println!("Loaded Inkling-2-Mini from {}", engine.model_dir().display());
     println!("Prompt: {}", args.prompt);
     println!("Generating {} tokens...", args.max_new_tokens);
@@ -113,6 +125,15 @@ fn run_inkling(args: &Args) -> Result<()> {
         out.prompt_elapsed.as_secs_f64(),
         out.decode_elapsed.as_secs_f64(),
     );
+    if let Some(len) = out.mean_accepted_len() {
+        println!(
+            "mtp: {} rounds, {:.2} tokens/round ({} of {} drafts accepted)",
+            out.spec_rounds,
+            len,
+            out.spec_accepted,
+            out.spec_rounds * grout::inkling::dspark::DRAFT_TOKENS,
+        );
+    }
     Ok(())
 }
 

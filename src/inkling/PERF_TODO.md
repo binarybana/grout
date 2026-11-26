@@ -91,6 +91,42 @@ From `nsys` (see below), roughly:
 - **Speculative decoding** with the DSpark MTP head (see the `mtp`
   workspace).
 
+## Speculative decoding (`--mtp`)
+
+A round is one draft (3 dense layers + 7 Markov steps) and one 8-token
+verify forward. With the faster decode, `--mtp` wins only on high-acceptance
+text: on the CLI (256 tokens), plain decode runs at ~140 tok/s and `--mtp`
+at 155-160 tok/s for ~3 tokens/round but 114-121 tok/s for ~2.3.
+
+nsys, Moon prompt (2.36 tokens/round), GPU time per round (2026-11-25):
+
+| Phase | ms | Notes |
+|---|--:|---|
+| verify | ~18 | vs ~7 ms for a t=1 decode step |
+| - NVFP4 grouped MoE | ~9.8 | ~51 distinct experts per layer visit vs 8 for decode; ~1 TB/s |
+| - MXFP8 grouped MoE | ~0.9 | |
+| - `gemm_q8_rows` | ~2.6 | 8-row Q8_0 dense + unembed; `gemv_q8` reads the same bytes in ~1.6 ms |
+| draft | ~1.0 | Markov steps (7 x ~63 us read the 103 MB folded head), base logits |
+| commit | ~0.06 | conv rollback + draft context K/V |
+
+Ideas:
+- **Adaptive draft length**: verify cost grows with rows through the MoE
+  (more distinct experts), so verifying fewer rows when the draft's top-2
+  margins are small should win at low acceptance. Below ~2.8 accepted
+  tokens per round plain decode is faster outright, so falling back to it
+  (per prompt, from running acceptance) is the simplest version.
+- **Verify MoE**: the grouped NVFP4 kernels run with MMA N = 8 (TG = 8);
+  the basalt workspace found block-scaled MMA at N < 64 2-3x slower per
+  FLOP. Grouping the 8 tokens' assignments differently, or a GEMV-style
+  kernel that reads each distinct expert once for all its tokens, should
+  get closer to the ~6 ms bandwidth bound.
+- **`gemm_q8_rows`**: 64-row tiles are best of 32 / 64 / 128 (32 is 4x
+  slower); it dequantizes to f16 before the MMA. Tune it with
+  `inkling_gemv_bench` like `gemv_q8`.
+- `conv_history` is 192 tiny launches per verify; fold the history write
+  into `kv_conv_cache` / `hidden_conv`, which already read the same rows.
+- Draft: fp8 for the folded Markov head `wf` would halve the Markov steps.
+
 ## How to measure
 
 ```bash
