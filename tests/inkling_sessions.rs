@@ -1,0 +1,236 @@
+//! Engine-level checks of how Inkling-2-Mini keeps state across calls.
+//!
+//! Needs a GPU and the checkpoint, so the tests are `#[ignore]`d:
+//!
+//! ```text
+//! GROUT_INKLING_MODEL=../hf_models/inkling_2_mini \
+//!     cargo test --release --test inkling_sessions -- --ignored --nocapture --test-threads 1
+//! ```
+
+use anyhow::Result;
+use grout::inkling::InklingEngine;
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use std::path::PathBuf;
+
+fn model() -> PathBuf {
+    std::env::var("GROUT_INKLING_MODEL")
+        .unwrap_or_else(|_| "../hf_models/inkling_2_mini".into())
+        .into()
+}
+
+fn random_tokens(seed: u64, n: usize, vocab: usize) -> Vec<u32> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    (0..n).map(|_| rng.gen_range(0..vocab) as u32).collect()
+}
+
+/// Prefills `prompt` in `t_max` chunks, then decodes `steps` greedy tokens,
+/// returning the logits after the prompt and after every step.
+fn run(engine: &mut InklingEngine, prompt: &[u32], steps: usize) -> Result<Vec<Vec<f32>>> {
+    engine.reset()?;
+    let mut all = vec![engine.prefill(prompt)?];
+    let mut next = grout_argmax(&all[0]);
+    for _ in 0..steps {
+        let logits = engine.step(next)?;
+        next = grout_argmax(&logits);
+        all.push(logits);
+    }
+    Ok(all)
+}
+
+fn grout_argmax(xs: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &x) in xs.iter().enumerate() {
+        if x > xs[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// Sliding-window layers keep a ring of `window + t_max` rows (1536 at
+/// `t_max = 512`). Past the wrap, both prefill chunks and decode steps must
+/// match full-length caches bit for bit: the kernels read the same keys in
+/// the same tile order, only from different rows.
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint"]
+fn sliding_ring_matches_full_caches() -> Result<()> {
+    let (max_seq, t_max, prompt_len, steps) = (4096, 512, 3000, 48);
+    let full = {
+        // SAFETY: this test binary sets the variable from one thread only
+        // (run with --test-threads 1).
+        unsafe { std::env::set_var("GROUT_INKLING_KV_RING", "0") };
+        let mut engine = InklingEngine::load(&model(), max_seq, t_max)?;
+        let vocab = engine.config().text.unpadded_vocab_size;
+        let prompt = random_tokens(7, prompt_len, vocab);
+        run(&mut engine, &prompt, steps)?
+    };
+    unsafe { std::env::remove_var("GROUT_INKLING_KV_RING") };
+    let mut engine = InklingEngine::load(&model(), max_seq, t_max)?;
+    let vocab = engine.config().text.unpadded_vocab_size;
+    let prompt = random_tokens(7, prompt_len, vocab);
+    let ring = run(&mut engine, &prompt, steps)?;
+    for (i, (a, b)) in full.iter().zip(&ring).enumerate() {
+        let diff = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        assert_eq!(diff, 0, "logits after step {i}: {diff} of {} differ", a.len());
+    }
+    eprintln!("ring == full for {} logit rows", full.len());
+    Ok(())
+}
+
+/// Low-level replay of a session: `segments` are fed one `feed` call each
+/// (decode-step runs are given as single tokens via `steps`), returning the
+/// logits after the last one.
+enum Seg<'a> {
+    Feed(&'a [u32]),
+    Steps(&'a [u32]),
+}
+
+fn replay(engine: &mut InklingEngine, segs: &[Seg]) -> Result<Vec<f32>> {
+    engine.reset()?;
+    let mut last = Vec::new();
+    for seg in segs {
+        match seg {
+            Seg::Feed(t) => {
+                engine.feed(t)?;
+                last = engine.logits()?;
+            }
+            Seg::Steps(ts) => {
+                for &t in *ts {
+                    last = engine.step(t)?;
+                }
+            }
+        }
+    }
+    Ok(last)
+}
+
+fn same_bits(a: &[f32], b: &[f32]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
+}
+
+/// `generate_ids` across turns feeds only what is new (append), and rolls
+/// back to the last prompt's snapshot when the history diverges inside the
+/// generated tokens (as re-tokenized model output does). Each turn's state
+/// must equal a low-level replay of the same chunk sequence bit for bit.
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint"]
+fn session_append_and_rollback_match_replay() -> Result<()> {
+    let mut engine = InklingEngine::load(&model(), 8192, 512)?;
+    let vocab = engine.config().text.unpadded_vocab_size;
+    let n = 24;
+
+    // Turn 1: fresh.
+    let ids1 = random_tokens(11, 1300, vocab);
+    let out1 = engine.generate_ids(&ids1, n)?;
+    assert_eq!(out1.cached_tokens, 0);
+    let logits1 = engine.logits()?;
+
+    // Turn 2: history + generated + a tool result.
+    let extra2 = random_tokens(12, 700, vocab);
+    let ids2: Vec<u32> = ids1.iter().chain(&out1.token_ids).chain(&extra2).copied().collect();
+    let out2 = engine.generate_ids(&ids2, n)?;
+    assert_eq!(out2.cached_tokens, ids1.len() + n - 1, "turn 2 should append");
+    let logits2 = engine.logits()?;
+
+    // Turn 3: diverges 5 tokens into turn 2's output.
+    let extra3 = random_tokens(13, 300, vocab);
+    let ids3: Vec<u32> =
+        ids2.iter().chain(&out2.token_ids[..5]).chain(&extra3).copied().collect();
+    let out3 = engine.generate_ids(&ids3, n)?;
+    assert_eq!(out3.cached_tokens, ids2.len(), "turn 3 should resume at turn 2's prompt");
+    let logits3 = engine.logits()?;
+
+    // Turn 4: the same prompt again (a retry). Turn 3's snapshot is at its
+    // last token, so it resumes at turn 2's and feeds the same chunks as
+    // turn 3 did: the same tokens, bit for bit.
+    let out4 = engine.generate_ids(&ids3, n)?;
+    assert_eq!(out4.cached_tokens, ids2.len(), "turn 4 should resume at turn 2's prompt");
+    assert_eq!(out4.token_ids, out3.token_ids, "turn 4 (retry)");
+    assert_eq!(same_bits(&engine.logits()?, &logits3), 0, "turn 4 logits");
+
+    // Replays. Generation feeds the prompt, then decode steps on every
+    // generated token but the last.
+    let (o1, o2, o3) = (&out1.token_ids, &out2.token_ids, &out3.token_ids);
+    let tail2: Vec<u32> = std::iter::once(o1[n - 1]).chain(extra2.iter().copied()).collect();
+    let r1 = replay(&mut engine, &[Seg::Feed(&ids1), Seg::Steps(&o1[..n - 1])])?;
+    assert_eq!(same_bits(&r1, &logits1), 0, "turn 1");
+    let r2 = replay(
+        &mut engine,
+        &[Seg::Feed(&ids1), Seg::Steps(&o1[..n - 1]), Seg::Feed(&tail2), Seg::Steps(&o2[..n - 1])],
+    )?;
+    assert_eq!(same_bits(&r2, &logits2), 0, "turn 2");
+    let r3 = replay(
+        &mut engine,
+        &[
+            Seg::Feed(&ids1),
+            Seg::Steps(&o1[..n - 1]),
+            Seg::Feed(&tail2),
+            Seg::Feed(&ids3[ids2.len()..]),
+            Seg::Steps(&o3[..n - 1]),
+        ],
+    )?;
+    assert_eq!(same_bits(&r3, &logits3), 0, "turn 3");
+    eprintln!("turns 1-4 match their replays");
+    Ok(())
+}
+
+/// A snapshot is dropped once the sliding rings have moved past it: with
+/// `t_max = 512` the ring is 1536 rows, so more than 513 positions written
+/// after a snapshot overwrite keys it would need.
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint"]
+fn session_drops_snapshots_the_ring_has_overwritten() -> Result<()> {
+    let mut engine = InklingEngine::load(&model(), 8192, 512)?;
+    let vocab = engine.config().text.unpadded_vocab_size;
+    let ids1 = random_tokens(21, 2000, vocab);
+    let out1 = engine.generate_ids(&ids1, 600)?;
+    assert_eq!(out1.cached_tokens, 0);
+    // Diverge right after the prompt: the only snapshot (at 2000) is stale.
+    let ids2: Vec<u32> = ids1.iter().chain(&random_tokens(22, 50, vocab)).copied().collect();
+    let out2 = engine.generate_ids(&ids2, 4)?;
+    assert_eq!(out2.cached_tokens, 0, "stale snapshot was resumed");
+    // A short generation keeps it.
+    let ids3: Vec<u32> = ids2.iter().chain(&random_tokens(23, 50, vocab)).copied().collect();
+    let _ = engine.generate_ids(&ids3, 8)?;
+    let ids4: Vec<u32> = ids3.iter().chain(&random_tokens(24, 50, vocab)).copied().collect();
+    let out4 = engine.generate_ids(&ids4, 4)?;
+    assert_eq!(out4.cached_tokens, ids3.len());
+    Ok(())
+}
+
+/// Speculative generation (`--mtp`) records what each round commits, so a
+/// following turn appends; the commits must equal the target's own tokens
+/// (the cached history continues with the generated output).
+#[test]
+#[ignore = "needs a GPU, the Inkling-2-Mini checkpoint and mtp.safetensors"]
+fn session_speculative_turns_append() -> Result<()> {
+    let mut engine = InklingEngine::load(&model(), 8192, 512)?;
+    engine.load_mtp()?;
+    engine.set_chat_template_enabled(true);
+    let ids1 = engine.encode(&engine.render_prompt("List the planets of the solar system, one per line."))?;
+    let out1 = engine.generate_ids(&ids1, 64)?;
+    assert!(out1.spec_rounds > 0, "speculative path not taken");
+    let hist = engine.cached_tokens().to_vec();
+    assert_eq!(&hist[..ids1.len()], &ids1[..]);
+    let generated = &out1.token_ids;
+    assert!(
+        hist[ids1.len()..].starts_with(&generated[..generated.len() - 1]),
+        "cached history does not continue with the generated tokens"
+    );
+    let ids2: Vec<u32> = ids1
+        .iter()
+        .chain(generated)
+        .copied()
+        .chain(engine.encode("<|message_user|><|content_text|>Now just the gas giants.<|end_message|>")?)
+        .collect();
+    let out2 = engine.generate_ids(&ids2, 32)?;
+    assert!(out2.cached_tokens >= ids1.len() + generated.len() - 1, "turn 2 cached {}", out2.cached_tokens);
+    eprintln!(
+        "turn 1: {:.2} tokens/round; turn 2 cached {} of {}: {}",
+        out1.mean_accepted_len().unwrap_or(0.0),
+        out2.cached_tokens,
+        ids2.len(),
+        out2.text
+    );
+    Ok(())
+}

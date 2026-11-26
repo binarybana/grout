@@ -89,7 +89,7 @@ fn parse_reasoning_effort(raw: &str) -> Result<f32> {
 }
 
 fn run_inkling(args: &Args) -> Result<()> {
-    let max_seq = args.max_seq_len.unwrap_or(8192);
+    let max_seq = args.max_seq_len.unwrap_or(65536);
     let mut engine = InklingEngine::load(&args.model, max_seq, args.prefill_chunk)?;
     engine.set_chat_template_enabled(!args.raw_prompt);
     engine.set_reasoning_effort(parse_reasoning_effort(&args.reasoning_effort)?)?;

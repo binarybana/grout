@@ -203,6 +203,30 @@ const ATTN_GROUP_BMS: [usize; 3] = [16, 32, 64];
 const PREFILL_ATTN_MIN_TOKENS: usize = 16;
 const PREFILL_ATTN_BM: usize = 64;
 const PREFILL_ATTN_BN: usize = 64;
+/// `ring` / `ring_tiles` for caches that never wrap.
+const NO_RING: i32 = 1 << 30;
+/// Conv-state snapshots kept for rolling a session back (`resume`).
+const MAX_SNAPSHOTS: usize = 4;
+
+/// The current-parity half of `conv_kv` / `conv_hid` after `pos` tokens:
+/// with the position-indexed KV caches, all the state needed to continue a
+/// sequence from `pos` (the KV rows past `pos` are simply overwritten).
+struct ConvSnapshot {
+    pos: usize,
+    parity: usize,
+    kv: DTensor<f32>,
+    hid: DTensor<f32>,
+}
+
+/// Rows of a sliding-window KV ring. A chunk of `t` tokens writes all its
+/// keys before attending, so its first query still needs keys `window - 1`
+/// back while its last key is `t - 1` ahead: the ring needs
+/// `window + t - 1` rows, rounded up to whole key tiles (both attention
+/// kernels read `ATTN_BN`-row tiles, which must not straddle the wrap).
+fn sliding_ring_rows(window: usize, t_max: usize) -> usize {
+    const _: () = assert!(ATTN_BN == PREFILL_ATTN_BN);
+    (window + t_max).next_multiple_of(ATTN_BN)
+}
 
 /// Chunks of at least this many tokens use the expert-grouped tensor-core
 /// MoE kernels; smaller ones (decode) use the per-assignment GEMVs.
@@ -521,7 +545,7 @@ pub struct InklingOutput {
     pub text: String,
     pub token_ids: Vec<u32>,
     pub prompt_tokens: usize,
-    /// Leading prompt tokens reused from the caches (prefix cache).
+    /// Leading prompt tokens already in the caches from earlier calls.
     pub cached_tokens: usize,
     pub prompt_elapsed: Duration,
     pub decode_elapsed: Duration,
@@ -531,7 +555,7 @@ pub struct InklingOutput {
 }
 
 impl InklingOutput {
-    /// Prefilled (not reused) prompt tokens per second.
+    /// Prompt tokens actually fed (not already cached) per second.
     pub fn prompt_tps(&self) -> f64 {
         (self.prompt_tokens - self.cached_tokens) as f64 / self.prompt_elapsed.as_secs_f64().max(1e-9)
     }
@@ -556,6 +580,9 @@ pub struct InklingEngine {
     pub(super) stream: Arc<Stream>,
     pub(super) t_max: usize,
     pub(super) max_seq: usize,
+    /// Rows of each sliding-window KV ring (`sliding_ring_rows`); `None`
+    /// when `max_seq` is short enough that sliding caches never wrap.
+    sliding_ring: Option<usize>,
     pub(super) b: Buffers,
     kv: Vec<(DTensor<f16>, DTensor<f16>)>,
     conv: Vec<ConvStates>,
@@ -592,29 +619,14 @@ pub struct InklingEngine {
     pub(super) spec_graphs: super::dspark::SpecGraphs,
     /// Host staging for `b.spec` and readbacks.
     pub(super) spec_host: Vec<i32>,
-    /// Prefix reuse across `generate_*` calls (see [`Self::set_prefix_cache_enabled`]).
-    prefix_cache: bool,
-    /// The tokens in the caches, when `prefix_cache` is on (`len == pos`
-    /// when the live state is reusable).
-    cached: Vec<u32>,
-    /// Conv states saved at the end of the last prompt.
-    snap: Option<ConvSnapshot>,
-    /// First position whose DSpark draft context was not written (plain
-    /// decode with the draft loaded). Reusing caches past it is correct but
-    /// starves the drafter, so speculative requests don't.
-    draft_stale_from: Option<usize>,
-}
-
-/// The conv states (the only per-sequence state that is not indexed by
-/// position) at sequence position `pos`. KV caches and the draft context
-/// are position-indexed and stay valid below any position the sequence
-/// later passes, so restoring these and rewinding `pos` resumes the
-/// sequence at `pos`.
-struct ConvSnapshot {
-    pos: usize,
-    parity: usize,
-    kv: DTensor<f32>,
-    hid: DTensor<f32>,
+    /// The tokens in the caches (`history.len() == pos` between calls).
+    pub(super) history: Vec<u32>,
+    /// The block of the last speculative verify; `commit(n)` moves its
+    /// first `n` tokens into `history`.
+    pub(super) pending_verify: Vec<u32>,
+    /// Conv-state snapshots in increasing `pos` order, and spare buffers.
+    snapshots: Vec<ConvSnapshot>,
+    spare_snapshots: Vec<(DTensor<f32>, DTensor<f32>)>,
 }
 
 impl InklingEngine {
@@ -889,12 +901,29 @@ impl InklingEngine {
                 )
             })
         };
+        // Sliding-window visits keep a ring of `sliding_ring` rows; see
+        // `sliding_ring_rows`. Global visits keep every position.
+        // (No ring when it would not be shorter than `max_seq`, or with
+        // `GROUT_INKLING_KV_RING=0`.)
+        let ring_enabled = std::env::var("GROUT_INKLING_KV_RING").as_deref() != Ok("0");
+        let sliding_ring = Some(sliding_ring_rows(cfg.text.sliding_window_size, t_max))
+            .filter(|&r| ring_enabled && r < max_seq);
+        let mut cache_rows = vec![0usize; n_cache];
+        for l in 0..cfg.text.num_hidden_layers {
+            let passes = if cfg.is_loop_layer(l) { lc.num_passes } else { 1 };
+            for pass in 0..passes {
+                cache_rows[cfg.cache_index(l, pass)] =
+                    if cfg.is_sliding(l) { sliding_ring.unwrap_or(max_seq) } else { max_seq };
+            }
+        }
+        ensure!(cache_rows.iter().all(|&r| r > 0), "unmapped KV cache slot");
         let mut kv = Vec::with_capacity(n_cache);
         let mut conv = Vec::with_capacity(n_cache);
         for ci in 0..n_cache {
+            let rows = cache_rows[ci];
             kv.push((
-                zeros_f16(&[NUM_KV_HEADS, max_seq, HEAD_DIM])?,
-                zeros_f16(&[NUM_KV_HEADS, max_seq, HEAD_DIM])?,
+                zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
             ));
             let pair = |all: &DTensor<f32>, c: usize, which: usize| -> [DTensor<f32>; 2] {
                 [0, 1].map(|par| state_view(all, c, conv_block(n_cache, par, ci, which)))
@@ -906,9 +935,12 @@ impl InklingEngine {
                 mlp: pair(&b.conv_hid, HIDDEN, 1),
             });
         }
-        let kv_bytes = n_cache * 2 * NUM_KV_HEADS * max_seq * HEAD_DIM * 2;
+        let kv_bytes: usize = cache_rows.iter().map(|r| 2 * NUM_KV_HEADS * r * HEAD_DIM * 2).sum();
+        let n_ring = cache_rows.iter().filter(|&&r| r < max_seq).count();
         eprintln!(
-            "inkling: {n_cache} KV caches x {max_seq} tokens = {:.2} GiB; prefill chunk {t_max}",
+            "inkling: KV caches for {max_seq} tokens ({} full, {n_ring} sliding rings of {}) = {:.2} GiB; prefill chunk {t_max}",
+            n_cache - n_ring,
+            sliding_ring.unwrap_or(max_seq),
             kv_bytes as f64 / (1u64 << 30) as f64
         );
 
@@ -927,6 +959,7 @@ impl InklingEngine {
             stream,
             t_max,
             max_seq,
+            sliding_ring,
             b,
             kv,
             conv,
@@ -949,10 +982,10 @@ impl InklingEngine {
             dspark: None,
             spec_graphs: Default::default(),
             spec_host: vec![0; 8],
-            prefix_cache: false,
-            cached: Vec::new(),
-            snap: None,
-            draft_stale_from: None,
+            history: Vec::new(),
+            pending_verify: Vec::new(),
+            snapshots: Vec::new(),
+            spare_snapshots: Vec::new(),
         };
         engine.upload_order(&engine.identity_order)?;
         engine.sync()?;
@@ -1044,22 +1077,17 @@ impl InklingEngine {
         }
         self.pos = 0;
         self.parity = 0;
-        self.cached.clear();
-        self.snap = None;
-        self.draft_stale_from = None;
+        self.history.clear();
+        self.pending_verify.clear();
+        for s in self.snapshots.drain(..) {
+            self.spare_snapshots.push((s.kv, s.hid));
+        }
         self.sync()
     }
 
-    /// Keeps the caches between `generate_*` calls so a prompt that extends
-    /// an earlier one (an agent loop resending its history) only prefills
-    /// the new tokens: either everything after the last call's committed
-    /// tokens, or, when the new prompt diverges from those (e.g. the
-    /// previous reply re-tokenizes differently), everything after the last
-    /// prompt, restored from a conv-state snapshot.
-    pub fn set_prefix_cache_enabled(&mut self, enabled: bool) {
-        self.prefix_cache = enabled;
-        self.cached.clear();
-        self.snap = None;
+    /// Tokens currently in the caches.
+    pub fn cached_tokens(&self) -> &[u32] {
+        &self.history
     }
 
     /// Current sequence length (tokens in the caches).
@@ -1067,94 +1095,114 @@ impl InklingEngine {
         self.pos
     }
 
-    /// Positions the caches for prompt `ids` and returns how many of its
-    /// leading tokens are already there (0 unless the prefix cache is on).
-    /// `speculative` requests need the draft context below the reuse point.
-    pub(super) fn begin_sequence(&mut self, ids: &[u32], speculative: bool) -> Result<usize> {
-        ensure!(!ids.is_empty(), "prompt must not be empty");
-        if self.prefix_cache {
-            let lcp = self.cached.iter().zip(ids).take_while(|(a, b)| a == b).count();
-            let draft_ok = |p: usize| !speculative || self.draft_stale_from.is_none_or(|f| f >= p);
-            if lcp == self.cached.len() && lcp == self.pos && lcp > 0 && lcp < ids.len() && draft_ok(lcp) {
-                return Ok(lcp);
-            }
-            let snap_pos = self.snap.as_ref().map(|s| s.pos);
-            if let Some(sp) = snap_pos.filter(|&sp| sp <= lcp && sp < ids.len() && draft_ok(sp)) {
-                self.restore_snapshot()?;
-                self.cached.truncate(sp);
-                if self.draft_stale_from.is_some_and(|f| f >= sp) {
-                    self.draft_stale_from = None;
-                }
-                return Ok(sp);
-            }
-        }
-        self.reset()?;
-        Ok(0)
+    /// Rows of one parity half of `conv_kv` / `conv_hid`.
+    fn conv_half_rows(&self) -> usize {
+        self.cfg.num_cache_layers() * 2 * (CONV_K - 1)
     }
 
-    /// Records that the caches now hold prompt `ids` and snapshots the conv
-    /// states there.
-    pub(super) fn end_prompt(&mut self, ids: &[u32]) -> Result<()> {
-        if !self.prefix_cache {
-            return Ok(());
+    /// Byte offset of parity half `parity` and its size, for a conv buffer
+    /// with `cols` columns (see `conv_block`).
+    fn conv_half(&self, parity: usize, cols: usize) -> (u64, usize) {
+        let bytes = self.conv_half_rows() * cols * 4;
+        ((parity * bytes) as u64, bytes)
+    }
+
+    /// Copies the current conv states, recording `pos`. Keeps the newest
+    /// `MAX_SNAPSHOTS`; a snapshot at the same position is replaced.
+    pub(super) fn take_snapshot(&mut self) -> Result<()> {
+        if self.snapshots.last().is_some_and(|s| s.pos == self.pos) {
+            let s = self.snapshots.pop().expect("checked");
+            self.spare_snapshots.push((s.kv, s.hid));
         }
-        debug_assert_eq!(self.pos, ids.len());
-        self.cached.clear();
-        self.cached.extend_from_slice(ids);
-        if self.snap.is_none() {
-            let alloc = |like: &DTensor<f32>| -> Result<DTensor<f32>> {
-                let shape: Vec<usize> = like.shape().iter().map(|&d| d as usize).collect();
-                Ok(Arc::new(
-                    api::zeros::<f32>(&shape)
-                        .sync_on(&self.stream)
-                        .map_err(|e| anyhow!("alloc: {e:?}"))?,
-                ))
-            };
-            self.snap = Some(ConvSnapshot { pos: 0, parity: 0, kv: alloc(&self.b.conv_kv)?, hid: alloc(&self.b.conv_hid)? });
+        if self.snapshots.len() >= MAX_SNAPSHOTS {
+            let s = self.snapshots.remove(0);
+            self.spare_snapshots.push((s.kv, s.hid));
         }
-        let snap = self.snap.as_mut().unwrap();
-        for (dst, src) in [(&snap.kv, &self.b.conv_kv), (&snap.hid, &self.b.conv_hid)] {
-            let bytes = src.shape().iter().map(|&d| d as usize).product::<usize>() * 4;
+        let (kv, hid) = match self.spare_snapshots.pop() {
+            Some(pair) => pair,
+            None => {
+                let rows = self.conv_half_rows();
+                let alloc = |cols: usize| -> Result<DTensor<f32>> {
+                    Ok(Arc::new(
+                        api::zeros::<f32>(&[rows, cols])
+                            .sync_on(&self.stream)
+                            .map_err(|e| anyhow!("snapshot alloc: {e:?}"))?,
+                    ))
+                };
+                (alloc(KV_DIM)?, alloc(HIDDEN)?)
+            }
+        };
+        for (dst, src, cols) in [(&kv, &self.b.conv_kv, KV_DIM), (&hid, &self.b.conv_hid, HIDDEN)] {
+            let (off, bytes) = self.conv_half(self.parity, cols);
             unsafe {
-                memcpy_dtod_async::<u8>(dptr(dst), dptr(src), bytes, &self.stream)
-                    .map_err(|e| anyhow!("conv snapshot failed: {e:?}"))?;
+                memcpy_dtod_async::<u8>(dptr(dst), dptr(src) + off, bytes, &self.stream)
+                    .map_err(|e| anyhow!("snapshot copy failed: {e:?}"))?;
             }
         }
-        snap.pos = self.pos;
-        snap.parity = self.parity;
+        self.snapshots.push(ConvSnapshot { pos: self.pos, parity: self.parity, kv, hid });
         Ok(())
     }
 
-    fn restore_snapshot(&mut self) -> Result<()> {
-        let snap = self.snap.as_ref().ok_or_else(|| anyhow!("no conv snapshot"))?;
-        for (dst, src) in [(&self.b.conv_kv, &snap.kv), (&self.b.conv_hid, &snap.hid)] {
-            let bytes = src.shape().iter().map(|&d| d as usize).product::<usize>() * 4;
-            unsafe {
-                memcpy_dtod_async::<u8>(dptr(dst), dptr(src), bytes, &self.stream)
-                    .map_err(|e| anyhow!("conv restore failed: {e:?}"))?;
-            }
+    fn drop_snapshots_after(&mut self, pos: usize) {
+        while self.snapshots.last().is_some_and(|s| s.pos > pos) {
+            let s = self.snapshots.pop().expect("checked");
+            self.spare_snapshots.push((s.kv, s.hid));
         }
-        self.pos = snap.pos;
-        self.parity = snap.parity;
-        self.sync()
     }
 
-    /// Records the generated tokens now in the caches (`out` minus its last
-    /// token, which is never fed back).
-    pub(super) fn end_generation(&mut self, out: &[u32], draft_ctx_written: bool) {
-        if !self.prefix_cache {
-            return;
+    /// Called before writing KV rows up to (excluding) position `end`. A
+    /// sliding ring holds the last `ring` positions, so resuming at a
+    /// snapshot `pos` needs positions `pos - window + 1..pos` intact: once
+    /// anything at or past `pos + ring - window + 1` is written, the
+    /// snapshot can no longer be resumed and is dropped.
+    pub(super) fn note_kv_write(&mut self, end: usize) {
+        let Some(ring) = self.sliding_ring else { return };
+        let window = self.cfg.text.sliding_window_size;
+        let keep = |s: &ConvSnapshot| end <= s.pos + ring - window + 1;
+        let mut i = 0;
+        while i < self.snapshots.len() {
+            if keep(&self.snapshots[i]) {
+                i += 1;
+            } else {
+                let s = self.snapshots.remove(i);
+                self.spare_snapshots.push((s.kv, s.hid));
+            }
         }
-        let committed = self.pos.saturating_sub(self.cached.len());
-        if !draft_ctx_written && self.dspark.is_some() && committed > 0 {
-            let from = self.cached.len();
-            self.draft_stale_from = Some(self.draft_stale_from.map_or(from, |f| f.min(from)));
+    }
+
+    /// Puts the caches at the longest usable prefix of `ids` and returns how
+    /// many leading tokens of `ids` are already in them (always fewer than
+    /// `ids.len()`, so the last token is fed and its logits computed).
+    ///
+    /// Appending to the cached tokens needs nothing. Otherwise the session
+    /// rolls back to the newest snapshot at or before the first differing
+    /// token (KV rows are position-indexed, so only the conv states need
+    /// restoring), or starts over when there is none.
+    pub(super) fn resume(&mut self, ids: &[u32]) -> Result<usize> {
+        ensure!(!ids.is_empty(), "prompt needs at least one token");
+        let lcp = self.history.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        if lcp == self.history.len() && lcp < ids.len() {
+            return Ok(lcp);
         }
-        if committed <= out.len() {
-            self.cached.extend_from_slice(&out[..committed]);
+        let target = lcp.min(ids.len() - 1);
+        self.drop_snapshots_after(target);
+        let Some(snap) = self.snapshots.last() else {
+            self.reset()?;
+            return Ok(0);
+        };
+        let (pos, parity) = (snap.pos, snap.parity);
+        for (src, dst, cols) in [(&snap.kv, &self.b.conv_kv, KV_DIM), (&snap.hid, &self.b.conv_hid, HIDDEN)] {
+            let (off, bytes) = self.conv_half(parity, cols);
+            unsafe {
+                memcpy_dtod_async::<u8>(dptr(dst) + off, dptr(src), bytes, &self.stream)
+                    .map_err(|e| anyhow!("snapshot restore failed: {e:?}"))?;
+            }
         }
-        // Otherwise `cached.len() != pos`: the live state is not reused, and
-        // the next prompt resumes from the snapshot.
+        self.pos = pos;
+        self.parity = parity;
+        self.history.truncate(pos);
+        self.pending_verify.clear();
+        Ok(pos)
     }
 
     fn upload_order(&self, order: &[i32]) -> Result<()> {
@@ -1652,6 +1700,12 @@ impl InklingEngine {
             1.0 / ((CONV_K + 1) as f32).sqrt()
         };
         let (kc, vc) = (&self.kv[ci].0, &self.kv[ci].1);
+        // Position p lives at row p % ring of a sliding layer's ring; global
+        // caches never wrap.
+        let (ring_rows, ring_tiles) = match self.sliding_ring {
+            Some(r) if sliding => (r as i32, (r / ATTN_BN) as i32),
+            _ => (NO_RING, NO_RING),
+        };
         let cs = &self.conv[ci];
         for (is_key, (src, state, wl, cache)) in [
             (1i32, (ks, &cs.k, &a.k_conv, kc)),
@@ -1673,6 +1727,7 @@ impl InklingEngine {
                     &*self.b.pos,
                     &*state[1 - par],
                     t as i32,
+                    ring_rows,
                 )
                 .grid((t as u32, NUM_KV_HEADS as u32, 1))
                 .execute(ctx)
@@ -1708,6 +1763,7 @@ impl InklingEngine {
                     (QS_GATE / HEAD_DIM) as i32,
                     QS_SINK as i32,
                     scale,
+                    ring_tiles,
                 )
                 .generics(vec![
                     PREFILL_ATTN_BM.to_string(),
@@ -1746,6 +1802,7 @@ impl InklingEngine {
                     REL_EXTENT as i32,
                     self.attn_splits.min_tiles as i32,
                     scale,
+                    ring_tiles,
                 )
                 .generics(vec![
                     parts.bm.to_string(),
@@ -2515,11 +2572,13 @@ impl InklingEngine {
             taps: self.dspark.is_some(),
             verify: false,
         };
+        self.note_kv_write(self.pos + tokens.len());
         self.forward_body(&ctx, tokens.len(), mode, hidden_dump)?;
         self.sync()?;
         // Dropped with the stream idle, so the leases are released here.
         drop(ctx);
         self.pos += tokens.len();
+        self.history.extend_from_slice(tokens);
         self.parity ^= 1;
         Ok(())
     }
@@ -2570,11 +2629,13 @@ impl InklingEngine {
             self.max_seq
         );
         self.upload_inputs(&[token])?;
+        self.note_kv_write(self.pos + 1);
         // SAFETY: the graph only references engine-owned buffers.
         unsafe { self.decode_graphs[self.parity].launch(&self.stream)? };
         self.enqueue_next_copy()?;
         self.sync()?;
         self.pos += 1;
+        self.history.push(token);
         self.parity ^= 1;
         Ok(self.host.next[0])
     }
@@ -2626,8 +2687,10 @@ impl InklingEngine {
             for (chunk, start) in tokens.chunks(self.t_max).zip(&starts) {
                 // SAFETY: `tokens` and `starts` outlive the sync below.
                 unsafe { self.enqueue_inputs(chunk, start)? };
+                self.note_kv_write(self.pos + chunk.len());
                 self.forward_body(&ctx, chunk.len(), FwdMode::default(), None)?;
                 self.pos += chunk.len();
+                self.history.extend_from_slice(chunk);
                 self.parity ^= 1;
             }
             Ok(())
@@ -2718,7 +2781,6 @@ impl InklingEngine {
         if self.dspark.is_some() && greedy {
             return self.generate_ids_speculative_streaming(ids, max_new_tokens, on_token);
         }
-        let start = self.begin_sequence(ids, false)?;
         let mut rng = rand::thread_rng();
         // Greedy and plain temperature sampling select on the device; top-k /
         // top-p sampling reads the logits back and picks on the host.
@@ -2731,8 +2793,9 @@ impl InklingEngine {
         };
         self.upload_selection(inv_temp, rng.r#gen())?;
         let t0 = Instant::now();
-        self.feed(&ids[start..])?;
-        self.end_prompt(ids)?;
+        let cached = self.resume(ids)?;
+        self.feed(&ids[cached..])?;
+        self.take_snapshot()?;
         let mut next = match host_sampling {
             Some(sp) => pick(sp, self.fetch_logits()?, &mut rng),
             None => self.next_token()?,
@@ -2756,17 +2819,16 @@ impl InklingEngine {
             };
         }
         let decode_elapsed = t1.elapsed();
-        // Plain decode does not write the draft context.
-        self.end_generation(&out, false);
         let text = self
             .tokenizer
             .decode(&out, false)
             .map_err(|e| anyhow!("decode failed: {e}"))?;
+        debug_assert_eq!(self.history.len(), self.pos);
         Ok(InklingOutput {
             text,
             token_ids: out,
             prompt_tokens: ids.len(),
-            cached_tokens: start,
+            cached_tokens: cached,
             prompt_elapsed,
             decode_elapsed,
             spec_rounds: 0,

@@ -72,6 +72,23 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
+/// Packs a linear `[NKV, max_seq, HD]` cache into a `[NKV, ring, HD]` ring
+/// the way the engine writes it: positions `0..=last` in order, position p
+/// at row `p % ring`, so older positions are overwritten.
+fn to_ring(c: &[f32], max_seq: usize, ring: usize, last: usize) -> Vec<f32> {
+    let mut out = vec![0f32; NKV * ring * HD];
+    for h in 0..NKV {
+        for p in 0..=last {
+            let dst = (h * ring + p % ring) * HD;
+            out[dst..dst + HD].copy_from_slice(&c[(h * max_seq + p) * HD..][..HD]);
+        }
+    }
+    out
+}
+
+/// `ring_tiles` for a linear (non-ring) cache.
+const NO_RING: i32 = 1 << 30;
+
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -150,9 +167,22 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
     // The grouped kernel's CTA covers the t_len * 3 (token, head) rows of a
     // KV head, padded to BM = 16.
     let bm = 16usize;
+    // A ring of 17 64-key tiles (>= window + t_len - 1 rows) for the
+    // windowed cases: positions past 1088 wrap onto the oldest rows.
+    let ring = 1088usize;
     for pos0 in [1490usize, 2] {
         for (splits, min_tiles) in [(1usize, 1i32), (4, 1), (16, 1), (16, 4)] {
-            for window in [1024usize, 0] {
+            for (window, ringed) in [(1024usize, false), (1024, true), (0, false)] {
+                let (kd, vd, ring_tiles) = if ringed {
+                    let last = pos0 + t_len - 1;
+                    (
+                        up(&s, f16v(&to_ring(&k, max_seq, ring, last)), &[NKV, ring, HD])?,
+                        up(&s, f16v(&to_ring(&v, max_seq, ring, last)), &[NKV, ring, HD])?,
+                        (ring / 64) as i32,
+                    )
+                } else {
+                    (kd.clone(), vd.clone(), NO_RING)
+                };
                 let rows = NKV * splits;
                 let acc = Arc::new(api::zeros::<f32>(&[rows, bm, HD]).sync_on(&s)?);
                 let m = Arc::new(api::zeros::<f32>(&[rows, bm]).sync_on(&s)?);
@@ -165,8 +195,8 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
                         m.clone(),
                         l.clone(),
                         qd.clone(),
-                        kd.clone(),
-                        vd.clone(),
+                        kd,
+                        vd,
                         reld.clone(),
                         posd,
                         t_len as i32,
@@ -176,6 +206,7 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
                         REL as i32,
                         min_tiles,
                         1.0 / (HD as f32).sqrt(),
+                        ring_tiles,
                     )
                     .generics(vec![bm.to_string(), "64".to_string(), splits.to_string()])
                     .grid((NKV as u32, splits as u32, 1))
@@ -211,7 +242,7 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
                 let err = max_abs_diff(&got, &want);
                 assert!(
                     err < 2e-3,
-                    "pos0={pos0} splits={splits} min_tiles={min_tiles} window={window}: max abs err {err}"
+                    "pos0={pos0} splits={splits} min_tiles={min_tiles} window={window} ring={ringed}: max abs err {err}"
                 );
             }
         }
@@ -230,14 +261,22 @@ fn prefill_attention_matches_host() -> Result<()> {
     let v = round16(&lcg(43, NKV * max_seq * HD, 1.0));
     let rel = lcg(44, t_max * NH * REL, 2.0);
     let qs = lcg(45, t_max * QS_COLS, 3.0);
-    for window in [1024usize, 0] {
+    // Ring of 18 64-key tiles (>= window + t_len - 1 rows).
+    let ring = 1152usize;
+    for (window, ringed) in [(1024usize, false), (1024, true), (0, false)] {
         let out = Arc::new(api::zeros::<f16>(&[t_max, NH * HD]).sync_on(&s)?);
+        let last = pos0 + t_len - 1;
+        let (kc, vc, rows, ring_tiles) = if ringed {
+            (to_ring(&k, max_seq, ring, last), to_ring(&v, max_seq, ring, last), ring, (ring / 64) as i32)
+        } else {
+            (k.clone(), v.clone(), max_seq, NO_RING)
+        };
         unsafe {
             attention_prefill(
                 out.clone(),
                 up(&s, f16v(&q), &[t_max, NH, HD])?,
-                up(&s, f16v(&k), &[NKV, max_seq, HD])?,
-                up(&s, f16v(&v), &[NKV, max_seq, HD])?,
+                up(&s, f16v(&kc), &[NKV, rows, HD])?,
+                up(&s, f16v(&vc), &[NKV, rows, HD])?,
                 up(&s, rel.clone(), &[t_max, NH, REL])?,
                 up(&s, qs.clone(), &[t_max, QS_COLS])?,
                 up(&s, vec![pos0 as i32], &[1])?,
@@ -249,6 +288,7 @@ fn prefill_attention_matches_host() -> Result<()> {
                 (QS_GATE / HD) as i32,
                 QS_SINK as i32,
                 1.0 / (HD as f32).sqrt(),
+                ring_tiles,
             )
             .generics(vec!["64".to_string(), "64".to_string()])
             .grid((t_len.div_ceil(64) as u32, NH as u32, 1))
@@ -269,7 +309,7 @@ fn prefill_attention_matches_host() -> Result<()> {
             }
         }
         // P is rounded to f16 for the PV MMA.
-        assert!(worst < 5e-3, "window={window}: max abs err {worst}");
+        assert!(worst < 5e-3, "window={window} ring={ringed}: max abs err {worst}");
     }
     Ok(())
 }

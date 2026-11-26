@@ -33,12 +33,11 @@ fn argmax(xs: &[f32]) -> usize {
 
 /// Logits at the end of `ids` prefilled from an empty cache.
 fn fresh_logits(e: &mut InklingEngine, ids: &[u32]) -> Result<Vec<f32>> {
-    e.set_prefix_cache_enabled(false);
+    e.reset()?;
     e.set_sampling(None);
-    e.generate_ids(ids, 1)?;
-    let l = e.logits()?;
-    e.set_prefix_cache_enabled(true);
-    Ok(l)
+    let o = e.generate_ids(ids, 1)?;
+    assert_eq!(o.cached_tokens, 0);
+    e.logits()
 }
 
 fn check(name: &str, cached: &[f32], fresh: &[f32]) {
@@ -59,7 +58,6 @@ fn run(mtp: bool) -> Result<()> {
     let tool = e.encode("<|message_tool|>bash<|content_text|>total 12\nREADME.md\nsrc<|end_message|>")?;
     let user = e.encode("<|message_user|><|content_text|>Now make it rhyme.<|end_message|>")?;
 
-    e.set_prefix_cache_enabled(true);
     for (turn_name, sampling) in [("sampled", Some(SamplingParams::default())), ("greedy", None)] {
         // Turn 1, then turn 2 extends it (live path).
         e.set_sampling(sampling);
@@ -72,6 +70,9 @@ fn run(mtp: bool) -> Result<()> {
         let live = e.logits()?;
         let expect_live = p1.len() + out1.len() - 1;
         eprintln!("[{tag}/{turn_name}] turn 2 reused {} of {} tokens (live would be {expect_live})", o2.cached_tokens, p2.len());
+        // The reply's last token (EOS or the max-tokens cut) is never fed;
+        // everything before it must be reused.
+        assert!(o2.cached_tokens >= expect_live, "[{tag}/{turn_name}] live state not reused");
         check(&format!("[{tag}/{turn_name}] live"), &live, &fresh_logits(&mut e, &p2)?);
 
         // Several short turns in a row, as an agent loop does.

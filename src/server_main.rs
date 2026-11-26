@@ -29,8 +29,10 @@ struct Args {
     #[arg(long, default_value = "inkling-2-mini")]
     model_name: String,
 
-    /// Context length: sizes the KV caches (about 196 KB per token).
-    #[arg(long, default_value_t = 32768)]
+    /// Context length. Global-attention layers keep every position (32 KiB
+    /// per token); sliding-window layers keep fixed rings, so 131072 needs
+    /// about 4.8 GiB of KV.
+    #[arg(long, default_value_t = 65536)]
     max_seq_len: usize,
 
     /// Prefill chunk size (tokens per forward pass; also sizes the activation

@@ -706,6 +706,8 @@ impl InklingEngine {
     pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
         ensure!(tokens.len() == MTP_BLOCK, "verify takes {MTP_BLOCK} tokens");
         self.upload_inputs(tokens)?;
+        self.note_kv_write(self.pos + MTP_BLOCK);
+        self.pending_verify = tokens.to_vec();
         self.eager(|ctx| self.phase_body(ctx, Phase::Verify))?;
         self.read_u32(&self.b.vids, MTP_BLOCK)
     }
@@ -745,6 +747,9 @@ impl InklingEngine {
             Ok(())
         })?;
         self.pos += n;
+        ensure!(self.pending_verify.len() >= n, "commit without a verified block");
+        self.history.extend_from_slice(&self.pending_verify[..n]);
+        self.pending_verify.clear();
         Ok(())
     }
 
@@ -824,14 +829,15 @@ impl InklingEngine {
     ) -> Result<InklingOutput> {
         ensure!(max_new_tokens > 0, "max_new_tokens must be positive");
         self.dsp()?;
-        let start = self.begin_sequence(ids, true)?;
         let eos = self.cfg.eos_token_id;
         // Greedy device selection (the prompt's next token, and plain decode
         // steps near max_seq).
         self.upload_selection(0.0, 0)?;
         let t0 = Instant::now();
-        self.feed(&ids[start..])?;
-        self.end_prompt(ids)?;
+        let cached = self.resume(ids)?;
+        let fed = ids.len() - cached;
+        self.feed(&ids[cached..])?;
+        self.take_snapshot()?;
         let mut anchor = self.next_token()?;
         let prompt_elapsed = t0.elapsed();
         let t1 = Instant::now();
@@ -839,7 +845,7 @@ impl InklingEngine {
         out.push(anchor);
         let mut stopped = !on_token(anchor);
         // Taps row of the last prompt token within the last prefill chunk.
-        let mut frnn_row = (ids.len() - start - 1) % self.t_max;
+        let mut frnn_row = (fed - 1) % self.t_max;
         let (mut rounds, mut accepted) = (0usize, 0usize);
         let mut pending: Option<(usize, usize)> = None; // (verify pos, commit n)
         let done = |out: &Vec<u32>, stopped: bool| {
@@ -883,16 +889,21 @@ impl InklingEngine {
             lap(0);
             if pending.is_some() {
                 self.run_phase(Phase::Commit)?;
+                self.history.extend_from_slice(&self.pending_verify[..n]);
             }
             lap(1);
             self.run_phase(Phase::Draft)?;
             lap(2);
+            self.note_kv_write(p + MTP_BLOCK);
             self.run_phase(Phase::Verify)?;
             lap(3);
             let mut both = self.read_u32(&self.b.ids, MTP_BLOCK)?;
             both.extend(self.read_u32(&self.b.vids, MTP_BLOCK)?);
             lap(0);
             let (drafts, target) = both.split_at(MTP_BLOCK);
+            // `drafts` is the verified block: the anchor, then 7 drafts.
+            self.pending_verify.clear();
+            self.pending_verify.extend_from_slice(drafts);
             let mut k = 0;
             while k < DRAFT_TOKENS && drafts[k + 1] == target[k] {
                 k += 1;
@@ -911,16 +922,17 @@ impl InklingEngine {
             frnn_row = k;
             self.pos = p + k + 1;
         }
-        // Commit the last round so the target state matches `self.pos`,
-        // keeping only block tokens that made it into `out` (the round may
+        // Commit the last round so the target state matches `self.pos`.
+        // Commit only block tokens that made it into `out` (the round may
         // have stopped mid-block at EOS or max tokens), so the caches hold
-        // exactly the prompt plus a prefix of `out`.
+        // the prompt plus a prefix of `out` and the next turn, whose prompt
+        // contains this reply, extends them instead of rolling back.
         if let Some((vp, n)) = pending {
             self.pos = vp;
             self.commit(n.min(out.len() - (vp - ids.len())))?;
         }
+        debug_assert_eq!(self.history.len(), self.pos);
         let decode_elapsed = t1.elapsed();
-        self.end_generation(&out, true);
         if timing && rounds > 0 {
             let ms = |x: f64| x * 1e3 / rounds as f64;
             eprintln!(
@@ -940,7 +952,7 @@ impl InklingEngine {
             text,
             token_ids: out,
             prompt_tokens: ids.len(),
-            cached_tokens: start,
+            cached_tokens: cached,
             prompt_elapsed,
             decode_elapsed,
             spec_rounds: rounds,

@@ -109,7 +109,7 @@ Inkling-only flags:
 |---|---|---|
 | `--reasoning-effort <L>` | `high` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99] |
 | `--prefill-chunk <N>` | `4096` | Tokens per prefill forward pass (also sizes activation buffers, ~2 GB at 4096) |
-| `--max-seq-len <N>` | `8192` | KV-cache capacity (48 caches of 8 heads x 128 dims, f16) |
+| `--max-seq-len <N>` | `65536` | KV-cache capacity: 8 full-length global caches plus 40 sliding-window rings of window + prefill chunk rows (8 heads x 128 dims, f16; ~2.4 GiB at 64K) |
 | `--temperature`, `--top-k`, `--top-p` | `1.0`, `0`, `1.0` | Sampling parameters (with `--sample`) |
 | `--mtp` | off | Speculative greedy decoding with the DSpark draft head (see below); ignored with `--sample` |
 
@@ -259,8 +259,11 @@ for agent harnesses such as [pi](https://github.com/earendil-works/pi):
 ```bash
 cargo build --release --bin grout-server
 flock /tmp/gpu.lock ./target/release/grout-server --model ../hf_models/inkling_2_mini \
-  --port 8080 --mtp --temperature 0 --max-seq-len 32768
+  --port 8080 --mtp --temperature 0
 ```
+
+The default context is 65536 tokens (`--max-seq-len`; 131072 needs about 4.8 GiB of KV
+thanks to the sliding-window rings).
 
 - `POST /v1/chat/completions`, streaming (SSE) or not, plus `GET /v1/models` and `/health`.
 - The prompt is the checkpoint's own `chat_template.jinja`, rendered on minijinja
@@ -280,12 +283,13 @@ flock /tmp/gpu.lock ./target/release/grout-server --model ../hf_models/inkling_2
   none: `--temperature` (1.0, the checkpoint's generation_config) and so on. Agent
   sessions at temperature 1.0 / top-p 1.0 occasionally sampled garbage tokens into
   tool arguments, so for agents use `--temperature 0` (or a lower top-p).
-- Prefix caching: requests run one at a time, and the engine keeps its KV caches
-  between them. A prompt that extends the previous prompt plus reply (an agent loop)
-  prefills only the new tokens. One that diverges after the previous prompt resumes
-  from a conv-state snapshot taken there. `usage.prompt_tokens_details.cached_tokens`
-  reports the reuse. `--no-prefix-cache` disables it. The ignored `inkling_prefix_cache`
-  test checks that resumed logits match a fresh prefill.
+- Prefix caching: requests run one at a time on the engine's session reuse
+  (`generate_ids` keeps its caches; see PERF_TODO.md). A prompt that extends the
+  previous prompt plus reply (an agent loop) prefills only the new tokens. One that
+  diverges rolls back to the newest conv-state snapshot before the difference.
+  `usage.prompt_tokens_details.cached_tokens` reports the reuse. `--no-prefix-cache`
+  resets before every request. The ignored `inkling_prefix_cache` test checks that
+  resumed logits match a fresh prefill through the `generate_ids` paths the server uses.
 - Overlong prompts get `400 context_length_exceeded` ("Input length (N) exceeds model's
   maximum context length (M)."), which pi recognizes for auto-compaction. A client
   disconnect stops generation at the next token.
@@ -305,7 +309,7 @@ pi's thinking "off" disable thinking instead of leaving the template default (0.
   "models": [{
     "id": "inkling-2-mini", "name": "Inkling-2-Mini (local grout)",
     "reasoning": true, "thinkingLevelMap": { "off": "none" },
-    "input": ["text"], "contextWindow": 32768, "maxTokens": 16384,
+    "input": ["text"], "contextWindow": 65536, "maxTokens": 16384,
     "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
   }]
 }

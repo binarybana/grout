@@ -528,7 +528,8 @@ pub mod inkling_kernels {
     /// `[0, 1024)` and, for dynamic convs, the per-token taps in columns
     /// `[1024, 1056)`. `state` holds the previous 3 linear outputs; `wl` is the
     /// static weight in lag-major layout (`wl[lag, ch]`, lag 0 = current token).
-    /// Grid: (T, kv_heads).
+    /// Position p is stored at cache row `p % ring` (sliding layers keep a
+    /// ring; global layers pass a `ring` past any position). Grid: (T, kv_heads).
     #[cutile::entry(print_ir = false)]
     unsafe fn kv_conv_cache(
         cache: &Tensor<f16, { [-1, -1, -1] }>,
@@ -545,6 +546,7 @@ pub mod inkling_kernels {
         pos: &Tensor<i32, { [-1] }>,
         new_state: &Tensor<f32, { [-1, -1] }>,
         t_len: i32,
+        ring: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
@@ -594,7 +596,7 @@ pub mod inkling_kernels {
         let y16: Tile<f16, { [1, 128] }> = convert_tile(y * fb);
         let mut op = unsafe { cache.partition_full_mut(const_shape![1, 1, 128]) };
         let pos0: i32 = load_pos(pos);
-        op.store(y16.reshape(const_shape![1, 1, 128]), [h, pos0 + t, 0i32]);
+        op.store(y16.reshape(const_shape![1, 1, 128]), [h, (pos0 + t) % ring, 0i32]);
         unsafe { advance_conv_state::<128>(new_state, state, x0, t, t_len, h) };
     }
 
@@ -689,7 +691,9 @@ pub mod inkling_kernels {
     /// Partials go to `part_acc[kvh * SPLITS + s, r, :]` (`[kv_heads *
     /// SPLITS, BM, 128]`) and `part_m` / `part_l[kvh * SPLITS + s, r]`, for
     /// `attention_merge_grouped`. A split past the last key tile writes
-    /// `m = -1e30, l = 0, acc = 0`. Grid: (kv_heads, SPLITS).
+    /// `m = -1e30, l = 0, acc = 0`. Key tile `jt` (logical positions
+    /// `jt * BN..`) lives at cache tile `jt % ring_tiles`; masks use logical
+    /// positions. Grid: (kv_heads, SPLITS).
     #[cutile::entry(print_ir = false)]
     unsafe fn attention_split_grouped<const BM: i32, const BN: i32, const SPLITS: i32>(
         part_acc: &Tensor<f32, { [-1, -1, -1] }>,
@@ -707,6 +711,7 @@ pub mod inkling_kernels {
         rel_extent: i32,
         min_tiles_per_split: i32,
         scale: f32,
+        ring_tiles: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let kvh: i32 = pid.0;
@@ -801,9 +806,9 @@ pub mod inkling_kernels {
         let mut l: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]);
         let mut acc: Tile<f32, { [BM, 128] }> = constant(0.0f32, const_shape![BM, 128]);
         for jt in jt0..jt1 {
-            let k16: Tile<f16, { [1, BN, 128] }> = kp.load([kvh, jt, 0i32]);
+            let k16: Tile<f16, { [1, BN, 128] }> = kp.load([kvh, jt % ring_tiles, 0i32]);
             let kt: Tile<f16, { [BN, 128] }> = k16.reshape(const_shape![BN, 128]);
-            let v16: Tile<f16, { [1, BN, 128] }> = vp.load([kvh, jt, 0i32]);
+            let v16: Tile<f16, { [1, BN, 128] }> = vp.load([kvh, jt % ring_tiles, 0i32]);
             let sc: Tile<f32, { [BM, BN] }> = mma(qt, kt.transpose(), zero_s);
             let sc: Tile<f32, { [BM, BN] }> = sc * scale_t;
             let base_t: Tile<i32, { [BN] }> = broadcast_scalar(jt * BN, const_shape![BN]);
@@ -918,6 +923,7 @@ pub mod inkling_kernels {
     /// `attention_split_grouped` + `attention_merge_grouped` (relative bias by distance,
     /// optional window, zero-value sink logit, sigmoid output gate); P is
     /// rounded to f16 for the PV product, as in standard flash attention.
+    /// Key tiles wrap at `ring_tiles` as in `attention_split_grouped`.
     /// Grid: (ceil(T / BM), heads).
     #[cutile::entry(print_ir = false)]
     unsafe fn attention_prefill<const BM: i32, const BN: i32>(
@@ -936,6 +942,7 @@ pub mod inkling_kernels {
         gate_chunk0: i32,
         sink_col: i32,
         scale: f32,
+        ring_tiles: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let qb: i32 = pid.0;
@@ -1003,7 +1010,7 @@ pub mod inkling_kernels {
         let mut l: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]);
         let mut acc: Tile<f32, { [BM, 128] }> = constant(0.0f32, const_shape![BM, 128]);
         for jt in jt0..jt1 {
-            let k16: Tile<f16, { [1, BN, 128] }> = kp.load([kvh, jt, 0i32]);
+            let k16: Tile<f16, { [1, BN, 128] }> = kp.load([kvh, jt % ring_tiles, 0i32]);
             let kt: Tile<f16, { [BN, 128] }> = k16.reshape(const_shape![BN, 128]);
             let sc: Tile<f32, { [BM, BN] }> = mma(qt, kt.transpose(), zero_s);
             let sc: Tile<f32, { [BM, BN] }> = sc * scale_t;
@@ -1042,7 +1049,7 @@ pub mod inkling_kernels {
             let p: Tile<f32, { [BM, BN] }> = exp(sc - m_new.broadcast(const_shape![BM, BN]));
             let psum: Tile<f32, { [BM] }> = reduce_sum(p, 1i32);
             l = l * alpha + psum.reshape(const_shape![BM, 1]);
-            let v16: Tile<f16, { [1, BN, 128] }> = vp.load([kvh, jt, 0i32]);
+            let v16: Tile<f16, { [1, BN, 128] }> = vp.load([kvh, jt % ring_tiles, 0i32]);
             let vt: Tile<f16, { [BN, 128] }> = v16.reshape(const_shape![BN, 128]);
             // Keys past the last query position have not been written yet.
             let kv_ok: Tile<bool, { [BN, 1] }> = le_tile(kpos, kmax_t).reshape(const_shape![BN, 1]);

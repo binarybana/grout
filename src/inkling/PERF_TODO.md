@@ -184,6 +184,121 @@ long-prompt run fails the test's 0.03 decode-mean gate both before and after.
   cache, so 128K needs ~25 GB; sliding layers only need 1024-entry rings.
 - **DSpark drafting** is being built in the `mtp` workspace.
 
+## Agentic workloads (plan, 2026-11-26)
+
+Agent loops look different from `pp` / `tg`: a long, growing, mostly
+append-only context (system prompt + tool declarations + history), many short
+turns (a 200-2000 token tool result in, a short reply or tool call out),
+lots of verbatim copying (file contents, paths, JSON keys), sampling with
+top-p, and sometimes several agents at once. In priority order:
+
+1. **Session KV reuse.** `generate_ids` calls `reset()` on every call, so a
+   turn re-prefills the whole conversation. At 20K context + 500 new tokens +
+   300 generated that is ~2.1 s of prefill and ~2.1 s of decode; feeding only
+   the new 500 tokens is ~0.07 s (about 2x per turn, ~30x TTFT). The chat
+   template renders `tool_declare` first with sorted keys and keeps
+   `reasoning_content` if the client sends it back, so turns really are
+   append-only.
+   - Keep the fed token history; feed only what follows the longest common
+     prefix. KV is position-indexed, so truncating it is setting `pos`.
+   - Conv states cannot be truncated: snapshot `conv_kv` / `conv_hid` + parity
+     (~4 MB) at turn boundaries, restore the newest snapshot at or before the
+     divergence point and re-feed from there.
+   - The DSpark draft context K/V follows the same rules.
+   - Later: device-resident snapshots of shared prefixes (system prompt +
+     tools) so sub-agents and new sessions start warm.
+2. **Ring KV for sliding layers.** All 48 layer visits get a full `max_seq`
+   cache (192 KiB/token). Only 8 visits are global (layers 5 and 23, plus 11
+   and 17 three times each); the 40 sliding visits need a 1024-entry ring.
+   128K context then needs ~4.2 GB instead of ~24 GB, and a prefix snapshot is
+   32 KiB/token + ~160 MB of rings. The CLI default `max_seq` (8192) is too
+   small for agent work.
+3. **Speculation for agent text.**
+   - Prompt-lookup / n-gram drafting: free drafts, high acceptance on copied
+     text. Pick n-gram or DSpark per round by match / recent acceptance.
+   - A verify round costs ~19 ms vs ~7 ms per plain step, so speculation
+     loses below ~2.8 tokens/round: adaptive draft length and falling back to
+     plain decode should be the default.
+   - Speculation with sampling (rejection sampling); `--mtp` is ignored with
+     `--sample` today, and agent harnesses usually run at temperature > 0.
+4. **Device-side top-k / top-p.** With either set, each step copies 200K
+   logits back, filters and sorts on the host, and syncs, losing the greedy
+   path's device selection. Measure the gap first.
+5. **Forced tokens and stops.** Feed grammar- or template-forced tokens (tool
+   call scaffolding, `<|end_message|>` + next role token) as one chunk
+   (jump-forward); stop strings so generation ends at the end of a tool call.
+6. **Batched decode across sessions.** An 8-row verify forward costs ~19 ms
+   against ~56 ms for 8 plain steps (expert weights are read once), so
+   decoding several sessions together should give 2-3x aggregate
+   throughput. Needs per-sequence pos / KV / conv state and per-row
+   attention indexing; builds on the session state from 1 and 2.
+7. The single-stream items above (MoE GEMV bandwidth, launch fusion / PDL,
+   host overlap) still matter: reasoning tokens dominate agent decode time.
+
+Measured with `inkling_bench --agentic` (see How to measure): a session
+starts from `-d` tokens of context and runs `--turns` turns of "append `-p`
+tokens, generate `-n`". `replay` resets and re-feeds the whole history each
+turn (what `generate_ids` does); `reuse` feeds only the new tokens through
+the low-level `feed` / `decode` API (the ceiling for item 1).
+
+Baseline (RTX 5090, 2026-11-26, `-p 512 -n 256 --turns 6 -r 1`; "append t/s"
+is appended tokens over TTFT, so for `replay` it includes the re-prefill):
+
+| test | mode | TTFT ms | append t/s | tg t/s | turn ms | session s |
+|---|---|--:|--:|--:|--:|--:|
+| d4096 | replay | 669 | 797 | 145.6 | 2421 | 14.53 |
+| d4096 | reuse | 77.5 | 6608 | 145.8 | 1827 | 10.96 |
+| d16384 | replay | 1993 | 258 | 140.5 | 3808 | 22.85 |
+| d16384 | reuse | 84.8 | 6041 | 140.5 | 1900 | 11.40 |
+
+### Done (2026-11-26, `perf` workspace)
+
+- **Sliding-window KV rings (item 2).** The 40 sliding visits keep
+  `window + t_max` rows (5120 at the default chunk), rounded to 64-key
+  tiles; `kv_conv_cache` writes row `p % ring`, and both attention kernels
+  read logical key tile `jt` from cache tile `jt % ring_tiles` with masks on
+  logical positions. A chunk writes all its keys before attending, which is
+  why the ring needs `window + t - 1` rows. Bit-identical to full caches past
+  the wrap (`tests/inkling_sessions.rs`; `GROUT_INKLING_KV_RING=0` turns
+  rings off). KV at 128K: 4.79 GiB (was ~24). The CLI default `max_seq` is
+  now 65536.
+- **Session reuse (item 1).** `generate_ids` keeps the caches between calls:
+  the engine records the tokens in its caches (`cached_tokens()`; appended
+  wherever `pos` advances, at commit time for speculative rounds) and up to 4
+  device snapshots of the current conv-state half (~3.8 MB each), taken at
+  the end of each prompt. A prompt that extends the history feeds only the
+  new tokens; one that diverges restores the newest snapshot at or before
+  the first differing token (at most `ids.len() - 1`, so a retry of the same
+  prompt resumes at the previous turn's snapshot), or starts over. With
+  rings, a snapshot at `pos` is dropped once anything at or past
+  `pos + ring - window + 1` is written, because the ring no longer holds its
+  window. `InklingOutput::cached_tokens` reports the reuse and `prompt_tps`
+  counts only fed tokens. Tests replay each turn's chunk sequence through
+  the low-level API and require bit-identical logits.
+
+After both (RTX 5090, 2026-11-26), no change to cold prefill or decode:
+
+| Test | t/s |
+|---|--:|
+| pp512 / pp4096 / pp16384 | 7379 / 10161 / 9654 |
+| tg128 @ d0 / d4096 / d16384 | 151.6 / 147.1 / 141.2 |
+| tg128 @ d65536 / d131072 (new: did not fit before) | 124.2 / 106.8 |
+
+`inkling_bench --agentic` `reuse` numbers are what `generate_ids` now does
+(the bench drives the low-level API so it controls the generated length):
+d16384 TTFT 1993 -> 84.5 ms per turn, a 6-turn session 22.9 -> 11.5 s.
+
+Follow-ups:
+- A retry of the exact same prompt re-feeds the whole last turn, because the
+  snapshot at its end is past its last token. Snapshotting at `len - 1`
+  (feeding the last token separately, ~7 ms) would make retries free.
+- Shared-prefix snapshots across sessions (system prompt + tools): with
+  rings these are 32 KiB/token for the global caches plus ~800 MB of ring
+  rows at the default chunk, so keeping more than a few on the device wants
+  a smaller `t_max` or host offload.
+- Long-context decode now drops to ~107 tok/s at 128K: global attention over
+  8 visits dominates there (32 splits; worth re-tuning for long contexts).
+
 ## How to measure
 
 ```bash
@@ -192,6 +307,9 @@ flock /tmp/gpu.lock ./target/release/inkling_bench -p 512,2048,4096,16384 -n 0 -
 # decode, each depth in its own process:
 flock /tmp/gpu.lock ./target/release/inkling_bench -p 0 -n 128 -d 0 -r 3
 flock /tmp/gpu.lock ./target/release/inkling_bench -p 0 -n 128 -d 4096 -r 3
+
+# agent turns: 16K starting context, 8 turns of +512 tokens in / 256 out
+flock /tmp/gpu.lock ./target/release/inkling_bench --agentic -d 16384 -p 512 -n 256 --turns 8 -r 1
 
 # GEMV kernels in isolation (L2-defeating weight rotation):
 flock /tmp/gpu.lock ./target/release/inkling_gemv_bench --configs 8:256:2,16:256:2,64:256:2

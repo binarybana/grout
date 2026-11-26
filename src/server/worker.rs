@@ -65,7 +65,7 @@ pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Send
                 }
             };
             for job in job_rx {
-                run_job(&mut engine, &special, job);
+                run_job(&mut engine, &special, cfg.prefix_cache, job);
             }
         })?;
     ready_rx.recv().map_err(|_| anyhow!("engine thread exited during load"))??;
@@ -99,17 +99,26 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     ladder.retain(|&n| n <= longest && cfg.prefill_warmup);
     engine.set_sampling(None);
     for &n in &ladder {
+        // Each prefix extends the last one: reset so the whole length is
+        // prefilled rather than resumed.
+        engine.reset()?;
         engine.generate_ids(&filler[..n], 2)?;
     }
-    engine.set_prefix_cache_enabled(cfg.prefix_cache);
+    engine.reset()?;
     eprintln!("grout-server: warm in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(engine)
 }
 
-fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, job: Job) {
+fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bool, job: Job) {
     let events = job.events;
     if events.is_closed() {
         return; // Client went away while queued.
+    }
+    // The engine resumes from its caches whenever the prompt shares a
+    // prefix with what they hold; resetting opts out.
+    if !prefix_cache && let Err(e) = engine.reset() {
+        let _ = events.send(Event::Error(format!("{e:#}")));
+        return;
     }
     engine.set_sampling(job.sampling);
     let mut on_token = |t: u32| {
