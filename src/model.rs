@@ -591,7 +591,7 @@ impl DecodeCudaGraphRunner {
             )
         }
         .map_err(|e| anyhow::anyhow!("token D2H failed: {e:?}"))?;
-        unsafe { self.graph.stream().synchronize() }
+        self.graph.stream().synchronize()
             .map_err(|e| anyhow::anyhow!("sync after token d2h failed: {e:?}"))?;
         Ok(self.token_host[0])
     }
@@ -650,7 +650,7 @@ impl DecodeCudaGraphRunner {
                 .map_err(|e| anyhow::anyhow!("zero v_cache failed: {e:?}"))?;
             }
         }
-        unsafe { stream.synchronize() }
+        stream.synchronize()
             .map_err(|e| anyhow::anyhow!("zero_kv_caches sync failed: {e:?}"))?;
         Ok(())
     }
@@ -3008,7 +3008,7 @@ impl Qwen3Engine {
                             )
                         }
                         .map_err(|e| anyhow::anyhow!("s_kv H2D failed: {e:?}"))?;
-                        unsafe { stream.synchronize() }
+                        stream.synchronize()
                             .map_err(|e| anyhow::anyhow!("s_kv sync failed: {e:?}"))?;
 
                         let s_kv_dptr = s_kv_device.device_pointer().clone();
@@ -3320,7 +3320,7 @@ impl Qwen3Engine {
                 .sync_on(stream)
                 .map_err(|e| anyhow::anyhow!("prime argmax_reduce failed: {e:?}"))?;
 
-                unsafe { stream.synchronize() }
+                stream.synchronize()
                     .map_err(|e| anyhow::anyhow!("prime synchronize failed: {e:?}"))?;
             }
 
@@ -4576,11 +4576,9 @@ impl Qwen3Engine {
             }
             if let Some(op_start) = op_start {
                 if profile_sync_ops {
-                    unsafe {
-                        ctx.get_cuda_stream()
-                            .synchronize()
-                            .map_err(|e| anyhow::anyhow!("profile op sync failed: {e:?}"))?;
-                    }
+                    ctx.get_cuda_stream()
+                        .synchronize()
+                        .map_err(|e| anyhow::anyhow!("profile op sync failed: {e:?}"))?;
                 }
                 self.profile_op(graph_op_name(op), op_start.elapsed());
             }

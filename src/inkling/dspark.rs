@@ -44,7 +44,9 @@ use super::dspark_kernels::{
     add_rms_norm, argmax_final, draft_attn_merge, draft_attn_split, fill_mask, head_norm_rope,
     markov_logits_argmax, markov_step, mix_rmsnorm, silu_mul,
 };
-use super::engine::{ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph};
+use super::engine::{
+    ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph, dptr, kerr,
+};
 use super::kernels::{embed_norm, q8_dequant};
 use super::weights::{self, DTensor, MtpWeights};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -79,14 +81,6 @@ const ATTN_SPLITS: usize = 16;
 const Q_ROWS: usize = 16;
 const LOGITS_BR: usize = 64;
 
-fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
-    t.device_pointer().cu_deviceptr()
-}
-
-fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
-    move |e| anyhow!("kernel `{name}` failed: {e:?}")
-}
-
 /// The loaded draft head and its device state.
 pub struct Dspark {
     w: MtpWeights,
@@ -117,11 +111,10 @@ pub struct Dspark {
     act16: DTensor<f16>,
     /// `[MTP_BLOCK, 2H]` f16: final draft hidden `hN` | `f_rnn`.
     hcat: DTensor<f16>,
-    /// `[MTP_BLOCK, vocab]` target logits of every `hcat` row; `base` is
-    /// rows 1.. (the mask rows) as `[DRAFT_TOKENS, vocab]` base logits. Then
-    /// the `[DRAFT_TOKENS, 3 * rank]` Markov context.
+    /// `[MTP_BLOCK, vocab]` target logits of every `hcat` row; rows 1.. (the
+    /// mask rows) are the `DRAFT_TOKENS` base logits of the Markov head.
     base8: DTensor<f32>,
-    base: DTensor<f32>,
+    /// `[DRAFT_TOKENS, 3 * rank]` Markov context.
     rctx: DTensor<f32>,
     state: DTensor<f32>,
     latent: DTensor<f32>,
@@ -268,15 +261,6 @@ impl InklingEngine {
         }
         let nb = vocab.div_ceil(LOGITS_BR);
         let base8 = zeros_f32(&[MTP_BLOCK, vocab])?;
-        // SAFETY: `base8` owns the storage for as long as `Dspark` holds both.
-        let base = Arc::new(unsafe {
-            Tensor::<f32>::borrow_raw_parts(
-                dptr(&base8) + (vocab * 4) as u64,
-                base8.context().clone(),
-                vec![DRAFT_TOKENS as i32, vocab as i32],
-                vec![vocab as i32, 1],
-            )
-        });
         let d = Dspark {
             alpha,
             window,
@@ -303,7 +287,6 @@ impl InklingEngine {
             act16: zeros_f16(&[MTP_BLOCK, inter])?,
             hcat: zeros_f16(&[MTP_BLOCK, 2 * HIDDEN])?,
             base8,
-            base,
             rctx: zeros_f32(&[DRAFT_TOKENS, 3 * rank])?,
             state: zeros_f32(&[2, rank])?,
             latent: zeros_f32(&[1, rank])?,
@@ -321,10 +304,6 @@ impl InklingEngine {
             self.dspark.as_ref().map(|d| d.alpha)
         );
         Ok(())
-    }
-
-    pub fn has_mtp(&self) -> bool {
-        self.dspark.is_some()
     }
 
     fn dsp(&self) -> Result<&Dspark> {
@@ -625,7 +604,7 @@ impl InklingEngine {
                     &*d.mp_i,
                     &*d.wf,
                     &*d.latent,
-                    &*d.base,
+                    &*d.base8,
                     &*d.bf,
                     i as i32,
                     vocab as i32,
@@ -777,7 +756,8 @@ impl InklingEngine {
         unsafe {
             memcpy_dtoh_async(hcat.as_mut_ptr(), dptr(&d.hcat), hcat.len(), &self.stream)
                 .map_err(|e| anyhow!("D2H failed: {e:?}"))?;
-            memcpy_dtoh_async(base.as_mut_ptr(), dptr(&d.base), base.len(), &self.stream)
+            let base_ptr = dptr(&d.base8) + (vocab * size_of::<f32>()) as u64;
+            memcpy_dtoh_async(base.as_mut_ptr(), base_ptr, base.len(), &self.stream)
                 .map_err(|e| anyhow!("D2H failed: {e:?}"))?;
         }
         self.sync()?;

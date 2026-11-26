@@ -198,9 +198,7 @@ pub mod kernels {
                 }
 
                 let out: Tile<f16, { [BM, BN] }> = convert_tile(acc);
-                unsafe {
-                    c_part.store(out, [tile_m_idx, tile_n_idx]);
-                }
+                c_part.store(out, [tile_m_idx, tile_n_idx]);
 
                 tile_idx = tile_idx + NUM_SM;
             }
@@ -563,11 +561,9 @@ pub mod kernels {
         let y_lo_f16: Tile<f16, { [1, HALF_D] }> = convert_tile(y_lo);
         let y_hi_f16: Tile<f16, { [1, HALF_D] }> = convert_tile(y_hi);
 
-        let mut x_out = unsafe { x.partition_mut(const_shape![1, HALF_D]) };
-        unsafe {
-            x_out.store(y_lo_f16, [0i32, 0i32]);
-            x_out.store(y_hi_f16, [0i32, 1i32]);
-        }
+        let mut x_out = x.partition_mut(const_shape![1, HALF_D]);
+        x_out.store(y_lo_f16, [0i32, 0i32]);
+        x_out.store(y_hi_f16, [0i32, 1i32]);
     }
 
     #[cutile::entry(print_ir=false,
@@ -682,10 +678,10 @@ pub mod kernels {
         let emb_part: Partition<f16, { [1, BLOCK_SIZE] }> =
             table.partition(const_shape![1, BLOCK_SIZE]);
         let mut out_part: PartitionMut<f16, { [1, BLOCK_SIZE] }> =
-            unsafe { out.partition_mut(const_shape![1, BLOCK_SIZE]) };
+            out.partition_mut(const_shape![1, BLOCK_SIZE]);
         for j in 0i32..(D / BLOCK_SIZE) {
             let emb: Tile<f16, { [1, BLOCK_SIZE] }> = emb_part.load([token_idx, j]);
-            unsafe { out_part.store(emb, [0i32, j]) };
+            out_part.store(emb, [0i32, j]);
         }
     }
 
@@ -730,8 +726,8 @@ pub mod kernels {
 
         let new_k_part = new_k.partition(const_shape![1, BLOCK_SIZE]);
         let new_v_part = new_v.partition(const_shape![1, BLOCK_SIZE]);
-        let mut k_cache_part = unsafe { k_cache.partition_mut(const_shape![1, 1, BLOCK_SIZE]) };
-        let mut v_cache_part = unsafe { v_cache.partition_mut(const_shape![1, 1, BLOCK_SIZE]) };
+        let mut k_cache_part = k_cache.partition_mut(const_shape![1, 1, BLOCK_SIZE]);
+        let mut v_cache_part = v_cache.partition_mut(const_shape![1, 1, BLOCK_SIZE]);
 
         let k_tile = new_k_part
             .load([head, d_block])
@@ -739,10 +735,8 @@ pub mod kernels {
         let v_tile = new_v_part
             .load([head, d_block])
             .reshape(const_shape![1, 1, BLOCK_SIZE]);
-        unsafe {
-            k_cache_part.store(k_tile, [0i32, position, 0i32]);
-            v_cache_part.store(v_tile, [0i32, position, 0i32]);
-        }
+        k_cache_part.store(k_tile, [0i32, position, 0i32]);
+        v_cache_part.store(v_tile, [0i32, position, 0i32]);
     }
 
     /// Safe-API KV cache update (prefill, position_start == 0 asserted at the
@@ -1878,9 +1872,7 @@ pub mod kernels {
 
                 let mut out_part: PartitionMut<f16, { [BM, GROUP, D] }> =
                     unsafe { out_tv.partition_full_mut(const_shape![BM, GROUP, D]) };
-                unsafe {
-                    out_part.store(out_tile, [q_m_idx, q_head_group_idx, 0i32]);
-                }
+                out_part.store(out_tile, [q_m_idx, q_head_group_idx, 0i32]);
             }
         }
     }
@@ -2426,17 +2418,13 @@ pub mod kernels {
                     convert_tile(acc_norm.reshape(const_shape![1, M_EFF, D]));
                 let mut att_part: PartitionMut<f16, { [1, M_EFF, D] }> =
                     unsafe { att_tv.partition_full_mut(const_shape![1, M_EFF, D]) };
-                unsafe {
-                    att_part.store(att_tile, [logical_tile_idx, split_id, 0i32]);
-                }
+                att_part.store(att_tile, [logical_tile_idx, split_id, 0i32]);
 
                 let lse_col: Tile<f32, { [M_EFF, 1] }> = m_i + log2(l_safe);
                 let lse_tile: Tile<f32, { [1, M_EFF] }> = lse_col.reshape(const_shape![1, M_EFF]);
                 let mut lse_part: PartitionMut<f32, { [1, M_EFF] }> =
                     unsafe { lse_tv.partition_full_mut(const_shape![1, M_EFF]) };
-                unsafe {
-                    lse_part.store(lse_tile, [logical_tile_idx, split_id]);
-                }
+                lse_part.store(lse_tile, [logical_tile_idx, split_id]);
             }
         }
     }
@@ -2617,9 +2605,7 @@ pub mod kernels {
                     convert_tile(out_tile.reshape(const_shape![BM, GROUP, CHUNK_D]));
                 let mut out_part: PartitionMut<f16, { [BM, GROUP, CHUNK_D] }> =
                     unsafe { out_tv.partition_full_mut(const_shape![BM, GROUP, CHUNK_D]) };
-                unsafe {
-                    out_part.store(out_f16, [q_m_idx, q_head_group_idx, d_chunk_id]);
-                }
+                out_part.store(out_f16, [q_m_idx, q_head_group_idx, d_chunk_id]);
             }
         }
     }

@@ -17,7 +17,8 @@ use cutile::cuda_core::{Context, IntoResult, Stream, memcpy_dtoh_async, sys as c
 use cutile::tensor::Tensor;
 use cutile::tile_kernel::TileKernel;
 use cutile::cuda_core::{f4e2m1fnx2, f8e4m3fn};
-use grout::inkling::kernels::{gemv_q8, moe_down_nvfp4, moe_up_nvfp4, quantize_q8};
+use grout::inkling::kernels::{gemv_q8, moe_down_nvfp4, moe_up_nvfp4};
+use grout::inkling::weights::quantize_q8_0;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -174,33 +175,21 @@ fn main() -> Result<()> {
         let xf: Vec<f16> = lcg(2, k).into_iter().map(|v| f16::from_f32(v)).collect();
         // Rotate through enough weight copies that they cannot stay in L2.
         let copies = (args.l2_flush_mb * (1 << 20)).div_ceil(m * k * 2).max(1);
+        let wf32: Vec<f32> = wf.iter().map(|v| v.to_f32()).collect();
+        let (qh, sh) = quantize_q8_0(&wf32, k);
         let mut w16s = Vec::new();
         let mut qs = Vec::new();
         let mut scs = Vec::new();
         for _ in 0..copies {
-            let w16 = upload(&s, wf.clone(), &[m, k])?;
-            let q = zeros::<i8>(&s, &[m, k])?;
-            let sc = zeros::<f16>(&s, &[m, k / 32])?;
-            let ctx = ExecutionContext::new(s.clone());
-            unsafe {
-                quantize_q8(&*q, &*sc, &*w16)
-                    .grid((m as u32, (k / 256) as u32, 1))
-                    .execute(&ctx)
-            }
-            .map_err(|e| anyhow!("quantize_q8: {e:?}"))?;
-            s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
-            drop(ctx);
-            w16s.push(w16);
-            qs.push(q);
-            scs.push(sc);
+            w16s.push(upload(&s, wf.clone(), &[m, k])?);
+            qs.push(upload(&s, qh.clone(), &[m, k])?);
+            scs.push(upload(&s, sh.clone(), &[m, k / 32])?);
         }
         let (q, sc) = (qs[0].clone(), scs[0].clone());
         let x = upload(&s, xf.clone(), &[1, k])?;
         let out = zeros::<f32>(&s, &[1, m])?;
 
         // Host reference from the dequantized Q8_0 weights.
-        let qh: Vec<i8> = download(&s, &q, m * k)?;
-        let sh: Vec<f16> = download(&s, &sc, m * k / 32)?;
         let reference: Vec<f32> = (0..m)
             .map(|r| {
                 (0..k)

@@ -80,8 +80,8 @@ From `nsys` (see below), roughly:
   Splitting columns across CTAs (each recomputes the dot products from L2)
   and fusing the following `rms_norm_f16out` would cut ~0.5 ms.
 - **Launch count** (~1650 kernels per step): fuse the per-layer chains of
-  tiny kernels (q_post + rel_table, kv_conv_cache + conv_state_update,
-  hidden_conv + conv_state_update, route_topk + router GEMV). PDL is
+  tiny kernels (q_post + rel_table, route_topk + router GEMV; the conv
+  state updates are already fused into `kv_conv_cache` / `hidden_conv`). PDL is
   available in cuTile 0.5 (`programmatic_dependent_launch`, `gdc_wait_tko`)
   but needs every dependent load token-ordered after the wait.
 - **Host overlap**: `cuGraphLaunch` of the ~1650-node graph takes ~160 us of
@@ -98,9 +98,9 @@ tok/s for ~3.1 tokens/round but ~123 tok/s for ~2.4.
 
 Verify now runs its MoE on the per-assignment GEMVs (decode's kernels):
 with the basalt merge the old f16-MMA grouped verify kernels are gone, and
-the block-scaled prefill kernels (`GROUT_INKLING_VERIFY_MOE=grouped`) pad
-each expert's one or two verify rows to a 64-row tile: ~25 vs ~19 ms per
-round. The table below predates that change (old grouped verify).
+the block-scaled prefill kernels pad each expert's one or two verify rows to
+a 64-row tile: ~25 vs ~19 ms per round (that option has since been removed).
+The table below predates that change (old grouped verify).
 
 nsys, Moon prompt (2.36 tokens/round), GPU time per round (2026-11-25):
 
@@ -119,11 +119,11 @@ Ideas:
   margins are small should win at low acceptance. Below ~2.8 accepted
   tokens per round plain decode is faster outright, so falling back to it
   (per prompt, from running acceptance) is the simplest version.
-- **Verify MoE**: the grouped NVFP4 kernels run with MMA N = 8 (TG = 8);
-  the basalt workspace found block-scaled MMA at N < 64 2-3x slower per
-  FLOP. Grouping the 8 tokens' assignments differently, or a GEMV-style
-  kernel that reads each distinct expert once for all its tokens, should
-  get closer to the ~6 ms bandwidth bound.
+- **Verify MoE**: the per-assignment GEMVs read an expert once per
+  assignment, not once per distinct expert (the basalt workspace found
+  block-scaled MMA at N < 64 2-3x slower per FLOP, so tensor cores don't
+  help at 8 tokens). A GEMV-style kernel that reads each distinct expert
+  once for all its tokens should get closer to the ~6 ms bandwidth bound.
 - **`gemm_q8_rows`**: 64-row tiles are best of 32 / 64 / 128 (32 is 4x
   slower); it dequantizes to f16 before the MMA. Tune it with
   `inkling_gemv_bench` like `gemv_q8`.
@@ -182,7 +182,6 @@ long-prompt run fails the test's 0.03 decode-mean gate both before and after.
   prefill dense GEMMs** (now ~13% of prefill).
 - **128K context:** every one of the 48 layer visits keeps a full-length KV
   cache, so 128K needs ~25 GB; sliding layers only need 1024-entry rings.
-- **DSpark drafting** is being built in the `mtp` workspace.
 
 ## Agentic workloads (plan, 2026-11-26)
 

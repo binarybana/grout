@@ -23,12 +23,14 @@
 //!   them with the `gemv_q8` cuTile kernel and chunks of up to 8 tokens
 //!   (speculative verify) with `gemm_q8_rows`; longer chunks dequantize each
 //!   matrix to f16 and use cuBLAS (f32 accumulate). See `dense`.
-//! - Routed experts keep the checkpoint's NVFP4 / MXFP8 bits. Decode runs
-//!   (and verify) per-assignment GEMVs; prefill runs them on the block-scaled FP4 / FP8
-//!   tensor cores with two-term activations (see `experts_grouped`), planned
-//!   on the device so a prefill chunk never waits on the host.
-//! - The router and message-gate down projections stay f16 on cuBLAS;
-//!   activations, norms and the attention-residual mixes are f32.
+//! - Routed experts keep the checkpoint's NVFP4 / MXFP8 bits. Decode and
+//!   speculative verify run per-assignment GEMVs (`experts`); prefill runs
+//!   the experts on the block-scaled FP4 / FP8 tensor cores with two-term
+//!   activations (`experts_grouped`), planned on the device so a prefill
+//!   chunk never waits on the host.
+//! - The router stays f16 on cuBLAS. The message-gate down projection is a
+//!   fused cuTile kernel for short chunks and f16 cuBLAS for long ones.
+//!   Activations, norms and the attention-residual mixes are f32.
 //!
 //! Everything else is a cuTile kernel from `kernels.rs`.
 
@@ -231,6 +233,10 @@ fn sliding_ring_rows(window: usize, t_max: usize) -> usize {
 /// Chunks of at least this many tokens use the expert-grouped tensor-core
 /// MoE kernels; smaller ones (decode) use the per-assignment GEMVs.
 const GROUPED_MOE_MIN_TOKENS: usize = 8;
+/// Most tokens the per-assignment GEMV path sees: decode chunks below
+/// `GROUPED_MOE_MIN_TOKENS` and `--mtp` verify blocks. Sizes its buffers.
+const GEMV_MOE_TOKENS: usize = MTP_BLOCK;
+const _: () = assert!(GROUPED_MOE_MIN_TOKENS <= GEMV_MOE_TOKENS + 1);
 /// Assignment rows per expert tile (the MMA's N dimension). Narrower tiles
 /// waste less padding on short chunks, but cuTile's block-scaled MMA runs
 /// them 2-3x slower per FLOP, so even a 512-token chunk is faster at 64.
@@ -256,11 +262,11 @@ const Q8_ROWS_BR: usize = 64;
 /// Vocabulary entries per CTA in the first next-token selection stage.
 const SELECT_BS: usize = 1024;
 
-fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
+pub(super) fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
     t.device_pointer().cu_deviceptr()
 }
 
-fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
+pub(super) fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
     move |e| anyhow!("kernel `{name}` failed: {e:?}")
 }
 
@@ -456,8 +462,9 @@ pub(super) struct Buffers {
     topk_idx: DTensor<i32>,
     topk_idx_flat: DTensor<i32>,
     topk_w: DTensor<f32>,
-    /// Identity assignment order for the decode GEMVs, and the same as
-    /// `[t_max, TOP_K]` (the decode `moe_combine` row of each assignment).
+    /// Identity assignment order for the decode GEMVs (`GEMV_MOE_TOKENS *
+    /// TOP_K` rows), and the same as `[GEMV_MOE_TOKENS, TOP_K]` (the decode
+    /// `moe_combine` row of each assignment).
     order: DTensor<i32>,
     order2: DTensor<i32>,
     act16: DTensor<f16>,
@@ -592,7 +599,6 @@ pub struct InklingEngine {
     sampling: Option<SamplingParams>,
     reasoning_effort: f32,
     chat_template: bool,
-    identity_order: Vec<i32>,
     host: HostStaging,
     /// `logits_select` blocks and the power-of-two `select_reduce` width.
     sel_blocks: usize,
@@ -607,12 +613,6 @@ pub struct InklingEngine {
     /// Layer visits whose input `h` is tapped for the draft (the fourth tap
     /// is the final-norm output).
     tap_visits: [usize; MTP_TAPS - 1],
-    /// Verify runs the per-assignment MoE GEMVs, decode's own kernels (so
-    /// verify logits track decode's); `GROUT_INKLING_VERIFY_MOE=grouped`
-    /// selects the prefill block-scaled kernels instead, which pad every
-    /// expert's one or two verify assignments to a 64-row tile and measured
-    /// ~25 vs ~19 ms per speculative round on an RTX 5090.
-    verify_grouped_moe: bool,
     /// The DSpark draft head, when loaded (`load_mtp`).
     pub(super) dspark: Option<Dspark>,
     /// Lazily captured speculative-round graphs (see `dspark.rs`).
@@ -789,7 +789,7 @@ impl InklingEngine {
                 s2,
             })
         };
-        let order = zeros_i32(&[t_max * TOP_K])?;
+        let order = zeros_i32(&[GEMV_MOE_TOKENS * TOP_K])?;
         let xin = zeros_f16(&[3 * t_max, HIDDEN])?;
         let moe_h = zeros_f16(&[moe_rows, INTERMEDIATE])?;
         let b = Buffers {
@@ -810,7 +810,7 @@ impl InklingEngine {
             topk_idx_flat,
             topk_w: zeros_f32(&[t_max, TOP_K])?,
             order2: order
-                .reinterpret::<i32>(&[t_max, TOP_K])
+                .reinterpret::<i32>(&[GEMV_MOE_TOKENS, TOP_K])
                 .map_err(|e| anyhow!("{e:?}"))?,
             order,
             moe: MoePlanes {
@@ -830,7 +830,7 @@ impl InklingEngine {
                 mx8_up: mx8_planes(HIDDEN)?,
                 mx8_down: mx8_planes(INTERMEDIATE)?,
             },
-            act16: zeros_f16(&[t_max * TOP_K, INTERMEDIATE])?,
+            act16: zeros_f16(&[GEMV_MOE_TOKENS * TOP_K, INTERMEDIATE])?,
             expert_out: zeros_f32(&[moe_rows, HIDDEN])?,
             gcat: zeros_f16(&[t_max, 2 * ROW_CH])?,
             g64: zeros_f32(&[t_max, super::config::GATE_RANK])?,
@@ -944,7 +944,6 @@ impl InklingEngine {
             kv_bytes as f64 / (1u64 << 30) as f64
         );
 
-        let identity_order: Vec<i32> = (0..(t_max * TOP_K) as i32).collect();
         let tap_visits = match &cfg.mtp {
             Some(m) if m.target_layer_ids.len() == MTP_TAPS => {
                 [m.target_layer_ids[0], m.target_layer_ids[1], m.target_layer_ids[2]]
@@ -968,7 +967,6 @@ impl InklingEngine {
             sampling: None,
             reasoning_effort: 0.9,
             chat_template: true,
-            identity_order,
             host,
             sel_blocks,
             sel_nb,
@@ -978,7 +976,6 @@ impl InklingEngine {
             moe_tiles: MoeTiles::from_env()?,
             attn_splits,
             tap_visits,
-            verify_grouped_moe: std::env::var("GROUT_INKLING_VERIFY_MOE").as_deref() == Ok("grouped"),
             dspark: None,
             spec_graphs: Default::default(),
             spec_host: vec![0; 8],
@@ -987,7 +984,8 @@ impl InklingEngine {
             snapshots: Vec::new(),
             spare_snapshots: Vec::new(),
         };
-        engine.upload_order(&engine.identity_order)?;
+        let identity_order: Vec<i32> = (0..(GEMV_MOE_TOKENS * TOP_K) as i32).collect();
+        engine.upload_order(&identity_order)?;
         engine.sync()?;
         Ok(engine)
     }
@@ -1223,12 +1221,17 @@ impl InklingEngine {
         if dst == src {
             return Ok(());
         }
+        self.copy_rows(dptr(&self.b.st), dst, src, t)
+    }
+
+    /// Copies the first `t` rows of slot `src` of `b.st` to slot `dst` of the
+    /// `[*, t_max, HIDDEN]` f32 buffer at `dst_base`.
+    fn copy_rows(&self, dst_base: u64, dst: usize, src: usize, t: usize) -> Result<()> {
         let row_bytes = (HIDDEN * 4) as u64;
-        let base = dptr(&self.b.st);
         unsafe {
             memcpy_dtod_async::<u8>(
-                base + (dst * self.t_max) as u64 * row_bytes,
-                base + (src * self.t_max) as u64 * row_bytes,
+                dst_base + (dst * self.t_max) as u64 * row_bytes,
+                dptr(&self.b.st) + (src * self.t_max) as u64 * row_bytes,
                 t * HIDDEN * 4,
                 &self.stream,
             )
@@ -1411,10 +1414,10 @@ impl InklingEngine {
         out_block: usize,
         t: usize,
     ) -> Result<()> {
-        let (och, out_chunks, ctas) = if t < TOKEN_BLOCK {
-            (CHUNK, 1, NCH as usize)
+        let (och, ctas) = if t < TOKEN_BLOCK {
+            (CHUNK, NCH as usize)
         } else {
-            (ROW_CH, 1, 1)
+            (ROW_CH, 1)
         };
         unsafe {
             rms_norm_f16out(
@@ -1426,7 +1429,6 @@ impl InklingEngine {
                 chunks(ROW_CH),
                 1.0 / HIDDEN as f32,
                 self.cfg.text.rms_norm_eps,
-                out_chunks as i32,
             )
             .generics(vec![ROW_CH.to_string(), och.to_string()])
             .grid((t as u32, ctas as u32, 1))
@@ -1905,13 +1907,11 @@ impl InklingEngine {
         }
         .map_err(kerr("route_topk"))?;
         let n_assign = t * TOP_K;
-        // Verify always takes one path (its graph is captured once); both
-        // are capturable, as the grouped kernels plan on the device.
-        let grouped = if verify {
-            self.verify_grouped_moe
-        } else {
-            t >= GROUPED_MOE_MIN_TOKENS
-        };
+        // Verify runs decode's per-assignment GEMVs, so verify logits track
+        // decode's. (The block-scaled prefill kernels pad each expert's one or
+        // two verify assignments to a full tile: ~25 vs ~19 ms per speculative
+        // round on an RTX 5090.)
+        let grouped = !verify && t >= GROUPED_MOE_MIN_TOKENS;
         let pos = if grouped {
             self.experts_grouped(ctx, &lw.experts, t)?;
             &self.b.moe.pos
@@ -2117,6 +2117,7 @@ impl InklingEngine {
     }
 
     fn experts(&self, ctx: &ExecutionContext, ex: &ExpertWeights, n_assign: usize) -> Result<()> {
+        ensure!(n_assign <= GEMV_MOE_TOKENS * TOP_K, "{n_assign} assignments for the MoE GEMVs");
         let tc = &self.cfg.text;
         let mt = self.moe_tiles;
         let up_rows = (2 * INTERMEDIATE / mt.up_br) as i32;
@@ -2235,11 +2236,6 @@ impl InklingEngine {
         Ok(())
     }
 
-    /// Runs `tokens` (at most `t_max`) through the model at the current
-    /// position and returns the softcapped logits of the last token.
-    /// With `hidden_dump`, also returns the hidden state after every applied
-    /// layer (`[applied_layers + 1][t * H]`, matching transformers'
-    /// `output_hidden_states`).
     /// Copies the chunk's token ids and start position to the device
     /// (outside any captured graph, so a replay sees the current values).
     pub(super) fn upload_inputs(&mut self, tokens: &[u32]) -> Result<()> {
@@ -2334,7 +2330,7 @@ impl InklingEngine {
                 return Ok(());
             }
             if let Some(j) = self.tap_visits.iter().position(|&v| v == visit) {
-                self.copy_slot_to_tap(ctx, j, h, t)?;
+                self.copy_rows(dptr(&self.b.taps), j, h, t)?;
             }
             Ok(())
         };
@@ -2408,7 +2404,6 @@ impl InklingEngine {
                 chunks(ROW_CH),
                 1.0 / HIDDEN as f32,
                 tc.rms_norm_eps,
-                1i32,
             )
             .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
             .grid((rows as u32, NCH as u32, 1))
@@ -2456,19 +2451,6 @@ impl InklingEngine {
     }
 
     /// Copies `t` rows of slot `src` to tap `j`.
-    fn copy_slot_to_tap(&self, _ctx: &ExecutionContext, j: usize, src: usize, t: usize) -> Result<()> {
-        let row_bytes = (HIDDEN * 4) as u64;
-        unsafe {
-            memcpy_dtod_async::<u8>(
-                dptr(&self.b.taps) + (j * self.t_max) as u64 * row_bytes,
-                dptr(&self.b.st) + (src * self.t_max) as u64 * row_bytes,
-                t * HIDDEN * 4,
-                &self.stream,
-            )
-            .map_err(|e| anyhow!("tap copy failed: {e:?}"))
-        }
-    }
-
     /// Rolls every conv state back to the one after the first
     /// `b.spec[SPEC_COMMIT_N]` tokens of the last verify.
     pub(super) fn conv_commit(&self, ctx: &ExecutionContext) -> Result<()> {

@@ -179,7 +179,6 @@ Inkling-only environment variables:
 | `GROUT_INKLING_MOE_LATENCY` | `2` | Load-pipelining hint of the decode expert GEMVs |
 | `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` | `32`, `16` | Key splits of decode attention for global / sliding layers (powers of two <= 64) |
 | `GROUT_INKLING_ATTN_MIN_TILES` | `1` | Minimum 64-key tiles per split |
-| `GROUT_INKLING_VERIFY_MOE` | `gemv` | `grouped` runs `--mtp` verify chunks on the prefill block-scaled expert kernels instead (slower at 8 tokens) |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
 
 ### Speculative decoding (`--mtp`)

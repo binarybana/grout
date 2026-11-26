@@ -63,7 +63,7 @@ fn main() -> Result<()> {
         e.reset()?;
         e.prefill(&ids)?;
         let mut off = 0;
-        let mut run = |e: &mut InklingEngine, off: &mut usize| -> Result<()> {
+        let run = |e: &mut InklingEngine, off: &mut usize| -> Result<()> {
             if t == 1 {
                 e.step(tail[*off])?;
             } else {

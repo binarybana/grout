@@ -65,8 +65,8 @@ pub mod dspark_kernels {
         }
     }
 
-    /// Verify mode's replacement for `conv_state_update`: records the conv
-    /// input history `cat(old[0..3], src[0..t_len])` in rows
+    /// Verify mode's conv-state path: instead of updating the state in place,
+    /// records the conv input history `cat(old[0..3], src[0..t_len])` in rows
     /// `hist_row0 ..` of `hist`, so `conv_commit` can later rebuild the state
     /// after any accepted prefix. Grid: (C / 128,).
     #[cutile::entry(print_ir = false)]
@@ -636,7 +636,7 @@ pub mod dspark_kernels {
     }
 
     /// Markov-corrected draft logits for one step and their per-block
-    /// argmax: `base[step] + bf + wf @ latent` over BR vocab rows (the
+    /// argmax: `base[step + 1] + bf + wf @ latent` over BR vocab rows (the
     /// final softcap is monotonic, so it is skipped). Grid: (ceil(V / BR),).
     #[cutile::entry(print_ir = false)]
     unsafe fn markov_logits_argmax<const BR: i32>(
@@ -655,7 +655,8 @@ pub mod dspark_kernels {
         let w: Tile<f32, { [BR, 256] }> = convert_tile(w16);
         let lat: Tile<f32, { [1, 256] }> = latent.partition(const_shape![1, 256]).load([0i32, 0i32]);
         let dot: Tile<f32, { [BR] }> = reduce_sum(w * lat.broadcast(const_shape![BR, 256]), 1i32);
-        let bs: Tile<f32, { [1, BR] }> = base.partition(const_shape![1, BR]).load([step, b]);
+        // Row 0 of `base` is the anchor; the mask rows' base logits start at 1.
+        let bs: Tile<f32, { [1, BR] }> = base.partition(const_shape![1, BR]).load([step + 1i32, b]);
         let bv: Tile<f32, { [BR] }> = bf.partition(const_shape![BR]).load([b]);
         let x: Tile<f32, { [BR] }> = dot + bs.reshape(const_shape![BR]) + bv;
         let lane: Tile<i32, { [BR] }> = iota(const_shape![BR]);
