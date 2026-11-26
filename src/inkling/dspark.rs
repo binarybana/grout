@@ -811,25 +811,40 @@ impl InklingEngine {
         ids: &[u32],
         max_new_tokens: usize,
     ) -> Result<InklingOutput> {
+        self.generate_ids_speculative_streaming(ids, max_new_tokens, &mut |_| true)
+    }
+
+    /// [`Self::generate_ids_speculative`] with a per-token callback (see
+    /// `generate_ids_streaming`).
+    pub fn generate_ids_speculative_streaming(
+        &mut self,
+        ids: &[u32],
+        max_new_tokens: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<InklingOutput> {
         ensure!(max_new_tokens > 0, "max_new_tokens must be positive");
         self.dsp()?;
-        self.reset()?;
+        let start = self.begin_sequence(ids, true)?;
         let eos = self.cfg.eos_token_id;
         // Greedy device selection (the prompt's next token, and plain decode
         // steps near max_seq).
         self.upload_selection(0.0, 0)?;
         let t0 = Instant::now();
-        self.feed(ids)?;
+        self.feed(&ids[start..])?;
+        self.end_prompt(ids)?;
         let mut anchor = self.next_token()?;
         let prompt_elapsed = t0.elapsed();
         let t1 = Instant::now();
         let mut out = Vec::with_capacity(max_new_tokens + MTP_BLOCK);
         out.push(anchor);
+        let mut stopped = !on_token(anchor);
         // Taps row of the last prompt token within the last prefill chunk.
-        let mut frnn_row = (ids.len() - 1) % self.t_max;
+        let mut frnn_row = (ids.len() - start - 1) % self.t_max;
         let (mut rounds, mut accepted) = (0usize, 0usize);
         let mut pending: Option<(usize, usize)> = None; // (verify pos, commit n)
-        let done = |out: &Vec<u32>| out.last() == Some(&eos) || out.len() >= max_new_tokens;
+        let done = |out: &Vec<u32>, stopped: bool| {
+            stopped || out.last() == Some(&eos) || out.len() >= max_new_tokens
+        };
         // GROUT_MTP_TIMING=1: host-side wall time per round phase.
         let timing = std::env::var("GROUT_MTP_TIMING").is_ok_and(|v| v == "1");
         let mut tm = [0f64; 5];
@@ -840,7 +855,7 @@ impl InklingEngine {
                 tick = Instant::now();
             }
         };
-        while !done(&out) {
+        while !done(&out, stopped) {
             let p = self.pos;
             if p + MTP_BLOCK > self.max_seq {
                 // No room for a block: finish with plain decode steps.
@@ -848,12 +863,13 @@ impl InklingEngine {
                     self.pos = vp;
                     self.commit(n)?;
                 }
-                while !done(&out) {
+                while !done(&out, stopped) {
                     if self.pos >= self.max_seq {
                         bail!("reached max_seq {} during generation", self.max_seq);
                     }
                     let next = self.decode_step(*out.last().unwrap())?;
                     out.push(next);
+                    stopped |= !on_token(next);
                 }
                 break;
             }
@@ -884,22 +900,27 @@ impl InklingEngine {
             rounds += 1;
             accepted += k;
             for &tok in drafts[1..=k].iter().chain(std::iter::once(&target[k])) {
-                if done(&out) {
+                if done(&out, stopped) {
                     break;
                 }
                 out.push(tok);
+                stopped |= !on_token(tok);
             }
             anchor = target[k];
             pending = Some((p, k + 1));
             frnn_row = k;
             self.pos = p + k + 1;
         }
-        // Commit the last round so the target state matches `self.pos`.
+        // Commit the last round so the target state matches `self.pos`,
+        // keeping only block tokens that made it into `out` (the round may
+        // have stopped mid-block at EOS or max tokens), so the caches hold
+        // exactly the prompt plus a prefix of `out`.
         if let Some((vp, n)) = pending {
             self.pos = vp;
-            self.commit(n)?;
+            self.commit(n.min(out.len() - (vp - ids.len())))?;
         }
         let decode_elapsed = t1.elapsed();
+        self.end_generation(&out, true);
         if timing && rounds > 0 {
             let ms = |x: f64| x * 1e3 / rounds as f64;
             eprintln!(
@@ -919,6 +940,7 @@ impl InklingEngine {
             text,
             token_ids: out,
             prompt_tokens: ids.len(),
+            cached_tokens: start,
             prompt_elapsed,
             decode_elapsed,
             spec_rounds: rounds,

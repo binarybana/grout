@@ -1,0 +1,138 @@
+//! The engine thread. One GPU, one sequence: jobs run one at a time in
+//! arrival order, and the engine keeps its caches between jobs so a prompt
+//! that extends the previous one only prefills the new tokens.
+
+use crate::inkling::InklingEngine;
+use crate::inkling::engine::SamplingParams;
+use crate::server::parse::SpecialTokens;
+use anyhow::{Result, anyhow};
+use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub struct Job {
+    pub ids: Vec<u32>,
+    pub max_new_tokens: usize,
+    /// `None` is greedy (and uses the DSpark drafter when loaded).
+    pub sampling: Option<SamplingParams>,
+    pub events: mpsc::UnboundedSender<Event>,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Token(u32),
+    Done(Stats),
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stats {
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+    pub prompt_elapsed: Duration,
+    pub decode_elapsed: Duration,
+    /// Mean tokens per speculative round, when DSpark ran.
+    pub mean_accepted: Option<f64>,
+}
+
+pub struct WorkerConfig {
+    pub model_dir: PathBuf,
+    pub max_seq: usize,
+    pub prefill_chunk: usize,
+    pub mtp: bool,
+    pub prefix_cache: bool,
+    /// Walk the prefill-length ladder at startup (see `load`).
+    pub prefill_warmup: bool,
+}
+
+/// Starts the engine thread and waits for the model to load and warm up.
+pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Sender<Job>> {
+    let (job_tx, job_rx) = std_mpsc::channel::<Job>();
+    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
+    std::thread::Builder::new()
+        .name("inkling-engine".into())
+        .spawn(move || {
+            let mut engine = match load(&cfg) {
+                Ok(e) => {
+                    let _ = ready_tx.send(Ok(()));
+                    e
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            for job in job_rx {
+                run_job(&mut engine, &special, job);
+            }
+        })?;
+    ready_rx.recv().map_err(|_| anyhow!("engine thread exited during load"))??;
+    Ok(job_tx)
+}
+
+fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
+    let mut engine = InklingEngine::load(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk)?;
+    if cfg.mtp {
+        engine.load_mtp()?;
+    }
+    // The first generation of each path pays JIT compilation and CUDA-graph
+    // capture; do it now rather than in the first request.
+    let t0 = std::time::Instant::now();
+    eprintln!("grout-server: warming up (JIT + graph capture)...");
+    let ids = engine.encode(&engine.render_prompt("Hello"))?;
+    engine.set_sampling(None);
+    engine.generate_ids(&ids, 8)?;
+    engine.set_sampling(Some(SamplingParams::default()));
+    engine.generate_ids(&ids, 8)?;
+    engine.set_sampling(Some(SamplingParams { top_p: 0.95, ..Default::default() }));
+    engine.generate_ids(&ids, 4)?;
+    // Prefill kernels are specialized by chunk length regime (short-chunk
+    // attention tile rows, token-block and grouped-MoE thresholds), each
+    // JIT-compiled on first use: walk a ladder of lengths so requests,
+    // including the short suffixes the prefix cache leaves, never pay it.
+    let text = "The quick brown fox jumps over the lazy dog while the agent reads files. ".repeat(600);
+    let filler = engine.encode(&text)?;
+    let longest = cfg.prefill_chunk.min(cfg.max_seq / 2).min(filler.len());
+    let mut ladder: Vec<usize> = (1..=17).chain([24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096]).collect();
+    ladder.retain(|&n| n <= longest && cfg.prefill_warmup);
+    engine.set_sampling(None);
+    for &n in &ladder {
+        engine.generate_ids(&filler[..n], 2)?;
+    }
+    engine.set_prefix_cache_enabled(cfg.prefix_cache);
+    eprintln!("grout-server: warm in {:.1}s", t0.elapsed().as_secs_f64());
+    Ok(engine)
+}
+
+fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, job: Job) {
+    let events = job.events;
+    if events.is_closed() {
+        return; // Client went away while queued.
+    }
+    engine.set_sampling(job.sampling);
+    let mut on_token = |t: u32| {
+        // A closed channel means the client disconnected: stop generating.
+        events.send(Event::Token(t)).is_ok() && !special.is_stop(t)
+    };
+    let result = engine.generate_ids_streaming(&job.ids, job.max_new_tokens, &mut on_token);
+    match result {
+        Ok(out) => {
+            let _ = events.send(Event::Done(Stats {
+                prompt_tokens: out.prompt_tokens,
+                cached_tokens: out.cached_tokens,
+                completion_tokens: out.token_ids.len(),
+                prompt_elapsed: out.prompt_elapsed,
+                decode_elapsed: out.decode_elapsed,
+                mean_accepted: out.mean_accepted_len(),
+            }));
+        }
+        Err(e) => {
+            eprintln!("grout-server: generation failed: {e:#}");
+            // Leave no half-written state behind for the next prompt.
+            let _ = engine.reset();
+            let _ = events.send(Event::Error(format!("{e:#}")));
+        }
+    }
+}

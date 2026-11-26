@@ -6,3 +6,4 @@ mod loader;
 pub mod inkling;
 pub mod kernels;
 pub mod model;
+pub mod server;

@@ -1,0 +1,131 @@
+//! `grout-server`: OpenAI-compatible chat-completions server for
+//! Inkling-2-Mini (streaming, tool calls, reasoning, prefix caching).
+
+use anyhow::{Context, Result, anyhow};
+use clap::Parser;
+use grout::inkling::engine::SamplingParams;
+use grout::server::http::{AppState, router};
+use grout::server::parse::SpecialTokens;
+use grout::server::template::ChatTemplate;
+use grout::server::worker::{self, WorkerConfig};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokenizers::Tokenizer;
+
+#[derive(Parser, Debug)]
+#[command(author, version, about = "OpenAI-compatible server for Inkling-2-Mini on cutile-rs")]
+struct Args {
+    /// Checkpoint directory (thinkingmachines/Inkling-2-Mini).
+    #[arg(long)]
+    model: PathBuf,
+
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+
+    /// Model id reported by /v1/models (requests may name any model).
+    #[arg(long, default_value = "inkling-2-mini")]
+    model_name: String,
+
+    /// Context length: sizes the KV caches (about 196 KB per token).
+    #[arg(long, default_value_t = 32768)]
+    max_seq_len: usize,
+
+    /// Prefill chunk size (tokens per forward pass; also sizes the activation
+    /// buffers, about 2 GB at 4096).
+    #[arg(long, default_value_t = 4096)]
+    prefill_chunk: usize,
+
+    /// Load the DSpark draft head (`mtp.safetensors`) for speculative
+    /// decoding. Applies to greedy requests (temperature 0).
+    #[arg(long, default_value_t = false)]
+    mtp: bool,
+
+    /// Default sampling temperature when a request sets none (0 is greedy).
+    /// The checkpoint's generation_config.json uses 1.0.
+    #[arg(long, default_value_t = 1.0)]
+    temperature: f32,
+
+    /// Default top-p when a request sets none.
+    #[arg(long, default_value_t = 1.0)]
+    top_p: f32,
+
+    /// Default top-k when a request sets none (0 disables).
+    #[arg(long, default_value_t = 0)]
+    top_k: usize,
+
+    /// Default thinking effort when a request sets none (none, minimal, low,
+    /// medium, high, xhigh, max, or a number in [0, 0.99]). Unset leaves the
+    /// template's default (0.9).
+    #[arg(long)]
+    reasoning_effort: Option<String>,
+
+    /// Re-prefill the whole prompt on every request.
+    #[arg(long, default_value_t = false)]
+    no_prefix_cache: bool,
+
+    /// Skip warming prefill kernels for every chunk-length regime at
+    /// startup (~90 s); the first request of each new regime then pays a
+    /// 1-3 s JIT compile instead.
+    #[arg(long, default_value_t = false)]
+    skip_prefill_warmup: bool,
+
+    /// Log every rendered prompt and raw model output.
+    #[arg(long, default_value_t = false)]
+    verbose: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    let template = ChatTemplate::from_model_dir(&args.model)?;
+    let tok_path = args.model.join("tokenizer.json");
+    let tokenizer = Arc::new(
+        Tokenizer::from_file(&tok_path).map_err(|e| anyhow!("failed to load {}: {e}", tok_path.display()))?,
+    );
+    let special = SpecialTokens::from_tokenizer(&tokenizer)?;
+    let default_effort = args.reasoning_effort.as_deref().map(|e| match e.trim().parse::<f64>() {
+        Ok(x) => serde_json::json!(x),
+        Err(_) => serde_json::json!(e.trim()),
+    });
+    let default_sampling = (args.temperature > 0.0).then_some(SamplingParams {
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+    });
+
+    let jobs = worker::spawn(
+        WorkerConfig {
+            model_dir: args.model.clone(),
+            max_seq: args.max_seq_len,
+            prefill_chunk: args.prefill_chunk,
+            mtp: args.mtp,
+            prefix_cache: !args.no_prefix_cache,
+            prefill_warmup: !args.skip_prefill_warmup,
+        },
+        special.clone(),
+    )?;
+
+    let state = Arc::new(AppState {
+        jobs: Mutex::new(jobs),
+        tokenizer,
+        template,
+        special,
+        model_id: args.model_name.clone(),
+        max_seq: args.max_seq_len,
+        default_effort,
+        default_sampling,
+        verbose: args.verbose,
+    });
+    let addr = format!("{}:{}", args.host, args.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("failed to bind {addr}"))?;
+    eprintln!("grout-server: serving {} on http://{addr}/v1", args.model_name);
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

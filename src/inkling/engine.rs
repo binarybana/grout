@@ -521,6 +521,8 @@ pub struct InklingOutput {
     pub text: String,
     pub token_ids: Vec<u32>,
     pub prompt_tokens: usize,
+    /// Leading prompt tokens reused from the caches (prefix cache).
+    pub cached_tokens: usize,
     pub prompt_elapsed: Duration,
     pub decode_elapsed: Duration,
     /// Speculative decoding: verify rounds run and draft tokens accepted.
@@ -529,8 +531,9 @@ pub struct InklingOutput {
 }
 
 impl InklingOutput {
+    /// Prefilled (not reused) prompt tokens per second.
     pub fn prompt_tps(&self) -> f64 {
-        self.prompt_tokens as f64 / self.prompt_elapsed.as_secs_f64().max(1e-9)
+        (self.prompt_tokens - self.cached_tokens) as f64 / self.prompt_elapsed.as_secs_f64().max(1e-9)
     }
     /// Mean tokens committed per speculative round (accepted drafts + bonus).
     pub fn mean_accepted_len(&self) -> Option<f64> {
@@ -589,6 +592,29 @@ pub struct InklingEngine {
     pub(super) spec_graphs: super::dspark::SpecGraphs,
     /// Host staging for `b.spec` and readbacks.
     pub(super) spec_host: Vec<i32>,
+    /// Prefix reuse across `generate_*` calls (see [`Self::set_prefix_cache_enabled`]).
+    prefix_cache: bool,
+    /// The tokens in the caches, when `prefix_cache` is on (`len == pos`
+    /// when the live state is reusable).
+    cached: Vec<u32>,
+    /// Conv states saved at the end of the last prompt.
+    snap: Option<ConvSnapshot>,
+    /// First position whose DSpark draft context was not written (plain
+    /// decode with the draft loaded). Reusing caches past it is correct but
+    /// starves the drafter, so speculative requests don't.
+    draft_stale_from: Option<usize>,
+}
+
+/// The conv states (the only per-sequence state that is not indexed by
+/// position) at sequence position `pos`. KV caches and the draft context
+/// are position-indexed and stay valid below any position the sequence
+/// later passes, so restoring these and rewinding `pos` resumes the
+/// sequence at `pos`.
+struct ConvSnapshot {
+    pos: usize,
+    parity: usize,
+    kv: DTensor<f32>,
+    hid: DTensor<f32>,
 }
 
 impl InklingEngine {
@@ -923,6 +949,10 @@ impl InklingEngine {
             dspark: None,
             spec_graphs: Default::default(),
             spec_host: vec![0; 8],
+            prefix_cache: false,
+            cached: Vec::new(),
+            snap: None,
+            draft_stale_from: None,
         };
         engine.upload_order(&engine.identity_order)?;
         engine.sync()?;
@@ -1014,7 +1044,117 @@ impl InklingEngine {
         }
         self.pos = 0;
         self.parity = 0;
+        self.cached.clear();
+        self.snap = None;
+        self.draft_stale_from = None;
         self.sync()
+    }
+
+    /// Keeps the caches between `generate_*` calls so a prompt that extends
+    /// an earlier one (an agent loop resending its history) only prefills
+    /// the new tokens: either everything after the last call's committed
+    /// tokens, or, when the new prompt diverges from those (e.g. the
+    /// previous reply re-tokenizes differently), everything after the last
+    /// prompt, restored from a conv-state snapshot.
+    pub fn set_prefix_cache_enabled(&mut self, enabled: bool) {
+        self.prefix_cache = enabled;
+        self.cached.clear();
+        self.snap = None;
+    }
+
+    /// Current sequence length (tokens in the caches).
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Positions the caches for prompt `ids` and returns how many of its
+    /// leading tokens are already there (0 unless the prefix cache is on).
+    /// `speculative` requests need the draft context below the reuse point.
+    pub(super) fn begin_sequence(&mut self, ids: &[u32], speculative: bool) -> Result<usize> {
+        ensure!(!ids.is_empty(), "prompt must not be empty");
+        if self.prefix_cache {
+            let lcp = self.cached.iter().zip(ids).take_while(|(a, b)| a == b).count();
+            let draft_ok = |p: usize| !speculative || self.draft_stale_from.is_none_or(|f| f >= p);
+            if lcp == self.cached.len() && lcp == self.pos && lcp > 0 && lcp < ids.len() && draft_ok(lcp) {
+                return Ok(lcp);
+            }
+            let snap_pos = self.snap.as_ref().map(|s| s.pos);
+            if let Some(sp) = snap_pos.filter(|&sp| sp <= lcp && sp < ids.len() && draft_ok(sp)) {
+                self.restore_snapshot()?;
+                self.cached.truncate(sp);
+                if self.draft_stale_from.is_some_and(|f| f >= sp) {
+                    self.draft_stale_from = None;
+                }
+                return Ok(sp);
+            }
+        }
+        self.reset()?;
+        Ok(0)
+    }
+
+    /// Records that the caches now hold prompt `ids` and snapshots the conv
+    /// states there.
+    pub(super) fn end_prompt(&mut self, ids: &[u32]) -> Result<()> {
+        if !self.prefix_cache {
+            return Ok(());
+        }
+        debug_assert_eq!(self.pos, ids.len());
+        self.cached.clear();
+        self.cached.extend_from_slice(ids);
+        if self.snap.is_none() {
+            let alloc = |like: &DTensor<f32>| -> Result<DTensor<f32>> {
+                let shape: Vec<usize> = like.shape().iter().map(|&d| d as usize).collect();
+                Ok(Arc::new(
+                    api::zeros::<f32>(&shape)
+                        .sync_on(&self.stream)
+                        .map_err(|e| anyhow!("alloc: {e:?}"))?,
+                ))
+            };
+            self.snap = Some(ConvSnapshot { pos: 0, parity: 0, kv: alloc(&self.b.conv_kv)?, hid: alloc(&self.b.conv_hid)? });
+        }
+        let snap = self.snap.as_mut().unwrap();
+        for (dst, src) in [(&snap.kv, &self.b.conv_kv), (&snap.hid, &self.b.conv_hid)] {
+            let bytes = src.shape().iter().map(|&d| d as usize).product::<usize>() * 4;
+            unsafe {
+                memcpy_dtod_async::<u8>(dptr(dst), dptr(src), bytes, &self.stream)
+                    .map_err(|e| anyhow!("conv snapshot failed: {e:?}"))?;
+            }
+        }
+        snap.pos = self.pos;
+        snap.parity = self.parity;
+        Ok(())
+    }
+
+    fn restore_snapshot(&mut self) -> Result<()> {
+        let snap = self.snap.as_ref().ok_or_else(|| anyhow!("no conv snapshot"))?;
+        for (dst, src) in [(&self.b.conv_kv, &snap.kv), (&self.b.conv_hid, &snap.hid)] {
+            let bytes = src.shape().iter().map(|&d| d as usize).product::<usize>() * 4;
+            unsafe {
+                memcpy_dtod_async::<u8>(dptr(dst), dptr(src), bytes, &self.stream)
+                    .map_err(|e| anyhow!("conv restore failed: {e:?}"))?;
+            }
+        }
+        self.pos = snap.pos;
+        self.parity = snap.parity;
+        self.sync()
+    }
+
+    /// Records the generated tokens now in the caches (`out` minus its last
+    /// token, which is never fed back).
+    pub(super) fn end_generation(&mut self, out: &[u32], draft_ctx_written: bool) {
+        if !self.prefix_cache {
+            return;
+        }
+        let committed = self.pos.saturating_sub(self.cached.len());
+        if !draft_ctx_written && self.dspark.is_some() && committed > 0 {
+            let from = self.cached.len();
+            self.draft_stale_from = Some(self.draft_stale_from.map_or(from, |f| f.min(from)));
+        }
+        if committed <= out.len() {
+            self.cached.extend_from_slice(&out[..committed]);
+        }
+        // Otherwise `cached.len() != pos`: the live state is not reused, and
+        // the next prompt resumes from the snapshot.
     }
 
     fn upload_order(&self, order: &[i32]) -> Result<()> {
@@ -2562,12 +2702,23 @@ impl InklingEngine {
     }
 
     pub fn generate_ids(&mut self, ids: &[u32], max_new_tokens: usize) -> Result<InklingOutput> {
+        self.generate_ids_streaming(ids, max_new_tokens, &mut |_| true)
+    }
+
+    /// Like [`Self::generate_ids`], calling `on_token` with each generated
+    /// token as it is selected; generation stops early when it returns false.
+    pub fn generate_ids_streaming(
+        &mut self,
+        ids: &[u32],
+        max_new_tokens: usize,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<InklingOutput> {
         ensure!(max_new_tokens > 0, "max_new_tokens must be positive");
         let greedy = self.sampling.is_none_or(|sp| sp.temperature <= 0.0);
         if self.dspark.is_some() && greedy {
-            return self.generate_ids_speculative(ids, max_new_tokens);
+            return self.generate_ids_speculative_streaming(ids, max_new_tokens, on_token);
         }
-        self.reset()?;
+        let start = self.begin_sequence(ids, false)?;
         let mut rng = rand::thread_rng();
         // Greedy and plain temperature sampling select on the device; top-k /
         // top-p sampling reads the logits back and picks on the host.
@@ -2580,7 +2731,8 @@ impl InklingEngine {
         };
         self.upload_selection(inv_temp, rng.r#gen())?;
         let t0 = Instant::now();
-        self.feed(ids)?;
+        self.feed(&ids[start..])?;
+        self.end_prompt(ids)?;
         let mut next = match host_sampling {
             Some(sp) => pick(sp, self.fetch_logits()?, &mut rng),
             None => self.next_token()?,
@@ -2590,7 +2742,8 @@ impl InklingEngine {
         let mut out = Vec::with_capacity(max_new_tokens);
         loop {
             out.push(next);
-            if next == self.cfg.eos_token_id || out.len() >= max_new_tokens {
+            let go_on = on_token(next);
+            if !go_on || next == self.cfg.eos_token_id || out.len() >= max_new_tokens {
                 break;
             }
             if self.pos >= self.max_seq {
@@ -2603,6 +2756,8 @@ impl InklingEngine {
             };
         }
         let decode_elapsed = t1.elapsed();
+        // Plain decode does not write the draft context.
+        self.end_generation(&out, false);
         let text = self
             .tokenizer
             .decode(&out, false)
@@ -2611,6 +2766,7 @@ impl InklingEngine {
             text,
             token_ids: out,
             prompt_tokens: ids.len(),
+            cached_tokens: start,
             prompt_elapsed,
             decode_elapsed,
             spec_rounds: 0,

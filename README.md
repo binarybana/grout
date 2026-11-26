@@ -251,6 +251,68 @@ GROUT_INKLING_MODEL=../hf_models/inkling_2_mini \
   cargo test --release --test inkling_mtp -- --ignored --nocapture --test-threads 1
 ```
 
+### OpenAI-compatible server (`grout-server`)
+
+`grout-server` serves Inkling-2-Mini over the OpenAI chat-completions API, enough
+for agent harnesses such as [pi](https://github.com/earendil-works/pi):
+
+```bash
+cargo build --release --bin grout-server
+flock /tmp/gpu.lock ./target/release/grout-server --model ../hf_models/inkling_2_mini \
+  --port 8080 --mtp --temperature 0 --max-seq-len 32768
+```
+
+- `POST /v1/chat/completions`, streaming (SSE) or not, plus `GET /v1/models` and `/health`.
+- The prompt is the checkpoint's own `chat_template.jinja`, rendered on minijinja
+  with transformers' extensions (`tojson(sort_keys, separators)`, `raise_exception`,
+  `{% generation %}`). `scripts/chat_template_reference.py` regenerates the golden
+  renderings that `cargo test --lib server::` checks byte for byte, token ids included.
+- Tools: `tools` are declared to the model; its `name<|content_invoke_tool_json|>{"name","args"}`
+  messages come back as `tool_calls`, with arguments streamed as they are generated.
+  Tool results (`role: tool`) and earlier tool calls (string `arguments`) are accepted.
+- Reasoning streams as `reasoning_content` and is accepted back on assistant
+  messages (also as `reasoning`). `reasoning_effort` (`none`..`max` or a number in
+  `[0, 0.99]`), or `chat_template_kwargs`, sets the template's thinking effort.
+- `developer` messages are system messages. Image parts are rejected (the engine is text-only).
+- Sampling: `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`.
+  Temperature 0 is greedy and uses the DSpark drafter with `--mtp` (~210-320 t/s on
+  agent turns vs ~150 t/s sampled). Server-side defaults apply when a request sets
+  none: `--temperature` (1.0, the checkpoint's generation_config) and so on. Agent
+  sessions at temperature 1.0 / top-p 1.0 occasionally sampled garbage tokens into
+  tool arguments, so for agents use `--temperature 0` (or a lower top-p).
+- Prefix caching: requests run one at a time, and the engine keeps its KV caches
+  between them. A prompt that extends the previous prompt plus reply (an agent loop)
+  prefills only the new tokens. One that diverges after the previous prompt resumes
+  from a conv-state snapshot taken there. `usage.prompt_tokens_details.cached_tokens`
+  reports the reuse. `--no-prefix-cache` disables it. The ignored `inkling_prefix_cache`
+  test checks that resumed logits match a fresh prefill.
+- Overlong prompts get `400 context_length_exceeded` ("Input length (N) exceeds model's
+  maximum context length (M)."), which pi recognizes for auto-compaction. A client
+  disconnect stops generation at the next token.
+- Startup warms every prefill kernel variant (~90 s; JIT is not cached across runs).
+  `--skip-prefill-warmup` skips that, and the first request of each new chunk-length
+  regime then pays a 1-3 s compile.
+
+pi provider entry (`~/.pi/agent/models.json`). `thinkingLevelMap.off = "none"` makes
+pi's thinking "off" disable thinking instead of leaving the template default (0.9):
+
+```json
+"grout": {
+  "baseUrl": "http://127.0.0.1:8080/v1",
+  "api": "openai-completions",
+  "apiKey": "none",
+  "compat": { "supportsDeveloperRole": true, "supportsReasoningEffort": true, "maxTokensField": "max_tokens" },
+  "models": [{
+    "id": "inkling-2-mini", "name": "Inkling-2-Mini (local grout)",
+    "reasoning": true, "thinkingLevelMap": { "off": "none" },
+    "input": ["text"], "contextWindow": 32768, "maxTokens": 16384,
+    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+  }]
+}
+```
+
+Then `pi --model grout/inkling-2-mini --thinking low`.
+
 ## Architecture
 
 ```
@@ -262,6 +324,8 @@ cublas.rs       cuBLAS GEMM/GEMV wrapper (via cudarc)
 model.rs        Qwen3Engine: StepGraph IR, forward pass, generation loop
 inkling/        Inkling-2-Mini: config, weight loading, cuTile kernels, engine,
                 DSpark speculative decoding (dspark.rs, dspark_kernels.rs)
+server/         OpenAI-compatible server: chat template, output parser,
+                engine worker thread, axum routes (binary: server_main.rs)
 ```
 
 ### Execution model
