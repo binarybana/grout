@@ -45,7 +45,7 @@ use super::dspark_kernels::{
     markov_logits_argmax, markov_step, mix_rmsnorm, silu_mul,
 };
 use super::engine::{ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph};
-use super::kernels::{dequantize_q8, embed_norm};
+use super::kernels::{embed_norm, q8_dequant};
 use super::weights::{self, DTensor, MtpWeights};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::api;
@@ -207,11 +207,12 @@ impl InklingEngine {
         self.eager(|ctx| {
             let u = &self.w.unembed;
             unsafe {
-                dequantize_q8(&*u16, &*u.q, &*u.s)
-                    .grid((vocab as u32, (HIDDEN / 256) as u32, 1))
+                q8_dequant(&*u16, &*u.q, &*u.s)
+                    .generics(vec!["64".into(), "128".into(), "4".into()])
+                    .grid((vocab.div_ceil(64) as u32, (HIDDEN / 128) as u32, 1))
                     .execute(ctx)
             }
-            .map_err(kerr("dequantize_q8"))?;
+            .map_err(kerr("q8_dequant"))?;
             self.gemm(ctx, &w.hidden_out_t, rank, HIDDEN, &u16, 0, vocab, dptr(&wf32))?;
             self.gemm(ctx, &w.hidden_out_bias, 1, HIDDEN, &u16, 0, vocab, dptr(&bf))
         })?;

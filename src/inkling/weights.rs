@@ -8,11 +8,10 @@
 //! experts stay packed: NVFP4 (E2M1 + e4m3 scale per 16 + per-expert fp32
 //! factor) or MXFP8 (e4m3 + e8m0 scale per 32).
 //!
-//! The large dense projections (q/k/v/o and the unembedding) also get a
-//! Q8_0 copy (int8 + f16 scale per 32 inputs, quantized on the device) for
-//! the single-token GEMVs of decode, which are memory-bound: it halves the
-//! bytes read per token. Prefill GEMMs keep using the f16 weights. The
-//! unembedding only ever multiplies one row, so it is kept as Q8_0 only.
+//! The large dense projections (q/k/v/o and the unembedding) are stored as
+//! Q8_0 only (int8 + f16 scale per 32 inputs, rounded on the host from the
+//! bf16 checkpoint values): decode's memory-bound GEMVs read half the bytes,
+//! and prefill dequantizes each matrix to f16 for cuBLAS.
 
 use super::config::{
     CONV_K, D_REL, GATE_RANK, HEAD_DIM, HIDDEN, INTERMEDIATE, InklingConfig, KV_DIM, NUM_EXPERTS,
@@ -21,11 +20,10 @@ use super::config::{
 use anyhow::{Context, Result, bail, ensure};
 use cutile::api;
 use cutile::core::{bf16, f16};
-use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
+use cutile::cuda_async::device_operation::DeviceOp;
 use cutile::cuda_core::bytemuck::AnyBitPattern;
 use cutile::cuda_core::{Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::{Reshape, Tensor};
-use cutile::tile_kernel::TileKernel;
 use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
@@ -51,29 +49,54 @@ pub const MESSAGE_GATE_HALF: usize = HIDDEN.next_power_of_two();
 
 pub type DTensor<T> = Arc<Tensor<T>>;
 
-/// Q8_0 weights `[M, K]`: int8 values and an f16 scale per 32 inputs.
+/// Values per Q8_0 block (one f16 scale each).
+pub const Q8_BLOCK: usize = 32;
+
+/// A dense `[rows, cols]` weight in Q8_0: int8 codes with an f16 scale per
+/// 32 values along a row (`w ~= q * s`, `s = amax / 127`, round to nearest).
 pub struct Q8Weight {
     pub q: DTensor<i8>,
-    /// `[M, K / 32]`.
     pub s: DTensor<f16>,
     pub rows: usize,
     pub cols: usize,
 }
 
+/// Q8_0 rounding of a row-major `[rows, cols]` matrix, as ggml's reference
+/// but rounding against the stored (f16) scale.
+pub fn quantize_q8_0(w: &[f32], cols: usize) -> (Vec<i8>, Vec<f16>) {
+    assert_eq!(cols % Q8_BLOCK, 0);
+    let blocks: Vec<(f16, [i8; Q8_BLOCK])> = w
+        .par_chunks_exact(Q8_BLOCK)
+        .map(|b| {
+            let amax = b.iter().fold(0f32, |m, x| m.max(x.abs()));
+            let d16 = f16::from_f32(amax / 127.0);
+            let d = d16.to_f32();
+            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let mut q = [0i8; Q8_BLOCK];
+            for (o, x) in q.iter_mut().zip(b) {
+                *o = (x * id).round().clamp(-127.0, 127.0) as i8;
+            }
+            (d16, q)
+        })
+        .collect();
+    let mut q = Vec::with_capacity(w.len());
+    let mut s = Vec::with_capacity(blocks.len());
+    for (d, b) in blocks {
+        s.push(d);
+        q.extend_from_slice(&b);
+    }
+    (q, s)
+}
+
 pub struct AttnWeights {
-    /// `[Q_SIDE_ROWS, H]` f16: wq | wr | gate | sink.
-    pub q_side: DTensor<f16>,
-    /// `[KV_DIM (+ KV_DYN_COLS), H]` f16: wk (| k weight_proj).
-    pub k_side: DTensor<f16>,
-    pub v_side: DTensor<f16>,
+    /// `[Q_SIDE_ROWS, H]` Q8_0: wq | wr | gate | sink.
+    pub q_side: Q8Weight,
+    /// `[KV_DIM (+ KV_DYN_COLS), H]` Q8_0: wk (| k weight_proj).
+    pub k_side: Q8Weight,
+    pub v_side: Q8Weight,
     pub kv_rows: usize,
-    /// `[H, Q_DIM]` f16 output projection (`wo_ud`).
-    pub o_proj: DTensor<f16>,
-    /// Q8_0 copies of the projections above, for decode.
-    pub q_side_q8: Q8Weight,
-    pub k_side_q8: Q8Weight,
-    pub v_side_q8: Q8Weight,
-    pub o_proj_q8: Q8Weight,
+    /// `[H, Q_DIM]` Q8_0 output projection (`wo_ud`).
+    pub o_proj: Q8Weight,
     pub q_scale: DTensor<f16>,
     pub rel_scale: DTensor<f16>,
     pub rel_proj: DTensor<f16>,
@@ -243,31 +266,20 @@ impl Uploader<'_> {
             .map_err(|e| anyhow::anyhow!("reinterpret failed: {e:?}"))
     }
 
-    /// Q8_0 copy of a `[M, K]` f16 weight (K a multiple of 256).
-    fn q8(&mut self, w: &DTensor<f16>) -> Result<Q8Weight> {
-        let (rows, cols) = (w.shape()[0] as usize, w.shape()[1] as usize);
-        ensure!(cols % 256 == 0, "Q8_0 weight needs K % 256 == 0, got {cols}");
-        let zeros_err = |e| anyhow::anyhow!("alloc failed: {e:?}");
-        let q = api::zeros::<i8>(&[rows, cols]).sync_on(self.stream).map_err(zeros_err)?;
-        let s = api::zeros::<f16>(&[rows, cols / 32]).sync_on(self.stream).map_err(zeros_err)?;
-        let ctx = ExecutionContext::new(self.stream.clone());
-        unsafe {
-            super::kernels::quantize_q8(&q, &s, &**w)
-                .grid((rows as u32, (cols / 256) as u32, 1))
-                .execute(&ctx)
-        }
-        .map_err(|e| anyhow::anyhow!("quantize_q8 failed: {e:?}"))?;
-        self.stream
-            .synchronize()
-            .map_err(|e| anyhow::anyhow!("stream sync failed: {e:?}"))?;
-        drop(ctx);
-        self.bytes += rows * cols + rows * cols / 32 * 2;
+    fn q8(&mut self, w: Vec<f32>, rows: usize, cols: usize) -> Result<Q8Weight> {
+        ensure!(w.len() == rows * cols, "q8 shape mismatch");
+        let (q, sc) = quantize_q8_0(&w, cols);
         Ok(Q8Weight {
-            q: Arc::new(q),
-            s: Arc::new(s),
+            q: self.upload(q, &[rows, cols])?,
+            s: self.upload(sc, &[rows, cols / Q8_BLOCK])?,
             rows,
             cols,
         })
+    }
+
+    fn q8_named(&mut self, ck: &Checkpoint, name: &str, rows: usize, cols: usize) -> Result<Q8Weight> {
+        let view = ck.expect_shape(name, &[rows, cols])?;
+        self.q8(to_f32_vec(view)?, rows, cols)
     }
 
     fn f16(&mut self, ck: &Checkpoint, name: &str, shape: &[usize]) -> Result<DTensor<f16>> {
@@ -348,13 +360,9 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
     // transformers' Inkling2UnpadVocab keeps the first `unpadded_vocab_size` rows.
     let unembed = {
         let view = ck.expect_shape(&format!("{p}.unembed.weight"), &[t.vocab_size, h])?;
-        let mut v = to_f16_vec(view)?;
+        let mut v = to_f32_vec(view)?;
         v.truncate(t.unpadded_vocab_size * h);
-        let w16 = up.upload(v, &[t.unpadded_vocab_size, h])?;
-        let q8 = up.q8(&w16)?;
-        // Only the Q8_0 copy is kept.
-        up.bytes -= t.unpadded_vocab_size * h * 2;
-        q8
+        up.q8(v, t.unpadded_vocab_size, h)?
     };
 
     // Inkling2LoopMergeMessageQueries: `middle_cycle_cross_pass_queries` holds
@@ -413,16 +421,16 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
         let a = format!("{lp}.attn");
         let q_side = {
             let parts = [
-                to_f16_vec(ck.expect_shape(&format!("{a}.wq_du.weight"), &[Q_DIM, h])?)?,
-                to_f16_vec(
+                to_f32_vec(ck.expect_shape(&format!("{a}.wq_du.weight"), &[Q_DIM, h])?)?,
+                to_f32_vec(
                     ck.expect_shape(&format!("{a}.wr_du.weight"), &[NUM_HEADS * D_REL, h])?,
                 )?,
-                to_f16_vec(ck.expect_shape(&format!("{a}.gate_attn.weight"), &[Q_DIM, h])?)?,
-                to_f16_vec(
+                to_f32_vec(ck.expect_shape(&format!("{a}.gate_attn.weight"), &[Q_DIM, h])?)?,
+                to_f32_vec(
                     ck.expect_shape(&format!("{a}.attn_sink_proj.weight"), &[NUM_HEADS, h])?,
                 )?,
             ];
-            up.upload(concat_rows(&parts), &[Q_SIDE_ROWS, h])?
+            up.q8(parts.concat(), Q_SIDE_ROWS, h)?
         };
         let dynamic_conv = !sliding;
         let kv_rows = if dynamic_conv {
@@ -430,11 +438,11 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
         } else {
             KV_DIM
         };
-        let mut kv_side = |which: &str| -> Result<(DTensor<f16>, DTensor<f32>)> {
+        let mut kv_side = |which: &str| -> Result<(Q8Weight, DTensor<f32>)> {
             let lin =
-                to_f16_vec(ck.expect_shape(&format!("{a}.w{which}_dv.weight"), &[KV_DIM, h])?)?;
+                to_f32_vec(ck.expect_shape(&format!("{a}.w{which}_dv.weight"), &[KV_DIM, h])?)?;
             if dynamic_conv {
-                let proj = to_f16_vec(
+                let proj = to_f32_vec(
                     ck.expect_shape(&format!("{a}.{which}_sconv.weight_proj"), &[KV_DYN_COLS, h])?,
                 )?;
                 // Dynamic conv: static_weight is already lag-major [K, C].
@@ -442,7 +450,7 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
                     ck.expect_shape(&format!("{a}.{which}_sconv.static_w"), &[CONV_K, KV_DIM])?,
                 )?;
                 Ok((
-                    up.upload(concat_rows(&[lin, proj]), &[KV_SIDE_ROWS_MAX, h])?,
+                    up.q8([lin, proj].concat(), KV_SIDE_ROWS_MAX, h)?,
                     up.upload(stat, &[CONV_K, KV_DIM])?,
                 ))
             } else {
@@ -450,24 +458,19 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
                     ck.expect_shape(&format!("{a}.{which}_sconv.weight"), &[KV_DIM, 1, CONV_K])?,
                 )?;
                 Ok((
-                    up.upload(lin, &[KV_DIM, h])?,
+                    up.q8(lin, KV_DIM, h)?,
                     up.upload(static_conv_lag_major(&w, KV_DIM), &[CONV_K, KV_DIM])?,
                 ))
             }
         };
         let (k_side, k_conv) = kv_side("k")?;
         let (v_side, v_conv) = kv_side("v")?;
-        let o_proj = up.f16(&ck, &format!("{a}.wo_ud.weight"), &[h, Q_DIM])?;
         let attn = AttnWeights {
-            q_side_q8: up.q8(&q_side)?,
-            k_side_q8: up.q8(&k_side)?,
-            v_side_q8: up.q8(&v_side)?,
-            o_proj_q8: up.q8(&o_proj)?,
             q_side,
             k_side,
             v_side,
             kv_rows,
-            o_proj,
+            o_proj: up.q8_named(&ck, &format!("{a}.wo_ud.weight"), h, Q_DIM)?,
             q_scale: up.f16(&ck, &format!("{a}.q_l2_clip.scale"), &[NUM_HEADS, HEAD_DIM])?,
             rel_scale: up.f16(&ck, &format!("{a}.rel_l2_clip.scale"), &[NUM_HEADS, D_REL])?,
             rel_proj: up.f16(
@@ -777,6 +780,17 @@ mod tests {
         // lag 0 (current token) = w3
         assert_eq!(&lag[0..2], &[4.0, 40.0]);
         assert_eq!(&lag[6..8], &[1.0, 10.0]);
+    }
+
+    #[test]
+    fn q8_0_round_trips_within_half_a_step() {
+        let w: Vec<f32> = (0..64).map(|i| ((i * 37 % 64) as f32 - 31.5) * 0.013).collect();
+        let (q, s) = quantize_q8_0(&w, 64);
+        assert_eq!(s.len(), 2);
+        for (i, x) in w.iter().enumerate() {
+            let d = s[i / Q8_BLOCK].to_f32();
+            assert!((q[i] as f32 * d - x).abs() <= 0.5 * d + 1e-6);
+        }
     }
 
     #[test]

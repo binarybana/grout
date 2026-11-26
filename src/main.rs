@@ -46,8 +46,8 @@ struct Args {
     reasoning_effort: String,
 
     /// Inkling only: prefill chunk size (tokens per forward pass; also sizes
-    /// the activation buffers, about 0.5 GB at 1024).
-    #[arg(long, default_value_t = 1024)]
+    /// the activation buffers, about 2 GB at 4096).
+    #[arg(long, default_value_t = 4096)]
     prefill_chunk: usize,
 
     /// Inkling only: sampling temperature (with --sample).

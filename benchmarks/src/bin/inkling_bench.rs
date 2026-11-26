@@ -42,7 +42,7 @@ struct Args {
     warmup: usize,
 
     /// Prefill chunk size (tokens per forward pass).
-    #[arg(long, default_value_t = 1024)]
+    #[arg(long, default_value_t = 4096)]
     prefill_chunk: usize,
 
     /// KV-cache capacity; defaults to the largest depth + test length.

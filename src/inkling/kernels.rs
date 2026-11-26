@@ -106,9 +106,12 @@ pub mod inkling_kernels {
     /// softmax attention over depth with learned queries. Keys and values are
     /// the unweighted-RMS-normalized states: the block slots selected by
     /// `block_mask` (bits over slots 0..8) plus the partial state in slot
-    /// `partial_slot`. Grid: (T, NQ); query q writes slot `out_slot0 + q`.
+    /// `partial_slot`. Query q writes slot `out_slot0 + q`; the output is
+    /// written in OCH-wide chunks, `out_chunks` of them per CTA from
+    /// `pid.2 * out_chunks` (decode spreads them over CTAs, each recomputing
+    /// the softmax statistics). Grid: (T, NQ, ceil(H / OCH) / out_chunks).
     #[cutile::entry(print_ir = false)]
-    unsafe fn depth_attn<const CH: i32>(
+    unsafe fn depth_attn<const CH: i32, const OCH: i32>(
         st: &Tensor<f32, { [-1, -1, -1] }>,
         queries: &Tensor<f32, { [-1, -1] }>,
         block_mask: i32,
@@ -118,6 +121,7 @@ pub mod inkling_kernels {
         inv_n: f32,
         eps: f32,
         scale: f32,
+        out_chunks: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
@@ -180,27 +184,34 @@ pub mod inkling_kernels {
         let coef: Tile<f32, { [8] }> = true_div(e * inv, denom8);
         let coefp: f32 = ep * invp / denom;
         let coef2: Tile<f32, { [8, 1] }> = coef.reshape(const_shape![8, 1]);
-        let coefb: Tile<f32, { [8, CH] }> = coef2.broadcast(const_shape![8, CH]);
-        let coefpb: Tile<f32, { [1, CH] }> = coefp.broadcast(const_shape![1, CH]);
+        let coefb: Tile<f32, { [8, OCH] }> = coef2.broadcast(const_shape![8, OCH]);
+        let coefpb: Tile<f32, { [1, OCH] }> = coefp.broadcast(const_shape![1, OCH]);
+        let valid_o: Tile<bool, { [8, OCH] }> = valid2.broadcast(const_shape![8, OCH]);
+        let zero_o: Tile<f32, { [8, OCH] }> = constant(0.0f32, const_shape![8, OCH]);
+        let p8o = st.partition(const_shape![8, 1, OCH]);
+        let p1o = st.partition(const_shape![1, 1, OCH]);
 
-        let mut op = unsafe { st.partition_full_mut(const_shape![1, 1, CH]) };
-        for c in 0i32..nch {
-            let xb: Tile<f32, { [8, 1, CH] }> = p8.load([0i32, t, c]);
-            let xb: Tile<f32, { [8, CH] }> = xb.reshape(const_shape![8, CH]);
-            let x: Tile<f32, { [8, CH] }> = select(valid_b, xb, zero_x);
-            let acc: Tile<f32, { [CH] }> = reduce_sum(x * coefb, 0i32);
-            let acc: Tile<f32, { [1, CH] }> = acc.reshape(const_shape![1, CH]);
-            let pv: Tile<f32, { [1, 1, CH] }> = p1.load([partial_slot, t, c]);
-            let pv: Tile<f32, { [1, CH] }> = pv.reshape(const_shape![1, CH]);
-            let y: Tile<f32, { [1, CH] }> = acc + pv * coefpb;
-            op.store(y.reshape(const_shape![1, 1, CH]), [out_slot0 + q, t, c]);
+        let mut op = unsafe { st.partition_full_mut(const_shape![1, 1, OCH]) };
+        let c0: i32 = pid.2 * out_chunks;
+        for c in c0..(c0 + out_chunks) {
+            let xb: Tile<f32, { [8, 1, OCH] }> = p8o.load([0i32, t, c]);
+            let xb: Tile<f32, { [8, OCH] }> = xb.reshape(const_shape![8, OCH]);
+            let x: Tile<f32, { [8, OCH] }> = select(valid_o, xb, zero_o);
+            let acc: Tile<f32, { [OCH] }> = reduce_sum(x * coefb, 0i32);
+            let acc: Tile<f32, { [1, OCH] }> = acc.reshape(const_shape![1, OCH]);
+            let pv: Tile<f32, { [1, 1, OCH] }> = p1o.load([partial_slot, t, c]);
+            let pv: Tile<f32, { [1, OCH] }> = pv.reshape(const_shape![1, OCH]);
+            let y: Tile<f32, { [1, OCH] }> = acc + pv * coefpb;
+            op.store(y.reshape(const_shape![1, 1, OCH]), [out_slot0 + q, t, c]);
         }
     }
 
     /// `Inkling2LoopRMSNorm` (weighted) from f32 rows to an f16 GEMM input.
-    /// Grid: (T,).
+    /// The sum of squares runs over CH-wide chunks; the output is written in
+    /// OCH-wide chunks, `out_chunks` per CTA from `pid.1 * out_chunks`.
+    /// Grid: (T, ceil(H / OCH) / out_chunks).
     #[cutile::entry(print_ir = false)]
-    unsafe fn rms_norm_f16out<const CH: i32>(
+    unsafe fn rms_norm_f16out<const CH: i32, const OCH: i32>(
         out: &Tensor<f16, { [-1, -1] }>,
         src: &Tensor<f32, { [-1, -1] }>,
         w: &Tensor<f16, { [-1] }>,
@@ -209,11 +220,11 @@ pub mod inkling_kernels {
         nch: i32,
         inv_n: f32,
         eps: f32,
+        out_chunks: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let sp = src.partition(const_shape![1, CH]);
-        let wp = w.partition(const_shape![CH]);
         let mut ss: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
         for c in 0i32..nch {
             let x: Tile<f32, { [1, CH] }> = sp.load([src_row0 + t, c]);
@@ -221,15 +232,18 @@ pub mod inkling_kernels {
             ss = ss + s;
         }
         let inv: f32 = inv_rms(ss, inv_n, eps);
-        let invb: Tile<f32, { [1, CH] }> = inv.broadcast(const_shape![1, CH]);
-        let mut op = unsafe { out.partition_full_mut(const_shape![1, CH]) };
-        for c in 0i32..nch {
-            let x: Tile<f32, { [1, CH] }> = sp.load([src_row0 + t, c]);
-            let w16: Tile<f16, { [CH] }> = wp.load([c]);
-            let wv: Tile<f32, { [CH] }> = convert_tile(w16);
-            let wv: Tile<f32, { [1, CH] }> = wv.reshape(const_shape![1, CH]);
-            let y: Tile<f32, { [1, CH] }> = x * invb * wv;
-            let y16: Tile<f16, { [1, CH] }> = convert_tile(y);
+        let invb: Tile<f32, { [1, OCH] }> = inv.broadcast(const_shape![1, OCH]);
+        let spo = src.partition(const_shape![1, OCH]);
+        let wp = w.partition(const_shape![OCH]);
+        let mut op = unsafe { out.partition_full_mut(const_shape![1, OCH]) };
+        let c0: i32 = pid.1 * out_chunks;
+        for c in c0..(c0 + out_chunks) {
+            let x: Tile<f32, { [1, OCH] }> = spo.load([src_row0 + t, c]);
+            let w16: Tile<f16, { [OCH] }> = wp.load([c]);
+            let wv: Tile<f32, { [OCH] }> = convert_tile(w16);
+            let wv: Tile<f32, { [1, OCH] }> = wv.reshape(const_shape![1, OCH]);
+            let y: Tile<f32, { [1, OCH] }> = x * invb * wv;
+            let y16: Tile<f16, { [1, OCH] }> = convert_tile(y);
             op.store(y16, [out_row0 + t, c]);
         }
     }
@@ -275,18 +289,73 @@ pub mod inkling_kernels {
         }
     }
 
-    /// Down projection of `Inkling2LoopMessageGate` fused with its input
-    /// norms: `g = W [rms(h); rms(m)]`, computed as `inv_rms(h) * (W_h h) +
-    /// inv_rms(m) * (W_m m)` since the norms are unweighted. `w` is the
-    /// `[GATE_RANK, 2 * half]` f16 projection whose two column halves (each
-    /// zero-padded to `half`) hold the h and message weights; only the H
-    /// real columns are read (`nch` 256-wide chunks; `half_chunks = half /
-    /// 256`). One pass over h and the message. Grid: (T, GATE_RANK / R).
+    /// `x ~= hi + lo` as two f16 tiles (about 22 significant bits).
+    fn split_f16<const M: i32, const N: i32>(
+        x: Tile<f32, { [M, N] }>,
+    ) -> (Tile<f16, { [M, N] }>, Tile<f16, { [M, N] }>) {
+        let hi: Tile<f16, { [M, N] }> = convert_tile(x);
+        let hf: Tile<f32, { [M, N] }> = convert_tile(hi);
+        let lo: Tile<f16, { [M, N] }> = convert_tile(x - hf);
+        (hi, lo)
+    }
+
+    /// Near-f32 `a @ b` on the f16 tensor cores: both operands split into
+    /// f16 hi + lo parts, three products (lo * lo dropped).
+    fn mma_split3<const M: i32, const N: i32, const K: i32>(
+        a: Tile<f32, { [M, K] }>,
+        b: Tile<f32, { [K, N] }>,
+    ) -> Tile<f32, { [M, N] }> {
+        let (ah, al): (Tile<f16, { [M, K] }>, Tile<f16, { [M, K] }>) = split_f16::<M, K>(a);
+        let (bh, bl): (Tile<f16, { [K, N] }>, Tile<f16, { [K, N] }>) = split_f16::<K, N>(b);
+        let zero: Tile<f32, { [M, N] }> = constant(0.0f32, const_shape![M, N]);
+        let acc: Tile<f32, { [M, N] }> = mma(al, bh, zero);
+        let acc: Tile<f32, { [M, N] }> = mma(ah, bl, acc);
+        mma(ah, bh, acc)
+    }
+
+    /// Second half of `Inkling2LoopMessageGate`:
+    /// `(1 - tanh(Wf g)) * h + tanh(Wg g) * message` for BT tokens at a time
+    /// (one weight load per CTA; the rank-64 products run as f32 `mma`).
+    /// Slots index the `[slots, t_max, H]` view. Grid: (ceil(T / BT), nch).
     #[cutile::entry(print_ir = false)]
-    unsafe fn msg_gate_down<const R: i32>(
+    unsafe fn msg_gate_apply<const BT: i32>(
+        st: &Tensor<f32, { [-1, -1, -1] }>,
+        g: &Tensor<f32, { [-1, -1] }>,
+        wf: &Tensor<f32, { [-1, -1] }>,
+        wg: &Tensor<f32, { [-1, -1] }>,
+        h_slot: i32,
+        m_slot: i32,
+        out_slot: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let tb: i32 = pid.0;
+        let c: i32 = pid.1;
+        let gv: Tile<f32, { [BT, 64] }> = g.partition(const_shape![BT, 64]).load([tb, 0i32]);
+        let wft: Tile<f32, { [256, 64] }> = wf.partition(const_shape![256, 64]).load([c, 0i32]);
+        let wgt: Tile<f32, { [256, 64] }> = wg.partition(const_shape![256, 64]).load([c, 0i32]);
+        let f: Tile<f32, { [BT, 256] }> = tanh(mma_split3::<BT, 256, 64>(gv, wft.transpose()));
+        let gn: Tile<f32, { [BT, 256] }> = tanh(mma_split3::<BT, 256, 64>(gv, wgt.transpose()));
+        let sp = st.partition(const_shape![1, BT, 256]);
+        let h: Tile<f32, { [1, BT, 256] }> = sp.load([h_slot, tb, c]);
+        let m: Tile<f32, { [1, BT, 256] }> = sp.load([m_slot, tb, c]);
+        let h: Tile<f32, { [BT, 256] }> = h.reshape(const_shape![BT, 256]);
+        let m: Tile<f32, { [BT, 256] }> = m.reshape(const_shape![BT, 256]);
+        let one: Tile<f32, { [BT, 256] }> = constant(1.0f32, const_shape![BT, 256]);
+        let y: Tile<f32, { [BT, 256] }> = (one - f) * h + gn * m;
+        let mut op = unsafe { st.partition_full_mut(const_shape![1, BT, 256]) };
+        op.store(y.reshape(const_shape![1, BT, 256]), [out_slot, tb, c]);
+    }
+
+    /// Decode form of `msg_gate_prep` + the rank-64 down projection, fused:
+    /// `g[t, r] = down[r] . cat(rms(h), rms(message))` for RB rank rows per
+    /// CTA, f32 activations against the f16 weights. `down` is
+    /// `[64, 2 * half]` (each half zero-padded), read in KC-wide chunks;
+    /// `nch = ceil(H / KC)`. Grid: (T, 64 / RB).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn msg_gate_down_rows<const RB: i32, const KC: i32>(
         g: &Tensor<f32, { [-1, -1] }>,
         src: &Tensor<f32, { [-1, -1] }>,
-        w: &Tensor<f16, { [-1, -1] }>,
+        down: &Tensor<f16, { [-1, -1] }>,
         h_row0: i32,
         m_row0: i32,
         nch: i32,
@@ -296,45 +365,44 @@ pub mod inkling_kernels {
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
-        let rb: i32 = pid.1;
-        let sp = src.partition(const_shape![1, 256]);
-        let wp = w.partition(const_shape![R, 256]);
+        let sp = src.partition(const_shape![1, KC]);
+        let dp = down.partition(const_shape![RB, KC]);
         let mut ssh: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
         let mut ssm: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
-        let mut dh: Tile<f32, { [R] }> = constant(0.0f32, const_shape![R]);
-        let mut dm: Tile<f32, { [R] }> = constant(0.0f32, const_shape![R]);
         for c in 0i32..nch {
-            let h: Tile<f32, { [1, 256] }> = sp.load([h_row0 + t, c]);
-            let m: Tile<f32, { [1, 256] }> = sp.load([m_row0 + t, c]);
+            let h: Tile<f32, { [1, KC] }> = sp.load([h_row0 + t, c]);
+            let m: Tile<f32, { [1, KC] }> = sp.load([m_row0 + t, c]);
             let s1: Tile<f32, { [1] }> = reduce_sum(h * h, 1i32);
             let s2: Tile<f32, { [1] }> = reduce_sum(m * m, 1i32);
             ssh = ssh + s1;
             ssm = ssm + s2;
-            let wh16: Tile<f16, { [R, 256] }> = wp.load([rb, c]);
-            let wm16: Tile<f16, { [R, 256] }> = wp.load([rb, half_chunks + c]);
-            let wh: Tile<f32, { [R, 256] }> = convert_tile(wh16);
-            let wm: Tile<f32, { [R, 256] }> = convert_tile(wm16);
-            let a: Tile<f32, { [R] }> = reduce_sum(wh * h.broadcast(const_shape![R, 256]), 1i32);
-            let b: Tile<f32, { [R] }> = reduce_sum(wm * m.broadcast(const_shape![R, 256]), 1i32);
-            dh = dh + a;
-            dm = dm + b;
         }
         let invh: f32 = inv_rms(ssh, inv_n, eps);
         let invm: f32 = inv_rms(ssm, inv_n, eps);
-        let invhb: Tile<f32, { [R] }> = broadcast_scalar(invh, const_shape![R]);
-        let invmb: Tile<f32, { [R] }> = broadcast_scalar(invm, const_shape![R]);
-        let y: Tile<f32, { [R] }> = dh * invhb + dm * invmb;
-        let mut op = unsafe { g.partition_full_mut(const_shape![1, R]) };
-        op.store(y.reshape(const_shape![1, R]), [t, rb]);
+        let invhb: Tile<f32, { [RB, KC] }> = invh.broadcast(const_shape![RB, KC]);
+        let invmb: Tile<f32, { [RB, KC] }> = invm.broadcast(const_shape![RB, KC]);
+        let mut acc: Tile<f32, { [RB, KC] }> = constant(0.0f32, const_shape![RB, KC]);
+        for c in 0i32..nch {
+            let h: Tile<f32, { [1, KC] }> = sp.load([h_row0 + t, c]);
+            let m: Tile<f32, { [1, KC] }> = sp.load([m_row0 + t, c]);
+            let dh16: Tile<f16, { [RB, KC] }> = dp.load([pid.1, c]);
+            let dm16: Tile<f16, { [RB, KC] }> = dp.load([pid.1, half_chunks + c]);
+            let dh: Tile<f32, { [RB, KC] }> = convert_tile(dh16);
+            let dm: Tile<f32, { [RB, KC] }> = convert_tile(dm16);
+            acc = acc + dh * h.broadcast(const_shape![RB, KC]) * invhb
+                + dm * m.broadcast(const_shape![RB, KC]) * invmb;
+        }
+        let y: Tile<f32, { [RB] }> = reduce_sum(acc, 1i32);
+        let mut op = unsafe { g.partition_full_mut(const_shape![1, RB]) };
+        op.store(y.reshape(const_shape![1, RB]), [t, pid.1]);
     }
 
-    /// Second half of `Inkling2LoopMessageGate`:
-    /// `(1 - tanh(Wf g)) * h + tanh(Wg g) * message`, BC hidden columns per
-    /// CTA. Grid: (T, H / BC).
+    /// Decode form of `msg_gate_apply`: one token per CTA row and CW channels
+    /// per CTA (enough CTAs to stream the f32 gate weights), CUDA-core f32.
+    /// Grid: (T, H / CW).
     #[cutile::entry(print_ir = false)]
-    unsafe fn msg_gate_apply<const BC: i32>(
-        out: &Tensor<f32, { [-1, -1] }>,
-        src: &Tensor<f32, { [-1, -1] }>,
+    unsafe fn msg_gate_apply_rows<const CW: i32>(
+        st: &Tensor<f32, { [-1, -1] }>,
         g: &Tensor<f32, { [-1, -1] }>,
         wf: &Tensor<f32, { [-1, -1] }>,
         wg: &Tensor<f32, { [-1, -1] }>,
@@ -346,20 +414,20 @@ pub mod inkling_kernels {
         let t: i32 = pid.0;
         let c: i32 = pid.1;
         let gv: Tile<f32, { [1, 64] }> = g.partition(const_shape![1, 64]).load([t, 0i32]);
-        let gb: Tile<f32, { [BC, 64] }> = gv.broadcast(const_shape![BC, 64]);
-        let wft: Tile<f32, { [BC, 64] }> = wf.partition(const_shape![BC, 64]).load([c, 0i32]);
-        let wgt: Tile<f32, { [BC, 64] }> = wg.partition(const_shape![BC, 64]).load([c, 0i32]);
-        let f: Tile<f32, { [BC] }> = tanh(reduce_sum(wft * gb, 1i32));
-        let gn: Tile<f32, { [BC] }> = tanh(reduce_sum(wgt * gb, 1i32));
-        let sp = src.partition(const_shape![1, BC]);
-        let h: Tile<f32, { [1, BC] }> = sp.load([h_row0 + t, c]);
-        let m: Tile<f32, { [1, BC] }> = sp.load([m_row0 + t, c]);
-        let h: Tile<f32, { [BC] }> = h.reshape(const_shape![BC]);
-        let m: Tile<f32, { [BC] }> = m.reshape(const_shape![BC]);
-        let one: Tile<f32, { [BC] }> = constant(1.0f32, const_shape![BC]);
-        let y: Tile<f32, { [BC] }> = (one - f) * h + gn * m;
-        let mut op = unsafe { out.partition_full_mut(const_shape![1, BC]) };
-        op.store(y.reshape(const_shape![1, BC]), [out_row0 + t, c]);
+        let gb: Tile<f32, { [CW, 64] }> = gv.broadcast(const_shape![CW, 64]);
+        let wft: Tile<f32, { [CW, 64] }> = wf.partition(const_shape![CW, 64]).load([c, 0i32]);
+        let wgt: Tile<f32, { [CW, 64] }> = wg.partition(const_shape![CW, 64]).load([c, 0i32]);
+        let f: Tile<f32, { [CW] }> = tanh(reduce_sum(wft * gb, 1i32));
+        let gn: Tile<f32, { [CW] }> = tanh(reduce_sum(wgt * gb, 1i32));
+        let sp = st.partition(const_shape![1, CW]);
+        let h: Tile<f32, { [1, CW] }> = sp.load([h_row0 + t, c]);
+        let m: Tile<f32, { [1, CW] }> = sp.load([m_row0 + t, c]);
+        let h: Tile<f32, { [CW] }> = h.reshape(const_shape![CW]);
+        let m: Tile<f32, { [CW] }> = m.reshape(const_shape![CW]);
+        let one: Tile<f32, { [CW] }> = constant(1.0f32, const_shape![CW]);
+        let y: Tile<f32, { [CW] }> = (one - f) * h + gn * m;
+        let mut op = unsafe { st.partition_full_mut(const_shape![1, CW]) };
+        op.store(y.reshape(const_shape![1, CW]), [out_row0 + t, c]);
     }
 
     /// `Inkling2LoopQueryProjection` post-processing: per-head learned scale,
@@ -396,11 +464,12 @@ pub mod inkling_kernels {
 
     /// `Inkling2LoopRelativePositionBias` up to the gather: per-head relative
     /// states (scale, L2 clip, optional log scale) times the profile bank
-    /// `proj[d_rel, rel_extent]`, i.e. the bias for every backward distance.
-    /// Grid: (T, heads). `rel_chunk0` is the column offset of the relative
-    /// states in `qs` divided by 16.
+    /// `proj[d_rel, rel_extent]`, i.e. the bias for every backward distance,
+    /// for BT tokens of one head at a time (`mma` over d_rel = 16).
+    /// Grid: (ceil(T / BT), heads). `rel_chunk0` is the column offset of the
+    /// relative states in `qs` divided by 16.
     #[cutile::entry(print_ir = false)]
-    unsafe fn rel_table(
+    unsafe fn rel_table<const BT: i32>(
         out: &Tensor<f32, { [-1, -1, -1] }>,
         qs: &Tensor<f32, { [-1, -1] }>,
         scale: &Tensor<f16, { [-1, -1] }>,
@@ -413,28 +482,40 @@ pub mod inkling_kernels {
         inv_n_floor: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let t: i32 = pid.0;
+        let tb: i32 = pid.0;
         let h: i32 = pid.1;
-        let x: Tile<f32, { [1, 16] }> = qs.partition(const_shape![1, 16]).load([t, rel_chunk0 + h]);
+        let x: Tile<f32, { [BT, 16] }> = qs.partition(const_shape![BT, 16]).load([tb, rel_chunk0 + h]);
         let s16: Tile<f16, { [1, 16] }> = scale.partition(const_shape![1, 16]).load([h, 0i32]);
         let s: Tile<f32, { [1, 16] }> = convert_tile(s16);
-        let y: Tile<f32, { [1, 16] }> = x * s;
-        let ss: Tile<f32, { [1] }> = reduce_sum(y * y, 1i32);
-        let ss: f32 = tile_to_scalar(ss.reshape(const_shape![]));
-        let mut f: f32 = l2_clip_factor(ss, thr);
+        let y: Tile<f32, { [BT, 16] }> = x * s.broadcast(const_shape![BT, 16]);
+        let ss: Tile<f32, { [BT] }> = reduce_sum(y * y, 1i32);
+        let ss: Tile<f32, { [BT, 1] }> = ss.reshape(const_shape![BT, 1]);
+        let nrm: Tile<f32, { [BT, 1] }> = sqrt(ss, rounding::NearestEven, ftz::Disabled);
+        let thr_t: Tile<f32, { [BT, 1] }> = broadcast_scalar(thr, const_shape![BT, 1]);
+        let eps_t: Tile<f32, { [BT, 1] }> = constant(1.0e-6f32, const_shape![BT, 1]);
+        let one_t: Tile<f32, { [BT, 1] }> = constant(1.0f32, const_shape![BT, 1]);
+        let mut f: Tile<f32, { [BT, 1] }> = min_tile(one_t, true_div(thr_t, nrm + eps_t));
         if log_scale == 1i32 {
-            f = f * log_scale_factor(load_pos(pos) + t, alpha, inv_n_floor);
+            // 1 + alpha * log(max((pos + 1) / n_floor, 1)) per row.
+            let rows: Tile<i32, { [BT] }> = iota(const_shape![BT]);
+            let base: Tile<i32, { [BT] }> = broadcast_scalar(load_pos(pos) + tb * BT + 1i32, const_shape![BT]);
+            let p1: Tile<f32, { [BT] }> = convert_tile(rows + base);
+            let p1: Tile<f32, { [BT, 1] }> = p1.reshape(const_shape![BT, 1]);
+            let inf_t: Tile<f32, { [BT, 1] }> = broadcast_scalar(inv_n_floor, const_shape![BT, 1]);
+            let al_t: Tile<f32, { [BT, 1] }> = broadcast_scalar(alpha, const_shape![BT, 1]);
+            let ls: Tile<f32, { [BT, 1] }> = one_t + al_t * log(max_tile(p1 * inf_t, one_t));
+            f = f * ls;
         }
-        let fb: Tile<f32, { [1, 16] }> = f.broadcast(const_shape![1, 16]);
-        let y: Tile<f32, { [1, 16] }> = y * fb;
-        let yc: Tile<f32, { [16, 1] }> = y.reshape(const_shape![16, 1]);
-        let yb: Tile<f32, { [16, 1024] }> = yc.broadcast(const_shape![16, 1024]);
+        let y: Tile<f32, { [BT, 16] }> = y * f.broadcast(const_shape![BT, 16]);
         let pr16: Tile<f16, { [16, 1024] }> =
             proj.partition(const_shape![16, 1024]).load([0i32, 0i32]);
-        let pr: Tile<f32, { [16, 1024] }> = convert_tile(pr16);
-        let bias: Tile<f32, { [1024] }> = reduce_sum(pr * yb, 0i32);
-        let mut op = unsafe { out.partition_full_mut(const_shape![1, 1, 1024]) };
-        op.store(bias.reshape(const_shape![1, 1, 1024]), [t, h, 0i32]);
+        // proj is exact in f16, so only the states need a hi + lo split.
+        let (yh, yl): (Tile<f16, { [BT, 16] }>, Tile<f16, { [BT, 16] }>) = split_f16::<BT, 16>(y);
+        let zero: Tile<f32, { [BT, 1024] }> = constant(0.0f32, const_shape![BT, 1024]);
+        let bias: Tile<f32, { [BT, 1024] }> = mma(yl, pr16, zero);
+        let bias: Tile<f32, { [BT, 1024] }> = mma(yh, pr16, bias);
+        let mut op = unsafe { out.partition_full_mut(const_shape![BT, 1, 1024]) };
+        op.store(bias.reshape(const_shape![BT, 1, 1024]), [tb, h, 0i32]);
     }
 
     /// Key/value branch of `Inkling2LoopKeyValueProjection` after the linear:
@@ -462,6 +543,8 @@ pub mod inkling_kernels {
         thr: f32,
         eps: f32,
         pos: &Tensor<i32, { [-1] }>,
+        new_state: &Tensor<f32, { [-1, -1] }>,
+        t_len: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
@@ -512,6 +595,33 @@ pub mod inkling_kernels {
         let mut op = unsafe { cache.partition_full_mut(const_shape![1, 1, 128]) };
         let pos0: i32 = load_pos(pos);
         op.store(y16.reshape(const_shape![1, 1, 128]), [h, pos0 + t, 0i32]);
+        unsafe { advance_conv_state::<128>(new_state, state, x0, t, t_len, h) };
+    }
+
+    /// The conv-state advance `new = cat(old, src[0..t_len])[-3:]` for column
+    /// chunk `c`, done by the conv kernels themselves: the CTA of row t
+    /// stores its input row `x` if it is among the last three, and row 0's
+    /// CTA carries over the old rows still in the window. `new` and `old` are
+    /// ping-pong buffers and never alias.
+    unsafe fn advance_conv_state<const CW: i32>(
+        new: &Tensor<f32, { [-1, -1] }>,
+        old: &Tensor<f32, { [-1, -1] }>,
+        x: Tile<f32, { [1, CW] }>,
+        t: i32,
+        t_len: i32,
+        c: i32,
+    ) {
+        let mut np = unsafe { new.partition_full_mut(const_shape![1, CW]) };
+        if t >= t_len - 3i32 {
+            np.store(x, [t - t_len + 3i32, c]);
+        }
+        if t == 0i32 {
+            let op_ = old.partition(const_shape![1, CW]);
+            for i in 0i32..(3i32 - t_len) {
+                let v: Tile<f32, { [1, CW] }> = op_.load([i + t_len, c]);
+                np.store(v, [i, c]);
+            }
+        }
     }
 
     /// Hidden-size `Inkling2LoopShortConvolution` (post-attention and post-MLP
@@ -527,6 +637,8 @@ pub mod inkling_kernels {
         resid_row0: i32,
         out_row0: i32,
         inv_div: f32,
+        new_state: &Tensor<f32, { [-1, -1] }>,
+        t_len: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
@@ -557,36 +669,7 @@ pub mod inkling_kernels {
         }
         let mut op = unsafe { out.partition_full_mut(const_shape![1, 256]) };
         op.store(y, [out_row0 + t, c]);
-    }
-
-    /// Advance a 3-row causal-conv state by `t_len` new rows:
-    /// `new = cat(old, src[0..t_len])[-3:]`. `src` columns are read from chunk
-    /// `src_chunk0 + pid.0`. Ping-pong buffers, so `old` and `new` never alias.
-    /// Grid: (C / 128,).
-    #[cutile::entry(print_ir = false)]
-    unsafe fn conv_state_update(
-        new: &Tensor<f32, { [-1, -1] }>,
-        old: &Tensor<f32, { [-1, -1] }>,
-        src: &Tensor<f32, { [-1, -1] }>,
-        src_row0: i32,
-        src_chunk0: i32,
-        t_len: i32,
-    ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let c: i32 = pid.0;
-        let op_ = old.partition(const_shape![1, 128]);
-        let sp = src.partition(const_shape![1, 128]);
-        let mut np = unsafe { new.partition_full_mut(const_shape![1, 128]) };
-        for i in 0i32..3i32 {
-            let j: i32 = t_len + i;
-            let mut v: Tile<f32, { [1, 128] }> = constant(0.0f32, const_shape![1, 128]);
-            if j < 3i32 {
-                v = op_.load([j, c]);
-            } else {
-                v = sp.load([src_row0 + j - 3i32, src_chunk0 + c]);
-            }
-            np.store(v, [i, c]);
-        }
+        unsafe { advance_conv_state::<256>(new_state, state, x0, t, t_len, c) };
     }
 
     /// Split-K (flash-decoding) partial of `Inkling2LoopSlidingAttention` /
@@ -1263,133 +1346,6 @@ pub mod inkling_kernels {
         op.store(acc.reshape(const_shape![1, BR]), [a, pid.1]);
     }
 
-    /// Scalar `row[k]` of a `[4]` tile.
-    fn pick4(row: Tile<i32, { [4] }>, k: i32) -> i32 {
-        let lane: Tile<i32, { [4] }> = iota(const_shape![4]);
-        let kt: Tile<i32, { [4] }> = broadcast_scalar(k, const_shape![4]);
-        let zero: Tile<i32, { [4] }> = constant(0i32, const_shape![4]);
-        let v: Tile<i32, { [1] }> = reduce_sum(select(eq_tile(lane, kt), row, zero), 0i32);
-        tile_to_scalar(v.reshape(const_shape![]))
-    }
-
-    /// One expert group from `groups[g] = (expert, start, count, _)`: the
-    /// expert id, the group's assignment ids `order[start..start + count]`
-    /// (lanes past `count` read assignment 0), the lane mask, and `k_tiles`,
-    /// or 0 for an empty group (device-built group tables are padded with
-    /// `count = 0` rows, which then load no weights).
-    unsafe fn load_group<const TG: i32>(
-        groups: &Tensor<i32, { [-1, -1] }>,
-        order: &Tensor<i32, { [-1] }>,
-        g: i32,
-        k_tiles: i32,
-    ) -> (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) {
-        let row: Tile<i32, { [1, 4] }> = groups.partition(const_shape![1, 4]).load([g, 0i32]);
-        let row: Tile<i32, { [4] }> = row.reshape(const_shape![4]);
-        let e: i32 = pick4(row, 0i32);
-        let start: i32 = pick4(row, 1i32);
-        let count: i32 = pick4(row, 2i32);
-        let lane: Tile<i32, { [TG] }> = iota(const_shape![TG]);
-        let count_t: Tile<i32, { [TG] }> = broadcast_scalar(count, const_shape![TG]);
-        let valid: Tile<bool, { [TG] }> = lt_tile(lane, count_t);
-        let start_t: Tile<i32, { [TG] }> = broadcast_scalar(start, const_shape![TG]);
-        let base: PointerTile<*const i32, { [] }> = pointer_to_tile(order.as_ptr());
-        let base: PointerTile<*const i32, { [1] }> = base.reshape(const_shape![1]);
-        let base: PointerTile<*const i32, { [TG] }> = base.broadcast(const_shape![TG]);
-        let addrs: PointerTile<*const i32, { [TG] }> = addptr_tile(base, start_t + lane);
-        // SAFETY: unmasked lanes address order[start + j] for j < count, inside
-        // the group's segment of `order`.
-        let (a, _tok): (Tile<i32, { [TG] }>, Token) = unsafe {
-            load_ptr_tko(
-                addrs,
-                ordering::Relaxed,
-                Some(scope::Device),
-                Some(valid),
-                Some(0i32),
-                None,
-                Latency::<0>,
-            )
-        };
-        let mut kt: i32 = 0i32;
-        if count > 0i32 {
-            kt = k_tiles;
-        }
-        (e, a, valid, kt)
-    }
-
-    /// `out[j, c] = base[rows[j] * ld + col0 + c]` for a `[TG, BK]` tile.
-    unsafe fn gather_rows_f16<const TG: i32, const BK: i32>(
-        base: &Tensor<f16, { [-1, -1] }>,
-        rows: Tile<i32, { [TG] }>,
-        ld: i32,
-        col0: i32,
-    ) -> Tile<f16, { [TG, BK] }> {
-        let p: PointerTile<*const f16, { [] }> = pointer_to_tile(base.as_ptr());
-        let p: PointerTile<*const f16, { [1, 1] }> = p.reshape(const_shape![1, 1]);
-        let p: PointerTile<*const f16, { [TG, BK] }> = p.broadcast(const_shape![TG, BK]);
-        let r: Tile<i32, { [TG, 1] }> = rows.reshape(const_shape![TG, 1]);
-        let ldt: Tile<i32, { [TG, 1] }> = broadcast_scalar(ld, const_shape![TG, 1]);
-        let roff: Tile<i32, { [TG, 1] }> = r * ldt;
-        let cols: Tile<i32, { [BK] }> = iota(const_shape![BK]);
-        let c0: Tile<i32, { [BK] }> = broadcast_scalar(col0, const_shape![BK]);
-        let cols: Tile<i32, { [1, BK] }> = (cols + c0).reshape(const_shape![1, BK]);
-        let off: Tile<i32, { [TG, BK] }> =
-            roff.broadcast(const_shape![TG, BK]) + cols.broadcast(const_shape![TG, BK]);
-        let addrs: PointerTile<*const f16, { [TG, BK] }> = addptr_tile(p, off);
-        // SAFETY: callers pass row ids of `base` (padding lanes use row 0) and
-        // `col0 + BK <= ld`, so every lane is in bounds.
-        let (v, _tok): (Tile<f16, { [TG, BK] }>, Token) = unsafe {
-            load_ptr_tko(
-                addrs,
-                ordering::Relaxed,
-                Some(scope::Device),
-                None,
-                None,
-                None,
-                Latency::<0>,
-            )
-        };
-        v
-    }
-
-    /// Masked scatter of a `[TG, BC]` tile to rows `rows[j]` (columns
-    /// `col0..col0 + BC`) of a row-major `[_, ld]` tensor.
-    unsafe fn scatter_rows<E: ElementType, const TG: i32, const BC: i32>(
-        out: &Tensor<E, { [-1, -1] }>,
-        value: Tile<E, { [TG, BC] }>,
-        rows: Tile<i32, { [TG] }>,
-        valid: Tile<bool, { [TG] }>,
-        ld: i32,
-        col0: i32,
-    ) {
-        let p: PointerTile<*mut E, { [] }> = pointer_to_tile(cast_mut(out.as_ptr()));
-        let p: PointerTile<*mut E, { [1, 1] }> = p.reshape(const_shape![1, 1]);
-        let p: PointerTile<*mut E, { [TG, BC] }> = p.broadcast(const_shape![TG, BC]);
-        let r: Tile<i32, { [TG, 1] }> = rows.reshape(const_shape![TG, 1]);
-        let ldt: Tile<i32, { [TG, 1] }> = broadcast_scalar(ld, const_shape![TG, 1]);
-        let roff: Tile<i32, { [TG, 1] }> = r * ldt;
-        let cols: Tile<i32, { [BC] }> = iota(const_shape![BC]);
-        let c0: Tile<i32, { [BC] }> = broadcast_scalar(col0, const_shape![BC]);
-        let cols: Tile<i32, { [1, BC] }> = (cols + c0).reshape(const_shape![1, BC]);
-        let off: Tile<i32, { [TG, BC] }> =
-            roff.broadcast(const_shape![TG, BC]) + cols.broadcast(const_shape![TG, BC]);
-        let addrs: PointerTile<*mut E, { [TG, BC] }> = addptr_tile(p, off);
-        let m: Tile<bool, { [TG, 1] }> = valid.reshape(const_shape![TG, 1]);
-        let m: Tile<bool, { [TG, BC] }> = m.broadcast(const_shape![TG, BC]);
-        // SAFETY: valid lanes address distinct assignment rows (each
-        // assignment belongs to exactly one group) inside `out`.
-        let _tok: Token = unsafe {
-            store_ptr_tko(
-                addrs,
-                value,
-                ordering::Weak,
-                None::<scope::TileBlock>,
-                Some(m),
-                None::<Token>,
-                Latency::<0>,
-            )
-        };
-    }
-
     /// Softcapped SwiGLU over interleaved (gate, up) rows of a `[BR, TG]`
     /// accumulator, transposed to `[TG, HBR]` for the per-assignment scatter.
     fn grouped_swiglu<const BR: i32, const HBR: i32, const TG: i32>(
@@ -1417,27 +1373,503 @@ pub mod inkling_kernels {
         y.transpose()
     }
 
-    /// NVFP4 dequantized to f16. Exact: an E2M1 code times an e4m3 scale has
-    /// at most 5 significant bits and magnitude <= 6 * 448.
-    fn dequant_nvfp4_f16<const BR: i32, const BK: i32, const BKP: i32, const BKS: i32>(
-        packed: Tile<f4e2m1fnx2, { [BR, BKP] }>,
-        scales: Tile<f8e4m3fn, { [BR, BKS] }>,
-    ) -> Tile<f16, { [BR, BK] }> {
-        let codes: Tile<f4e2m1fn, { [BR, BK] }> = packed.unpack(const_shape![BR, BK]);
-        let wv: Tile<f16, { [BR, BK] }> = convert_tile(codes);
-        let sc: Tile<f16, { [BR, BKS] }> = convert_tile(scales);
-        let sc3: Tile<f16, { [BR, BKS, 1] }> = sc.reshape(const_shape![BR, BKS, 1]);
-        let w3: Tile<f16, { [BR, BKS, 16] }> = wv.reshape(const_shape![BR, BKS, 16]);
-        let w3: Tile<f16, { [BR, BKS, 16] }> = w3 * sc3.broadcast(const_shape![BR, BKS, 16]);
-        w3.reshape(const_shape![BR, BK])
+    // ---- Q8_0 dense projections ---------------------------------------------
+
+    /// Q8_0 to f16 (`q * s`) for the prefill GEMMs. Grid: (ceil(M / BR), K / BK).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn q8_dequant<const BR: i32, const BK: i32, const BKS: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        w: &Tensor<i8, { [-1, -1] }>,
+        s: &Tensor<f16, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let w8: Tile<i8, { [BR, BK] }> = w.partition(const_shape![BR, BK]).load([pid.0, pid.1]);
+        let wv: Tile<f32, { [BR, BK] }> = convert_tile(w8);
+        let s16: Tile<f16, { [BR, BKS] }> = s.partition(const_shape![BR, BKS]).load([pid.0, pid.1]);
+        let sc: Tile<f32, { [BR, BKS] }> = convert_tile(s16);
+        let sc3: Tile<f32, { [BR, BKS, 1] }> = sc.reshape(const_shape![BR, BKS, 1]);
+        let w3: Tile<f32, { [BR, BKS, 32] }> = wv.reshape(const_shape![BR, BKS, 32]);
+        let y: Tile<f32, { [BR, BKS, 32] }> = w3 * sc3.broadcast(const_shape![BR, BKS, 32]);
+        let y16: Tile<f16, { [BR, BK] }> = convert_tile(y.reshape(const_shape![BR, BK]));
+        let mut op = unsafe { out.partition_full_mut(const_shape![BR, BK]) };
+        op.store(y16, [pid.0, pid.1]);
     }
 
-    /// Prefill path for NVFP4 gate_up: one CTA per (expert group, row tile)
-    /// multiplies the dequantized weight tile against up to TG gathered
-    /// token rows on the tensor cores, then applies the softcapped SwiGLU and
-    /// scatters each assignment's row. Grid: (groups, 2I / BR).
+    // ---- Prefill MoE on the block-scaled tensor cores -----------------------
+    //
+    // The plan lives on the device, so a prefill chunk never waits on the host:
+    // `moe_count` ranks every assignment within its expert, `moe_plan` lays the
+    // experts out as runs of TG-row tiles (expert e owns tiles
+    // `[plan[0, e], plan[1, e])`, i.e. padded rows `TG * plan[0, e] + rank`),
+    // and `moe_pack_*` writes each assignment's quantized input row there. The
+    // expert kernels then read plain contiguous tiles; a grid sized for the
+    // worst case has its surplus tiles do no work.
+
+    /// Lane `k` of an `[N]` tile as a scalar.
+    fn pick_lane<const N: i32>(row: Tile<i32, { [N] }>, k: i32) -> i32 {
+        let lane: Tile<i32, { [N] }> = iota(const_shape![N]);
+        let kt: Tile<i32, { [N] }> = broadcast_scalar(k, const_shape![N]);
+        let zero: Tile<i32, { [N] }> = constant(0i32, const_shape![N]);
+        let v: Tile<i32, { [1] }> = reduce_sum(select(eq_tile(lane, kt), row, zero), 0i32);
+        tile_to_scalar(v.reshape(const_shape![]))
+    }
+
+    /// `rank[t, k]` = position of assignment (t, k) among its expert's
+    /// assignments (atomic increments of `counts`, which must start at zero).
+    /// Grid: (T,).
     #[cutile::entry(print_ir = false)]
-    unsafe fn moe_up_grouped_nvfp4<
+    unsafe fn moe_count(
+        rank: &Tensor<i32, { [-1, -1] }>,
+        counts: &Tensor<i32, { [-1] }>,
+        idx: &Tensor<i32, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let e: Tile<i32, { [1, 8] }> = idx.partition(const_shape![1, 8]).load([t, 0i32]);
+        let e: Tile<i32, { [8] }> = e.reshape(const_shape![8]);
+        let base: PointerTile<*mut i32, { [] }> = pointer_to_tile(cast_mut(counts.as_ptr()));
+        let base: PointerTile<*mut i32, { [1] }> = base.reshape(const_shape![1]);
+        let base: PointerTile<*mut i32, { [8] }> = base.broadcast(const_shape![8]);
+        let ptrs: PointerTile<*mut i32, { [8] }> = addptr_tile(base, e);
+        let one: Tile<i32, { [8] }> = constant(1i32, const_shape![8]);
+        // SAFETY: expert ids are in [0, 128), the length of `counts`; a token's
+        // top-k experts are distinct.
+        let (old, _tok): (Tile<i32, { [8] }>, Token) = unsafe {
+            atomic_rmw_tko(
+                ptrs,
+                one,
+                atomic::Add,
+                ordering::Relaxed,
+                scope::Device,
+                None,
+                None,
+            )
+        };
+        let mut rp = unsafe { rank.partition_full_mut(const_shape![1, 8]) };
+        rp.store(old.reshape(const_shape![1, 8]), [t, 0i32]);
+    }
+
+    /// Tile ranges of the 128 experts for TG-row tiles: `plan[0, e]` first
+    /// tile, `plan[1, e]` one past the last, `plan[2, e]` assignment count.
+    /// Grid: (1,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_plan<const TG: i32>(plan: &Tensor<i32, { [-1, -1] }>, counts: &Tensor<i32, { [-1] }>) {
+        let c: Tile<i32, { [128] }> = counts.partition(const_shape![128]).load([0i32]);
+        let tg: Tile<i32, { [128] }> = broadcast_scalar(TG, const_shape![128]);
+        let tg1: Tile<i32, { [128] }> = broadcast_scalar(TG - 1i32, const_shape![128]);
+        let tiles: Tile<i32, { [128] }> = (c + tg1) / tg;
+        let incl: Tile<i32, { [128] }> = scan_sum(tiles, 0i32, reverse::Forward, 0i32);
+        let excl: Tile<i32, { [128] }> = incl - tiles;
+        let mut pp = unsafe { plan.partition_full_mut(const_shape![1, 128]) };
+        pp.store(excl.reshape(const_shape![1, 128]), [0i32, 0i32]);
+        pp.store(incl.reshape(const_shape![1, 128]), [1i32, 0i32]);
+        pp.store(c.reshape(const_shape![1, 128]), [2i32, 0i32]);
+    }
+
+    /// The expert owning tile `p`, its first tile and its assignment count;
+    /// the expert is 128 when `p` is past the last tile.
+    fn moe_tile_expert(plan: &Tensor<i32, { [-1, -1] }>, p: i32) -> (i32, i32, i32) {
+        let pr = plan.partition(const_shape![1, 128]);
+        let ex: Tile<i32, { [1, 128] }> = pr.load([0i32, 0i32]);
+        let inc: Tile<i32, { [1, 128] }> = pr.load([1i32, 0i32]);
+        let cnt: Tile<i32, { [1, 128] }> = pr.load([2i32, 0i32]);
+        let ex: Tile<i32, { [128] }> = ex.reshape(const_shape![128]);
+        let inc: Tile<i32, { [128] }> = inc.reshape(const_shape![128]);
+        let cnt: Tile<i32, { [128] }> = cnt.reshape(const_shape![128]);
+        let pb: Tile<i32, { [128] }> = broadcast_scalar(p, const_shape![128]);
+        let one: Tile<i32, { [128] }> = constant(1i32, const_shape![128]);
+        let zero: Tile<i32, { [128] }> = constant(0i32, const_shape![128]);
+        let before: Tile<i32, { [128] }> = select(le_tile(inc, pb), one, zero);
+        let e_t: Tile<i32, { [1] }> = reduce_sum(before, 0i32);
+        let e: i32 = tile_to_scalar(e_t.reshape(const_shape![]));
+        let ec_t: Tile<i32, { [] }> = min_tile(scalar_to_tile(e), scalar_to_tile(127i32));
+        let ec: i32 = tile_to_scalar(ec_t);
+        (e, pick_lane::<128>(ex, ec), pick_lane::<128>(cnt, ec))
+    }
+
+    /// Padded row of assignment (t, k) and its expert: `TG * plan[0, e] + rank`.
+    fn moe_assignment_row<const TG: i32>(
+        idx: &Tensor<i32, { [-1, -1] }>,
+        rank: &Tensor<i32, { [-1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+        t: i32,
+        k: i32,
+    ) -> (i32, i32) {
+        let er: Tile<i32, { [1, 8] }> = idx.partition(const_shape![1, 8]).load([t, 0i32]);
+        let e: i32 = pick_lane::<8>(er.reshape(const_shape![8]), k);
+        let rr: Tile<i32, { [1, 8] }> = rank.partition(const_shape![1, 8]).load([t, 0i32]);
+        let r: i32 = pick_lane::<8>(rr.reshape(const_shape![8]), k);
+        let ex: Tile<i32, { [1, 128] }> = plan.partition(const_shape![1, 128]).load([0i32, 0i32]);
+        let first: i32 = pick_lane::<128>(ex.reshape(const_shape![128]), e);
+        (TG * first + r, e)
+    }
+
+    /// One FP4 term of an `[R, 16]` block tile: an e4m3 scale per 16 values
+    /// (block max -> 6), the E2M1 codes, and what the rounding leaves.
+    fn fp4_term<const R: i32>(
+        v: Tile<f32, { [R, 16] }>,
+    ) -> (Tile<f4e2m1fn, { [R, 16] }>, Tile<f8e4m3fn, { [R, 1] }>, Tile<f32, { [R, 16] }>) {
+        let sixth: Tile<f32, { [R, 1] }> = constant(0.16666667f32, const_shape![R, 1]);
+        let zero_s: Tile<f32, { [R, 1] }> = constant(0.0f32, const_shape![R, 1]);
+        let one_s: Tile<f32, { [R, 1] }> = constant(1.0f32, const_shape![R, 1]);
+        let lim: Tile<f32, { [R, 16] }> = constant(6.0f32, const_shape![R, 16]);
+        let nlim: Tile<f32, { [R, 16] }> = constant(-6.0f32, const_shape![R, 16]);
+        let bm: Tile<f32, { [R] }> = reduce_max(absf(v), 1i32);
+        let sc: Tile<f32, { [R, 1] }> = bm.reshape(const_shape![R, 1]) * sixth;
+        let sc8: Tile<f8e4m3fn, { [R, 1] }> = convert_tile(sc);
+        let scf: Tile<f32, { [R, 1] }> = convert_tile(sc8);
+        let nz: Tile<bool, { [R, 1] }> = gt_tile(scf, zero_s);
+        let inv: Tile<f32, { [R, 1] }> = select(nz, true_div(one_s, scf), zero_s);
+        let y: Tile<f32, { [R, 16] }> = v * inv.broadcast(const_shape![R, 16]);
+        let y: Tile<f32, { [R, 16] }> = min_tile(max_tile(y, nlim), lim);
+        let code: Tile<f4e2m1fn, { [R, 16] }> = convert_tile(y);
+        let cf: Tile<f32, { [R, 16] }> = convert_tile(code);
+        let res: Tile<f32, { [R, 16] }> = v - cf * scf.broadcast(const_shape![R, 16]);
+        (code, sc8, res)
+    }
+
+    /// One MXFP8 term of an `[R, 32]` block tile: a power-of-two (e8m0)
+    /// scale per 32 values (block max -> <= 448), the e4m3 codes, and the
+    /// residual.
+    fn mx8_term<const R: i32>(
+        v: Tile<f32, { [R, 32] }>,
+    ) -> (Tile<f8e4m3fn, { [R, 32] }>, Tile<f8e8m0fnu, { [R, 1] }>, Tile<f32, { [R, 32] }>) {
+        let tiny: Tile<f32, { [R, 1] }> = constant(1.0e-30f32, const_shape![R, 1]);
+        let inv448: Tile<f32, { [R, 1] }> = constant(0.002232142857f32, const_shape![R, 1]);
+        let one_s: Tile<f32, { [R, 1] }> = constant(1.0f32, const_shape![R, 1]);
+        let lim: Tile<f32, { [R, 32] }> = constant(448.0f32, const_shape![R, 32]);
+        let nlim: Tile<f32, { [R, 32] }> = constant(-448.0f32, const_shape![R, 32]);
+        let bm: Tile<f32, { [R] }> = reduce_max(absf(v), 1i32);
+        let bm: Tile<f32, { [R, 1] }> = max_tile(bm.reshape(const_shape![R, 1]), tiny);
+        // Rounding up to a power of two keeps every code within e4m3's 448.
+        let sc8: Tile<f8e8m0fnu, { [R, 1] }> = ftof(bm * inv448, rounding::PositiveInf);
+        let scf: Tile<f32, { [R, 1] }> = convert_tile(sc8);
+        let inv: Tile<f32, { [R, 1] }> = true_div(one_s, scf);
+        let y: Tile<f32, { [R, 32] }> = v * inv.broadcast(const_shape![R, 32]);
+        let y: Tile<f32, { [R, 32] }> = min_tile(max_tile(y, nlim), lim);
+        let code: Tile<f8e4m3fn, { [R, 32] }> = convert_tile(y);
+        let cf: Tile<f32, { [R, 32] }> = convert_tile(code);
+        let res: Tile<f32, { [R, 32] }> = v - cf * scf.broadcast(const_shape![R, 32]);
+        (code, sc8, res)
+    }
+
+    /// Rounds row `src_row` of `x` (`[rows, nch, 128]` f16) to two FP4 terms
+    /// under one per-row scale `g = amax / (6 * 448)`:
+    /// `x ~= g * (q1 * s1 + q2 * s2)`, each q an E2M1 code and each s an e4m3
+    /// scale per 16 values. The planes go to the first `nd` rows of `dst`
+    /// (`[rows, nch, 64]` codes, `[rows, nch, 8]` scales). NB 128-wide chunks
+    /// per step (NB8 = 8 * NB blocks).
+    unsafe fn quantize_rows_fp4<const NB: i32, const NB8: i32>(
+        a1: &Tensor<f4e2m1fnx2, { [-1, -1, -1] }>,
+        s1: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        a2: &Tensor<f4e2m1fnx2, { [-1, -1, -1] }>,
+        s2: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        gs: &Tensor<f32, { [-1] }>,
+        x: &Tensor<f16, { [-1, -1, -1] }>,
+        src_row: i32,
+        dst: Tile<i32, { [8] }>,
+        nd: i32,
+        nch: i32,
+    ) {
+        let xp = x.partition(const_shape![1, NB, 128]);
+        let steps: i32 = (nch + NB - 1i32) / NB;
+        let mut amax_t: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
+        for i in 0i32..steps {
+            let v16: Tile<f16, { [1, NB, 128] }> = xp.load([src_row, i, 0i32]);
+            let v: Tile<f32, { [1, NB, 128] }> = convert_tile(v16);
+            let v: Tile<f32, { [NB, 128] }> = v.reshape(const_shape![NB, 128]);
+            let am_rows: Tile<f32, { [NB] }> = reduce_max(absf(v), 1i32);
+            let am_rows: Tile<f32, { [1, NB] }> = am_rows.reshape(const_shape![1, NB]);
+            let am: Tile<f32, { [1] }> = reduce_max(am_rows, 1i32);
+            amax_t = max_tile(amax_t, am);
+        }
+        let amax: f32 = tile_to_scalar(amax_t.reshape(const_shape![]));
+        let mut g: f32 = amax / (6.0f32 * 448.0f32);
+        if amax == 0.0f32 {
+            g = 1.0f32;
+        }
+        let invg: Tile<f32, { [NB8, 16] }> = broadcast_scalar(1.0f32 / g, const_shape![NB8, 16]);
+        let mut a1p = unsafe { a1.partition_full_mut(const_shape![1, NB, 64]) };
+        let mut a2p = unsafe { a2.partition_full_mut(const_shape![1, NB, 64]) };
+        let mut s1p = unsafe { s1.partition_full_mut(const_shape![1, NB, 8]) };
+        let mut s2p = unsafe { s2.partition_full_mut(const_shape![1, NB, 8]) };
+        let mut gp = unsafe { gs.partition_full_mut(const_shape![1]) };
+        let gt: Tile<f32, { [1] }> = scalar_to_tile(g).reshape(const_shape![1]);
+        for i in 0i32..steps {
+            let v16: Tile<f16, { [1, NB, 128] }> = xp.load([src_row, i, 0i32]);
+            let v: Tile<f32, { [1, NB, 128] }> = convert_tile(v16);
+            let v: Tile<f32, { [NB8, 16] }> = v.reshape(const_shape![NB8, 16]) * invg;
+            let (c1, sc1, r1): (Tile<f4e2m1fn, { [NB8, 16] }>, Tile<f8e4m3fn, { [NB8, 1] }>, Tile<f32, { [NB8, 16] }>) =
+                fp4_term::<NB8>(v);
+            let (c2, sc2, _r2): (Tile<f4e2m1fn, { [NB8, 16] }>, Tile<f8e4m3fn, { [NB8, 1] }>, Tile<f32, { [NB8, 16] }>) =
+                fp4_term::<NB8>(r1);
+            let c1r: Tile<f4e2m1fn, { [1, NB, 128] }> = c1.reshape(const_shape![1, NB, 128]);
+            let c2r: Tile<f4e2m1fn, { [1, NB, 128] }> = c2.reshape(const_shape![1, NB, 128]);
+            let p1: Tile<f4e2m1fnx2, { [1, NB, 64] }> = c1r.pack(const_shape![1, NB, 64]);
+            let p2: Tile<f4e2m1fnx2, { [1, NB, 64] }> = c2r.pack(const_shape![1, NB, 64]);
+            let q1: Tile<f8e4m3fn, { [1, NB, 8] }> = sc1.reshape(const_shape![1, NB, 8]);
+            let q2: Tile<f8e4m3fn, { [1, NB, 8] }> = sc2.reshape(const_shape![1, NB, 8]);
+            for k in 0i32..nd {
+                let row: i32 = pick_lane::<8>(dst, k);
+                a1p.store(p1, [row, i, 0i32]);
+                a2p.store(p2, [row, i, 0i32]);
+                s1p.store(q1, [row, i, 0i32]);
+                s2p.store(q2, [row, i, 0i32]);
+            }
+        }
+        for k in 0i32..nd {
+            let row: i32 = pick_lane::<8>(dst, k);
+            gp.store(gt, [row]);
+        }
+    }
+
+    /// Two-term MXFP8 rounding of an f16 row (`x ~= q1 * s1 + q2 * s2`, e4m3
+    /// codes, e8m0 scales per 32) to the first `nd` rows of `dst`
+    /// (`[rows, nch, 128]` codes, `[rows, nch, 4]` scales). NB4 = 4 * NB.
+    unsafe fn quantize_rows_mx8<const NB: i32, const NB4: i32>(
+        a1: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        s1: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        a2: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        s2: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        x: &Tensor<f16, { [-1, -1, -1] }>,
+        src_row: i32,
+        dst: Tile<i32, { [8] }>,
+        nd: i32,
+        nch: i32,
+    ) {
+        let xp = x.partition(const_shape![1, NB, 128]);
+        let steps: i32 = (nch + NB - 1i32) / NB;
+        let mut a1p = unsafe { a1.partition_full_mut(const_shape![1, NB, 128]) };
+        let mut a2p = unsafe { a2.partition_full_mut(const_shape![1, NB, 128]) };
+        let mut s1p = unsafe { s1.partition_full_mut(const_shape![1, NB, 4]) };
+        let mut s2p = unsafe { s2.partition_full_mut(const_shape![1, NB, 4]) };
+        for i in 0i32..steps {
+            let v16: Tile<f16, { [1, NB, 128] }> = xp.load([src_row, i, 0i32]);
+            let v: Tile<f32, { [1, NB, 128] }> = convert_tile(v16);
+            let v: Tile<f32, { [NB4, 32] }> = v.reshape(const_shape![NB4, 32]);
+            let (c1, sc1, r1): (Tile<f8e4m3fn, { [NB4, 32] }>, Tile<f8e8m0fnu, { [NB4, 1] }>, Tile<f32, { [NB4, 32] }>) =
+                mx8_term::<NB4>(v);
+            let (c2, sc2, _r2): (Tile<f8e4m3fn, { [NB4, 32] }>, Tile<f8e8m0fnu, { [NB4, 1] }>, Tile<f32, { [NB4, 32] }>) =
+                mx8_term::<NB4>(r1);
+            let c1r: Tile<f8e4m3fn, { [1, NB, 128] }> = c1.reshape(const_shape![1, NB, 128]);
+            let c2r: Tile<f8e4m3fn, { [1, NB, 128] }> = c2.reshape(const_shape![1, NB, 128]);
+            let q1: Tile<f8e8m0fnu, { [1, NB, 4] }> = sc1.reshape(const_shape![1, NB, 4]);
+            let q2: Tile<f8e8m0fnu, { [1, NB, 4] }> = sc2.reshape(const_shape![1, NB, 4]);
+            for k in 0i32..nd {
+                let row: i32 = pick_lane::<8>(dst, k);
+                a1p.store(c1r, [row, i, 0i32]);
+                a2p.store(c2r, [row, i, 0i32]);
+                s1p.store(q1, [row, i, 0i32]);
+                s2p.store(q2, [row, i, 0i32]);
+            }
+        }
+    }
+
+    /// Padded rows of token t's top-k assignments:
+    /// `TG * plan[0, idx[t, k]] + rank[t, k]`.
+    fn moe_token_rows<const TG: i32>(
+        idx: &Tensor<i32, { [-1, -1] }>,
+        rank: &Tensor<i32, { [-1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+        t: i32,
+    ) -> Tile<i32, { [8] }> {
+        let er: Tile<i32, { [1, 8] }> = idx.partition(const_shape![1, 8]).load([t, 0i32]);
+        let rr: Tile<i32, { [1, 8] }> = rank.partition(const_shape![1, 8]).load([t, 0i32]);
+        let base: PointerTile<*const i32, { [] }> = pointer_to_tile(plan.as_ptr());
+        let base: PointerTile<*const i32, { [1] }> = base.reshape(const_shape![1]);
+        let base: PointerTile<*const i32, { [8] }> = base.broadcast(const_shape![8]);
+        let addrs: PointerTile<*const i32, { [8] }> = addptr_tile(base, er.reshape(const_shape![8]));
+        // SAFETY: expert ids index row 0 of the `[3, 128]` plan.
+        let (first, _tok): (Tile<i32, { [8] }>, Token) = unsafe {
+            load_ptr_tko(addrs, ordering::Relaxed, Some(scope::Device), None, None, None, Latency::<0>)
+        };
+        let tg: Tile<i32, { [8] }> = broadcast_scalar(TG, const_shape![8]);
+        tg * first + rr.reshape(const_shape![8])
+    }
+
+    /// Writes token t's FP4-rounded layer input (row t of `x`, as
+    /// `[T, nch, 128]`) to the padded rows of its top-k assignments, and
+    /// records each assignment's row in `pos`. Grid: (T,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_pack_fp4<const TG: i32, const NB: i32, const NB8: i32>(
+        a1: &Tensor<f4e2m1fnx2, { [-1, -1, -1] }>,
+        s1: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        a2: &Tensor<f4e2m1fnx2, { [-1, -1, -1] }>,
+        s2: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        gs: &Tensor<f32, { [-1] }>,
+        pos: &Tensor<i32, { [-1, -1] }>,
+        x: &Tensor<f16, { [-1, -1, -1] }>,
+        idx: &Tensor<i32, { [-1, -1] }>,
+        rank: &Tensor<i32, { [-1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+        nch: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let rows: Tile<i32, { [8] }> = moe_token_rows::<TG>(idx, rank, plan, pid.0);
+        unsafe { quantize_rows_fp4::<NB, NB8>(a1, s1, a2, s2, gs, x, pid.0, rows, 8i32, nch) };
+        let mut pp = unsafe { pos.partition_full_mut(const_shape![1, 8]) };
+        pp.store(rows.reshape(const_shape![1, 8]), [pid.0, 0i32]);
+    }
+
+    /// MXFP8 counterpart of `moe_pack_fp4`. Grid: (T,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_pack_mx8<const TG: i32, const NB: i32, const NB4: i32>(
+        a1: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        s1: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        a2: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        s2: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        pos: &Tensor<i32, { [-1, -1] }>,
+        x: &Tensor<f16, { [-1, -1, -1] }>,
+        idx: &Tensor<i32, { [-1, -1] }>,
+        rank: &Tensor<i32, { [-1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+        nch: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let rows: Tile<i32, { [8] }> = moe_token_rows::<TG>(idx, rank, plan, pid.0);
+        unsafe { quantize_rows_mx8::<NB, NB4>(a1, s1, a2, s2, x, pid.0, rows, 8i32, nch) };
+        let mut pp = unsafe { pos.partition_full_mut(const_shape![1, 8]) };
+        pp.store(rows.reshape(const_shape![1, 8]), [pid.0, 0i32]);
+    }
+
+    /// 1 when padded row `r` holds an assignment, else 0.
+    fn moe_row_live<const TG: i32>(plan: &Tensor<i32, { [-1, -1] }>, r: i32) -> i32 {
+        let p: i32 = r / TG;
+        let (e, first, cnt): (i32, i32, i32) = moe_tile_expert(plan, p);
+        let mut live: i32 = 0i32;
+        if e < 128i32 {
+            if r - TG * first < cnt {
+                live = 1i32;
+            }
+        }
+        live
+    }
+
+    /// Rounds the live rows of the f16 SwiGLU output (`[rows, nch, 128]`) to
+    /// FP4 planes for the down product. Grid: (max_tiles * TG,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_quant_fp4<const TG: i32, const NB: i32, const NB8: i32>(
+        a1: &Tensor<f4e2m1fnx2, { [-1, -1, -1] }>,
+        s1: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        a2: &Tensor<f4e2m1fnx2, { [-1, -1, -1] }>,
+        s2: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        gs: &Tensor<f32, { [-1] }>,
+        h: &Tensor<f16, { [-1, -1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+        nch: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let r: i32 = pid.0;
+        let live: i32 = moe_row_live::<TG>(plan, r);
+        let dst: Tile<i32, { [8] }> = broadcast_scalar(r, const_shape![8]);
+        unsafe { quantize_rows_fp4::<NB, NB8>(a1, s1, a2, s2, gs, h, r, dst, live, nch) };
+    }
+
+    /// MXFP8 counterpart of `moe_quant_fp4`. Grid: (max_tiles * TG,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_quant_mx8<const TG: i32, const NB: i32, const NB4: i32>(
+        a1: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        s1: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        a2: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        s2: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        h: &Tensor<f16, { [-1, -1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+        nch: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let r: i32 = pid.0;
+        let live: i32 = moe_row_live::<TG>(plan, r);
+        let dst: Tile<i32, { [8] }> = broadcast_scalar(r, const_shape![8]);
+        unsafe { quantize_rows_mx8::<NB, NB4>(a1, s1, a2, s2, h, r, dst, live, nch) };
+    }
+
+    /// `[BR, TG]` product of an NVFP4 weight tile run with two-term FP4
+    /// activation planes (rows `p * TG ..`), over `kt` BK-wide steps.
+    unsafe fn fp4_tile_product<const BR: i32, const BK: i32, const BKP: i32, const BKS: i32, const TG: i32>(
+        w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        ws: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        a1: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s1: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        a2: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s2: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        rt: i32,
+        p: i32,
+        kt: i32,
+    ) -> Tile<f32, { [BR, TG] }> {
+        let wp = w.partition(const_shape![BR, BKP]);
+        let wsp = ws.partition(const_shape![BR, BKS]);
+        let a1p = a1.partition(const_shape![TG, BKP]);
+        let a2p = a2.partition(const_shape![TG, BKP]);
+        let s1p = s1.partition(const_shape![TG, BKS]);
+        let s2p = s2.partition(const_shape![TG, BKS]);
+        let mut acc: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
+        for kk in 0i32..kt {
+            let wr: Tile<f4e2m1fnx2, { [BR, BKP] }> = wp.load([rt, kk]);
+            let wv: Tile<f4e2m1fn, { [BR, BK] }> = wr.unpack(const_shape![BR, BK]);
+            let wsc: Tile<f8e4m3fn, { [BR, BKS] }> = wsp.load([rt, kk]);
+            let x1r: Tile<f4e2m1fnx2, { [TG, BKP] }> = a1p.load([p, kk]);
+            let x1: Tile<f4e2m1fn, { [TG, BK] }> = x1r.unpack(const_shape![TG, BK]);
+            let xs1: Tile<f8e4m3fn, { [TG, BKS] }> = s1p.load([p, kk]);
+            acc = mmaf_scaled(wv, x1.transpose(), acc, wsc, xs1.transpose());
+            let x2r: Tile<f4e2m1fnx2, { [TG, BKP] }> = a2p.load([p, kk]);
+            let x2: Tile<f4e2m1fn, { [TG, BK] }> = x2r.unpack(const_shape![TG, BK]);
+            let xs2: Tile<f8e4m3fn, { [TG, BKS] }> = s2p.load([p, kk]);
+            acc = mmaf_scaled(wv, x2.transpose(), acc, wsc, xs2.transpose());
+        }
+        acc
+    }
+
+    /// `[BR, TG]` product of an MXFP8 weight tile run with two-term MXFP8
+    /// activation planes.
+    unsafe fn mx8_tile_product<const BR: i32, const BK: i32, const BKS: i32, const TG: i32>(
+        w: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        ws: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        a1: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        s1: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        a2: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        s2: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        rt: i32,
+        p: i32,
+        kt: i32,
+    ) -> Tile<f32, { [BR, TG] }> {
+        let wp = w.partition(const_shape![BR, BK]);
+        let wsp = ws.partition(const_shape![BR, BKS]);
+        let a1p = a1.partition(const_shape![TG, BK]);
+        let a2p = a2.partition(const_shape![TG, BK]);
+        let s1p = s1.partition(const_shape![TG, BKS]);
+        let s2p = s2.partition(const_shape![TG, BKS]);
+        let mut acc: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
+        for kk in 0i32..kt {
+            let wv: Tile<f8e4m3fn, { [BR, BK] }> = wp.load([rt, kk]);
+            let wsc: Tile<f8e8m0fnu, { [BR, BKS] }> = wsp.load([rt, kk]);
+            let x1: Tile<f8e4m3fn, { [TG, BK] }> = a1p.load([p, kk]);
+            let xs1: Tile<f8e8m0fnu, { [TG, BKS] }> = s1p.load([p, kk]);
+            acc = mmaf_scaled(wv, x1.transpose(), acc, wsc, xs1.transpose());
+            let x2: Tile<f8e4m3fn, { [TG, BK] }> = a2p.load([p, kk]);
+            let xs2: Tile<f8e8m0fnu, { [TG, BKS] }> = s2p.load([p, kk]);
+            acc = mmaf_scaled(wv, x2.transpose(), acc, wsc, xs2.transpose());
+        }
+        acc
+    }
+
+    /// Per-column (token) scale of a `[BR, TG]` accumulator from `gs` rows
+    /// `p * TG ..`, times the scalar `f`.
+    fn scale_cols<const BR: i32, const TG: i32>(
+        acc: Tile<f32, { [BR, TG] }>,
+        gs: &Tensor<f32, { [-1] }>,
+        p: i32,
+        f: f32,
+    ) -> Tile<f32, { [BR, TG] }> {
+        let g: Tile<f32, { [TG] }> = gs.partition(const_shape![TG]).load([p]);
+        let fb: Tile<f32, { [TG] }> = broadcast_scalar(f, const_shape![TG]);
+        let g: Tile<f32, { [1, TG] }> = (g * fb).reshape(const_shape![1, TG]);
+        acc * g.broadcast(const_shape![BR, TG])
+    }
+
+    /// NVFP4 gate_up for tile `pid.0` on the FP4 tensor cores, softcapped
+    /// SwiGLU, f16 output rows in padded order. Grid: (max_tiles, 2I / BR).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_up_fp4<
         const BR: i32,
         const HBR: i32,
         const BK: i32,
@@ -1445,186 +1877,175 @@ pub mod inkling_kernels {
         const BKS: i32,
         const TG: i32,
     >(
-        act: &Tensor<f16, { [-1, -1] }>,
-        x: &Tensor<f16, { [-1, -1] }>,
-        groups: &Tensor<i32, { [-1, -1] }>,
-        order: &Tensor<i32, { [-1] }>,
+        h: &Tensor<f16, { [-1, -1] }>,
+        a1: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s1: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        a2: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s2: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        gs: &Tensor<f32, { [-1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
         w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
-        s: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        ws: &Tensor<f8e4m3fn, { [-1, -1] }>,
         g: &Tensor<f32, { [-1] }>,
-        top_k: i32,
         row_tiles_per_expert: i32,
         k_tiles: i32,
-        hidden: i32,
-        inter: i32,
         gate_cap: f32,
         up_cap: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let (e, a, valid, k_tiles): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) =
-            unsafe { load_group::<TG>(groups, order, pid.0, k_tiles) };
-        let topk_t: Tile<i32, { [TG] }> = broadcast_scalar(top_k, const_shape![TG]);
-        let tok: Tile<i32, { [TG] }> = a / topk_t;
-        let rt: i32 = e * row_tiles_per_expert + pid.1;
-        let wp = w.partition(const_shape![BR, BKP]);
-        let sp = s.partition(const_shape![BR, BKS]);
-        let mut acc: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
-        for kk in 0i32..k_tiles {
-            let packed: Tile<f4e2m1fnx2, { [BR, BKP] }> = wp.load([rt, kk]);
-            let sc8: Tile<f8e4m3fn, { [BR, BKS] }> = sp.load([rt, kk]);
-            let wd: Tile<f16, { [BR, BK] }> = dequant_nvfp4_f16::<BR, BK, BKP, BKS>(packed, sc8);
-            let xg: Tile<f16, { [TG, BK] }> =
-                unsafe { gather_rows_f16::<TG, BK>(x, tok, hidden, kk * BK) };
-            acc = mma(wd, xg.transpose(), acc);
+        let p: i32 = pid.0;
+        let (e, _first, _cnt): (i32, i32, i32) = moe_tile_expert(plan, p);
+        let mut kt: i32 = 0i32;
+        if e < 128i32 {
+            kt = k_tiles;
         }
-        let gf_t: Tile<f32, { [1] }> = g.partition(const_shape![1]).load([e]);
+        let ec_t: Tile<i32, { [] }> = min_tile(scalar_to_tile(e), scalar_to_tile(127i32));
+        let ec: i32 = tile_to_scalar(ec_t);
+        let rt: i32 = ec * row_tiles_per_expert + pid.1;
+        let acc: Tile<f32, { [BR, TG] }> =
+            unsafe { fp4_tile_product::<BR, BK, BKP, BKS, TG>(w, ws, a1, s1, a2, s2, rt, p, kt) };
+        let gf_t: Tile<f32, { [1] }> = g.partition(const_shape![1]).load([ec]);
         let gf: f32 = tile_to_scalar(gf_t.reshape(const_shape![]));
-        let acc: Tile<f32, { [BR, TG] }> = acc * broadcast_scalar(gf, const_shape![BR, TG]);
+        let acc: Tile<f32, { [BR, TG] }> = scale_cols::<BR, TG>(acc, gs, p, gf);
         let y: Tile<f32, { [TG, HBR] }> = grouped_swiglu::<BR, HBR, TG>(acc, gate_cap, up_cap);
         let y16: Tile<f16, { [TG, HBR] }> = convert_tile(y);
-        unsafe { scatter_rows::<f16, TG, HBR>(act, y16, a, valid, inter, pid.1 * HBR) };
+        let mut hp = unsafe { h.partition_full_mut(const_shape![TG, HBR]) };
+        hp.store(y16, [p, pid.1]);
     }
 
-    /// Prefill path for NVFP4 down projection (see `moe_up_grouped_nvfp4`).
-    /// Grid: (groups, H / BR).
+    /// NVFP4 down product of tile `pid.0` into `out` rows in padded order
+    /// (`moe_combine` gathers them). Grid: (max_tiles, H / BR).
     #[cutile::entry(print_ir = false)]
-    unsafe fn moe_down_grouped_nvfp4<
-        const BR: i32,
-        const BK: i32,
-        const BKP: i32,
-        const BKS: i32,
-        const TG: i32,
-    >(
+    unsafe fn moe_down_fp4<const BR: i32, const BK: i32, const BKP: i32, const BKS: i32, const TG: i32>(
         out: &Tensor<f32, { [-1, -1] }>,
-        act: &Tensor<f16, { [-1, -1] }>,
-        groups: &Tensor<i32, { [-1, -1] }>,
-        order: &Tensor<i32, { [-1] }>,
+        a1: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s1: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        a2: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s2: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        gs: &Tensor<f32, { [-1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
         w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
-        s: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        ws: &Tensor<f8e4m3fn, { [-1, -1] }>,
         g: &Tensor<f32, { [-1] }>,
         row_tiles_per_expert: i32,
         k_tiles: i32,
-        hidden: i32,
-        inter: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let (e, a, valid, k_tiles): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) =
-            unsafe { load_group::<TG>(groups, order, pid.0, k_tiles) };
-        let rt: i32 = e * row_tiles_per_expert + pid.1;
-        let wp = w.partition(const_shape![BR, BKP]);
-        let sp = s.partition(const_shape![BR, BKS]);
-        let mut acc: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
-        for kk in 0i32..k_tiles {
-            let packed: Tile<f4e2m1fnx2, { [BR, BKP] }> = wp.load([rt, kk]);
-            let sc8: Tile<f8e4m3fn, { [BR, BKS] }> = sp.load([rt, kk]);
-            let wd: Tile<f16, { [BR, BK] }> = dequant_nvfp4_f16::<BR, BK, BKP, BKS>(packed, sc8);
-            let xg: Tile<f16, { [TG, BK] }> =
-                unsafe { gather_rows_f16::<TG, BK>(act, a, inter, kk * BK) };
-            acc = mma(wd, xg.transpose(), acc);
+        let p: i32 = pid.0;
+        let (e, _first, _cnt): (i32, i32, i32) = moe_tile_expert(plan, p);
+        let mut kt: i32 = 0i32;
+        if e < 128i32 {
+            kt = k_tiles;
         }
-        let gf_t: Tile<f32, { [1] }> = g.partition(const_shape![1]).load([e]);
+        let ec_t: Tile<i32, { [] }> = min_tile(scalar_to_tile(e), scalar_to_tile(127i32));
+        let ec: i32 = tile_to_scalar(ec_t);
+        let rt: i32 = ec * row_tiles_per_expert + pid.1;
+        let acc: Tile<f32, { [BR, TG] }> =
+            unsafe { fp4_tile_product::<BR, BK, BKP, BKS, TG>(w, ws, a1, s1, a2, s2, rt, p, kt) };
+        let gf_t: Tile<f32, { [1] }> = g.partition(const_shape![1]).load([ec]);
         let gf: f32 = tile_to_scalar(gf_t.reshape(const_shape![]));
-        let acc: Tile<f32, { [BR, TG] }> = acc * broadcast_scalar(gf, const_shape![BR, TG]);
-        unsafe { scatter_rows::<f32, TG, BR>(out, acc.transpose(), a, valid, hidden, pid.1 * BR) };
+        let acc: Tile<f32, { [BR, TG] }> = scale_cols::<BR, TG>(acc, gs, p, gf);
+        let y: Tile<f32, { [TG, BR] }> = acc.transpose();
+        let mut op = unsafe { out.partition_full_mut(const_shape![TG, BR]) };
+        op.store(y, [p, pid.1]);
     }
 
-    /// MXFP8 `[BR, 32] x [32, TG]` block product scaled per row by
-    /// `2^(e8m0 - 127)` in f32 (e4m3 -> f16 is exact; the power-of-two scale
-    /// is applied after the MMA so small scales cannot underflow f16).
-    fn mxfp8_block<const BR: i32, const TG: i32>(
-        w8: Tile<f8e4m3fn, { [BR, 32] }>,
-        sc8: Tile<f8e8m0fnu, { [BR, 1] }>,
-        xg: Tile<f16, { [TG, 32] }>,
-    ) -> Tile<f32, { [BR, TG] }> {
-        let w16: Tile<f16, { [BR, 32] }> = convert_tile(w8);
-        let zero: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
-        let prod: Tile<f32, { [BR, TG] }> = mma(w16, xg.transpose(), zero);
-        let sc: Tile<f32, { [BR, 1] }> = convert_tile(sc8);
-        prod * sc.broadcast(const_shape![BR, TG])
-    }
-
-    /// Prefill path for MXFP8 gate_up. Grid: (groups, 2I / BR).
+    /// MXFP8 gate_up on the block-scaled FP8 tensor cores. Grid: (max_tiles, 2I / BR).
     #[cutile::entry(print_ir = false)]
-    unsafe fn moe_up_grouped_mxfp8<const BR: i32, const HBR: i32, const TG: i32>(
-        act: &Tensor<f16, { [-1, -1] }>,
-        x: &Tensor<f16, { [-1, -1] }>,
-        groups: &Tensor<i32, { [-1, -1] }>,
-        order: &Tensor<i32, { [-1] }>,
+    unsafe fn moe_up_mx8<const BR: i32, const HBR: i32, const BK: i32, const BKS: i32, const TG: i32>(
+        h: &Tensor<f16, { [-1, -1] }>,
+        a1: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        s1: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        a2: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        s2: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
         w: &Tensor<f8e4m3fn, { [-1, -1] }>,
-        s: &Tensor<f8e8m0fnu, { [-1, -1] }>,
-        top_k: i32,
+        ws: &Tensor<f8e8m0fnu, { [-1, -1] }>,
         row_tiles_per_expert: i32,
         k_tiles: i32,
-        hidden: i32,
-        inter: i32,
         gate_cap: f32,
         up_cap: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let (e, a, valid, k_tiles): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) =
-            unsafe { load_group::<TG>(groups, order, pid.0, k_tiles) };
-        let topk_t: Tile<i32, { [TG] }> = broadcast_scalar(top_k, const_shape![TG]);
-        let tok: Tile<i32, { [TG] }> = a / topk_t;
-        let rt: i32 = e * row_tiles_per_expert + pid.1;
-        let wp = w.partition(const_shape![BR, 32]);
-        let sp = s.partition(const_shape![BR, 1]);
-        let mut acc: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
-        for kk in 0i32..k_tiles {
-            let w8: Tile<f8e4m3fn, { [BR, 32] }> = wp.load([rt, kk]);
-            let sc8: Tile<f8e8m0fnu, { [BR, 1] }> = sp.load([rt, kk]);
-            let xg: Tile<f16, { [TG, 32] }> =
-                unsafe { gather_rows_f16::<TG, 32>(x, tok, hidden, kk * 32i32) };
-            acc = acc + mxfp8_block::<BR, TG>(w8, sc8, xg);
+        let p: i32 = pid.0;
+        let (e, _first, _cnt): (i32, i32, i32) = moe_tile_expert(plan, p);
+        let mut kt: i32 = 0i32;
+        if e < 128i32 {
+            kt = k_tiles;
         }
+        let ec_t: Tile<i32, { [] }> = min_tile(scalar_to_tile(e), scalar_to_tile(127i32));
+        let ec: i32 = tile_to_scalar(ec_t);
+        let rt: i32 = ec * row_tiles_per_expert + pid.1;
+        let acc: Tile<f32, { [BR, TG] }> =
+            unsafe { mx8_tile_product::<BR, BK, BKS, TG>(w, ws, a1, s1, a2, s2, rt, p, kt) };
         let y: Tile<f32, { [TG, HBR] }> = grouped_swiglu::<BR, HBR, TG>(acc, gate_cap, up_cap);
         let y16: Tile<f16, { [TG, HBR] }> = convert_tile(y);
-        unsafe { scatter_rows::<f16, TG, HBR>(act, y16, a, valid, inter, pid.1 * HBR) };
+        let mut hp = unsafe { h.partition_full_mut(const_shape![TG, HBR]) };
+        hp.store(y16, [p, pid.1]);
     }
 
-    /// Prefill path for MXFP8 down projection. Grid: (groups, H / BR).
+    /// MXFP8 down product. Grid: (max_tiles, H / BR).
     #[cutile::entry(print_ir = false)]
-    unsafe fn moe_down_grouped_mxfp8<const BR: i32, const TG: i32>(
+    unsafe fn moe_down_mx8<const BR: i32, const BK: i32, const BKS: i32, const TG: i32>(
         out: &Tensor<f32, { [-1, -1] }>,
-        act: &Tensor<f16, { [-1, -1] }>,
-        groups: &Tensor<i32, { [-1, -1] }>,
-        order: &Tensor<i32, { [-1] }>,
+        a1: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        s1: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        a2: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        s2: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
         w: &Tensor<f8e4m3fn, { [-1, -1] }>,
-        s: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        ws: &Tensor<f8e8m0fnu, { [-1, -1] }>,
         row_tiles_per_expert: i32,
         k_tiles: i32,
-        hidden: i32,
-        inter: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let (e, a, valid, k_tiles): (i32, Tile<i32, { [TG] }>, Tile<bool, { [TG] }>, i32) =
-            unsafe { load_group::<TG>(groups, order, pid.0, k_tiles) };
-        let rt: i32 = e * row_tiles_per_expert + pid.1;
-        let wp = w.partition(const_shape![BR, 32]);
-        let sp = s.partition(const_shape![BR, 1]);
-        let mut acc: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
-        for kk in 0i32..k_tiles {
-            let w8: Tile<f8e4m3fn, { [BR, 32] }> = wp.load([rt, kk]);
-            let sc8: Tile<f8e8m0fnu, { [BR, 1] }> = sp.load([rt, kk]);
-            let xg: Tile<f16, { [TG, 32] }> =
-                unsafe { gather_rows_f16::<TG, 32>(act, a, inter, kk * 32i32) };
-            acc = acc + mxfp8_block::<BR, TG>(w8, sc8, xg);
+        let p: i32 = pid.0;
+        let (e, _first, _cnt): (i32, i32, i32) = moe_tile_expert(plan, p);
+        let mut kt: i32 = 0i32;
+        if e < 128i32 {
+            kt = k_tiles;
         }
-        unsafe { scatter_rows::<f32, TG, BR>(out, acc.transpose(), a, valid, hidden, pid.1 * BR) };
+        let ec_t: Tile<i32, { [] }> = min_tile(scalar_to_tile(e), scalar_to_tile(127i32));
+        let ec: i32 = tile_to_scalar(ec_t);
+        let rt: i32 = ec * row_tiles_per_expert + pid.1;
+        let acc: Tile<f32, { [BR, TG] }> =
+            unsafe { mx8_tile_product::<BR, BK, BKS, TG>(w, ws, a1, s1, a2, s2, rt, p, kt) };
+        let y: Tile<f32, { [TG, BR] }> = acc.transpose();
+        let mut op = unsafe { out.partition_full_mut(const_shape![TG, BR]) };
+        op.store(y, [p, pid.1]);
     }
 
     /// Weighted sum of the top-k expert outputs of each token (fp32, as in
-    /// `Inkling2LoopExperts`). Grid: (T, nch).
+    /// `Inkling2LoopExperts`); assignment (t, k)'s output is row `pos[t, k]`
+    /// of `expert_out`. Grid: (T, nch).
     #[cutile::entry(print_ir = false)]
     unsafe fn moe_combine(
         out: &Tensor<f32, { [-1, -1] }>,
         expert_out: &Tensor<f32, { [-1, -1] }>,
         weights: &Tensor<f32, { [-1, -1] }>,
+        pos: &Tensor<i32, { [-1, -1] }>,
         out_row0: i32,
+        hidden: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;
-        let x: Tile<f32, { [8, 256] }> = expert_out.partition(const_shape![8, 256]).load([t, c]);
+        let rows: Tile<i32, { [1, 8] }> = pos.partition(const_shape![1, 8]).load([t, 0i32]);
+        let p: PointerTile<*const f32, { [] }> = pointer_to_tile(expert_out.as_ptr());
+        let p: PointerTile<*const f32, { [1, 1] }> = p.reshape(const_shape![1, 1]);
+        let p: PointerTile<*const f32, { [8, 256] }> = p.broadcast(const_shape![8, 256]);
+        let r: Tile<i32, { [8, 1] }> = rows.reshape(const_shape![8, 1]);
+        let ldt: Tile<i32, { [8, 1] }> = broadcast_scalar(hidden, const_shape![8, 1]);
+        let cols: Tile<i32, { [256] }> = iota(const_shape![256]);
+        let c0: Tile<i32, { [256] }> = broadcast_scalar(c * 256i32, const_shape![256]);
+        let cols: Tile<i32, { [1, 256] }> = (cols + c0).reshape(const_shape![1, 256]);
+        let off: Tile<i32, { [8, 256] }> =
+            (r * ldt).broadcast(const_shape![8, 256]) + cols.broadcast(const_shape![8, 256]);
+        let addrs: PointerTile<*const f32, { [8, 256] }> = addptr_tile(p, off);
+        // SAFETY: `pos` holds rows of `expert_out` and `c * 256 + 256 <= hidden`.
+        let (x, _tok): (Tile<f32, { [8, 256] }>, Token) = unsafe {
+            load_ptr_tko(addrs, ordering::Relaxed, Some(scope::Device), None, None, None, Latency::<0>)
+        };
         let w: Tile<f32, { [1, 8] }> = weights.partition(const_shape![1, 8]).load([t, 0i32]);
         let w: Tile<f32, { [8, 1] }> = w.reshape(const_shape![8, 1]);
         let y: Tile<f32, { [256] }> = reduce_sum(x * w.broadcast(const_shape![8, 256]), 0i32);
@@ -1741,26 +2162,6 @@ pub mod inkling_kernels {
         }
         let mut op = unsafe { out.partition_full_mut(const_shape![NR, BR]) };
         op.store(acc.transpose(), [out_tile, pid.0]);
-    }
-
-    /// Q8_0 back to f16 (`w = q * s`). Grid: (rows, cols / 256).
-    #[cutile::entry(print_ir = false)]
-    unsafe fn dequantize_q8(
-        w: &Tensor<f16, { [-1, -1] }>,
-        q: &Tensor<i8, { [-1, -1] }>,
-        s: &Tensor<f16, { [-1, -1] }>,
-    ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let q8: Tile<i8, { [1, 256] }> = q.partition(const_shape![1, 256]).load([pid.0, pid.1]);
-        let qv: Tile<f32, { [1, 256] }> = convert_tile(q8);
-        let s16: Tile<f16, { [1, 8] }> = s.partition(const_shape![1, 8]).load([pid.0, pid.1]);
-        let sc: Tile<f32, { [1, 8] }> = convert_tile(s16);
-        let sc2: Tile<f32, { [8, 1] }> = sc.reshape(const_shape![8, 1]);
-        let q2: Tile<f32, { [8, 32] }> = qv.reshape(const_shape![8, 32]);
-        let y: Tile<f32, { [8, 32] }> = q2 * sc2.broadcast(const_shape![8, 32]);
-        let y16: Tile<f16, { [8, 32] }> = convert_tile(y);
-        let mut wp = unsafe { w.partition_full_mut(const_shape![1, 256]) };
-        wp.store(y16.reshape(const_shape![1, 256]), [pid.0, pid.1]);
     }
 
     /// `lowbias32` integer hash (Chris Wellons), for counter-based noise, on

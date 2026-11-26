@@ -108,7 +108,7 @@ Inkling-only flags:
 | Flag | Default | Description |
 |---|---|---|
 | `--reasoning-effort <L>` | `high` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in [0, 0.99] |
-| `--prefill-chunk <N>` | `1024` | Tokens per prefill forward pass (also sizes activation buffers, ~0.5 GB at 1024) |
+| `--prefill-chunk <N>` | `4096` | Tokens per prefill forward pass (also sizes activation buffers, ~2 GB at 4096) |
 | `--max-seq-len <N>` | `8192` | KV-cache capacity (48 caches of 8 heads x 128 dims, f16) |
 | `--temperature`, `--top-k`, `--top-p` | `1.0`, `0`, `1.0` | Sampling parameters (with `--sample`) |
 | `--mtp` | off | Speculative greedy decoding with the DSpark draft head (see below); ignored with `--sample` |
@@ -140,18 +140,19 @@ Every block follows transformers' `modeling_inkling2_loop.py`:
   scaled by 8, softcapped SwiGLU (`softcap(g, 4) * sigmoid(g) * softcap(u, 25)`),
   plus causal short convolutions after attention and after the MLP.
 
-Activations stay in f32 between ops; every op but the prefill GEMMs
-(cuBLAS, f16 inputs, f32 accumulation) is a cuTile kernel in
+Activations stay in f32 between ops; every op but the prefill dense GEMMs
+(cuBLAS on Q8_0 weights dequantized to f16, f32 accumulation) is a cuTile kernel in
 `src/inkling/kernels.rs`. Decode replays two captured CUDA graphs (one per
 conv-state ping-pong parity; token id and position are read from device
 memory) and copies back only the next token, which the graph selects
 (softcap, then argmax or Gumbel-max sampling for a plain temperature). Its
 dense projections and the unembedding are Q8_0 GEMVs (int8 + an f16 scale
 per 32 inputs, as in llama.cpp), and the experts run as per-assignment GEMVs
-that dequantize on the fly. Prefill chunks sort the routed tokens by expert and run expert-grouped
-tensor-core MoE kernels (NVFP4 dequantizes exactly to f16; MXFP8 applies
-its power-of-two block scale in f32 after each 32-wide MMA) and a
-tensor-core flash-attention variant with the gathered relative bias.
+that dequantize on the fly. Prefill chunks plan the expert assignments on
+the device (64-row tiles per expert, no host round trip, so chunks are
+enqueued back to back) and run the experts on the block-scaled FP4 / FP8
+tensor cores against two-term FP4 / MXFP8 activations, plus a tensor-core
+flash-attention variant with the gathered relative bias.
 Decode (and any chunk under 16 tokens) uses split-K attention instead: one
 CTA per (KV head, key split) handles every query head of the GQA group on
 tensor cores, and a merge kernel combines the splits with the sink logit and
@@ -164,10 +165,11 @@ fills D tokens of context. Each test runs in a fresh process:
 
 | Test | t/s |
 |---|---|
-| pp512 / pp2048 | ~3500 / ~3750 |
-| tg128 | ~140 |
-| tg128 @ d4096 | ~134 |
-| tg128 @ d16384 | ~126 |
+| pp512 / pp2048 | ~7100 / ~9350 |
+| pp4096 / pp16384 | ~10200 / ~9700 |
+| tg128 | ~146 |
+| tg128 @ d4096 | ~142 |
+| tg128 @ d16384 | ~136 |
 
 Inkling-only environment variables:
 
@@ -177,7 +179,7 @@ Inkling-only environment variables:
 | `GROUT_INKLING_MOE_LATENCY` | `2` | Load-pipelining hint of the decode expert GEMVs |
 | `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` | `32`, `16` | Key splits of decode attention for global / sliding layers (powers of two <= 64) |
 | `GROUT_INKLING_ATTN_MIN_TILES` | `1` | Minimum 64-key tiles per split |
-| `GROUT_INKLING_VERIFY_MOE` | `grouped` | `gemv` runs `--mtp` verify chunks on the per-assignment expert GEMVs instead |
+| `GROUT_INKLING_VERIFY_MOE` | `gemv` | `grouped` runs `--mtp` verify chunks on the prefill block-scaled expert kernels instead (slower at 8 tokens) |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
 
 ### Speculative decoding (`--mtp`)
@@ -196,22 +198,23 @@ The target verifies the anchor and the 7 drafts in one 8-token forward that
 does not advance it: every row gets logits and a device argmax, and the conv
 states are not advanced but their inputs are recorded, so `commit(k + 1)`
 can rebuild the state after any accepted prefix with one kernel. The verify
-MoE groups the routed tokens by expert on the device, and its dense
-projections and unembedding use the same Q8_0 weights as decode (8-row
-tensor-core GEMM), so verify logits stay within ~3e-4 of decode's. The
+MoE runs decode's per-assignment expert GEMVs, and its dense projections and
+unembedding use the same Q8_0 weights as decode (8-row tensor-core GEMM), so
+verify logits stay within a few 1e-4 of decode's (more where a routing
+near-tie flips an expert). The
 commit, draft and verify phases each replay a captured CUDA graph, with one
 small upload and one readback per round. Greedy output matches plain greedy
 decoding except where MoE-routing near-ties flip a token.
 
-Greedy decode on an RTX 5090 (CLI, 256 new tokens, one warmup run, fresh
+Greedy decode on an RTX 5090 (2026-11-26; CLI, up to 256 new tokens, one warmup run, fresh
 process each; acceptance depends on the text):
 
 | Prompt | ctx | tokens/round | plain tok/s | `--mtp` tok/s |
 |---|--:|--:|--:|--:|
-| sky (one sentence) | 26 | 2.97 | 140 | 155 |
-| Python Fibonacci function | 35 | 3.16 | 140 | 160 |
-| three facts about the Moon | 22 | 2.36 | 140 | 121 |
-| translate to French | 44 | 2.23 | 140 | 114 |
+| sky (one sentence) | 26 | 3.00 | 153 | 157 |
+| Python Fibonacci function | 28 | 2.97 | 153 | 156 |
+| three facts about the Moon | 22 | 2.36 | 153 | 123 |
+| translate to French | 34 | 2.58 | 153 | 134 |
 
 A verify round costs ~19 ms of GPU time against ~7 ms for a decode step,
 mostly because 8 tokens route to ~51 distinct experts per layer (8 for one

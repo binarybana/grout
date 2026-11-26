@@ -18,8 +18,19 @@
 //! with one tile; the rest are working buffers. The host only juggles slot
 //! indices, so prefill chunks and single-token decode share one code path.
 //!
-//! GEMMs run on cuBLAS (f16 in, f32 out, f32 accumulate); everything else is
-//! a cuTile kernel from `kernels.rs`.
+//! # Number formats
+//! - Dense projections (q/k/v/o, output head) are Q8_0. Decode multiplies
+//!   them with the `gemv_q8` cuTile kernel and chunks of up to 8 tokens
+//!   (speculative verify) with `gemm_q8_rows`; longer chunks dequantize each
+//!   matrix to f16 and use cuBLAS (f32 accumulate). See `dense`.
+//! - Routed experts keep the checkpoint's NVFP4 / MXFP8 bits. Decode runs
+//!   (and verify) per-assignment GEMVs; prefill runs them on the block-scaled FP4 / FP8
+//!   tensor cores with two-term activations (see `experts_grouped`), planned
+//!   on the device so a prefill chunk never waits on the host.
+//! - The router and message-gate down projections stay f16 on cuBLAS;
+//!   activations, norms and the attention-residual mixes are f32.
+//!
+//! Everything else is a cuTile kernel from `kernels.rs`.
 
 use super::config::{
     CONV_K, HEAD_DIM, HIDDEN, INTERMEDIATE, InklingConfig, KV_DIM, MAX_BLOCK_SLOTS, MTP_BLOCK,
@@ -27,20 +38,19 @@ use super::config::{
 };
 use super::dspark::Dspark;
 use super::dspark_kernels::{
-    argmax_final, argmax_partial, conv_commit, conv_history, moe_group_device, rms_norm_f32out,
+    argmax_final, argmax_partial, conv_commit, conv_history, rms_norm_f32out,
 };
 use super::kernels::{
-    attention_merge_grouped, attention_prefill, attention_split_grouped, conv_state_update, depth_attn, embed_norm,
-    gemm_q8_rows, gemv_q8,
-    hidden_conv,
-    kv_conv_cache, moe_combine, moe_down_grouped_mxfp8, moe_down_grouped_nvfp4, moe_down_mxfp8,
-    moe_down_nvfp4, moe_up_grouped_mxfp8, moe_up_grouped_nvfp4, moe_up_mxfp8, moe_up_nvfp4,
-    logits_select, msg_gate_apply, msg_gate_down, msg_gate_prep, q_post, rel_table, rms_norm_f16out, route_topk,
-    select_reduce,
+    attention_merge_grouped, attention_prefill, attention_split_grouped, depth_attn, embed_norm,
+    gemm_q8_rows, gemv_q8, hidden_conv, kv_conv_cache, logits_select, moe_combine, moe_count,
+    moe_down_fp4, moe_down_mx8, moe_down_mxfp8, moe_down_nvfp4, moe_pack_fp4, moe_pack_mx8,
+    moe_plan, moe_quant_fp4, moe_quant_mx8, moe_up_fp4, moe_up_mx8, moe_up_mxfp8, moe_up_nvfp4,
+    msg_gate_apply, msg_gate_apply_rows, msg_gate_down_rows, msg_gate_prep, q8_dequant, q_post,
+    rel_table, rms_norm_f16out, route_topk, select_reduce,
 };
 use super::weights::{
-    self, DTensor, ExpertWeights, KV_SIDE_ROWS_MAX, LayerWeights, MessageGate, ModelWeights,
-    Q8Weight, Q_SIDE_ROWS, QS_GATE, QS_REL, QS_SINK,
+    self, DTensor, ExpertWeights, KV_SIDE_ROWS_MAX, LayerWeights, MessageGate, ModelWeights, Q8Weight,
+    Q_SIDE_ROWS, QS_GATE, QS_REL, QS_SINK,
 };
 use crate::cublas::gemm_f16_f32out_raw;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -51,6 +61,7 @@ use cutile::cuda_core::{IntoResult, sys as cu_sys};
 use cutile::cuda_core::{
     Context, PinnedHostBuffer, Stream, memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async,
 };
+use cutile::cuda_core::{f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::Tensor;
 use cutile::tile_kernel::TileKernel;
 use rand::Rng;
@@ -64,14 +75,10 @@ const CHUNK: usize = 256;
 const NCH: i32 = (HIDDEN / CHUNK) as i32;
 /// Single-tile row width (>= H) for per-row RMS norms: one load per row.
 const ROW_CH: usize = weights::MESSAGE_GATE_HALF;
-/// Message gate (decode): down-projection rows and hidden columns per CTA.
-const MSG_GATE_ROWS: usize = 4;
-/// Chunks shorter than this use the fused `msg_gate_down`, which re-reads
-/// the projection per token; longer ones norm into `gcat` and run a GEMM.
-const MSG_GATE_FUSED_MAX_TOKENS: usize = 16;
-const MSG_APPLY_COLS: usize = 64;
 /// Chunk width for depth attention, which holds 8 block states per chunk.
 const DEPTH_CH: usize = 1024;
+/// Tokens per CTA for kernels that reuse a weight tile across tokens.
+const TOKEN_BLOCK: usize = 16;
 
 const fn chunks(width: usize) -> i32 {
     HIDDEN.div_ceil(width) as i32
@@ -200,17 +207,20 @@ const PREFILL_ATTN_BN: usize = 64;
 /// Chunks of at least this many tokens use the expert-grouped tensor-core
 /// MoE kernels; smaller ones (decode) use the per-assignment GEMVs.
 const GROUPED_MOE_MIN_TOKENS: usize = 8;
-/// Assignments per expert group (the MMA's N dimension).
-const MOE_GROUP: usize = 16;
-/// Expert assignments of a verify chunk (`moe_group_device` handles at most
-/// this many, with at most `MOE_GROUP` tokens).
-const VERIFY_ASSIGN: usize = MTP_BLOCK * TOP_K;
-/// Group size (MMA N) of the verify MoE: a token picks an expert at most
-/// once, so an expert gets at most `MTP_BLOCK` verify assignments.
-const VERIFY_MOE_GROUP: usize = MTP_BLOCK;
-/// Grouped-MoE weight rows per CTA and NVFP4 K step.
-const MOE_GROUPED_BR: usize = 64;
-const MOE_GROUPED_BK: usize = 64;
+/// Assignment rows per expert tile (the MMA's N dimension). Narrower tiles
+/// waste less padding on short chunks, but cuTile's block-scaled MMA runs
+/// them 2-3x slower per FLOP, so even a 512-token chunk is faster at 64.
+const MOE_TG: usize = 64;
+/// Grouped-MoE weight rows per CTA and K step (block-scaled MMA).
+const MOE_BR: usize = 128;
+const MOE_BK: usize = 128;
+/// MXFP8 K step (128 spills registers with two activation terms).
+const MOE_MX8_BK: usize = 64;
+
+/// Upper bound on the tiles of `n_assign` assignments in `tg`-row tiles.
+fn moe_max_tiles(n_assign: usize, tg: usize) -> usize {
+    n_assign.div_ceil(tg) + NUM_EXPERTS
+}
 
 /// `gemv_q8` K step (divides every Q8_0 weight's K) and load latency hint.
 const Q8_BK: usize = 256;
@@ -348,6 +358,54 @@ pub(super) struct FwdMode {
     pub verify: bool,
 }
 
+/// Device-side expert plan and the quantized activation planes of the
+/// prefill MoE path, in padded per-expert row order (see `kernels::moe_plan`).
+struct MoePlanes {
+    counts: DTensor<i32>,
+    /// `[t_max, TOP_K]` rank of each assignment within its expert.
+    rank: DTensor<i32>,
+    /// `[3, NUM_EXPERTS]`: first tile, end tile, count.
+    plan: DTensor<i32>,
+    /// `[t_max, TOP_K]` padded row of each assignment.
+    pos: DTensor<i32>,
+    /// `[rows, I]` f16 SwiGLU output, and the same as `[rows, I / 128, 128]`.
+    h: DTensor<f16>,
+    h3: DTensor<f16>,
+    /// `xin` as `[3 * t_max, H / 128, 128]`.
+    xin3: DTensor<f16>,
+    fp4_up: Fp4Planes,
+    fp4_down: Fp4Planes,
+    mx8_up: Mx8Planes,
+    mx8_down: Mx8Planes,
+}
+
+/// Two-term NVFP4 activation rows: codes, e4m3 scales per 16, f32 row scale.
+struct Fp4Planes {
+    a1: DTensor<f4e2m1fnx2>,
+    s1: DTensor<f8e4m3fn>,
+    a2: DTensor<f4e2m1fnx2>,
+    s2: DTensor<f8e4m3fn>,
+    gs: DTensor<f32>,
+    /// The same planes as `[rows, K / 128, 64 | 8]` (written per 128 columns).
+    a1_3: DTensor<f4e2m1fnx2>,
+    s1_3: DTensor<f8e4m3fn>,
+    a2_3: DTensor<f4e2m1fnx2>,
+    s2_3: DTensor<f8e4m3fn>,
+}
+
+/// Two-term MXFP8 activation rows: e4m3 codes, e8m0 scales per 32.
+struct Mx8Planes {
+    a1: DTensor<f8e4m3fn>,
+    s1: DTensor<f8e8m0fnu>,
+    a2: DTensor<f8e4m3fn>,
+    s2: DTensor<f8e8m0fnu>,
+    /// The same planes as `[rows, K / 128, 128 | 4]`.
+    a1_3: DTensor<f8e4m3fn>,
+    s1_3: DTensor<f8e8m0fnu>,
+    a2_3: DTensor<f8e4m3fn>,
+    s2_3: DTensor<f8e8m0fnu>,
+}
+
 pub(super) struct Buffers {
     /// `[NUM_SLOTS * t_max, H]` and the same storage as `[NUM_SLOTS, t_max, H]`.
     st: DTensor<f32>,
@@ -374,18 +432,20 @@ pub(super) struct Buffers {
     topk_idx: DTensor<i32>,
     topk_idx_flat: DTensor<i32>,
     topk_w: DTensor<f32>,
-    /// Identity assignment order for the decode GEMVs.
+    /// Identity assignment order for the decode GEMVs, and the same as
+    /// `[t_max, TOP_K]` (the decode `moe_combine` row of each assignment).
     order: DTensor<i32>,
-    /// Prefill: assignments sorted by expert, and `(expert, start, count, _)`
-    /// groups of at most `MOE_GROUP` consecutive entries.
-    sorted_order: DTensor<i32>,
-    groups: DTensor<i32>,
+    order2: DTensor<i32>,
     act16: DTensor<f16>,
+    moe: MoePlanes,
     expert_out: DTensor<f32>,
     /// `[t_max, 2 * ROW_CH]` f16 message-gate GEMM input (prefill): `rms(h)`
     /// and `rms(message)` each zero-padded to `ROW_CH` columns.
     gcat: DTensor<f16>,
     g64: DTensor<f32>,
+    /// f16 scratch for each dequantized Q8_0 weight shape `(rows, cols)`
+    /// used by prefill GEMMs.
+    wdq: Vec<(usize, usize, DTensor<f16>)>,
     pub(super) ids: DTensor<u32>,
     /// `[1]` position of the chunk's first token (read by the kernels).
     pub(super) pos: DTensor<i32>,
@@ -517,8 +577,11 @@ pub struct InklingEngine {
     /// Layer visits whose input `h` is tapped for the draft (the fourth tap
     /// is the final-norm output).
     tap_visits: [usize; MTP_TAPS - 1],
-    /// Verify uses the expert-grouped MoE kernels with device-side grouping
-    /// (`GROUT_INKLING_VERIFY_MOE=gemv` selects the per-assignment GEMVs).
+    /// Verify runs the per-assignment MoE GEMVs, decode's own kernels (so
+    /// verify logits track decode's); `GROUT_INKLING_VERIFY_MOE=grouped`
+    /// selects the prefill block-scaled kernels instead, which pad every
+    /// expert's one or two verify assignments to a 64-row tile and measured
+    /// ~25 vs ~19 ms per speculative round on an RTX 5090.
     verify_grouped_moe: bool,
     /// The DSpark draft head, when loaded (`load_mtp`).
     pub(super) dspark: Option<Dspark>,
@@ -629,6 +692,68 @@ impl InklingEngine {
                 vec![1],
             )
         });
+        let zeros_bytes = |shape: &[usize]| -> Result<DTensor<u8>> {
+            Ok(Arc::new(
+                api::zeros::<u8>(shape)
+                    .sync_on(&stream)
+                    .map_err(|e| anyhow!("alloc: {e:?}"))?,
+            ))
+        };
+        let moe_rows = MOE_TG * moe_max_tiles(t_max * TOP_K, MOE_TG);
+        let fp4_planes = |k: usize| -> Result<Fp4Planes> {
+            let codes = |k: usize| -> Result<DTensor<f4e2m1fnx2>> {
+                zeros_bytes(&[moe_rows, k / 2])?
+                    .reinterpret::<f4e2m1fnx2>(&[moe_rows, k / 2])
+                    .map_err(|e| anyhow!("{e:?}"))
+            };
+            let scales = |k: usize| -> Result<DTensor<f8e4m3fn>> {
+                zeros_bytes(&[moe_rows, k / 16])?
+                    .reinterpret::<f8e4m3fn>(&[moe_rows, k / 16])
+                    .map_err(|e| anyhow!("{e:?}"))
+            };
+            let (a1, s1, a2, s2) = (codes(k)?, scales(k)?, codes(k)?, scales(k)?);
+            let v3 = |t: &DTensor<f4e2m1fnx2>| t.reinterpret::<f4e2m1fnx2>(&[moe_rows, k / 128, 64]);
+            let w3 = |t: &DTensor<f8e4m3fn>| t.reinterpret::<f8e4m3fn>(&[moe_rows, k / 128, 8]);
+            Ok(Fp4Planes {
+                a1_3: v3(&a1).map_err(|e| anyhow!("{e:?}"))?,
+                s1_3: w3(&s1).map_err(|e| anyhow!("{e:?}"))?,
+                a2_3: v3(&a2).map_err(|e| anyhow!("{e:?}"))?,
+                s2_3: w3(&s2).map_err(|e| anyhow!("{e:?}"))?,
+                a1,
+                s1,
+                a2,
+                s2,
+                gs: zeros_f32(&[moe_rows])?,
+            })
+        };
+        let mx8_planes = |k: usize| -> Result<Mx8Planes> {
+            let codes = |k: usize| -> Result<DTensor<f8e4m3fn>> {
+                zeros_bytes(&[moe_rows, k])?
+                    .reinterpret::<f8e4m3fn>(&[moe_rows, k])
+                    .map_err(|e| anyhow!("{e:?}"))
+            };
+            let scales = |k: usize| -> Result<DTensor<f8e8m0fnu>> {
+                zeros_bytes(&[moe_rows, k / 32])?
+                    .reinterpret::<f8e8m0fnu>(&[moe_rows, k / 32])
+                    .map_err(|e| anyhow!("{e:?}"))
+            };
+            let (a1, s1, a2, s2) = (codes(k)?, scales(k)?, codes(k)?, scales(k)?);
+            let v3 = |t: &DTensor<f8e4m3fn>| t.reinterpret::<f8e4m3fn>(&[moe_rows, k / 128, 128]);
+            let w3 = |t: &DTensor<f8e8m0fnu>| t.reinterpret::<f8e8m0fnu>(&[moe_rows, k / 128, 4]);
+            Ok(Mx8Planes {
+                a1_3: v3(&a1).map_err(|e| anyhow!("{e:?}"))?,
+                s1_3: w3(&s1).map_err(|e| anyhow!("{e:?}"))?,
+                a2_3: v3(&a2).map_err(|e| anyhow!("{e:?}"))?,
+                s2_3: w3(&s2).map_err(|e| anyhow!("{e:?}"))?,
+                a1,
+                s1,
+                a2,
+                s2,
+            })
+        };
+        let order = zeros_i32(&[t_max * TOP_K])?;
+        let xin = zeros_f16(&[3 * t_max, HIDDEN])?;
+        let moe_h = zeros_f16(&[moe_rows, INTERMEDIATE])?;
         let b = Buffers {
             st,
             st3,
@@ -637,7 +762,7 @@ impl InklingEngine {
             vs_static: zeros_f32(&[t_max, KV_DIM])?,
             ks_dynamic: zeros_f32(&[t_max, KV_SIDE_ROWS_MAX])?,
             vs_dynamic: zeros_f32(&[t_max, KV_SIDE_ROWS_MAX])?,
-            xin: zeros_f16(&[3 * t_max, HIDDEN])?,
+            xin: xin.clone(),
             q16: zeros_f16(&[t_max, NUM_HEADS, HEAD_DIM])?,
             rel: zeros_f32(&[t_max, NUM_HEADS, REL_EXTENT])?,
             attn16: zeros_f16(&[t_max, Q_DIM])?,
@@ -646,13 +771,40 @@ impl InklingEngine {
             topk_idx,
             topk_idx_flat,
             topk_w: zeros_f32(&[t_max, TOP_K])?,
-            order: zeros_i32(&[t_max * TOP_K])?,
-            sorted_order: zeros_i32(&[t_max * TOP_K])?,
-            groups: zeros_i32(&[t_max * TOP_K, 4])?,
+            order2: order
+                .reinterpret::<i32>(&[t_max, TOP_K])
+                .map_err(|e| anyhow!("{e:?}"))?,
+            order,
+            moe: MoePlanes {
+                counts: zeros_i32(&[NUM_EXPERTS])?,
+                rank: zeros_i32(&[t_max, TOP_K])?,
+                plan: zeros_i32(&[3, NUM_EXPERTS])?,
+                pos: zeros_i32(&[t_max, TOP_K])?,
+                h3: moe_h
+                    .reinterpret::<f16>(&[moe_rows, INTERMEDIATE / 128, 128])
+                    .map_err(|e| anyhow!("{e:?}"))?,
+                h: moe_h,
+                xin3: xin
+                    .reinterpret::<f16>(&[3 * t_max, HIDDEN / 128, 128])
+                    .map_err(|e| anyhow!("{e:?}"))?,
+                fp4_up: fp4_planes(HIDDEN)?,
+                fp4_down: fp4_planes(INTERMEDIATE)?,
+                mx8_up: mx8_planes(HIDDEN)?,
+                mx8_down: mx8_planes(INTERMEDIATE)?,
+            },
             act16: zeros_f16(&[t_max * TOP_K, INTERMEDIATE])?,
-            expert_out: zeros_f32(&[t_max * TOP_K, HIDDEN])?,
+            expert_out: zeros_f32(&[moe_rows, HIDDEN])?,
             gcat: zeros_f16(&[t_max, 2 * ROW_CH])?,
             g64: zeros_f32(&[t_max, super::config::GATE_RANK])?,
+            wdq: [
+                (Q_SIDE_ROWS, HIDDEN),
+                (KV_DIM, HIDDEN),
+                (KV_SIDE_ROWS_MAX, HIDDEN),
+                (HIDDEN, Q_DIM),
+            ]
+            .into_iter()
+            .map(|(m, k)| Ok((m, k, zeros_f16(&[m, k])?)))
+            .collect::<Result<_>>()?,
             ids: Arc::new(
                 api::zeros::<u32>(&[t_max])
                     .sync_on(&stream)
@@ -767,7 +919,7 @@ impl InklingEngine {
             moe_tiles: MoeTiles::from_env()?,
             attn_splits,
             tap_visits,
-            verify_grouped_moe: std::env::var("GROUT_INKLING_VERIFY_MOE").as_deref() != Ok("gemv"),
+            verify_grouped_moe: std::env::var("GROUT_INKLING_VERIFY_MOE").as_deref() == Ok("grouped"),
             dspark: None,
             spec_graphs: Default::default(),
             spec_host: vec![0; 8],
@@ -917,37 +1069,30 @@ impl InklingEngine {
         unsafe { gemm_f16_f32out_raw(ctx, dptr(w), x_ptr, out_ptr, m, n, k) }
     }
 
-    /// `out[out_row0 + i, :] = x[x_row0 + i, :] · w^T` for `i < n`: the Q8_0
-    /// GEMV for a single token (decode), `gemm_q8_rows` for up to `Q8_ROWS`
-    /// tokens (speculative verify, short prefill tails), cuBLAS on the f16
-    /// weights for longer chunks. Keeping short chunks on Q8_0 keeps verify
-    /// numerically close to decode (and halves its dense weight reads).
+    /// `out[out_row0 + i, :] = x[x_row0 + i, :] · w^T` for `i < n`, f32 out
+    /// (row stride `w.rows`): the Q8_0 GEMV for a single token (decode),
+    /// `gemm_q8_rows` for up to `Q8_ROWS` tokens (speculative verify, short
+    /// prefill tails), and for longer chunks a dequantization of `w` to f16
+    /// followed by cuBLAS. Keeping short chunks on Q8_0 arithmetic keeps
+    /// verify numerically close to decode.
     ///
     /// `gemm_q8_rows` writes whole `Q8_ROWS`-row tiles: rows `n..Q8_ROWS` of
     /// `out` past the chunk receive junk, so every `out` here is a per-chunk
     /// scratch buffer of at least `Q8_ROWS` rows.
     #[allow(clippy::too_many_arguments)]
-    fn proj(
+    fn dense(
         &self,
         ctx: &ExecutionContext,
-        w16: Option<&Tensor<f16>>,
-        q8: &Q8Weight,
+        w: &Q8Weight,
         x: &Tensor<f16>,
         x_row0: usize,
         n: usize,
         out: &Tensor<f32>,
         out_row0: usize,
     ) -> Result<()> {
-        let (m, k) = (q8.rows, q8.cols);
+        let (m, k) = (w.rows, w.cols);
         debug_assert_eq!(x.shape()[1] as usize, k);
         debug_assert_eq!(out.shape()[1] as usize, m);
-        if n > 1 && (n <= Q8_ROWS || w16.is_none()) {
-            ensure!(
-                n <= Q8_ROWS && x_row0 % Q8_ROWS == 0 && out_row0 % Q8_ROWS == 0,
-                "Q8_0 rows GEMM for {n} rows at x row {x_row0}, out row {out_row0}"
-            );
-            return self.gemm_q8_rows(ctx, q8, x, x_row0 / Q8_ROWS, out, out_row0 / Q8_ROWS);
-        }
         if n == 1 {
             // Rows per CTA, measured on an RTX 5090 (`inkling_gemv_bench`):
             // k/v (1056 rows) 8, o_proj (2304) 16, q_side (6552) 64,
@@ -962,8 +1107,8 @@ impl InklingEngine {
                 gemv_q8(
                     out,
                     x,
-                    &*q8.q,
-                    &*q8.s,
+                    &*w.q,
+                    &*w.s,
                     x_row0 as i32,
                     out_row0 as i32,
                     (k / Q8_BK) as i32,
@@ -980,8 +1125,30 @@ impl InklingEngine {
             .map_err(kerr("gemv_q8"))?;
             return Ok(());
         }
+        if n <= Q8_ROWS {
+            ensure!(
+                x_row0 % Q8_ROWS == 0 && out_row0 % Q8_ROWS == 0,
+                "Q8_0 rows GEMM for {n} rows at x row {x_row0}, out row {out_row0}"
+            );
+            return self.gemm_q8_rows(ctx, w, x, x_row0 / Q8_ROWS, out, out_row0 / Q8_ROWS);
+        }
+        let wdq = &self
+            .b
+            .wdq
+            .iter()
+            .find(|(r, c, _)| (*r, *c) == (m, k))
+            .with_context(|| format!("no dequant scratch for a {m}x{k} weight"))?
+            .2;
+        let (br, bk) = (64usize, 128usize);
+        unsafe {
+            q8_dequant(&**wdq, &*w.q, &*w.s)
+                .generics(vec![br.to_string(), bk.to_string(), (bk / 32).to_string()])
+                .grid((m.div_ceil(br) as u32, (k / bk) as u32, 1))
+                .execute(ctx)
+        }
+        .map_err(kerr("q8_dequant"))?;
         let out_ptr = dptr(out) + (out_row0 * m * 4) as u64;
-        self.gemm(ctx, w16.unwrap(), m, k, x, x_row0, n, out_ptr)
+        self.gemm(ctx, wdq, m, k, x, x_row0, n, out_ptr)
     }
 
     /// `gemm_q8_rows` over `Q8_ROWS`-row tile `x_tile` of `x` into tile
@@ -1021,6 +1188,12 @@ impl InklingEngine {
         out_slot0: usize,
         t: usize,
     ) -> Result<()> {
+        // Decode spreads the output over CTAs; long chunks have parallelism.
+        let (och, out_chunks, ctas) = if t < TOKEN_BLOCK {
+            (CHUNK, 1, NCH as usize)
+        } else {
+            (DEPTH_CH, chunks(DEPTH_CH) as usize, 1)
+        };
         unsafe {
             depth_attn(
                 &*self.b.st3,
@@ -1032,9 +1205,10 @@ impl InklingEngine {
                 1.0 / HIDDEN as f32,
                 1.0e-6f32,
                 1.0 / (HIDDEN as f32).sqrt(),
+                out_chunks as i32,
             )
-            .generics(vec![DEPTH_CH.to_string()])
-            .grid((t as u32, nq as u32, 1))
+            .generics(vec![DEPTH_CH.to_string(), och.to_string()])
+            .grid((t as u32, nq as u32, ctas as u32))
             .execute(ctx)
         }
         .map_err(kerr("depth_attn"))?;
@@ -1049,6 +1223,11 @@ impl InklingEngine {
         out_block: usize,
         t: usize,
     ) -> Result<()> {
+        let (och, out_chunks, ctas) = if t < TOKEN_BLOCK {
+            (CHUNK, 1, NCH as usize)
+        } else {
+            (ROW_CH, 1, 1)
+        };
         unsafe {
             rms_norm_f16out(
                 &*self.b.xin,
@@ -1059,9 +1238,10 @@ impl InklingEngine {
                 chunks(ROW_CH),
                 1.0 / HIDDEN as f32,
                 self.cfg.text.rms_norm_eps,
+                out_chunks as i32,
             )
-            .generics(vec![ROW_CH.to_string()])
-            .grid((t as u32, 1, 1))
+            .generics(vec![ROW_CH.to_string(), och.to_string()])
+            .grid((t as u32, ctas as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("rms_norm_f16out"))?;
@@ -1079,25 +1259,7 @@ impl InklingEngine {
         t: usize,
     ) -> Result<()> {
         let rank = super::config::GATE_RANK;
-        if t < MSG_GATE_FUSED_MAX_TOKENS {
-            unsafe {
-                msg_gate_down(
-                    &*self.b.g64,
-                    &*self.b.st,
-                    &*gate.down,
-                    self.slot_row0(h_slot),
-                    self.slot_row0(m_slot),
-                    NCH,
-                    (ROW_CH / CHUNK) as i32,
-                    1.0 / HIDDEN as f32,
-                    self.cfg.text.rms_norm_eps,
-                )
-                .generics(vec![MSG_GATE_ROWS.to_string()])
-                .grid((t as u32, (rank / MSG_GATE_ROWS) as u32, 1))
-                .execute(ctx)
-            }
-            .map_err(kerr("msg_gate_down"))?;
-        } else {
+        if t >= TOKEN_BLOCK {
             unsafe {
                 msg_gate_prep(
                     &*self.b.gcat,
@@ -1123,37 +1285,74 @@ impl InklingEngine {
                 t,
                 dptr(&self.b.g64),
             )?;
+        } else {
+            // One rank row per CTA (64 CTAs) streaming 1024-wide chunks.
+            let (rb, kc) = (1usize, 1024usize);
+            unsafe {
+                msg_gate_down_rows(
+                    &*self.b.g64,
+                    &*self.b.st,
+                    &*gate.down,
+                    self.slot_row0(h_slot),
+                    self.slot_row0(m_slot),
+                    chunks(kc),
+                    (ROW_CH / kc) as i32,
+                    1.0 / HIDDEN as f32,
+                    self.cfg.text.rms_norm_eps,
+                )
+                .generics(vec![rb.to_string(), kc.to_string()])
+                .grid((t as u32, (rank / rb) as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("msg_gate_down_rows"))?;
         }
-        // Narrow column tiles spread a decode token over more CTAs; prefill
-        // has enough tokens and prefers wide ones.
-        let apply_cols = if t < MSG_GATE_FUSED_MAX_TOKENS { MSG_APPLY_COLS } else { CHUNK };
-        unsafe {
-            msg_gate_apply(
-                &*self.b.st,
-                &*self.b.st,
-                &*self.b.g64,
-                &*gate.forget,
-                &*gate.gain,
-                self.slot_row0(h_slot),
-                self.slot_row0(m_slot),
-                self.slot_row0(out_slot),
-            )
-            .generics(vec![apply_cols.to_string()])
-            .grid((t as u32, (HIDDEN / apply_cols) as u32, 1))
-            .execute(ctx)
+        if t >= TOKEN_BLOCK {
+            unsafe {
+                msg_gate_apply(
+                    &*self.b.st3,
+                    &*self.b.g64,
+                    &*gate.forget,
+                    &*gate.gain,
+                    h_slot as i32,
+                    m_slot as i32,
+                    out_slot as i32,
+                )
+                .generics(vec![TOKEN_BLOCK.to_string()])
+                .grid((t.div_ceil(TOKEN_BLOCK) as u32, NCH as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("msg_gate_apply"))?;
+        } else {
+            const CW: usize = 32;
+            unsafe {
+                msg_gate_apply_rows(
+                    &*self.b.st,
+                    &*self.b.g64,
+                    &*gate.forget,
+                    &*gate.gain,
+                    self.slot_row0(h_slot),
+                    self.slot_row0(m_slot),
+                    self.slot_row0(out_slot),
+                )
+                .generics(vec![CW.to_string()])
+                .grid((t as u32, (HIDDEN / CW) as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("msg_gate_apply_rows"))?;
         }
-        .map_err(kerr("msg_gate_apply"))?;
         Ok(())
     }
 
-    /// Advances a conv state by `t` inputs (ping-pong `old` -> `new`), or in
-    /// verify mode records `old` plus the inputs as history `hist_conv` (the
-    /// conv index `ci * 2 + which`) of `hist` for `commit`.
+    /// Speculative verify: records conv history `hist_conv` (the conv index
+    /// `ci * 2 + which`) of `hist` as `old` (the state before the chunk) plus
+    /// the chunk's `t` inputs, so `conv_commit` can rebuild the state after
+    /// any accepted prefix. The conv kernels still advance the ping-pong
+    /// state into the other parity, but verify never flips the parity, so
+    /// that write is scratch. No-op outside verify (`verify` is `None`).
     #[allow(clippy::too_many_arguments)]
-    fn conv_state_update(
+    fn conv_history(
         &self,
         ctx: &ExecutionContext,
-        new: &Tensor<f32>,
         old: &Tensor<f32>,
         src: &Tensor<f32>,
         src_row0: i32,
@@ -1161,28 +1360,22 @@ impl InklingEngine {
         t: usize,
         verify: Option<(&Tensor<f32>, usize)>,
     ) -> Result<()> {
-        if let Some((hist, hist_conv)) = verify {
-            unsafe {
-                conv_history(
-                    hist,
-                    old,
-                    src,
-                    (hist_conv * HIST_ROWS) as i32,
-                    src_row0,
-                    t as i32,
-                )
-                .grid(((channels / 128) as u32, 1, 1))
-                .execute(ctx)
-            }
-            .map_err(kerr("conv_history"))?;
+        let Some((hist, hist_conv)) = verify else {
             return Ok(());
-        }
+        };
         unsafe {
-            conv_state_update(new, old, src, src_row0, 0i32, t as i32)
-                .grid(((channels / 128) as u32, 1, 1))
-                .execute(ctx)
+            conv_history(
+                hist,
+                old,
+                src,
+                (hist_conv * HIST_ROWS) as i32,
+                src_row0,
+                t as i32,
+            )
+            .grid(((channels / 128) as u32, 1, 1))
+            .execute(ctx)
         }
-        .map_err(kerr("conv_state_update"))?;
+        .map_err(kerr("conv_history"))?;
         Ok(())
     }
 
@@ -1264,17 +1457,16 @@ impl InklingEngine {
 
         // --- projections
         let a = &lw.attn;
-        debug_assert_eq!(a.q_side_q8.rows, Q_SIDE_ROWS);
-        self.proj(ctx, Some(&a.q_side), &a.q_side_q8, &self.b.xin, 0, t, &self.b.qs, 0)?;
+        debug_assert_eq!(a.q_side.rows, Q_SIDE_ROWS);
+        self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0)?;
         let (ks, vs) = if a.dynamic_conv {
             (&self.b.ks_dynamic, &self.b.vs_dynamic)
         } else {
             (&self.b.ks_static, &self.b.vs_static)
         };
         debug_assert_eq!(ks.shape()[1] as usize, a.kv_rows);
-        let (xk_row, xv_row) = (k_block * self.t_max, v_block * self.t_max);
-        self.proj(ctx, Some(&a.k_side), &a.k_side_q8, &self.b.xin, xk_row, t, ks, 0)?;
-        self.proj(ctx, Some(&a.v_side), &a.v_side_q8, &self.b.xin, xv_row, t, vs, 0)?;
+        self.dense(ctx, &a.k_side, &self.b.xin, k_block * self.t_max, t, ks, 0)?;
+        self.dense(ctx, &a.v_side, &self.b.xin, v_block * self.t_max, t, vs, 0)?;
 
         let log_scale = if sliding { 0i32 } else { 1i32 };
         let inv_n_floor = 1.0 / tc.log_scaling_n_floor;
@@ -1306,7 +1498,8 @@ impl InklingEngine {
                 tc.log_scaling_alpha,
                 inv_n_floor,
             )
-            .grid((t as u32, NUM_HEADS as u32, 1))
+            .generics(vec![TOKEN_BLOCK.to_string()])
+            .grid((t.div_ceil(TOKEN_BLOCK) as u32, NUM_HEADS as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("rel_table"))?;
@@ -1338,13 +1531,15 @@ impl InklingEngine {
                     tc.qk_l2_clip_threshold,
                     tc.rms_norm_eps,
                     &*self.b.pos,
+                    &*state[1 - par],
+                    t as i32,
                 )
                 .grid((t as u32, NUM_KV_HEADS as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("kv_conv_cache"))?;
             let hist = verify.then(|| (&*self.b.hist_kv, ci * 2 + (1 - is_key as usize)));
-            self.conv_state_update(ctx, &state[1 - par], &state[par], src, 0, KV_DIM, t, hist)?;
+            self.conv_history(ctx, &state[par], src, 0, KV_DIM, t, hist)?;
         }
 
         // --- attention (+ sinks, relative bias, output gate) and o_proj
@@ -1438,8 +1633,7 @@ impl InklingEngine {
             }
             .map_err(kerr("attention_merge_grouped"))?;
         }
-        let tmp_row = SLOT_TMP * self.t_max;
-        self.proj(ctx, Some(&a.o_proj), &a.o_proj_q8, &self.b.attn16, 0, t, &self.b.st, tmp_row)?;
+        self.dense(ctx, &a.o_proj, &self.b.attn16, 0, t, &self.b.st, SLOT_TMP * self.t_max)?;
 
         // --- post-attention conv; boundary layers stash their input as a block
         let resid = if boundary { -1 } else { self.slot_row0(h_slot) };
@@ -1453,14 +1647,15 @@ impl InklingEngine {
                 resid,
                 self.slot_row0(SLOT_RESID),
                 1.0 / ((CONV_K + 1) as f32).sqrt(),
+                &*cs.attn[1 - par],
+                t as i32,
             )
             .grid((t as u32, NCH as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("hidden_conv"))?;
-        self.conv_state_update(
+        self.conv_history(
             ctx,
-            &cs.attn[1 - par],
             &cs.attn[par],
             &self.b.st,
             self.slot_row0(SLOT_TMP),
@@ -1513,36 +1708,28 @@ impl InklingEngine {
         }
         .map_err(kerr("route_topk"))?;
         let n_assign = t * TOP_K;
-        if verify && self.verify_grouped_moe {
-            // Group on the device so the verify graph needs no host round
-            // trip: one group per distinct expert (a token picks an expert at
-            // most once, so a group holds at most t <= MOE_GROUP assignments),
-            // padded with empty groups to a fixed grid of n_assign.
-            unsafe {
-                moe_group_device(
-                    &*self.b.sorted_order,
-                    &*self.b.groups,
-                    &*self.b.topk_idx_flat,
-                    n_assign as i32,
-                )
-                .generics(vec![VERIFY_ASSIGN.to_string()])
-                .grid((1, 1, 1))
-                .execute(ctx)
-            }
-            .map_err(kerr("moe_group_device"))?;
-            self.experts_grouped(ctx, &lw.experts, n_assign, VERIFY_MOE_GROUP)?;
-        } else if t >= GROUPED_MOE_MIN_TOKENS && !verify {
-            let n_groups = self.group_assignments_by_expert(n_assign)?;
-            self.experts_grouped(ctx, &lw.experts, n_groups, MOE_GROUP)?;
+        // Verify always takes one path (its graph is captured once); both
+        // are capturable, as the grouped kernels plan on the device.
+        let grouped = if verify {
+            self.verify_grouped_moe
+        } else {
+            t >= GROUPED_MOE_MIN_TOKENS
+        };
+        let pos = if grouped {
+            self.experts_grouped(ctx, &lw.experts, t)?;
+            &self.b.moe.pos
         } else {
             self.experts(ctx, &lw.experts, n_assign)?;
-        }
+            &self.b.order2
+        };
         unsafe {
             moe_combine(
                 &*self.b.st,
                 &*self.b.expert_out,
                 &*self.b.topk_w,
+                &**pos,
                 self.slot_row0(SLOT_TMP),
+                HIDDEN as i32,
             )
             .grid((t as u32, NCH as u32, 1))
             .execute(ctx)
@@ -1560,14 +1747,15 @@ impl InklingEngine {
                 self.slot_row0(SLOT_RESID),
                 self.slot_row0(out_slot),
                 1.0 / ((CONV_K + 1) as f32).sqrt(),
+                &*cs.mlp[1 - par],
+                t as i32,
             )
             .grid((t as u32, NCH as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("hidden_conv"))?;
-        self.conv_state_update(
+        self.conv_history(
             ctx,
-            &cs.mlp[1 - par],
             &cs.mlp[par],
             &self.b.st,
             self.slot_row0(SLOT_TMP),
@@ -1578,58 +1766,40 @@ impl InklingEngine {
         Ok(mask)
     }
 
-    /// Prefill: order expert assignments by expert so CTAs sharing an
-    /// expert's weights run back to back (better L2 reuse).
-    /// Prefill: reads the routing back, sorts assignments by expert and
-    /// uploads `MOE_GROUP`-sized per-expert groups. Returns the group count.
-    /// (Synchronizes the stream, so it never runs inside a captured graph.)
-    fn group_assignments_by_expert(&self, n_assign: usize) -> Result<usize> {
-        let mut idx = vec![0i32; n_assign];
-        unsafe {
-            memcpy_dtoh_async(
-                idx.as_mut_ptr(),
-                dptr(&self.b.topk_idx),
-                n_assign,
-                &self.stream,
-            )
-            .map_err(|e| anyhow!("routing D2H failed: {e:?}"))?;
-        }
-        self.sync()?;
-        let (order, groups) = group_by_expert(&idx, MOE_GROUP);
-        unsafe {
-            memcpy_htod_async(
-                dptr(&self.b.sorted_order),
-                order.as_ptr(),
-                order.len(),
-                &self.stream,
-            )
-            .map_err(|e| anyhow!("order H2D failed: {e:?}"))?;
-            memcpy_htod_async(
-                dptr(&self.b.groups),
-                groups.as_ptr(),
-                groups.len(),
-                &self.stream,
-            )
-            .map_err(|e| anyhow!("groups H2D failed: {e:?}"))?;
-        }
-        // The host vectors must outlive the async copies.
-        self.sync()?;
-        Ok(groups.len() / 4)
-    }
-
-    /// Expert-grouped MoE over `n_groups` groups of at most `tg` assignments.
-    fn experts_grouped(
-        &self,
-        ctx: &ExecutionContext,
-        ex: &ExpertWeights,
-        n_groups: usize,
-        tg: usize,
-    ) -> Result<()> {
+    /// Prefill experts on the block-scaled tensor cores. The expert plan is
+    /// built on the device (no host round trip): assignments are ranked per
+    /// expert, laid out in padded `tg`-row tiles, quantized once per
+    /// assignment, multiplied, and scattered back to `expert_out`.
+    fn experts_grouped(&self, ctx: &ExecutionContext, ex: &ExpertWeights, t: usize) -> Result<()> {
         let tc = &self.cfg.text;
-        let (br, bk) = (MOE_GROUPED_BR, MOE_GROUPED_BK);
-        let up_rows = (2 * INTERMEDIATE / br) as i32;
-        let down_rows = (HIDDEN / br) as i32;
-        let (hidden, inter) = (HIDDEN as i32, INTERMEDIATE as i32);
+        let mp = &self.b.moe;
+        let tg = MOE_TG;
+        let max_tiles = moe_max_tiles(t * TOP_K, tg);
+        let (br, bk) = (MOE_BR, MOE_BK);
+        let up_rows = 2 * INTERMEDIATE / br;
+        let down_rows = HIDDEN / br;
+        unsafe {
+            cutile::cuda_core::memset_d8_async(dptr(&mp.counts), 0, NUM_EXPERTS * 4, &self.stream)
+                .map_err(|e| anyhow!("memset failed: {e:?}"))?;
+            moe_count(&*mp.rank, &*mp.counts, &*self.b.topk_idx)
+                .grid((t as u32, 1, 1))
+                .execute(ctx)
+        }
+        .map_err(kerr("moe_count"))?;
+        unsafe {
+            moe_plan(&*mp.plan, &*mp.counts)
+                .generics(vec![tg.to_string()])
+                .grid((1, 1, 1))
+                .execute(ctx)
+        }
+        .map_err(kerr("moe_plan"))?;
+        // Quantizers: 16 chunks of 128 columns per step.
+        // Chunks per quantizer step; a step overhanging the row is zero-padded
+        // on load and masked on store.
+        let (nb_h, nb_i) = (16, 16);
+        let q4 = |n: usize| vec![tg.to_string(), n.to_string(), (8 * n).to_string()];
+        let q8 = |n: usize| vec![tg.to_string(), n.to_string(), (4 * n).to_string()];
+        let (ch_h, ch_i) = ((HIDDEN / 128) as i32, (INTERMEDIATE / 128) as i32);
         match ex {
             ExpertWeights::Nvfp4 {
                 w13,
@@ -1639,21 +1809,21 @@ impl InklingEngine {
                 s2,
                 g2,
             } => {
+                let (u, d) = (&mp.fp4_up, &mp.fp4_down);
                 unsafe {
-                    moe_up_grouped_nvfp4(
-                        &*self.b.act16,
-                        &*self.b.xin,
-                        &*self.b.groups,
-                        &*self.b.sorted_order,
-                        &**w13,
-                        &**s13,
-                        &**g13,
-                        TOP_K as i32,
-                        up_rows,
-                        (HIDDEN / bk) as i32,
-                        hidden,
-                        inter,
-                        tc.mlp_gate_softcap,
+                    moe_pack_fp4(
+                        &*u.a1_3, &*u.s1_3, &*u.a2_3, &*u.s2_3, &*u.gs, &*mp.pos, &*mp.xin3,
+                        &*self.b.topk_idx, &*mp.rank, &*mp.plan, ch_h,
+                    )
+                    .generics(q4(nb_h))
+                    .grid((t as u32, 1, 1))
+                    .execute(ctx)
+                }
+                .map_err(kerr("moe_pack_fp4"))?;
+                unsafe {
+                    moe_up_fp4(
+                        &*mp.h, &*u.a1, &*u.s1, &*u.a2, &*u.s2, &*u.gs, &*mp.plan, &**w13, &**s13,
+                        &**g13, up_rows as i32, (HIDDEN / bk) as i32, tc.mlp_gate_softcap,
                         tc.mlp_up_softcap,
                     )
                     .generics(vec![
@@ -1664,23 +1834,21 @@ impl InklingEngine {
                         (bk / 16).to_string(),
                         tg.to_string(),
                     ])
-                    .grid((n_groups as u32, up_rows as u32, 1))
+                    .grid((max_tiles as u32, up_rows as u32, 1))
                     .execute(ctx)
                 }
-                .map_err(kerr("moe_up_grouped_nvfp4"))?;
+                .map_err(kerr("moe_up_fp4"))?;
                 unsafe {
-                    moe_down_grouped_nvfp4(
-                        &*self.b.expert_out,
-                        &*self.b.act16,
-                        &*self.b.groups,
-                        &*self.b.sorted_order,
-                        &**w2,
-                        &**s2,
-                        &**g2,
-                        down_rows,
-                        (INTERMEDIATE / bk) as i32,
-                        hidden,
-                        inter,
+                    moe_quant_fp4(&*d.a1_3, &*d.s1_3, &*d.a2_3, &*d.s2_3, &*d.gs, &*mp.h3, &*mp.plan, ch_i)
+                        .generics(q4(nb_i))
+                        .grid(((max_tiles * tg) as u32, 1, 1))
+                        .execute(ctx)
+                }
+                .map_err(kerr("moe_quant_fp4"))?;
+                unsafe {
+                    moe_down_fp4(
+                        &*self.b.expert_out, &*d.a1, &*d.s1, &*d.a2, &*d.s2, &*d.gs, &*mp.plan,
+                        &**w2, &**s2, &**g2, down_rows as i32, (INTERMEDIATE / bk) as i32,
                     )
                     .generics(vec![
                         br.to_string(),
@@ -1689,51 +1857,63 @@ impl InklingEngine {
                         (bk / 16).to_string(),
                         tg.to_string(),
                     ])
-                    .grid((n_groups as u32, down_rows as u32, 1))
+                    .grid((max_tiles as u32, down_rows as u32, 1))
                     .execute(ctx)
                 }
-                .map_err(kerr("moe_down_grouped_nvfp4"))?;
+                .map_err(kerr("moe_down_fp4"))?;
             }
             ExpertWeights::Mxfp8 { w13, s13, w2, s2 } => {
+                let (u, d) = (&mp.mx8_up, &mp.mx8_down);
+                let bk = MOE_MX8_BK;
                 unsafe {
-                    moe_up_grouped_mxfp8(
-                        &*self.b.act16,
-                        &*self.b.xin,
-                        &*self.b.groups,
-                        &*self.b.sorted_order,
-                        &**w13,
-                        &**s13,
-                        TOP_K as i32,
-                        up_rows,
-                        (HIDDEN / 32) as i32,
-                        hidden,
-                        inter,
-                        tc.mlp_gate_softcap,
+                    moe_pack_mx8(
+                        &*u.a1_3, &*u.s1_3, &*u.a2_3, &*u.s2_3, &*mp.pos, &*mp.xin3,
+                        &*self.b.topk_idx, &*mp.rank, &*mp.plan, ch_h,
+                    )
+                    .generics(q8(nb_h))
+                    .grid((t as u32, 1, 1))
+                    .execute(ctx)
+                }
+                .map_err(kerr("moe_pack_mx8"))?;
+                unsafe {
+                    moe_up_mx8(
+                        &*mp.h, &*u.a1, &*u.s1, &*u.a2, &*u.s2, &*mp.plan, &**w13, &**s13,
+                        up_rows as i32, (HIDDEN / bk) as i32, tc.mlp_gate_softcap,
                         tc.mlp_up_softcap,
                     )
-                    .generics(vec![br.to_string(), (br / 2).to_string(), tg.to_string()])
-                    .grid((n_groups as u32, up_rows as u32, 1))
+                    .generics(vec![
+                        br.to_string(),
+                        (br / 2).to_string(),
+                        bk.to_string(),
+                        (bk / 32).to_string(),
+                        tg.to_string(),
+                    ])
+                    .grid((max_tiles as u32, up_rows as u32, 1))
                     .execute(ctx)
                 }
-                .map_err(kerr("moe_up_grouped_mxfp8"))?;
+                .map_err(kerr("moe_up_mx8"))?;
                 unsafe {
-                    moe_down_grouped_mxfp8(
-                        &*self.b.expert_out,
-                        &*self.b.act16,
-                        &*self.b.groups,
-                        &*self.b.sorted_order,
-                        &**w2,
-                        &**s2,
-                        down_rows,
-                        (INTERMEDIATE / 32) as i32,
-                        hidden,
-                        inter,
+                    moe_quant_mx8(&*d.a1_3, &*d.s1_3, &*d.a2_3, &*d.s2_3, &*mp.h3, &*mp.plan, ch_i)
+                        .generics(q8(nb_i))
+                        .grid(((max_tiles * tg) as u32, 1, 1))
+                        .execute(ctx)
+                }
+                .map_err(kerr("moe_quant_mx8"))?;
+                unsafe {
+                    moe_down_mx8(
+                        &*self.b.expert_out, &*d.a1, &*d.s1, &*d.a2, &*d.s2, &*mp.plan, &**w2,
+                        &**s2, down_rows as i32, (INTERMEDIATE / bk) as i32,
                     )
-                    .generics(vec![br.to_string(), tg.to_string()])
-                    .grid((n_groups as u32, down_rows as u32, 1))
+                    .generics(vec![
+                        br.to_string(),
+                        bk.to_string(),
+                        (bk / 32).to_string(),
+                        tg.to_string(),
+                    ])
+                    .grid((max_tiles as u32, down_rows as u32, 1))
                     .execute(ctx)
                 }
-                .map_err(kerr("moe_down_grouped_mxfp8"))?;
+                .map_err(kerr("moe_down_mx8"))?;
             }
         }
         Ok(())
@@ -1868,6 +2048,27 @@ impl InklingEngine {
     pub(super) fn upload_inputs(&mut self, tokens: &[u32]) -> Result<()> {
         let t = tokens.len();
         ensure!(
+            t <= self.t_max,
+            "chunk of {t} tokens exceeds t_max {}",
+            self.t_max
+        );
+        self.host.ids[..t].copy_from_slice(tokens);
+        self.host.pos[0] = self.pos as i32;
+        // SAFETY: pinned sources, so the copies are truly asynchronous; the
+        // staging buffers are not touched again until the step has
+        // synchronized.
+        unsafe { self.enqueue_inputs(&self.host.ids[..t], self.host.pos.as_ptr()) }
+    }
+
+    /// Stream-ordered copies of a chunk's token ids and `*pos` (its start
+    /// position) to the device, without waiting.
+    ///
+    /// # Safety
+    /// `tokens` and `*pos` must stay alive and unchanged until the stream
+    /// has executed the copies.
+    unsafe fn enqueue_inputs(&self, tokens: &[u32], pos: *const i32) -> Result<()> {
+        let t = tokens.len();
+        ensure!(
             t > 0 && t <= self.t_max,
             "chunk of {t} tokens exceeds t_max {}",
             self.t_max
@@ -1878,14 +2079,10 @@ impl InklingEngine {
             self.pos + t,
             self.max_seq
         );
-        self.host.ids[..t].copy_from_slice(tokens);
-        self.host.pos[0] = self.pos as i32;
-        // Pinned sources: the copies are asynchronous, and the staging
-        // buffers are not touched again until the step has synchronized.
         unsafe {
-            memcpy_htod_async(dptr(&self.b.ids), self.host.ids.as_ptr(), t, &self.stream)
+            memcpy_htod_async(dptr(&self.b.ids), tokens.as_ptr(), t, &self.stream)
                 .map_err(|e| anyhow!("token H2D failed: {e:?}"))?;
-            memcpy_htod_async(dptr(&self.b.pos), self.host.pos.as_ptr(), 1, &self.stream)
+            memcpy_htod_async(dptr(&self.b.pos), pos, 1, &self.stream)
                 .map_err(|e| anyhow!("position H2D failed: {e:?}"))?;
         }
         Ok(())
@@ -2014,19 +2211,20 @@ impl InklingEngine {
                 chunks(ROW_CH),
                 1.0 / HIDDEN as f32,
                 tc.rms_norm_eps,
+                1i32,
             )
-            .generics(vec![ROW_CH.to_string()])
-            .grid((rows as u32, 1, 1))
+            .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
+            .grid((rows as u32, NCH as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("rms_norm_f16out"))?;
         if verify {
             // Every row's logits (raw: the draft compares argmaxes) and their
             // device argmaxes.
-            self.proj(ctx, None, &self.w.unembed, &self.b.xin, 0, rows, &self.b.logits, 0)?;
+            self.dense(ctx, &self.w.unembed, &self.b.xin, 0, rows, &self.b.logits, 0)?;
             self.argmax_rows(ctx, &self.b.logits, rows, &self.b.vids, 0)
         } else {
-            self.proj(ctx, None, &self.w.unembed, &self.b.xin, 0, 1, &self.b.logits, 0)?;
+            self.dense(ctx, &self.w.unembed, &self.b.xin, 0, 1, &self.b.logits, 0)?;
             self.select_next(ctx)
         }
     }
@@ -2265,14 +2463,40 @@ impl InklingEngine {
     /// anything back; see [`Self::logits`] and [`Self::next_token`].
     pub fn feed(&mut self, tokens: &[u32]) -> Result<()> {
         ensure!(!tokens.is_empty(), "prefill needs at least one token");
-        for chunk in tokens.chunks(self.t_max) {
-            let pos0 = self.pos;
-            self.forward_chunk(chunk, None)?;
-            if self.dspark.is_some() {
-                // The draft's context K/V for these positions, from the taps.
+        if self.dspark.is_some() {
+            // The draft's context K/V is written from each chunk's taps.
+            for chunk in tokens.chunks(self.t_max) {
+                let pos0 = self.pos;
+                self.forward_chunk(chunk, None)?;
                 self.write_draft_context(pos0, chunk.len())?;
             }
+            return Ok(());
         }
+        // Every chunk is enqueued without waiting on the host (the expert
+        // plan is built on the device), so the GPU runs the chunks back to
+        // back and the host synchronizes once at the end. One context for
+        // the whole call, dropped once the stream is idle (see
+        // `forward_chunk`).
+        let starts: Vec<i32> = (0..tokens.len())
+            .step_by(self.t_max)
+            .map(|s| (self.pos + s) as i32)
+            .collect();
+        let ctx = ExecutionContext::new(self.stream.clone());
+        let mut run = || -> Result<()> {
+            for (chunk, start) in tokens.chunks(self.t_max).zip(&starts) {
+                // SAFETY: `tokens` and `starts` outlive the sync below.
+                unsafe { self.enqueue_inputs(chunk, start)? };
+                self.forward_body(&ctx, chunk.len(), FwdMode::default(), None)?;
+                self.pos += chunk.len();
+                self.parity ^= 1;
+            }
+            Ok(())
+        };
+        let ran = run();
+        let synced = self.sync();
+        drop(ctx);
+        ran?;
+        synced?;
         Ok(())
     }
 
@@ -2447,26 +2671,6 @@ fn pick(sp: SamplingParams, logits: &[f32], rng: &mut impl Rng) -> u32 {
     cand[probs.len() - 1].0 as u32
 }
 
-/// Sorts expert assignments by expert id and splits each expert's run into
-/// groups of at most `group` assignments. Returns the sorted assignment ids
-/// and flattened `(expert, start, count, 0)` rows.
-fn group_by_expert(idx: &[i32], group: usize) -> (Vec<i32>, Vec<i32>) {
-    let mut order: Vec<i32> = (0..idx.len() as i32).collect();
-    order.sort_by_key(|&a| idx[a as usize]);
-    let mut groups = Vec::new();
-    let mut i = 0;
-    while i < order.len() {
-        let e = idx[order[i] as usize];
-        let mut j = i;
-        while j < order.len() && idx[order[j] as usize] == e && j - i < group {
-            j += 1;
-        }
-        groups.extend_from_slice(&[e, i as i32, (j - i) as i32, 0]);
-        i = j;
-    }
-    (order, groups)
-}
-
 pub(super) fn argmax(xs: &[f32]) -> usize {
     let mut best = 0;
     for (i, &x) in xs.iter().enumerate() {
@@ -2480,19 +2684,6 @@ pub(super) fn argmax(xs: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn group_by_expert_splits_runs() {
-        // experts: a0=5 a1=2 a2=5 a3=5 a4=2
-        let (order, groups) = group_by_expert(&[5, 2, 5, 5, 2], 2);
-        assert_eq!(order, vec![1, 4, 0, 2, 3]);
-        assert_eq!(groups, vec![2, 0, 2, 0, 5, 2, 2, 0, 5, 4, 1, 0]);
-    }
-
-    #[test]
-    fn verify_moe_groups_fit() {
-        assert!(VERIFY_MOE_GROUP >= MTP_BLOCK && VERIFY_MOE_GROUP <= MOE_GROUP);
-    }
 
     #[test]
     fn slot_layout_keeps_blocks_in_depth_attention_window() {
