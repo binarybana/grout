@@ -81,21 +81,28 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     // capture; do it now rather than in the first request.
     let t0 = std::time::Instant::now();
     eprintln!("grout-server: warming up (JIT + graph capture)...");
+    let mut step = WarmupLog::new();
     let ids = engine.encode(&engine.render_prompt("Hello"))?;
     engine.set_sampling(None);
     engine.generate_ids(&ids, 8)?;
+    step.mark("greedy");
     engine.set_sampling(Some(SamplingParams::default()));
     engine.generate_ids(&ids, 8)?;
+    step.mark("sampled");
     engine.set_sampling(Some(SamplingParams { top_p: 0.95, ..Default::default() }));
     engine.generate_ids(&ids, 4)?;
-    // Prefill kernels are specialized by chunk length regime (short-chunk
-    // attention tile rows, token-block and grouped-MoE thresholds), each
-    // JIT-compiled on first use: walk a ladder of lengths so requests,
+    step.mark("top_p");
+    // Prefill kernels are specialized by chunk length regime, each
+    // JIT-compiled on first use: prefill one length per regime so requests,
     // including the short suffixes the prefix cache leaves, never pay it.
-    let text = "The quick brown fox jumps over the lazy dog while the agent reads files. ".repeat(600);
+    // Regime edges: grouped-attention row tiles (t * 3 rows in 16/32/64, so
+    // t <= 5, <= 10, < 16), grouped MoE from 8 tokens, tensor-core attention
+    // and token-blocked kernels from 16. Lengths reach kernels as f32
+    // (`hint_free`), so lengths within a regime share one compiled kernel.
+    let text = "The quick brown fox jumps over the lazy dog while the agent reads files. ".repeat(60);
     let filler = engine.encode(&text)?;
     let longest = cfg.prefill_chunk.min(cfg.max_seq / 2).min(filler.len());
-    let mut ladder: Vec<usize> = (1..=17).chain([24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096]).collect();
+    let mut ladder = vec![1, 4, 7, 9, 12, 16, 17];
     ladder.retain(|&n| n <= longest && cfg.prefill_warmup);
     engine.set_sampling(None);
     for &n in &ladder {
@@ -103,10 +110,59 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
         // prefilled rather than resumed.
         engine.reset()?;
         engine.generate_ids(&filler[..n], 2)?;
+        step.mark(&format!("prefill t={n}"));
     }
     engine.reset()?;
+    step.finish();
     eprintln!("grout-server: warm in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(engine)
+}
+
+/// Per-step warmup timing and JIT counters, printed when `GROUT_WARMUP_LOG=1`.
+/// `jit` counts in-memory misses (each runs the cuTile frontend); `tileiras`
+/// counts the misses the disk cache did not absorb.
+struct WarmupLog {
+    enabled: bool,
+    last: std::time::Instant,
+    jit: u64,
+    tileiras: u64,
+    disk: u64,
+}
+
+impl WarmupLog {
+    fn counters() -> (u64, u64, u64) {
+        use cutile::cutile_compiler::jit_cache;
+        (cutile::tile_kernel::jit_compile_count(), jit_cache::jit_backend_compile_count(), jit_cache::jit_disk_hit_count())
+    }
+
+    fn new() -> Self {
+        let (jit, tileiras, disk) = Self::counters();
+        let enabled = std::env::var("GROUT_WARMUP_LOG").is_ok_and(|v| v == "1");
+        Self { enabled, last: std::time::Instant::now(), jit, tileiras, disk }
+    }
+
+    fn mark(&mut self, what: &str) {
+        if !self.enabled {
+            return;
+        }
+        let (jit, tileiras, disk) = Self::counters();
+        eprintln!(
+            "warmup {what:<14} {:7.2}s  jit +{:<3} tileiras +{:<3} disk +{}",
+            self.last.elapsed().as_secs_f64(),
+            jit - self.jit,
+            tileiras - self.tileiras,
+            disk - self.disk
+        );
+        (self.jit, self.tileiras, self.disk) = (jit, tileiras, disk);
+        self.last = std::time::Instant::now();
+    }
+
+    fn finish(&self) {
+        if self.enabled {
+            let (jit, tileiras, disk) = Self::counters();
+            eprintln!("warmup totals: jit {jit} tileiras {tileiras} disk-hits {disk}");
+        }
+    }
 }
 
 fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bool, job: Job) {

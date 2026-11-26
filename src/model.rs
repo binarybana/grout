@@ -193,6 +193,27 @@ fn env_usize_or(var: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// Turns on cuTile's persistent cubin cache (off by default in cuTile), so
+/// every startup after the first skips `tileiras` for unchanged kernels; the
+/// cuTile frontend still runs once per kernel specialization. Entries are
+/// keyed on the serialized Tile IR, so editing a kernel only recompiles it.
+/// `GROUT_JIT_CACHE=0` opts out (e.g. for compiler benchmarking, where cold
+/// JIT is the measurement); `GROUT_JIT_CACHE_DIR` moves it from
+/// `~/.cache/cutile/kernels`.
+pub fn enable_jit_disk_cache() {
+    use cutile::cutile_compiler::jit_cache;
+    if !env_bool_or("GROUT_JIT_CACHE", true) || jit_cache::is_enabled() {
+        return;
+    }
+    let enabled = match std::env::var("GROUT_JIT_CACHE_DIR") {
+        Ok(dir) => jit_cache::FileSystemJitStore::new(dir).map(|s| jit_cache::enable(std::sync::Arc::new(s))),
+        Err(_) => jit_cache::enable_default(),
+    };
+    if let Err(e) = enabled {
+        eprintln!("persistent JIT cache unavailable ({e}); continuing without");
+    }
+}
+
 fn env_bool_or(var: &str, default: bool) -> bool {
     std::env::var(var).ok().map(|v| v != "0").unwrap_or(default)
 }
@@ -1495,22 +1516,7 @@ pub struct Qwen3Engine {
 
 impl Qwen3Engine {
     pub async fn load(model_dir: &Path, max_seq_len: Option<usize>) -> Result<Self> {
-        // Persistent JIT cache (cutile-rs 0.3.0): compiled kernels are
-        // stored on disk (default location, LRU-evicted), so every startup
-        // after the first skips tileiras entirely and warm_all_kernels
-        // reduces to cache loads + the launches the CUDA-graph capture
-        // genuinely needs. GROUT_JIT_CACHE=0 opts out (e.g., for compiler
-        // benchmarking, where cold JIT is the measurement).
-        if env_bool_or("GROUT_JIT_CACHE", true) {
-            let enabled = match std::env::var("GROUT_JIT_CACHE_DIR") {
-                Ok(dir) => cutile::cutile_compiler::jit_cache::FileSystemJitStore::new(dir)
-                    .map(|s| cutile::cutile_compiler::jit_cache::enable(std::sync::Arc::new(s))),
-                Err(_) => cutile::cutile_compiler::jit_cache::enable_default(),
-            };
-            if let Err(e) = enabled {
-                eprintln!("persistent JIT cache unavailable ({e}); continuing without");
-            }
-        }
+        enable_jit_disk_cache();
         model_dir.try_exists()?;
         let cfg = Qwen3Config::from_model_dir(model_dir)?;
         let generation_cfg = GenerationConfig::from_model_dir(model_dir)?;

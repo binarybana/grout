@@ -215,12 +215,14 @@ pub mod inkling_kernels {
         out: &Tensor<f16, { [-1, -1] }>,
         src: &Tensor<f32, { [-1, -1] }>,
         w: &Tensor<f16, { [-1] }>,
-        src_row0: i32,
+        src_row0: f32,
         out_row0: i32,
         nch: i32,
         inv_n: f32,
         eps: f32,
     ) {
+        // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
+        let src_row0: i32 = convert_scalar(src_row0);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let sp = src.partition(const_shape![1, CH]);
@@ -542,9 +544,11 @@ pub mod inkling_kernels {
         eps: f32,
         pos: &Tensor<i32, { [-1] }>,
         new_state: &Tensor<f32, { [-1, -1] }>,
-        t_len: i32,
+        t_len: f32,
         ring: i32,
     ) {
+        // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
+        let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let h: i32 = pid.1;
@@ -637,8 +641,10 @@ pub mod inkling_kernels {
         out_row0: i32,
         inv_div: f32,
         new_state: &Tensor<f32, { [-1, -1] }>,
-        t_len: i32,
+        t_len: f32,
     ) {
+        // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
+        let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;
@@ -701,7 +707,7 @@ pub mod inkling_kernels {
         vc: &Tensor<f16, { [-1, -1, -1] }>,
         rel: &Tensor<f32, { [-1, -1, -1] }>,
         pos: &Tensor<i32, { [-1] }>,
-        t_len: i32,
+        t_len: f32,
         window: i32,
         group: i32,
         num_heads: i32,
@@ -710,6 +716,8 @@ pub mod inkling_kernels {
         scale: f32,
         ring_tiles: i32,
     ) {
+        // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
+        let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let kvh: i32 = pid.0;
         let split: i32 = pid.1;
@@ -931,7 +939,7 @@ pub mod inkling_kernels {
         rel: &Tensor<f32, { [-1, -1, -1] }>,
         qs: &Tensor<f32, { [-1, -1] }>,
         pos: &Tensor<i32, { [-1] }>,
-        t_len: i32,
+        t_len: f32,
         window: i32,
         group: i32,
         num_heads: i32,
@@ -941,6 +949,8 @@ pub mod inkling_kernels {
         scale: f32,
         ring_tiles: i32,
     ) {
+        // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
+        let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let qb: i32 = pid.0;
         let h: i32 = pid.1;

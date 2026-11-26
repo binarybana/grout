@@ -262,6 +262,16 @@ const Q8_ROWS_BR: usize = 64;
 /// Vocabulary entries per CTA in the first next-token selection stage.
 const SELECT_BS: usize = 1024;
 
+/// A length or row index passed to a kernel as f32 instead of i32. cuTile
+/// keys each compiled kernel on the power-of-two divisibility (1..16) of
+/// every integer scalar argument, so a length-derived i32 JIT-compiles up
+/// to five copies of the kernel, each paid on first use of that length
+/// class. f32 arguments carry no such hint; the kernel converts back.
+pub(crate) fn hint_free(x: usize) -> f32 {
+    debug_assert!(x < 1 << 24, "{x} is not exact in f32");
+    x as f32
+}
+
 pub(super) fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
     t.device_pointer().cu_deviceptr()
 }
@@ -633,6 +643,7 @@ impl InklingEngine {
     /// Loads the model. `t_max` bounds the prefill chunk (and activation
     /// buffers); `max_seq` sizes the KV caches.
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
+        crate::model::enable_jit_disk_cache();
         let cfg = InklingConfig::from_model_dir(model_dir)?;
         let lc = &cfg.text.loop_config;
         let block = cfg.text.n_layers_per_attn_res_block;
@@ -1424,7 +1435,7 @@ impl InklingEngine {
                 &*self.b.xin,
                 &*self.b.st,
                 w,
-                self.slot_row0(src_slot),
+                hint_free(self.slot_row0(src_slot) as usize),
                 (out_block * self.t_max) as i32,
                 chunks(ROW_CH),
                 1.0 / HIDDEN as f32,
@@ -1728,7 +1739,7 @@ impl InklingEngine {
                     tc.rms_norm_eps,
                     &*self.b.pos,
                     &*state[1 - par],
-                    t as i32,
+                    hint_free(t),
                     ring_rows,
                 )
                 .grid((t as u32, NUM_KV_HEADS as u32, 1))
@@ -1757,7 +1768,7 @@ impl InklingEngine {
                     &*self.b.rel,
                     &*self.b.qs,
                     &*self.b.pos,
-                    t as i32,
+                    hint_free(t),
                     window,
                     group,
                     NUM_HEADS as i32,
@@ -1797,7 +1808,7 @@ impl InklingEngine {
                     &**vc,
                     &*self.b.rel,
                     &*self.b.pos,
-                    t as i32,
+                    hint_free(t),
                     window,
                     group,
                     NUM_HEADS as i32,
@@ -1847,7 +1858,7 @@ impl InklingEngine {
                 self.slot_row0(SLOT_RESID),
                 1.0 / ((CONV_K + 1) as f32).sqrt(),
                 &*cs.attn[1 - par],
-                t as i32,
+                hint_free(t),
             )
             .grid((t as u32, NCH as u32, 1))
             .execute(ctx)
@@ -1945,7 +1956,7 @@ impl InklingEngine {
                 self.slot_row0(out_slot),
                 1.0 / ((CONV_K + 1) as f32).sqrt(),
                 &*cs.mlp[1 - par],
-                t as i32,
+                hint_free(t),
             )
             .grid((t as u32, NCH as u32, 1))
             .execute(ctx)
@@ -2399,7 +2410,7 @@ impl InklingEngine {
                 &*self.b.xin,
                 &*self.b.st,
                 &*self.w.final_norm,
-                self.slot_row0(SLOT_BAR) + row0 as i32,
+                hint_free(self.slot_row0(SLOT_BAR) as usize + row0),
                 0i32,
                 chunks(ROW_CH),
                 1.0 / HIDDEN as f32,
