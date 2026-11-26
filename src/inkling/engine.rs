@@ -2727,6 +2727,64 @@ impl InklingEngine {
         Ok((self.logits()?, dump))
     }
 
+    /// Feeds `tokens` (chunked by `t_max`, through the prefill path) and
+    /// calls `on_rows(pos, logits)` with the softcapped logits of every fed
+    /// token, up to `MTP_BLOCK` rows at a time: `logits` holds `n * vocab`
+    /// values for positions `pos..pos + n`. For numerics studies
+    /// (`examples/inkling_kld.rs`); slow next to [`Self::feed`].
+    pub fn feed_all_logits(
+        &mut self,
+        tokens: &[u32],
+        on_rows: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!tokens.is_empty(), "prefill needs at least one token");
+        let tc = &self.cfg.text;
+        let (vocab, cap, eps) = (tc.unpadded_vocab_size, tc.final_logit_softcapping, tc.rms_norm_eps);
+        let mut host = vec![0f32; MTP_BLOCK * vocab];
+        for chunk in tokens.chunks(self.t_max) {
+            let pos0 = self.pos;
+            self.forward_chunk(chunk, None)?;
+            if self.dspark.is_some() {
+                self.write_draft_context(pos0, chunk.len())?;
+            }
+            // `forward_chunk` normalized only the last row; the final depth
+            // attention output of every row is still in `SLOT_BAR`.
+            let ctx = ExecutionContext::new(self.stream.clone());
+            unsafe {
+                rms_norm_f16out(
+                    &*self.b.xin,
+                    &*self.b.st,
+                    &*self.w.final_norm,
+                    hint_free(self.slot_row0(SLOT_BAR) as usize),
+                    0i32,
+                    chunks(ROW_CH),
+                    1.0 / HIDDEN as f32,
+                    eps,
+                )
+                .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
+                .grid((chunk.len() as u32, NCH as u32, 1))
+                .execute(&ctx)
+            }
+            .map_err(kerr("rms_norm_f16out"))?;
+            for r0 in (0..chunk.len()).step_by(MTP_BLOCK) {
+                let n = MTP_BLOCK.min(chunk.len() - r0);
+                self.dense(&ctx, &self.w.unembed, &self.b.xin, r0, n, &self.b.logits, 0)?;
+                unsafe {
+                    memcpy_dtoh_async(host.as_mut_ptr(), dptr(&self.b.logits), n * vocab, &self.stream)
+                        .map_err(|e| anyhow!("logits D2H failed: {e:?}"))?;
+                }
+                self.sync()?;
+                let rows = &mut host[..n * vocab];
+                for x in rows.iter_mut() {
+                    *x = cap * (*x / cap).tanh();
+                }
+                on_rows(pos0 + r0, rows)?;
+            }
+            drop(ctx);
+        }
+        Ok(())
+    }
+
     /// One decode step; returns the token's logits.
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>> {
         self.decode_step(token)?;

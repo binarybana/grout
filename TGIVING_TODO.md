@@ -3,6 +3,9 @@
 Items saved for later (2026-11-26). Inkling performance background is in
 `src/inkling/PERF_TODO.md`.
 
+Order: 4 (numerics: its KL harness gates 2's KV formats and 3's weight file,
+and the long-prompt gate failure may be a bug), then 1, 3, 2. 5 and 6 are done.
+
 ## 1. N-gram speculator, combined with the DSpark (MTP) drafter
 
 Prompt-lookup drafting: match the last 1-4 tokens of the history (prompt
@@ -44,6 +47,22 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
 ~32 GiB, on a 32 GB card that already holds 16.7 GiB of weights.
 - Quantized global KV: FP8 (16 GiB at 1M) or 4-bit with per-block scales
   (~8 GiB). Check the accuracy cost against the reference (item 4).
+  Measured by emulation (16K wikitext, KL vs fp32; sliding rings stay f16):
+
+  | global KV | KiB/token | GiB at 500K | KV alone | with Q8_0 weights |
+  | --- | --- | --- | --- | --- |
+  | f16 (today) | 32 | 15.6 | 0.56e-3 | 2.33e-3 |
+  | int8, f16 scale / 64 | 16.5 | 8.1 | 1.47e-3 | 2.27e-3 |
+  | fp8 E4M3, scale / 32 | 16.5 | 8.1 | 2.18e-3 | |
+  | fp8 E4M3, unit scale | 16 | 7.8 | 2.32e-3 | |
+  | K int8 / V int4 (g32) | 12.75 | 6.2 | 3.32e-3 | 3.59e-3 |
+  | K int4 / V int8 | 12.75 | 6.2 | 4.47e-3 | |
+  | int4, f16 scale / 32 | 9 | 4.4 | 5.17e-3 | 5.33e-3 |
+
+  int8g64 is free on top of the Q8_0 weights; int4 is not (top-1 98.0 ->
+  96.8%). Quantizing the sliding rings too roughly doubles int8's cost.
+  Goal: >500K tokens on the 5090. ~10 GiB is free for global KV, so int8g64
+  fits to ~600K; 1M needs int4 (or a smaller prefill chunk and rings).
 - Offload old KV pages to host memory, or use sparse / top-k page selection
   for the global layers, if quantization alone isn't enough.
 - Smaller footprint elsewhere at long context: the prefill chunk (~2 GB of
@@ -81,6 +100,22 @@ see the inkling-validation notes; stock loading OOMs the machine).
   verify, session resume.
 - Attribution: which approximation costs what (two-term FP4 / MXFP8
   activations in prefill MoE, Q8_0 dense weights, f16 for the rest, f16 KV).
+
+Results (2026-11-26; full tables in `src/inkling/NUMERICS.md`). Harness: `scripts/inkling_kld_reference.py` (fp32
+top-256 reference; `--emulate`, `--kv` round the reference like grout would)
+and `examples/inkling_kld.rs` (scores grout's prefill / decode / verify).
+KL(fp32 || x), 4K wikitext unless noted:
+- grout: 1.4-1.55e-3, top-1 ~98.2%, about the same for prefill at chunks
+  256-4096, decode, verify, and verify with partial commits (rollback is clean).
+- Isolated: Q8_0 q/k/v/o 1.40e-3 (all of it); Q8_0 head 1e-5; f16 for the
+  rest 4e-7; grout's kernels (incl. FP4 prefill activations) add ~1-3e-4.
+  transformers bf16 is 1.9e-3.
+- 16K: KL rises past 8192 (wikitext 3.2e-3) and the code corpus has outliers
+  (pos 13657: KL ~7), but Q8_0 emulation and transformers bf16 show the same,
+  so they are sensitive positions, not grout bugs. The long-prompt rel-err
+  gate failure is that sensitivity, not a correctness bug.
+- The fp32 reference OOMs past ~20K tokens (KV growth); deeper checks have to
+  be grout against grout.
 
 ## 5. Clean up the uncommitted files
 
