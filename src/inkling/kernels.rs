@@ -545,8 +545,9 @@ pub mod inkling_kernels {
     /// Position p is stored at cache row `p % ring` (sliding layers keep a
     /// ring; global layers pass a `ring` past any position). With `q8 == 1`
     /// the row goes to the int8 cache `cache8` instead: per 64-channel group,
-    /// an f16 scale `d = amax / 127` in `scale8[h, row, group]` and codes
-    /// `round(x / d)` (half away from zero). Grid: (T, kv_heads).
+    /// an f16 scale `d = f16(amax / 127)` in `scale8[h, row, group]` and codes
+    /// `round(x / d)` (half away from zero, clamped to 127), rounded exactly
+    /// (`kv_int8_rounding_matches_exact_host`). Grid: (T, kv_heads).
     #[cutile::entry(print_ir = false)]
     unsafe fn kv_conv_cache(
         cache: &Tensor<f16, { [-1, -1, -1] }>,
@@ -619,23 +620,40 @@ pub mod inkling_kernels {
         let pos0: i32 = load_pos(pos);
         let row: i32 = (pos0 + t) % ring;
         if q8 == 1i32 {
+            // Exact: d = f16(amax / 127) with IEEE division (`true_div` is
+            // an approximate divide), codes round(|y| / d) half away from
+            // zero and clamped to 127 (an f16-subnormal d can put amax / d
+            // past 127.5, and an out-of-range ftoi corrupted the whole row).
+            // The f32 quotient can land on a k + 0.5 tie or an integer it
+            // is not on, so the rounded code r is checked against
+            // (r -+ 0.5) * d, which is exact in f32 (9 x 11 bits).
             let y3: Tile<f32, { [1, 2, 64] }> = yo.reshape(const_shape![1, 2, 64]);
-            let amax: Tile<f32, { [1, 2] }> = reduce_max(absf(y3), 2i32);
-            let i127: Tile<f32, { [1, 2] }> = broadcast_scalar(1.0f32 / 127.0f32, const_shape![1, 2]);
-            let d16: Tile<f16, { [1, 2] }> = convert_tile(amax * i127);
+            let ay: Tile<f32, { [1, 2, 64] }> = absf(y3);
+            let amax: Tile<f32, { [1, 2] }> = reduce_max(ay, 2i32);
+            let c127: Tile<f32, { [1, 2] }> = constant(127.0f32, const_shape![1, 2]);
+            let d16: Tile<f16, { [1, 2] }> = convert_tile(amax / c127);
             let d: Tile<f32, { [1, 2] }> = convert_tile(d16);
             let zero2: Tile<f32, { [1, 2] }> = constant(0.0f32, const_shape![1, 2]);
             let one2: Tile<f32, { [1, 2] }> = constant(1.0f32, const_shape![1, 2]);
-            let pos_d: Tile<bool, { [1, 2] }> = gt_tile(d, zero2);
-            let d_safe: Tile<f32, { [1, 2] }> = select(pos_d, d, one2);
-            let inv: Tile<f32, { [1, 2] }> = select(pos_d, true_div(one2, d_safe), zero2);
-            let inv3: Tile<f32, { [1, 2, 1] }> = inv.reshape(const_shape![1, 2, 1]);
-            let x: Tile<f32, { [1, 2, 64] }> = y3 * inv3.broadcast(const_shape![1, 2, 64]);
+            let d_safe: Tile<f32, { [1, 2] }> = select(gt_tile(d, zero2), d, one2);
+            let db: Tile<f32, { [1, 2, 64] }> = d_safe.reshape(const_shape![1, 2, 1]).broadcast(const_shape![1, 2, 64]);
+            let ax: Tile<f32, { [1, 2, 64] }> = ay / db;
             let zero3: Tile<f32, { [1, 2, 64] }> = constant(0.0f32, const_shape![1, 2, 64]);
-            let ph: Tile<f32, { [1, 2, 64] }> = constant(0.5f32, const_shape![1, 2, 64]);
-            let nh: Tile<f32, { [1, 2, 64] }> = constant(-0.5f32, const_shape![1, 2, 64]);
-            let half: Tile<f32, { [1, 2, 64] }> = select(ge_tile(x, zero3), ph, nh);
-            let codes: Tile<i8, { [1, 2, 64] }> = ftoi(x + half, rounding::NearestIntToZero);
+            let one3: Tile<f32, { [1, 2, 64] }> = constant(1.0f32, const_shape![1, 2, 64]);
+            let half3: Tile<f32, { [1, 2, 64] }> = constant(0.5f32, const_shape![1, 2, 64]);
+            let max3: Tile<f32, { [1, 2, 64] }> = constant(127.0f32, const_shape![1, 2, 64]);
+            let axc: Tile<f32, { [1, 2, 64] }> = min_tile(ax, max3);
+            let ti: Tile<i32, { [1, 2, 64] }> = ftoi(axc, rounding::NearestIntToZero);
+            let tr: Tile<f32, { [1, 2, 64] }> = itof(ti, rounding::NearestEven);
+            let r: Tile<f32, { [1, 2, 64] }> = tr + select(ge_tile(axc - tr, half3), one3, zero3);
+            let r: Tile<f32, { [1, 2, 64] }> = r - select(gt_tile((r - half3) * db, ay), one3, zero3);
+            let up_ok: Tile<bool, { [1, 2, 64] }> = lt_tile(r, max3);
+            let r: Tile<f32, { [1, 2, 64] }> =
+                r + select(up_ok, select(ge_tile(ay, (r + half3) * db), one3, zero3), zero3);
+            let dpos: Tile<bool, { [1, 2, 64] }> = gt_tile(d.reshape(const_shape![1, 2, 1]).broadcast(const_shape![1, 2, 64]), zero3);
+            let r: Tile<f32, { [1, 2, 64] }> = select(dpos, r, zero3);
+            let rs: Tile<f32, { [1, 2, 64] }> = select(lt_tile(y3, zero3), zero3 - r, r);
+            let codes: Tile<i8, { [1, 2, 64] }> = ftoi(rs, rounding::NearestIntToZero);
             let mut cp = unsafe { cache8.partition_full_mut(const_shape![1, 1, 128]) };
             cp.store(codes.reshape(const_shape![1, 1, 128]), [h, row, 0i32]);
             let mut scp = unsafe { scale8.partition_full_mut(const_shape![1, 1, 2]) };

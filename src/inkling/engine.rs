@@ -257,9 +257,6 @@ struct KvSegments {
     tiles: usize,
 }
 
-/// Global KV cache format, from `GROUT_INKLING_KV` (`f16`, the default, or
-/// `int8`). Sliding rings always stay f16: quantizing them roughly doubles
-/// int8's accuracy cost for ~0.8 GiB (see `NUMERICS.md`).
 fn ngram_from_env(var: &str, default: Option<usize>) -> Result<Option<usize>> {
     match std::env::var(var) {
         Err(_) => Ok(default),
@@ -272,11 +269,47 @@ fn ngram_from_env(var: &str, default: Option<usize>) -> Result<Option<usize>> {
     }
 }
 
-fn global_kv_int8() -> Result<bool> {
-    match std::env::var("GROUT_INKLING_KV").as_deref() {
-        Err(_) | Ok("f16") => Ok(false),
-        Ok("int8") => Ok(true),
-        Ok(other) => bail!("GROUT_INKLING_KV={other}: expected f16 or int8"),
+/// Global KV cache format. `Int8` (the default) stores int8 codes plus an
+/// f16 scale per 64 channels: 16.5 KiB per token for the 8 global layer
+/// visits instead of 32 KiB, at no measurable accuracy cost on top of the
+/// Q8_0 attention weights (see `NUMERICS.md`). Sliding rings always stay
+/// f16: quantizing them roughly doubles int8's accuracy cost for ~0.8 GiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvDtype {
+    F16,
+    Int8,
+}
+
+impl std::str::FromStr for KvDtype {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "f16" => Ok(Self::F16),
+            "int8" | "q8" | "q8_0" => Ok(Self::Int8),
+            other => bail!("KV dtype {other:?}: expected f16 or int8"),
+        }
+    }
+}
+
+impl KvDtype {
+    /// `explicit` if given, else `GROUT_INKLING_KV` (`f16` or `int8`), else
+    /// int8.
+    pub fn resolve(explicit: Option<KvDtype>) -> Result<KvDtype> {
+        if let Some(k) = explicit {
+            return Ok(k);
+        }
+        match std::env::var("GROUT_INKLING_KV") {
+            Err(_) => Ok(Self::Int8),
+            Ok(v) => v.parse().with_context(|| format!("GROUT_INKLING_KV={v}")),
+        }
+    }
+
+    /// Bytes per token of one global cache (K + V, all KV heads).
+    pub fn bytes_per_token(self) -> usize {
+        match self {
+            Self::F16 => 2 * NUM_KV_HEADS * HEAD_DIM * 2,
+            Self::Int8 => 2 * NUM_KV_HEADS * (HEAD_DIM + 2 * 2),
+        }
     }
 }
 
@@ -753,8 +786,14 @@ pub struct InklingEngine {
 
 impl InklingEngine {
     /// Loads the model. `t_max` bounds the prefill chunk (and activation
-    /// buffers); `max_seq` sizes the KV caches.
+    /// buffers); `max_seq` sizes the KV caches. The global KV format comes
+    /// from `KvDtype::resolve(None)` (`GROUT_INKLING_KV`, else int8).
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
+        Self::load_with_kv(model_dir, max_seq, t_max, KvDtype::resolve(None)?)
+    }
+
+    /// `load` with an explicit global KV cache format.
+    pub fn load_with_kv(model_dir: &Path, max_seq: usize, t_max: usize, kv_dtype: KvDtype) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
         let cfg = InklingConfig::from_model_dir(model_dir)?;
         let lc = &cfg.text.loop_config;
@@ -1052,7 +1091,7 @@ impl InklingEngine {
             }
         }
         ensure!(cache_rows.iter().all(|&r| r > 0), "unmapped KV cache slot");
-        let kv_int8 = global_kv_int8()?;
+        let kv_int8 = kv_dtype == KvDtype::Int8;
         let zeros_i8 = |shape: &[usize]| -> Result<DTensor<i8>> {
             Ok(Arc::new(
                 api::zeros::<i8>(shape)
@@ -1099,14 +1138,14 @@ impl InklingEngine {
             if kv_int8 && rows == max_seq && !cache_sliding[ci] {
                 kv.push(f16_stub.clone());
                 kv8.push(kv8_set(rows, true)?);
-                kv_bytes += 2 * NUM_KV_HEADS * rows * (HEAD_DIM + 2 * 2);
+                kv_bytes += rows * KvDtype::Int8.bytes_per_token();
             } else {
                 kv.push((
                     zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
                     zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
                 ));
                 kv8.push(kv8_stub.clone());
-                kv_bytes += 2 * NUM_KV_HEADS * rows * HEAD_DIM * 2;
+                kv_bytes += rows * KvDtype::F16.bytes_per_token();
             }
             let pair = |all: &DTensor<f32>, c: usize, which: usize| -> [DTensor<f32>; 2] {
                 [0, 1].map(|par| state_view(all, c, conv_block(n_cache, par, ci, which)))
@@ -1120,9 +1159,9 @@ impl InklingEngine {
         }
         let n_ring = cache_rows.iter().filter(|&&r| r < max_seq).count();
         eprintln!(
-            "inkling: KV caches for {max_seq} tokens ({} full{}, {n_ring} sliding rings of {}) = {:.2} GiB; prefill chunk {t_max}",
+            "inkling: KV caches for {max_seq} tokens ({} full {}, {n_ring} sliding rings of {} f16) = {:.2} GiB; prefill chunk {t_max}",
             n_cache - n_ring,
-            if kv_int8 { " int8" } else { "" },
+            if kv_int8 { "int8" } else { "f16" },
             sliding_ring.unwrap_or(max_seq),
             kv_bytes as f64 / (1u64 << 30) as f64
         );
@@ -3070,60 +3109,109 @@ impl InklingEngine {
 
     /// Feeds `tokens` (chunked by `t_max`, through the prefill path) and
     /// calls `on_rows(pos, logits)` with the softcapped logits of every fed
-    /// token, up to `MTP_BLOCK` rows at a time: `logits` holds `n * vocab`
-    /// values for positions `pos..pos + n`. For numerics studies
-    /// (`examples/inkling_kld.rs`); slow next to [`Self::feed`].
+    /// token, up to `FEED_HOST_ROWS` rows at a time: `logits` holds
+    /// `n * vocab` values for positions `pos..pos + n`, in order. For
+    /// numerics studies (`examples/inkling_kld.rs`); slow next to
+    /// [`Self::feed`].
+    ///
+    /// The host side runs on its own thread: while it softcaps a batch (on
+    /// the rayon pool) and runs `on_rows`, this thread already computes the
+    /// next batch's logits on the GPU. Two batch buffers (~100 MB each at
+    /// 128 rows) circulate between the threads.
     pub fn feed_all_logits(
         &mut self,
         tokens: &[u32],
-        on_rows: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+        on_rows: &mut (dyn FnMut(usize, &[f32]) -> Result<()> + Send),
     ) -> Result<()> {
+        use rayon::prelude::*;
+        use std::sync::mpsc;
+        const FEED_HOST_ROWS: usize = 128;
         ensure!(!tokens.is_empty(), "prefill needs at least one token");
         let tc = &self.cfg.text;
         let (vocab, cap, eps) = (tc.unpadded_vocab_size, tc.final_logit_softcapping, tc.rms_norm_eps);
-        let mut host = vec![0f32; MTP_BLOCK * vocab];
-        for chunk in tokens.chunks(self.t_max) {
-            let pos0 = self.pos;
-            self.forward_chunk(chunk, None)?;
-            if self.dspark.is_some() {
-                self.write_draft_context(pos0, chunk.len())?;
-            }
-            // `forward_chunk` normalized only the last row; the final depth
-            // attention output of every row is still in `SLOT_BAR`.
-            let ctx = ExecutionContext::new(self.stream.clone());
-            unsafe {
-                rms_norm_f16out(
-                    &*self.b.xin,
-                    &*self.b.st,
-                    &*self.w.final_norm,
-                    hint_free(self.slot_row0(SLOT_BAR) as usize),
-                    0i32,
-                    chunks(ROW_CH),
-                    1.0 / HIDDEN as f32,
-                    eps,
-                )
-                .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
-                .grid((chunk.len() as u32, NCH as u32, 1))
-                .execute(&ctx)
-            }
-            .map_err(kerr("rms_norm_f16out"))?;
-            for r0 in (0..chunk.len()).step_by(MTP_BLOCK) {
-                let n = MTP_BLOCK.min(chunk.len() - r0);
-                self.dense(&ctx, &self.w.unembed, &self.b.xin, r0, n, &self.b.logits, 0, false)?;
-                unsafe {
-                    memcpy_dtoh_async(host.as_mut_ptr(), dptr(&self.b.logits), n * vocab, &self.stream)
-                        .map_err(|e| anyhow!("logits D2H failed: {e:?}"))?;
-                }
-                self.sync()?;
-                let rows = &mut host[..n * vocab];
-                for x in rows.iter_mut() {
-                    *x = cap * (*x / cap).tanh();
-                }
-                on_rows(pos0 + r0, rows)?;
-            }
-            drop(ctx);
+        let (full_tx, full_rx) = mpsc::sync_channel::<(usize, usize, PinnedHostBuffer<f32>)>(1);
+        let (empty_tx, empty_rx) = mpsc::channel::<PinnedHostBuffer<f32>>();
+        for _ in 0..2 {
+            // Pinned, so the D2H copies run at full PCIe speed.
+            let b = PinnedHostBuffer::zeroed(self.stream.context(), FEED_HOST_ROWS * vocab)
+                .map_err(|e| anyhow!("pinned alloc: {e:?}"))?;
+            empty_tx.send(b).expect("receiver alive");
         }
-        Ok(())
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(move || -> Result<()> {
+                for (pos, n, mut buf) in full_rx {
+                    let rows = &mut buf.as_mut_slice()[..n * vocab];
+                    rows.par_chunks_mut(vocab).for_each(|row| {
+                        for x in row.iter_mut() {
+                            *x = cap * (*x / cap).tanh();
+                        }
+                    });
+                    on_rows(pos, rows)?;
+                    // The GPU side may already have finished.
+                    let _ = empty_tx.send(buf);
+                }
+                Ok(())
+            });
+            let gpu = (|| -> Result<()> {
+                let take = || empty_rx.recv().map_err(|_| anyhow!("logits worker exited"));
+                let (mut buf, mut batch_pos, mut filled) = (take()?, self.pos, 0usize);
+                for chunk in tokens.chunks(self.t_max) {
+                    let pos0 = self.pos;
+                    self.forward_chunk(chunk, None)?;
+                    if self.dspark.is_some() {
+                        self.write_draft_context(pos0, chunk.len())?;
+                    }
+                    // `forward_chunk` normalized only the last row; the final
+                    // depth attention output of every row is still in
+                    // `SLOT_BAR`.
+                    let ctx = ExecutionContext::new(self.stream.clone());
+                    unsafe {
+                        rms_norm_f16out(
+                            &*self.b.xin,
+                            &*self.b.st,
+                            &*self.w.final_norm,
+                            hint_free(self.slot_row0(SLOT_BAR) as usize),
+                            0i32,
+                            chunks(ROW_CH),
+                            1.0 / HIDDEN as f32,
+                            eps,
+                        )
+                        .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
+                        .grid((chunk.len() as u32, NCH as u32, 1))
+                        .execute(&ctx)
+                    }
+                    .map_err(kerr("rms_norm_f16out"))?;
+                    for r0 in (0..chunk.len()).step_by(MTP_BLOCK) {
+                        let n = MTP_BLOCK.min(chunk.len() - r0);
+                        if filled + n > FEED_HOST_ROWS {
+                            full_tx.send((batch_pos, filled, buf)).map_err(|_| anyhow!("logits worker exited"))?;
+                            (buf, batch_pos, filled) = (take()?, pos0 + r0, 0);
+                        }
+                        self.dense(&ctx, &self.w.unembed, &self.b.xin, r0, n, &self.b.logits, 0, false)?;
+                        unsafe {
+                            memcpy_dtoh_async(
+                                buf.as_mut_slice()[filled * vocab..].as_mut_ptr(),
+                                dptr(&self.b.logits),
+                                n * vocab,
+                                &self.stream,
+                            )
+                            .map_err(|e| anyhow!("logits D2H failed: {e:?}"))?;
+                        }
+                        self.sync()?;
+                        filled += n;
+                    }
+                    drop(ctx);
+                }
+                if filled > 0 {
+                    full_tx.send((batch_pos, filled, buf)).map_err(|_| anyhow!("logits worker exited"))?;
+                }
+                Ok(())
+            })();
+            drop(full_tx);
+            let host = worker.join().map_err(|_| anyhow!("logits worker panicked"))?;
+            // A worker error explains a GPU-side "worker exited".
+            host.and(gpu)
+        })
     }
 
     /// One decode step; returns the token's logits.

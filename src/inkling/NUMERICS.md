@@ -123,16 +123,38 @@ Code corpus (16K, alone): f16 2.04e-3, int8 g64 4.25e-3, int4 g32 9.08e-3.
   context. That leaves roughly 10 GiB for global KV. int8 g64 then fits to
   ~600K tokens, and 1M needs int4 (or smaller prefill chunks and rings at long
   context).
-- Not yet measured: these costs past 16K. That needs grout against grout
-  (f16 KV vs int8 KV on the same 128K-500K prompt).
+- Past 16K: see "Long context, grout against grout" below (int8 stays at
+  the noise floor through 192K).
 
-## int8 global KV in grout (`GROUT_INKLING_KV=int8`)
+## int8 global KV in grout (the default since 2026-11-27)
 
 Global caches store int8 codes plus an f16 scale for each 64-channel group
 (16.5 KiB per token for the 8 global visits, vs 32 KiB in f16). The sliding
-rings stay f16.
-- **Writes:** `kv_conv_cache` rounds each row once: the scale is `amax / 127`,
-  rounded to f16, and each code is rounded half away from zero.
+rings stay f16. It is the engine default; `GROUT_INKLING_KV=f16` or
+grout-server's `--kv-dtype f16` opts out (`--kv-dtype` wins over the
+variable, which wins over the default).
+- **Writes:** `kv_conv_cache` rounds each row once, exactly: the scale is
+  `f16(amax / 127)` and each code `round(x / d)`, half away from zero, clamped
+  to 127. `tests/inkling_kernels.rs` `kv_int8_rounding_matches_exact_host`
+  checks this bit for bit against an f64 host reference (40 binades of
+  scale, f16-subnormal scales, zero groups, values on and one ulp either side
+  of every k + 0.5 tie).
+- **The `true_div` lead (checked 2026-11-27):** cuTile's `true_div` lowers to
+  `divf` with `rounding = approx` and `flush_to_zero` for f32, while `/` is
+  the IEEE divide. The old write path took `inv = true_div(1, d)`,
+  `codes = trunc(x * inv + 0.5)`. Against the exact reference, on 4M values:
+  scales never differed (amax times f32(1/127) rounded to the same f16 every
+  time); on random data 3,704 codes differed, 3,701 of them in groups with
+  an f16-subnormal scale (amax < 7.8e-3), where `amax / d` can exceed 127.5
+  and the unclamped float-to-int8 conversion wrapped (130 -> -126); the other
+  3 were tie roundings. On values placed at the k + 0.5 ties (+- 1 ulp),
+  ~48K of 1.5M codes differed (the `x * inv + 0.5` double rounding).
+  Replacing only `true_div` with `/` fixed 2 of the 3,704: the approximate
+  divide itself was nearly harmless. The fix (IEEE `/` per element, clamp,
+  exact-fraction rounding and a +-1 check against `(r -+ 0.5) * d`, exact in
+  f32) makes every code and scale match; real K / V groups almost never have
+  amax that small (values are RMS-normed), so the accuracy and speed tables
+  below were unaffected.
 - **Decode / verify reads:** `attention_split_grouped` dequantizes each key
   tile to f16 inline. The product of two f16 values is exact in f32, so doing
   it in f16 rounds exactly once.
@@ -163,10 +185,54 @@ Speed, RTX 5090, interleaved runs in A B C C B A order (`results/12`):
 | tg128 @ d32768 | 134.8 / 135.0 | 137.8 / 137.8 |
 | tg128 @ d131072 | 107.4 / 107.2 | 114.1 / 114.2 |
 
-Not yet measured: grout-against-grout KL at 128K+ (`inkling_kld --save-ref`
-writes grout's own f16 run as a reference for that), and these numbers
-against the untouched parent build. An earlier "f16 3650 tok/s at d131072"
-was a build whose attention loops carried int8 branches, not the baseline.
+An earlier "f16 3650 tok/s at d131072" was a build whose attention loops
+carried int8 branches, not the baseline.
+
+Rerun 2026-11-27 with the exact-rounding writes, int8 as the default build,
+runs in A B B order (the closing f16 run was cut short to free the shared
+GPU; `results/19`, KL logs `results/16`-`18`, harness A/B `results/20`):
+
+| tok/s | f16 | int8 | int8 |
+| --- | ---: | ---: | ---: |
+| pp4096 @ d131072 | 4974 | 4852 | 4913 |
+| tg128 @ d131072 | 105.8 | 112.9 | 113.9 |
+| pp131072 (whole 128K prompt from empty) | 6578 | 6601 | 6579 |
+
+Decode is +7% at 128K (half the KV bytes per token); a 4096-token chunk at
+128K depth is 1-2% slower (the `kv_dequant` pass); a whole 128K prefill is
+the same. KV memory at 128K: 4.81 GiB f16, 2.86 GiB int8 (rings included).
+
+### Long context, grout against grout
+
+The fp32 reference stops at ~20K, so past that grout's own f16-KV run is the
+reference (`inkling_kld --save-ref`, top-128, prefill chunk 4096) on the first
+131072 / 196608 tokens of wikitext-2 test. A second f16 run with a different
+prefill chunk (2048) is the noise floor: any rounding change moves MoE routing
+near-ties by this much. f16 KV at 262144 ran out of GPU memory next to the
+harness (8 GiB of global KV plus the 4096-row logit batches), so 196608 is
+the deepest f16 comparison; the int8 side alone fits ~4x further.
+
+| vs f16, chunk 4096 | all | 0-8K | 8K-32K | 32K-64K | 64K-128K | 128K-192K | top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128K: int8, chunk 4096 | 1.76e-3 | 1.29e-3 | 2.16e-3 | 1.56e-3 | 1.78e-3 | | 98.28% |
+| 128K: f16, chunk 2048 (noise floor) | 1.79e-3 | 1.35e-3 | 2.16e-3 | 1.53e-3 | 1.85e-3 | | 98.23% |
+| 128K: int8, chunk 2048 | 1.87e-3 | 1.39e-3 | 2.28e-3 | 1.60e-3 | 1.91e-3 | | 98.18% |
+| 192K: int8, chunk 4096 | 1.82e-3 | 1.29e-3 | 2.16e-3 | 1.56e-3 | 1.78e-3 | 1.92e-3 | 98.26% |
+| 192K: f16, chunk 2048 (noise floor) | 1.85e-3 | 1.35e-3 | 2.16e-3 | 1.53e-3 | 1.85e-3 | 1.95e-3 | 98.21% |
+
+(0-8K merges the harness' 0-1024 and 1024-8192 buckets, weighted.) int8's
+distance from f16 is the same as f16's distance from itself at another chunk
+size, at every depth through 192K, with no growth past 128K. The perplexity
+on the corpus' next tokens agrees to 3 digits (5.458 ref, 5.457 int8).
+At 16K against the fp32 reference, the exact-rounding int8 build gives
+2.257e-3 / 98.08% (wikitext, prefill 4096; was 2.28e-3 / 98.02%).
+
+The harness itself: `feed_all_logits` now hands 128-row pinned batches to a
+worker thread that softcaps on the rayon pool and runs the scorer while the
+GPU computes the next batch. Scoring 128K positions went 172.6 s -> 47.4 s
+(1.32 -> 0.36 ms per position, mean GPU utilization ~10% -> 56%), with
+bit-identical output (`--dump` CSVs and `--save-ref` files compared with
+`cmp`). The first chunk still pays ~7.8 s of kernel JIT.
 
 ## Reproducing
 
@@ -185,7 +251,9 @@ uv run inkling_kld_reference.py ... --emulate q8 --kv int8g64 \
 flock /tmp/gpu.lock cargo run --release --example inkling_kld -- \
     --ref ../hf_models/kld/wt2_16k_fp32_k256.safetensors --mode prefill --chunk 4096
 # grout as its own reference past the fp32 limit, then int8 KV against it
-inkling_kld --save-ref ../hf_models/kld/wt2_128k_grout_f16.safetensors \
-    --text-file ../hf_models/corpora/wikitext2_test.txt --tokens 131072
-GROUT_INKLING_KV=int8 inkling_kld --ref ../hf_models/kld/wt2_128k_grout_f16.safetensors
+# (saved: ../hf_models/kld/wt2long_{131k,196k}_grout_f16_k128.safetensors)
+GROUT_INKLING_KV=f16 inkling_kld --save-ref ../hf_models/kld/wt2long_131k_grout_f16_k128.safetensors \
+    --text-file ../hf_models/corpora/wikitext2_test.txt --tokens 131072 --topk 128
+inkling_kld --ref ../hf_models/kld/wt2long_131k_grout_f16_k128.safetensors      # int8 (default)
+GROUT_INKLING_KV=f16 inkling_kld --ref ... --chunk 2048                          # noise floor
 ```

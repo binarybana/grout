@@ -316,9 +316,18 @@ fn main() -> Result<()> {
         "positions", "n", "KL mean", "median", "p99", "max", "top-1", "ppl ref", "ppl ours"
     );
     report("all", &scores, &r);
-    for (lo, hi) in [(0, 1024), (1024, 8192), (8192, 32768), (32768, usize::MAX)] {
+    for (lo, hi) in [
+        (0, 1024),
+        (1024, 8192),
+        (8192, 32768),
+        (32768, 65536),
+        (65536, 131072),
+        (131072, 262144),
+        (262144, 524288),
+        (524288, usize::MAX),
+    ] {
         let b: Vec<Score> = scores.iter().filter(|s| s.pos >= lo && s.pos < hi).copied().collect();
-        if b.len() < scores.len() {
+        if !b.is_empty() && b.len() < scores.len() {
             let hi = if hi == usize::MAX { "end".into() } else { hi.to_string() };
             report(&format!("{lo}-{hi}"), &b, &r);
         }

@@ -85,7 +85,7 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
 
   | global KV | KiB/token | GiB at 500K | KV alone | with Q8_0 weights |
   | --- | --- | --- | --- | --- |
-  | f16 (today) | 32 | 15.6 | 0.56e-3 | 2.33e-3 |
+  | f16 | 32 | 15.6 | 0.56e-3 | 2.33e-3 |
   | int8, f16 scale / 64 | 16.5 | 8.1 | 1.47e-3 | 2.27e-3 |
   | fp8 E4M3, scale / 32 | 16.5 | 8.1 | 2.18e-3 | |
   | fp8 E4M3, unit scale | 16 | 7.8 | 2.32e-3 | |
@@ -97,21 +97,55 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
   96.8%). Quantizing the sliding rings too roughly doubles int8's cost.
   Goal: >500K tokens on the 5090. ~10 GiB is free for global KV, so int8g64
   fits to ~600K; 1M needs int4 (or a smaller prefill chunk and rings).
-  Done: `GROUT_INKLING_KV=int8` (see `src/inkling/NUMERICS.md`): about the
-  same accuracy, decode +6% at 131K, prefill within ~1.5% of f16. Next: make
-  it the default (and expose it in grout-server), check KL at 128K-500K grout
-  against grout, then fit and test a >500K session.
-- Lead from the loader work (unchecked): cuTile's `true_div` lowers to an
-  approximate divide that flushes subnormals to zero (plain `/` is the IEEE
-  divide), and the int8 KV quantization in `kv_conv_cache` uses `true_div`.
-  See whether it changes any codes or scales before making int8 the default.
+  **Done (2026-11-27): int8g64 is the default.** Opt out with
+  `GROUT_INKLING_KV=f16` or `grout-server --kv-dtype f16` (flag > env >
+  int8). Group size kept at 64: the emulation already shows it free on top
+  of the Q8_0 weights, so blocks of 32 (+0.5 KiB/token) weren't measured.
+  Results (details in `src/inkling/NUMERICS.md`):
+  - Grout against grout (f16-KV run as the reference, wikitext): int8 KL
+    1.76e-3 at 128K and 1.82e-3 at 192K, top-1 98.28 / 98.26%; f16 at another
+    prefill chunk (the noise floor) is 1.79e-3 / 1.85e-3. No growth with
+    depth (128K-192K bucket 1.92e-3 vs 1.95e-3 floor). f16 KV at 262K didn't
+    fit next to the KL harness, so 192K is the deepest comparison.
+  - Speed at 128K (A B B): decode 105.8 -> 112.9 / 113.9 tok/s (+7%),
+    pp4096 @ d131072 4974 -> 4852 / 4913 (-1-2%), whole 128K prefill 6578 ->
+    6601 / 6579. KV at 128K: 4.81 -> 2.86 GiB.
+  - The `true_div` lead: it lowers to `divf approx` + flush-to-zero, but
+    alone it changed only 2 of 3,704 bad codes. The real write-path bugs were
+    an unclamped f32 -> int8 conversion that wrapped (130 -> -126) in groups
+    with an f16-subnormal scale (amax < 7.8e-3), and `x * inv + 0.5` double
+    rounding at ties. Fixed (IEEE `/`, clamp, exact rounding); bit-exact test
+    `kv_int8_rounding_matches_exact_host`. Real K / V groups are almost never
+    that small, so KL didn't move (16K vs fp32: 2.26e-3, was 2.28e-3).
+  - The KL harness' host side is pipelined and parallel now (128K scoring
+    172.6 s -> 47.4 s, bit-identical output).
+- **Not done: the >500K session** (stopped to free the shared GPU). Estimate
+  for `--max-seq-len 540672` (528K), plain decode: weights 16.7 GiB + int8
+  global KV 8.5 GiB + rings 0.8 GiB + prefill activations ~2 GiB (chunk 4096)
+  + CUDA context ~0.5 GiB = ~28.5 GiB (~30.6 GB), next to ~1.6 GB of desktop
+  GPU use on a 32.6 GB card: it should just fit; `--prefill-chunk 2048` buys
+  ~1.3 GB (smaller activations and rings, 5120 -> 3072 ring rows) if not.
+  ~600K is the ceiling. `--mtp` does not fit: the DSpark draft KV is f16
+  `[8, max_seq, 128]` for all 3 draft layers (12 KiB/token, 6.2 GiB at 528K);
+  the smallest fix is rings for its sliding layers 0 and 2 (window-sized)
+  plus int8 for layer 1 (-> ~2 KiB/token). Expected (extrapolated, not
+  measured): prefill ~2.5 min, decode ~65 tok/s at 520K depth. To run
+  (scripts in `../hf_models/kld/results/long_session/`: `make_long_txt.sh`
+  builds the ~976K-token corpus, `needle.py` sends a prompt with three facts
+  planted at the start and one third in, `server_session.sh` does it all
+  and logs GPU memory):
+  ```sh
+  flock /tmp/gpu.lock systemd-run --user --scope -q -p MemoryMax=9G -p MemorySwapMax=0 -- \
+    target/release/grout-server --model ../hf_models/inkling_2_mini --max-seq-len 540672
+  python3 needle.py long.txt 2050000 8080 200     # ~520K-token prompt
+  ```
 - Offload old KV pages to host memory, or use sparse / top-k page selection
   for the global layers, if quantization alone isn't enough.
 - Smaller footprint elsewhere at long context: the prefill chunk (~2 GB of
   activations at 4096; also sizes the rings), the DSpark draft KV (its
   sliding layers 0 and 2 could use rings too, and layer 1 is 4 KiB/token).
 - Decode cost at 1M: global attention reads all of that KV every token
-  (107 tok/s at 128K today). Re-tune the split counts for long contexts.
+  (113 tok/s at 128K with int8). Re-tune the split counts for long contexts.
 
 ## 3. Server startup in 1-2 seconds
 
