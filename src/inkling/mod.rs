@@ -15,6 +15,7 @@ pub mod dspark_kernels;
 pub mod engine;
 pub mod kernels;
 pub mod ngram;
+mod upload;
 pub mod weights;
 
 pub use engine::InklingEngine;

@@ -2554,6 +2554,73 @@ pub mod inkling_kernels {
         let mut op = unsafe { out.partition_full_mut(const_shape![1]) };
         op.store(w, [0i32]);
     }
+
+    // ---- Weight loading (`weights::load` converts bf16 on the device) -------
+    //
+    // Both take flat views (`[n / W, W]`), so one launch shape covers every
+    // matrix and the JIT key barely varies with the weight's dimensions.
+
+    /// bf16 -> f16, rounding like `f16::from_f32(bf16.to_f32())` (nearest
+    /// even). `x` and `out` are `[n / BK, BK]`. Grid: (ceil(n / (BR * BK)),).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn load_bf16_to_f16<const BR: i32, const BK: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        x: &Tensor<bf16, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let v: Tile<bf16, { [BR, BK] }> = x.partition(const_shape![BR, BK]).load([pid.0, 0i32]);
+        let f: Tile<f32, { [BR, BK] }> = convert_tile(v);
+        let h: Tile<f16, { [BR, BK] }> = convert_tile(f);
+        let mut op = unsafe { out.partition_full_mut(const_shape![BR, BK]) };
+        op.store(h, [pid.0, 0i32]);
+    }
+
+    /// bf16 -> Q8_0 over `[nb, 32]` blocks (`q` the same shape, `s` `[nb]`),
+    /// bit-identical to `weights::quantize_q8_0`: `d16 = f16(amax / 127)`,
+    /// `id = d > 0 ? 1 / d : 0` with IEEE division (`/`; `true_div` lowers
+    /// to an approximate, flush-to-zero divide, which happened to match on
+    /// the test data but is not guaranteed to), and
+    /// `q = min(round(|x * id|), 127) * sign`, rounding half away from zero
+    /// via the exact fraction (`x + 0.5` would round 0.49999997 up).
+    /// BB blocks per CTA. Grid: (ceil(nb / BB),).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn load_bf16_to_q8<const BB: i32>(
+        q: &Tensor<i8, { [-1, -1] }>,
+        s: &Tensor<f16, { [-1] }>,
+        x: &Tensor<bf16, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let v: Tile<bf16, { [BB, 32] }> = x.partition(const_shape![BB, 32]).load([pid.0, 0i32]);
+        let f: Tile<f32, { [BB, 32] }> = convert_tile(v);
+        let amax: Tile<f32, { [BB] }> = reduce_max(absf(f), 1i32);
+        let c127: Tile<f32, { [BB] }> = constant(127.0f32, const_shape![BB]);
+        let d16: Tile<f16, { [BB] }> = convert_tile(amax / c127);
+        let d: Tile<f32, { [BB] }> = convert_tile(d16);
+        let zero: Tile<f32, { [BB] }> = constant(0.0f32, const_shape![BB]);
+        let one: Tile<f32, { [BB] }> = constant(1.0f32, const_shape![BB]);
+        let pos: Tile<bool, { [BB] }> = gt_tile(d, zero);
+        let d_safe: Tile<f32, { [BB] }> = select(pos, d, one);
+        let id: Tile<f32, { [BB] }> = select(pos, one / d_safe, zero);
+        let id2: Tile<f32, { [BB, 1] }> = id.reshape(const_shape![BB, 1]);
+        let xs: Tile<f32, { [BB, 32] }> = f * id2.broadcast(const_shape![BB, 32]);
+        let ax: Tile<f32, { [BB, 32] }> = absf(xs);
+        let ti: Tile<i32, { [BB, 32] }> = ftoi(ax, rounding::NearestIntToZero);
+        let t: Tile<f32, { [BB, 32] }> = itof(ti, rounding::NearestEven);
+        let fr: Tile<f32, { [BB, 32] }> = ax - t;
+        let zero2: Tile<f32, { [BB, 32] }> = constant(0.0f32, const_shape![BB, 32]);
+        let one2: Tile<f32, { [BB, 32] }> = constant(1.0f32, const_shape![BB, 32]);
+        let half2: Tile<f32, { [BB, 32] }> = constant(0.5f32, const_shape![BB, 32]);
+        let max2: Tile<f32, { [BB, 32] }> = constant(127.0f32, const_shape![BB, 32]);
+        let up: Tile<f32, { [BB, 32] }> = select(ge_tile(fr, half2), one2, zero2);
+        let r: Tile<f32, { [BB, 32] }> = min_tile(t + up, max2);
+        let neg: Tile<bool, { [BB, 32] }> = lt_tile(xs, zero2);
+        let rs: Tile<f32, { [BB, 32] }> = select(neg, zero2 - r, r);
+        let codes: Tile<i8, { [BB, 32] }> = ftoi(rs, rounding::NearestIntToZero);
+        let mut qp = unsafe { q.partition_full_mut(const_shape![BB, 32]) };
+        qp.store(codes, [pid.0, 0i32]);
+        let mut sp = unsafe { s.partition_full_mut(const_shape![BB]) };
+        sp.store(d16, [pid.0]);
+    }
 }
 
 pub use inkling_kernels::*;

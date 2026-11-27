@@ -9,10 +9,16 @@
 //! factor) or MXFP8 (e4m3 + e8m0 scale per 32).
 //!
 //! The large dense projections (q/k/v/o and the unembedding) are stored as
-//! Q8_0 only (int8 + f16 scale per 32 inputs, rounded on the host from the
-//! bf16 checkpoint values): decode's memory-bound GEMVs read half the bytes,
-//! and prefill dequantizes each matrix to f16 for cuBLAS.
+//! Q8_0 only (int8 + f16 scale per 32 inputs, rounded from the bf16
+//! checkpoint values): decode's memory-bound GEMVs read half the bytes, and
+//! prefill dequantizes each matrix to f16 for cuBLAS.
+//!
+//! Loading streams the large tensors through pinned buffers (`upload`) and
+//! converts the bf16 ones on the device, bit-identical to the host path
+//! (`quantize_q8_0`, `to_f16_vec`), which `GROUT_LOAD_LEGACY=1` still runs.
 
+use super::kernels::{load_bf16_to_f16, load_bf16_to_q8};
+use super::upload::{self, Dst, Job};
 use super::config::{
     CONV_K, D_REL, GATE_RANK, HEAD_DIM, HIDDEN, INTERMEDIATE, InklingConfig, KV_DIM, NUM_EXPERTS,
     NUM_HEADS, Q_DIM, REL_EXTENT,
@@ -24,11 +30,12 @@ use cutile::cuda_async::device_operation::DeviceOp;
 use cutile::cuda_core::bytemuck::AnyBitPattern;
 use cutile::cuda_core::{Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::{Reshape, Tensor};
+use cutile::tile_kernel::TileKernel;
 use memmap2::{Mmap, MmapOptions};
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -45,6 +52,8 @@ static WIDEN_NS: AtomicU64 = AtomicU64::new(0);
 static QUANT_NS: AtomicU64 = AtomicU64::new(0);
 static CONCAT_NS: AtomicU64 = AtomicU64::new(0);
 static RAW_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Streaming path: device allocations made while planning.
+static ALLOC_NS: AtomicU64 = AtomicU64::new(0);
 
 fn timed<R>(counter: &AtomicU64, f: impl FnOnce() -> R) -> R {
     let t0 = Instant::now();
@@ -197,6 +206,78 @@ pub struct ModelWeights {
     pub layers: Vec<LayerWeights>,
 }
 
+impl ModelWeights {
+    /// Every device tensor, as (name, device address, bytes), in a fixed
+    /// order (for comparing loader paths, e.g. `examples/inkling_load_check.rs`).
+    pub fn tensors(&self) -> Vec<(String, u64, usize)> {
+        fn t<T: cutile::DType>(v: &mut Vec<(String, u64, usize)>, name: String, x: &Tensor<T>) {
+            v.push((name, dptr(x), x.num_bytes()));
+        }
+        fn q8(v: &mut Vec<(String, u64, usize)>, name: String, w: &Q8Weight) {
+            t(v, format!("{name}.q"), &w.q);
+            t(v, format!("{name}.s"), &w.s);
+        }
+        let mut v = Vec::new();
+        t(&mut v, "embed".into(), &self.embed);
+        t(&mut v, "embed_norm".into(), &self.embed_norm);
+        t(&mut v, "final_norm".into(), &self.final_norm);
+        t(&mut v, "final_query".into(), &self.final_query);
+        q8(&mut v, "unembed".into(), &self.unembed);
+        for (i, m) in self.message_queries.iter().enumerate() {
+            t(&mut v, format!("message_queries.{i}"), m);
+        }
+        for (l, w) in self.layers.iter().enumerate() {
+            let p = format!("layers.{l}");
+            if let Some(a) = &w.attn_queries {
+                t(&mut v, format!("{p}.attn_queries"), a);
+            }
+            t(&mut v, format!("{p}.mlp_query"), &w.mlp_query);
+            for (i, n) in w.input_norms.iter().enumerate() {
+                t(&mut v, format!("{p}.input_norms.{i}"), n);
+            }
+            t(&mut v, format!("{p}.post_attn_norm"), &w.post_attn_norm);
+            let a = &w.attn;
+            q8(&mut v, format!("{p}.q_side"), &a.q_side);
+            q8(&mut v, format!("{p}.k_side"), &a.k_side);
+            q8(&mut v, format!("{p}.v_side"), &a.v_side);
+            q8(&mut v, format!("{p}.o_proj"), &a.o_proj);
+            t(&mut v, format!("{p}.q_scale"), &a.q_scale);
+            t(&mut v, format!("{p}.rel_scale"), &a.rel_scale);
+            t(&mut v, format!("{p}.rel_proj"), &a.rel_proj);
+            t(&mut v, format!("{p}.k_conv"), &a.k_conv);
+            t(&mut v, format!("{p}.v_conv"), &a.v_conv);
+            t(&mut v, format!("{p}.post_attn_conv"), &w.post_attn_conv);
+            t(&mut v, format!("{p}.post_mlp_conv"), &w.post_mlp_conv);
+            t(&mut v, format!("{p}.router"), &w.router);
+            t(&mut v, format!("{p}.router_bias"), &w.router_bias);
+            match &w.experts {
+                ExpertWeights::Nvfp4 { w13, s13, g13, w2, s2, g2 } => {
+                    t(&mut v, format!("{p}.w13"), w13);
+                    t(&mut v, format!("{p}.s13"), s13);
+                    t(&mut v, format!("{p}.g13"), g13);
+                    t(&mut v, format!("{p}.w2"), w2);
+                    t(&mut v, format!("{p}.s2"), s2);
+                    t(&mut v, format!("{p}.g2"), g2);
+                }
+                ExpertWeights::Mxfp8 { w13, s13, w2, s2 } => {
+                    t(&mut v, format!("{p}.w13"), w13);
+                    t(&mut v, format!("{p}.s13"), s13);
+                    t(&mut v, format!("{p}.w2"), w2);
+                    t(&mut v, format!("{p}.s2"), s2);
+                }
+            }
+            if let Some(gates) = &w.message_gates {
+                for (i, g) in gates.iter().enumerate() {
+                    t(&mut v, format!("{p}.gate{i}.down"), &g.down);
+                    t(&mut v, format!("{p}.gate{i}.forget"), &g.forget);
+                    t(&mut v, format!("{p}.gate{i}.gain"), &g.gain);
+                }
+            }
+        }
+        v
+    }
+}
+
 struct Checkpoint<'a> {
     tensors: HashMap<String, TensorView<'a>>,
 }
@@ -269,12 +350,177 @@ fn to_f16_vec_inner(view: &TensorView<'_>) -> Result<Vec<f16>> {
     })
 }
 
+/// The streaming loader's plan (see `upload`): jobs, and the checkpoint
+/// mmaps (`(base address, length)`) to locate tensor bytes in the files.
+struct Plan {
+    jobs: Vec<Job>,
+    shards: Vec<(usize, usize)>,
+}
+
 struct Uploader<'s> {
     stream: &'s Arc<Stream>,
     bytes: usize,
+    /// `None`: the legacy path (host conversion, synchronous pageable H2D
+    /// per tensor, `GROUT_LOAD_LEGACY=1`).
+    plan: Option<Plan>,
+}
+
+fn contiguous_strides(shape: &[i32]) -> Vec<i32> {
+    let mut strides = vec![1i32; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1] * shape[i + 1];
+    }
+    strides
+}
+
+/// A view of `shape` at device address `ptr` (owned elsewhere).
+///
+/// SAFETY: the memory must outlive every use of the view.
+unsafe fn borrow<T: cutile::DType>(stream: &Stream, ptr: u64, shape: &[usize]) -> Tensor<T> {
+    let shape: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+    let strides = contiguous_strides(&shape);
+    unsafe { Tensor::borrow_raw_parts(ptr, stream.context().clone(), shape, strides) }
+}
+
+fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
+    t.device_pointer().cu_deviceptr()
 }
 
 impl Uploader<'_> {
+    /// An uninitialized device tensor (stream-ordered, like the legacy path's).
+    fn alloc<T: cutile::DType>(&mut self, shape: &[usize]) -> Result<DTensor<T>> {
+        timed(&ALLOC_NS, || {
+            let n: usize = shape.iter().product();
+            let bytes = n * size_of::<T>();
+            self.bytes += bytes;
+            let ptr = unsafe { cutile::cuda_core::malloc_async(bytes, self.stream) }
+                .map_err(|e| anyhow::anyhow!("device alloc of {bytes} bytes failed: {e:?}"))?;
+            let shape: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+            let strides = contiguous_strides(&shape);
+            Ok(Arc::new(unsafe {
+                Tensor::from_raw_parts(ptr, bytes, self.stream.clone(), shape, strides)
+            }))
+        })
+    }
+
+    /// File index and offset of the first `len` bytes of `view`.
+    fn job(&mut self, view: &TensorView<'_>, len: usize, dst: Dst) -> Result<()> {
+        let plan = self.plan.as_mut().expect("streaming plan");
+        let data = view.data();
+        ensure!(len <= data.len(), "job past the tensor's bytes");
+        let addr = data.as_ptr() as usize;
+        let (file, base) = plan
+            .shards
+            .iter()
+            .enumerate()
+            .find(|(_, (b, n))| addr >= *b && addr + data.len() <= b + n)
+            .map(|(i, (b, _))| (i, *b))
+            .context("tensor outside every checkpoint mmap")?;
+        plan.jobs.push(Job {
+            file,
+            off: (addr - base) as u64,
+            len,
+            dst,
+        });
+        Ok(())
+    }
+
+    /// bf16 `[rows, cols]` -> f16 converted on the device (large tensors).
+    fn f16_dev(&mut self, ck: &Checkpoint, name: &str, shape: &[usize]) -> Result<DTensor<f16>> {
+        let view = ck.expect_shape(name, shape)?;
+        if self.plan.is_none() || view.dtype() != Dtype::BF16 {
+            return self.f16(ck, name, shape);
+        }
+        let n: usize = shape.iter().product();
+        const BK: usize = 256;
+        ensure!(n % BK == 0, "`{name}`: {n} values is not a multiple of {BK}");
+        let out = self.alloc::<f16>(shape)?;
+        let o = out.clone();
+        let stream = self.stream.clone();
+        self.job(
+            view,
+            n * 2,
+            Dst::Convert(Box::new(move |ctx, scratch| {
+                const BR: usize = 16;
+                let rows = n / BK;
+                let x = unsafe { borrow::<bf16>(&stream, scratch, &[rows, BK]) };
+                let ov = unsafe { borrow::<f16>(&stream, dptr(&o), &[rows, BK]) };
+                unsafe {
+                    load_bf16_to_f16(&ov, &x)
+                        .generics(vec![BR.to_string(), BK.to_string()])
+                        .grid((rows.div_ceil(BR) as u32, 1, 1))
+                        .execute(ctx)
+                }
+                .map(|_| ())
+                .map_err(|e| anyhow::anyhow!("load_bf16_to_f16: {e:?}"))
+            })),
+        )?;
+        Ok(out)
+    }
+
+    /// Q8_0 `[sum rows, cols]` with the parts' first `rows` rows stacked in
+    /// order (fused projections; a part may be truncated, as the unembedding
+    /// is). The streaming path rounds on the device, straight into each
+    /// part's rows; the legacy path concatenates on the host first.
+    fn q8_rows(&mut self, parts: &[(&TensorView<'_>, usize)], cols: usize) -> Result<Q8Weight> {
+        let total: usize = parts.iter().map(|p| p.1).sum();
+        for (v, rows) in parts {
+            ensure!(
+                v.shape().len() == 2 && v.shape()[1] == cols && v.shape()[0] >= *rows,
+                "q8 part shape {:?} vs {rows}x{cols}",
+                v.shape()
+            );
+        }
+        let device = self.plan.is_some() && parts.iter().all(|p| p.0.dtype() == Dtype::BF16);
+        if !device {
+            let mut w = Vec::with_capacity(total * cols);
+            for (v, rows) in parts {
+                let mut f = to_f32_vec(v)?;
+                f.truncate(rows * cols);
+                timed(&CONVERT_NS, || timed(&CONCAT_NS, || w.extend_from_slice(&f)));
+            }
+            return self.q8(w, total, cols);
+        }
+        ensure!(cols % Q8_BLOCK == 0, "q8 cols {cols}");
+        let q = self.alloc::<i8>(&[total, cols])?;
+        let s = self.alloc::<f16>(&[total, cols / Q8_BLOCK])?;
+        let mut row0 = 0;
+        for (v, rows) in parts {
+            let (rows, r0) = (*rows, row0);
+            let (qc, sc, stream) = (q.clone(), s.clone(), self.stream.clone());
+            self.job(
+                v,
+                rows * cols * 2,
+                Dst::Convert(Box::new(move |ctx, scratch| {
+                    const BB: usize = 256;
+                    let nb = rows * cols / Q8_BLOCK;
+                    let x = unsafe { borrow::<bf16>(&stream, scratch, &[nb, Q8_BLOCK]) };
+                    let qv = unsafe {
+                        borrow::<i8>(&stream, dptr(&qc) + (r0 * cols) as u64, &[nb, Q8_BLOCK])
+                    };
+                    let sv = unsafe {
+                        borrow::<f16>(&stream, dptr(&sc) + (r0 * cols / Q8_BLOCK * 2) as u64, &[nb])
+                    };
+                    unsafe {
+                        load_bf16_to_q8(&qv, &sv, &x)
+                            .generics(vec![BB.to_string()])
+                            .grid((nb.div_ceil(BB) as u32, 1, 1))
+                            .execute(ctx)
+                    }
+                    .map(|_| ())
+                    .map_err(|e| anyhow::anyhow!("load_bf16_to_q8: {e:?}"))
+                })),
+            )?;
+            row0 += rows;
+        }
+        Ok(Q8Weight {
+            q,
+            s,
+            rows: total,
+            cols,
+        })
+    }
+
     fn upload<T: cutile::DType + Send + Sync + Clone + 'static>(
         &mut self,
         host: Vec<T>,
@@ -301,6 +547,17 @@ impl Uploader<'_> {
         view: &TensorView<'_>,
         shape: &[usize],
     ) -> Result<DTensor<T>> {
+        if self.plan.is_some() {
+            let n = view.data().len();
+            ensure!(
+                n == shape.iter().product::<usize>() * size_of::<T>(),
+                "raw upload {shape:?} vs {n} bytes"
+            );
+            let t = self.alloc::<T>(shape)?;
+            RAW_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+            self.job(view, n, Dst::Device(dptr(&t)))?;
+            return Ok(t);
+        }
         let bytes: Vec<u8> = timed(&CONVERT_NS, || timed(&RAW_NS, || view.data().to_vec()));
         RAW_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let n = bytes.len();
@@ -318,11 +575,6 @@ impl Uploader<'_> {
             rows,
             cols,
         })
-    }
-
-    fn q8_named(&mut self, ck: &Checkpoint, name: &str, rows: usize, cols: usize) -> Result<Q8Weight> {
-        let view = ck.expect_shape(name, &[rows, cols])?;
-        self.q8(to_f32_vec(view)?, rows, cols)
     }
 
     fn f16(&mut self, ck: &Checkpoint, name: &str, shape: &[usize]) -> Result<DTensor<f16>> {
@@ -356,9 +608,40 @@ fn concat_rows(parts: &[Vec<f16>]) -> Vec<f16> {
     out
 }
 
+/// Reads every small (<= 4 MiB) float tensor of the text model through the
+/// page cache in parallel, so the host conversions that follow don't fault
+/// them in serially. Best effort: errors are ignored.
+fn prefetch_small(ck: &Checkpoint, mmaps: &[Mmap], model_dir: &Path, shards: &[String]) {
+    let files: Vec<Option<std::fs::File>> =
+        shards.iter().map(|n| std::fs::File::open(model_dir.join(n)).ok()).collect();
+    let ranges: Vec<(usize, u64, usize)> = ck
+        .tensors
+        .iter()
+        .filter(|(name, v)| {
+            name.starts_with("model.llm.")
+                && matches!(v.dtype(), Dtype::BF16 | Dtype::F16 | Dtype::F32)
+                && v.data().len() <= 4 << 20
+        })
+        .filter_map(|(_, v)| {
+            let addr = v.data().as_ptr() as usize;
+            mmaps.iter().enumerate().find_map(|(i, m)| {
+                let base = m.as_ptr() as usize;
+                (addr >= base && addr < base + m.len()).then(|| (i, (addr - base) as u64, v.data().len()))
+            })
+        })
+        .collect();
+    use std::os::unix::fs::FileExt;
+    ranges.par_iter().for_each_init(Vec::new, |buf: &mut Vec<u8>, &(i, off, len)| {
+        if let Some(f) = &files[i] {
+            buf.resize(len, 0);
+            let _ = f.read_exact_at(buf, off);
+        }
+    });
+}
+
 pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Result<ModelWeights> {
     let t_start = Instant::now();
-    for c in [&CONVERT_NS, &H2D_NS, &RAW_NS, &WIDEN_NS, &QUANT_NS, &CONCAT_NS, &RAW_BYTES] {
+    for c in [&CONVERT_NS, &H2D_NS, &RAW_NS, &WIDEN_NS, &QUANT_NS, &CONCAT_NS, &RAW_BYTES, &ALLOC_NS] {
         c.store(0, Ordering::Relaxed);
     }
     let index_path = model_dir.join("model.safetensors.index.json");
@@ -399,12 +682,30 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
         }
     }
     let ck = Checkpoint { tensors };
-    let mut up = Uploader { stream, bytes: 0 };
+    let legacy = std::env::var("GROUT_LOAD_LEGACY").is_ok_and(|v| v != "0");
+    let mut prefetch_s = 0.0;
+    if !legacy {
+        // The small tensors are still converted on the host, one by one
+        // through the mmap; read them into the page cache in parallel first
+        // (a cold serial fault-in costs ~0.4 s).
+        let t0 = Instant::now();
+        prefetch_small(&ck, &mmaps, model_dir, &shard_names);
+        prefetch_s = t0.elapsed().as_secs_f64();
+    }
+    let plan = (!legacy).then(|| Plan {
+        jobs: Vec::new(),
+        shards: mmaps.iter().map(|m| (m.as_ptr() as usize, m.len())).collect(),
+    });
+    let mut up = Uploader {
+        stream,
+        bytes: 0,
+        plan,
+    };
     let t = &cfg.text;
     let h = HIDDEN;
     let p = "model.llm";
 
-    let embed = up.f16(&ck, &format!("{p}.embed.weight"), &[t.vocab_size, h])?;
+    let embed = up.f16_dev(&ck, &format!("{p}.embed.weight"), &[t.vocab_size, h])?;
     let embed_norm = up.f16(&ck, &format!("{p}.embed_norm.weight"), &[h])?;
     let final_norm = up.f16(&ck, &format!("{p}.norm.weight"), &[h])?;
     let final_query = up.f32(&ck, &format!("{p}.attn_res.output_query"), &[h])?;
@@ -414,9 +715,7 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
     // transformers' Inkling2UnpadVocab keeps the first `unpadded_vocab_size` rows.
     let unembed = {
         let view = ck.expect_shape(&format!("{p}.unembed.weight"), &[t.vocab_size, h])?;
-        let mut v = to_f32_vec(view)?;
-        v.truncate(t.unpadded_vocab_size * h);
-        up.q8(v, t.unpadded_vocab_size, h)?
+        up.q8_rows(&[(view, t.unpadded_vocab_size)], h)?
     };
 
     // Inkling2LoopMergeMessageQueries: `middle_cycle_cross_pass_queries` holds
@@ -474,18 +773,18 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
 
         let a = format!("{lp}.attn");
         let q_side = {
+            let part = |name: &str, rows: usize| -> Result<(&TensorView<'_>, usize)> {
+                Ok((ck.expect_shape(&format!("{a}.{name}"), &[rows, h])?, rows))
+            };
             let parts = [
-                to_f32_vec(ck.expect_shape(&format!("{a}.wq_du.weight"), &[Q_DIM, h])?)?,
-                to_f32_vec(
-                    ck.expect_shape(&format!("{a}.wr_du.weight"), &[NUM_HEADS * D_REL, h])?,
-                )?,
-                to_f32_vec(ck.expect_shape(&format!("{a}.gate_attn.weight"), &[Q_DIM, h])?)?,
-                to_f32_vec(
-                    ck.expect_shape(&format!("{a}.attn_sink_proj.weight"), &[NUM_HEADS, h])?,
-                )?,
+                part("wq_du.weight", Q_DIM)?,
+                part("wr_du.weight", NUM_HEADS * D_REL)?,
+                part("gate_attn.weight", Q_DIM)?,
+                part("attn_sink_proj.weight", NUM_HEADS)?,
             ];
-            let cat = timed(&CONVERT_NS, || timed(&CONCAT_NS, || parts.concat()));
-            up.q8(cat, Q_SIDE_ROWS, h)?
+            let w = up.q8_rows(&parts, h)?;
+            ensure!(w.rows == Q_SIDE_ROWS, "q-side rows");
+            w
         };
         let dynamic_conv = !sliding;
         let kv_rows = if dynamic_conv {
@@ -494,18 +793,16 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
             KV_DIM
         };
         let mut kv_side = |which: &str| -> Result<(Q8Weight, DTensor<f32>)> {
-            let lin =
-                to_f32_vec(ck.expect_shape(&format!("{a}.w{which}_dv.weight"), &[KV_DIM, h])?)?;
+            let lin = ck.expect_shape(&format!("{a}.w{which}_dv.weight"), &[KV_DIM, h])?;
             if dynamic_conv {
-                let proj = to_f32_vec(
-                    ck.expect_shape(&format!("{a}.{which}_sconv.weight_proj"), &[KV_DYN_COLS, h])?,
-                )?;
+                let proj =
+                    ck.expect_shape(&format!("{a}.{which}_sconv.weight_proj"), &[KV_DYN_COLS, h])?;
                 // Dynamic conv: static_weight is already lag-major [K, C].
                 let stat = to_f32_vec(
                     ck.expect_shape(&format!("{a}.{which}_sconv.static_w"), &[CONV_K, KV_DIM])?,
                 )?;
                 Ok((
-                    up.q8(timed(&CONVERT_NS, || timed(&CONCAT_NS, || [lin, proj].concat())), KV_SIDE_ROWS_MAX, h)?,
+                    up.q8_rows(&[(lin, KV_DIM), (proj, KV_DYN_COLS)], h)?,
                     up.upload(stat, &[CONV_K, KV_DIM])?,
                 ))
             } else {
@@ -513,7 +810,7 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
                     ck.expect_shape(&format!("{a}.{which}_sconv.weight"), &[KV_DIM, 1, CONV_K])?,
                 )?;
                 Ok((
-                    up.q8(lin, KV_DIM, h)?,
+                    up.q8_rows(&[(lin, KV_DIM)], h)?,
                     up.upload(static_conv_lag_major(&w, KV_DIM), &[CONV_K, KV_DIM])?,
                 ))
             }
@@ -525,7 +822,7 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
             k_side,
             v_side,
             kv_rows,
-            o_proj: up.q8_named(&ck, &format!("{a}.wo_ud.weight"), h, Q_DIM)?,
+            o_proj: up.q8_rows(&[(ck.expect_shape(&format!("{a}.wo_ud.weight"), &[h, Q_DIM])?, h)], Q_DIM)?,
             q_scale: up.f16(&ck, &format!("{a}.q_l2_clip.scale"), &[NUM_HEADS, HEAD_DIM])?,
             rel_scale: up.f16(&ck, &format!("{a}.rel_l2_clip.scale"), &[NUM_HEADS, D_REL])?,
             rel_proj: up.f16(
@@ -666,6 +963,50 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
             message_gates,
         });
     }
+    if let Some(plan) = up.plan.take() {
+        let t_plan = t_start.elapsed().as_secs_f64() - prefetch_s;
+        let files: Vec<PathBuf> = shard_names.iter().map(|n| model_dir.join(n)).collect();
+        let njobs = plan.jobs.len();
+        let st = upload::run(&files, plan.jobs, stream)?;
+        let total = t_start.elapsed().as_secs_f64();
+        eprintln!(
+            "inkling: uploaded {:.2} GiB of weights in {total:.2}s (prefetch {prefetch_s:.2}s, \
+             plan {t_plan:.2}s: alloc {:.2}s, \
+             host-converted {:.2}s + h2d {:.2}s; stream {:.2} GiB in {njobs} jobs: setup {:.2}s, \
+             read {:.2}s, wait {:.2}s, convert launch {:.2}s, sync {:.2}s)",
+            up.bytes as f64 / (1u64 << 30) as f64,
+            secs(&ALLOC_NS),
+            secs(&CONVERT_NS),
+            secs(&H2D_NS),
+            st.bytes as f64 / (1u64 << 30) as f64,
+            st.setup_s,
+            st.read_s,
+            st.wait_s,
+            st.convert_s,
+            st.sync_s,
+        );
+        let gib = |c: &AtomicU64| c.load(Ordering::Relaxed) as f64 / (1u64 << 30) as f64;
+        let rate = |b: &AtomicU64, ns: &AtomicU64| {
+            b.load(Ordering::Relaxed) as f64 / ns.load(Ordering::Relaxed).max(1) as f64
+        };
+        eprintln!(
+            "inkling: read {:.2} GiB cached ({:.2} GB/s per thread), {:.2} GiB O_DIRECT \
+             ({:.2} GB/s per thread)",
+            gib(&upload::CACHED_BYTES),
+            rate(&upload::CACHED_BYTES, &upload::CACHED_NS),
+            gib(&upload::DIRECT_BYTES),
+            rate(&upload::DIRECT_BYTES, &upload::DIRECT_NS),
+        );
+        return Ok(ModelWeights {
+            embed,
+            embed_norm,
+            final_norm,
+            final_query,
+            unembed,
+            message_queries,
+            layers,
+        });
+    }
     let total = t_start.elapsed().as_secs_f64();
     let (convert, h2d) = (secs(&CONVERT_NS), secs(&H2D_NS));
     let read = prefault_s.map_or(String::new(), |s| format!("prefault {s:.2}s, "));
@@ -692,6 +1033,29 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
         message_queries,
         layers,
     })
+}
+
+/// Streams `file` `reps` times through `load`'s upload pipeline into one
+/// device buffer and returns (bytes, seconds): with the file in the page
+/// cache, this is the warm-load rate the checkpoint itself can't show on a
+/// host whose page cache can't hold it (`examples/inkling_load_check.rs`).
+pub fn bench_upload_pipeline(file: &Path, reps: usize, stream: &Arc<Stream>) -> Result<(u64, f64)> {
+    let len = std::fs::metadata(file)?.len() as usize;
+    let dst = unsafe { cutile::cuda_core::malloc_async(len, stream) }
+        .map_err(|e| anyhow::anyhow!("alloc: {e:?}"))?;
+    let jobs = (0..reps)
+        .map(|_| Job {
+            file: 0,
+            off: 0,
+            len,
+            dst: Dst::Device(dst),
+        })
+        .collect();
+    let t0 = Instant::now();
+    let st = upload::run(&[file.to_path_buf()], jobs, stream)?;
+    let secs = t0.elapsed().as_secs_f64();
+    unsafe { cutile::cuda_core::free_async(dst, stream) }.map_err(|e| anyhow::anyhow!("free: {e:?}"))?;
+    Ok((st.bytes, secs))
 }
 
 /// One dense layer of the DSpark draft (`mtp.safetensors` `layers.{i}`).
@@ -757,7 +1121,11 @@ pub fn load_mtp(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> 
     let ck = Checkpoint {
         tensors: st.tensors().into_iter().collect(),
     };
-    let mut up = Uploader { stream, bytes: 0 };
+    let mut up = Uploader {
+        stream,
+        bytes: 0,
+        plan: None,
+    };
     let h = HIDDEN;
     let (i, r) = (MTP_INTERMEDIATE, MTP_RANK);
     let vpad = cfg.text.vocab_size;

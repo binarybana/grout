@@ -11,7 +11,7 @@ use cutile::cuda_core::{Context, Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use cutile::tile_kernel::TileKernel;
 use grout::inkling::kernels::{
-    attention_merge_grouped, attention_prefill, attention_split_grouped, logits_select, moe_up_mxfp8,
+    load_bf16_to_f16, load_bf16_to_q8, attention_merge_grouped, attention_prefill, attention_split_grouped, logits_select, moe_up_mxfp8,
     moe_up_nvfp4, q_post, route_topk, select_reduce,
 };
 use std::sync::Arc;
@@ -734,5 +734,72 @@ fn logits_select_softcaps_and_samples() -> Result<()> {
     let p = hits as f64 / n as f64;
     let want = 1.0 / (1.0 + (-1.0f64).exp());
     assert!((p - want).abs() < 0.04, "sampled p(a) = {p}, want {want}");
+    Ok(())
+}
+
+/// The loader's device conversions (`weights::load`) against the host ones
+/// they replaced, bit for bit: bf16 -> f16 over every bf16 bit pattern, and
+/// bf16 -> Q8_0 on blocks spanning 40 binades (f16-subnormal scales), zero
+/// blocks, and codes near the rounding ties.
+#[test]
+fn load_conversions_match_host_bit_for_bit() -> Result<()> {
+    use cutile::core::bf16;
+    let Some(s) = gpu() else { return Ok(()) };
+
+    let all: Vec<bf16> = (0..=u16::MAX).map(bf16::from_bits).collect();
+    let n = all.len();
+    let x = up(&s, all.clone(), &[n / 256, 256])?;
+    let out = up(&s, vec![f16::ZERO; n], &[n / 256, 256])?;
+    unsafe {
+        load_bf16_to_f16(&*out, &*x)
+            .generics(vec!["16".into(), "256".into()])
+            .grid(((n / 256).div_ceil(16) as u32, 1, 1))
+            .sync_on(&s)?;
+    }
+    let got = out.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?;
+    for (b, g) in all.iter().zip(&got) {
+        let want = f16::from_f32(b.to_f32());
+        if want.is_nan() {
+            assert!(g.is_nan(), "bf16 {:#06x}: NaN -> {:#06x}", b.to_bits(), g.to_bits());
+        } else {
+            assert_eq!(g.to_bits(), want.to_bits(), "bf16 {:#06x}", b.to_bits());
+        }
+    }
+
+    let nb = 4096 + 7; // a partial tile at the end
+    let mut vals = Vec::with_capacity(nb * 32);
+    let noise = lcg(7, nb * 32, 1.0);
+    for b in 0..nb {
+        let scale = 2f32.powi((b % 40) as i32 - 30);
+        for j in 0..32 {
+            let r = noise[b * 32 + j];
+            let v = match b % 5 {
+                0 if b % 25 == 0 => 0.0,
+                // Codes near k + 0.5 against the block's (rounded) scale.
+                1 => {
+                    let amax = scale;
+                    if j == 0 { amax } else { ((j as f32 * 3.97) % 127.0 + 0.5) * amax / 127.0 * r.signum() }
+                }
+                _ => r * scale,
+            };
+            vals.push(bf16::from_f32(v));
+        }
+    }
+    let host: Vec<f32> = vals.iter().map(|v| v.to_f32()).collect();
+    let (want_q, want_s) = grout::inkling::weights::quantize_q8_0(&host, 32);
+    let x = up(&s, vals, &[nb, 32])?;
+    let q = up(&s, vec![0i8; nb * 32], &[nb, 32])?;
+    let sc = up(&s, vec![f16::ZERO; nb], &[nb])?;
+    unsafe {
+        load_bf16_to_q8(&*q, &*sc, &*x)
+            .generics(vec!["256".into()])
+            .grid((nb.div_ceil(256) as u32, 1, 1))
+            .sync_on(&s)?;
+    }
+    let got_q = q.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?;
+    let got_s = sc.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?;
+    let bad_s = (0..nb).filter(|&b| got_s[b].to_bits() != want_s[b].to_bits()).count();
+    let bad_q = (0..nb * 32).filter(|&i| got_q[i] != want_q[i]).count();
+    assert_eq!((bad_s, bad_q), (0, 0), "Q8_0 scale / code mismatches");
     Ok(())
 }

@@ -110,7 +110,8 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
 
 ## 3. Server startup in 1-2 seconds
 
-Today the weight upload alone takes ~11.5 s for 16.67 GiB, and cuTile JITs
+The weight upload took ~11.5 s for 16.67 GiB (now ~5 s cold, see the
+streaming loader below), and cuTile JITs
 kernels on first use (the first request pays for it, and graph capture).
 - Measure first: break startup into file reads, format conversion, H2D copy,
   JIT, graph capture and the first request.
@@ -166,14 +167,56 @@ disk cache warm):
 - Slowest stage 1 compiles: six `attention_split_grouped` variants at
   ~0.6 s each, then `attention_prefill` (0.5 s) and `moe_pack_fp4` (0.3 s).
 
+Streaming loader (2026-11-26, `startup` workspace; no new file format):
+- `weights::load` now plans every large tensor as a job (file range ->
+  device address) and `inkling/upload.rs` streams them in file order: one
+  reader thread per pinned staging buffer (4 x 64 MiB) preads chunks while
+  the main thread issues async H2D copies in order on the load stream.
+  Pages already in the page cache (`mincore`) are read buffered in parallel
+  2 MiB pieces; the rest goes O_DIRECT as one large pread per run
+  (~4 GB/s, vs ~3 GB/s as parallel 2 MiB requests and ~2 GB/s buffered).
+- Experts (NVFP4 / MXFP8) are copied straight into their tensors. Dense bf16
+  weights land in a device scratch buffer (largest tensor, 0.93 GB, freed
+  after the load) and cuTile kernels convert them: `load_bf16_to_f16`
+  (embedding) and `load_bf16_to_q8` (unembedding, q/k/v/o, written at row
+  offsets of the fused q-side and k/v-side weights, so nothing is
+  concatenated). Both take flat views, so they JIT once each (~0.1 s,
+  hidden behind the reads). Small tensors (< 4 MiB: norms, convs, router,
+  message gates, queries) stay on the host path, prefetched in parallel.
+- Env: `GROUT_LOAD_LEGACY=1` (old host path), `GROUT_LOAD_DIRECT=0|1`
+  (all buffered | all O_DIRECT; default hybrid), `GROUT_LOAD_BUFFERS`,
+  `GROUT_LOAD_CHUNK_MB`, `GROUT_LOAD_PIECE_KB`. Note the hybrid default never
+  adds the checkpoint to the page cache; on a host with RAM to keep it
+  resident, use `GROUT_LOAD_DIRECT=0` so the next start is warm.
+- Correctness: `examples/inkling_load_check.rs` loads both ways and compares
+  a hash of every device tensor: 809 tensors / 16.67 GiB identical.
+  `tests/inkling_kernels.rs::load_conversions_match_host_bit_for_bit` checks
+  bf16->f16 on all 65536 bit patterns and Q8_0 on 40 binades incl. ties
+  (a tie-rounding mutation fails it). Greedy `grout` output (160 tokens,
+  plain and `--mtp`) is identical new vs legacy.
+- Results (A/B interleaved, 4-7 GB of the 18.2 GB file resident):
+
+  | | legacy | streaming |
+  | --- | --- | --- |
+  | `weights::load`, partly cached | 12.0-12.9 s | 4.9-5.3 s |
+  | all O_DIRECT (= cold) | - | 4.8-4.9 s |
+  | warm (page cache -> GPU rate) | - | ~1.45 s est. |
+
+  Cold is at the disk floor (18.8 GB read, 0.93 GB more than uploaded since
+  bf16 is read for Q8_0, at ~4 GB/s); the planning before the stream is
+  ~0.25 s. The page cache here can't hold the file, so warm is measured with
+  `inkling_load_check --warm-bench mtp.safetensors 29` (17.2 GiB of a
+  resident file through the same pipeline): 1.42 s = 13 GB/s, flat across
+  buffer / chunk / piece / thread settings, so likely memory bandwidth
+  (page cache -> pinned -> DMA crosses DRAM three times). Going lower would
+  need DMA straight from the page cache (`cuMemHostRegister` on mmap
+  windows) or a smaller file.
+- Not done: `load_mtp` (0.6 GB, ~0.45 s) still uses the host path.
+
 Plan:
 1. (done) Breakdown, partly cached and cold.
-2. Device-format file: one uncompressed blob in upload order, 4 KiB
-   aligned, written by a converter example from the safetensors. Load = one
-   device allocation, O_DIRECT reads into 2-4 pinned staging buffers,
-   async H2D overlapped with the reads, tensors as views into the
-   allocation. Gate: bit-identical greedy output (same Q8_0 rounding, done
-   offline).
+2. (done without a new format, see above) Streaming loader. A device-format
+   file would now only save the 0.93 GB of extra bf16 reads (~0.25 s cold).
 3. JIT: on a warm cache, time stage 1 per kernel (`CUTILE_JIT_TIMING=1`),
    then choose parallel precompile or background warmup.
 
