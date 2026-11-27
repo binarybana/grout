@@ -8,9 +8,12 @@
 //! so different specializations compile fine on different threads.
 //!
 //! [`record`] writes every specialization in cuTile's in-memory cache to a
-//! manifest (after warmup). [`start`] reads it at the next startup and
-//! compiles every entry through the public `compile_from_context` on a thread
-//! pool, in the background, while the weights load. Each entry is rebuilt
+//! manifest. [`start`] reads it at the next startup and compiles every entry
+//! through the public `compile_from_context` on a thread pool, in the
+//! background, while the weights load. `InklingEngine::load` calls
+//! [`start`] (once per process; later calls are no-ops), and the engine
+//! records when it is dropped ([`RecordOnDrop`]); `grout-server` also
+//! records right after its warmup. Each entry is rebuilt
 //! into the same `TileFunctionKey` the generated launcher builds, so a later
 //! launch is an in-memory hit (or blocks on the slot if that compile is still
 //! running); the validator comes from the same compile, so launch checks are
@@ -18,9 +21,16 @@
 //! skipped (its key could never be looked up again), and the manifest is
 //! rewritten from the cache after warmup, so stale entries drop out.
 //!
+//! There is one manifest per source tree (crate root), at
+//! `~/.cache/grout/jit_manifest-<dir>-<hash>.json`: workspaces with different
+//! kernels used to share one file and mark each other's entries stale on
+//! every run. Keying on the crate root rather than on the kernels' source
+//! hashes keeps a workspace's still-valid entries (unchanged modules) across
+//! a kernel edit and keeps the file count bounded by the number of trees.
+//! Writers merge under an advisory lock and publish with an atomic rename.
+//!
 //! `GROUT_JIT_PREWARM=0` disables both halves; `GROUT_JIT_PREWARM_THREADS`
-//! sets the pool size; `GROUT_JIT_MANIFEST` moves the manifest from
-//! `~/.cache/grout/jit_manifest.json`.
+//! sets the pool size; `GROUT_JIT_MANIFEST` overrides the manifest path.
 
 use anyhow::{Result, anyhow};
 use cutile::cuda_async::device_operation::ExecutionContext;
@@ -51,6 +61,9 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 4] {
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
+    /// The crate root this manifest belongs to (informational).
+    #[serde(default)]
+    root: Option<String>,
     entries: Vec<Entry>,
 }
 
@@ -202,15 +215,70 @@ fn enabled() -> bool {
     std::env::var("GROUT_JIT_PREWARM").map_or(true, |v| v != "0")
 }
 
-fn manifest_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("GROUT_JIT_MANIFEST") {
-        return Some(PathBuf::from(p));
-    }
+const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+
+fn cache_dir() -> Option<PathBuf> {
     let base = match std::env::var_os("XDG_CACHE_HOME") {
         Some(d) => PathBuf::from(d),
         None => PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
     };
-    Some(base.join("grout").join("jit_manifest.json"))
+    Some(base.join("grout"))
+}
+
+/// `jit_manifest-<last dir component>-<FNV-1a of the crate root>.json`.
+fn manifest_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("GROUT_JIT_MANIFEST") {
+        return Some(PathBuf::from(p));
+    }
+    let hash = ROOT
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let name: String = std::path::Path::new(ROOT)
+        .file_name()
+        .map(|n| n.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect())
+        .unwrap_or_default();
+    Some(cache_dir()?.join(format!("jit_manifest-{name}-{:08x}.json", hash as u32)))
+}
+
+/// The pre-per-tree manifest, read (never written) when this tree has none
+/// yet; its entries for other trees' kernels are skipped as stale.
+fn legacy_manifest_path() -> Option<PathBuf> {
+    if std::env::var_os("GROUT_JIT_MANIFEST").is_some() {
+        return None;
+    }
+    Some(cache_dir()?.join("jit_manifest.json"))
+}
+
+fn read_manifest(path: &std::path::Path) -> Option<Manifest> {
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice::<Manifest>(&bytes) {
+        Ok(m) if m.version == VERSION => Some(m),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("jit prewarm: ignoring unreadable manifest {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// An exclusive `flock` on `<manifest>.lock`, released on drop. Serializes
+/// the read-merge-write of concurrent recorders (other processes, and other
+/// threads here: each call opens its own file description).
+struct FileLock(#[allow(dead_code)] std::fs::File);
+
+impl FileLock {
+    fn acquire(path: &std::path::Path) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path.with_extension("json.lock"))?;
+        // SAFETY: a plain syscall on an fd this function owns.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(anyhow!("flock: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self(f))
+    }
 }
 
 /// Writes every specialization in cuTile's in-memory cache to the manifest.
@@ -234,33 +302,77 @@ pub fn record() -> Result<()> {
     // Keep the previous manifest's entries that are still valid but this
     // process never compiled (e.g. DSpark kernels after a run without
     // `--mtp`); entries for an edited module drop out here.
-    let table = modules();
-    let previous = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
-        .filter(|m| m.version == VERSION)
-        .map_or_else(Vec::new, |m| m.entries);
-    let mut seen: std::collections::HashSet<String> =
-        entries.iter().filter_map(|e| serde_json::to_string(e).ok()).collect();
-    for e in previous {
-        let valid = table.iter().any(|m| m.0 == e.module && m.2 == e.source_hash);
-        if valid && serde_json::to_string(&e).is_ok_and(|s| seen.insert(s)) {
-            entries.push(e);
-        }
+    if entries.is_empty() {
+        return Ok(());
     }
-    entries.sort_by(|a, b| (&a.module, &a.function).cmp(&(&b.module, &b.function)));
-    let n = entries.len();
-    let json = serde_json::to_vec(&Manifest { version: VERSION, entries })?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let _lock = FileLock::acquire(&path)?;
+    let table = modules();
+    let previous = read_manifest(&path).map_or_else(Vec::new, |m| m.entries);
+    let mut seen: std::collections::HashSet<String> =
+        entries.iter().filter_map(|e| serde_json::to_string(e).ok()).collect();
+    let mut kept = std::collections::HashSet::new();
+    let mut stale = 0;
+    for e in previous {
+        let valid = table.iter().any(|m| m.0 == e.module && m.2 == e.source_hash);
+        let Ok(s) = serde_json::to_string(&e) else { continue };
+        stale += usize::from(!valid);
+        if valid {
+            kept.insert(s.clone());
+            if seen.insert(s) {
+                entries.push(e);
+            }
+        }
+    }
+    // Nothing new and nothing stale: leave the file alone.
+    if stale == 0 && kept.len() == seen.len() {
+        return Ok(());
+    }
+    entries.sort_by(|a, b| (&a.module, &a.function).cmp(&(&b.module, &b.function)));
+    let n = entries.len();
+    let json = serde_json::to_vec(&Manifest { version: VERSION, root: Some(ROOT.to_string()), entries })?;
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &path)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     if log_enabled() {
         eprintln!("jit prewarm: recorded {n} kernels to {}", path.display());
     }
     Ok(())
+}
+
+/// Records the manifest when dropped (see [`record`]); held by
+/// `InklingEngine`, so every binary that loads the model leaves the kernels
+/// it compiled for its next run. A no-op when nothing new was compiled.
+pub struct RecordOnDrop(());
+
+impl RecordOnDrop {
+    pub fn new() -> Self {
+        Self(())
+    }
+}
+
+impl Default for RecordOnDrop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RecordOnDrop {
+    fn drop(&mut self) {
+        if let Err(e) = record() {
+            eprintln!("jit prewarm: manifest not written: {e:#}");
+        }
+    }
 }
 
 fn log_enabled() -> bool {
@@ -276,26 +388,23 @@ pub struct Report {
 }
 
 static RUNNING: Mutex<Option<std::thread::JoinHandle<Result<Report>>>> = Mutex::new(None);
+static STARTED: std::sync::Once = std::sync::Once::new();
 
-/// Starts compiling the manifest's kernels in the background. A no-op when
-/// disabled or when there is no manifest yet (the first run records one).
+/// Starts compiling the manifest's kernels in the background, once per
+/// process (later calls are no-ops). A no-op when disabled or when there is
+/// no manifest yet (the first run records one).
 pub fn start() {
+    STARTED.call_once(start_once);
+}
+
+fn start_once() {
     if !enabled() {
         return;
     }
     crate::model::enable_jit_disk_cache();
     let Some(path) = manifest_path() else { return };
-    let Ok(bytes) = std::fs::read(&path) else { return };
-    let manifest: Manifest = match serde_json::from_slice(&bytes) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("jit prewarm: ignoring unreadable manifest {}: {e}", path.display());
-            return;
-        }
-    };
-    if manifest.version != VERSION {
-        return;
-    }
+    let manifest = read_manifest(&path).or_else(|| read_manifest(&legacy_manifest_path()?));
+    let Some(manifest) = manifest else { return };
     let handle = std::thread::Builder::new()
         .name("jit-prewarm".into())
         .spawn(move || run(manifest.entries));
@@ -332,10 +441,18 @@ fn run(entries: Vec<Entry>) -> Result<Report> {
         })
         .collect();
     let skipped = entries.len() - jobs.len();
+    // The weight loader's conversion kernels are the first launches; compile
+    // them first so the load doesn't wait behind the rest of the queue.
+    let mut jobs = jobs;
+    jobs.sort_by_key(|(e, _)| !e.function.starts_with("load_"));
     let threads = std::env::var("GROUT_JIT_PREWARM_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 2))
+        // Half the hardware threads, at most 8 (the P-core count here): the
+        // pool shares the CPU with the weight load, and an interleaved A/B
+        // (inkling_bench tg64, 2026-11-27) had 8 threads slow the load by
+        // 0.2 s against 0.5 s for 12, for 0.3 s less end to end.
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).min(8)))
         .clamp(1, jobs.len().max(1));
     let device = Context::new(0).map_err(|e| anyhow!("CUDA init: {e:?}"))?;
     let stream = device.new_stream().map_err(|e| anyhow!("stream: {e:?}"))?;

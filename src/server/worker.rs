@@ -3,7 +3,7 @@
 //! that extends the previous one only prefills the new tokens.
 
 use crate::inkling::InklingEngine;
-use crate::inkling::engine::SamplingParams;
+use crate::inkling::engine::{KvDtype, SamplingParams};
 use crate::server::parse::SpecialTokens;
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
@@ -42,6 +42,8 @@ pub struct WorkerConfig {
     pub model_dir: PathBuf,
     pub max_seq: usize,
     pub prefill_chunk: usize,
+    /// Global KV cache format.
+    pub kv_dtype: KvDtype,
     pub mtp: bool,
     pub prefix_cache: bool,
     /// Walk the prefill-length ladder at startup (see `load`).
@@ -74,10 +76,10 @@ pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Send
 }
 
 fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
-    // Compile the kernels the last run recorded on a thread pool while the
-    // weights load, so the warmup below finds them in cuTile's cache.
-    crate::jit_prewarm::start();
-    let mut engine = InklingEngine::load(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk)?;
+    // `InklingEngine::load` starts the JIT prewarm (kernels the last run
+    // recorded, compiled on a pool while the weights load); the warmup below
+    // waits for it so it finds them in cuTile's cache.
+    let mut engine = InklingEngine::load_with_kv(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, cfg.kv_dtype)?;
     if cfg.mtp {
         engine.load_mtp()?;
     }

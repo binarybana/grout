@@ -83,7 +83,7 @@ fn q8_kv(c: &[f32]) -> (Vec<i8>, Vec<f16>, Vec<f32>) {
         let d = d16.to_f32();
         scales.push(d16);
         for &x in g {
-            let q = if d > 0.0 { (x / d).round() as i8 } else { 0 };
+            let q = if d > 0.0 { (x as f64 / d as f64).round().clamp(-127.0, 127.0) as i8 } else { 0 };
             codes.push(q);
             deq.push(f16::from_f32(q as f32 * d).to_f32());
         }
@@ -853,5 +853,101 @@ fn logits_select_matches_softmax_full_vocab() -> Result<()> {
             assert!(chi2 < 20.5, "T={temp}: chi2 {chi2}");
         }
     }
+    Ok(())
+}
+
+/// `kv_conv_cache`'s int8 rounding (`q8 == 1`) against an exact host
+/// reference: `d = f16(amax / 127)` and codes `round(x / d)`, half away from
+/// zero, decided in f64 (exact for these operands). With zero conv taps,
+/// `inv_div = 1` and an L2-clip threshold no row reaches, the kernel stores
+/// the input rows themselves, so arbitrary groups can be fed: 40 binades of
+/// scale (down to f16-subnormal scales), zero groups, and codes on and one
+/// ulp either side of the k + 0.5 ties.
+#[test]
+fn kv_int8_rounding_matches_exact_host() -> Result<()> {
+    use grout::inkling::kernels::kv_conv_cache;
+    let Some(s) = gpu() else { return Ok(()) };
+    const KV: usize = NKV * HD;
+    let t = 4096usize;
+    let noise = lcg(11, t * KV, 1.0);
+    let mut x = vec![0f32; t * KV];
+    for (g, grp) in x.chunks_exact_mut(64).enumerate() {
+        let scale = 2f32.powi((g % 40) as i32 - 30);
+        let r = &noise[g * 64..(g + 1) * 64];
+        match g % 7 {
+            0 if g % 49 == 0 => {}
+            1 | 2 | 3 => {
+                // amax first, then values at k + 0.5 (| -1 ulp | +1 ulp) of
+                // the group's f16 scale.
+                let amax = scale * (1.0 + r[0].abs());
+                let d = f16::from_f32(amax / 127.0).to_f32();
+                grp[0] = amax;
+                for j in 1..64 {
+                    let k = (j as f32 * 3.97) % 126.0;
+                    // (An f16-underflowed d = 0 gives v = 0; keep it, not
+                    // the NaN one ulp below.)
+                    let v = (k.floor() + 0.5) * d;
+                    let v = match g % 7 {
+                        _ if v == 0.0 => v,
+                        1 => v,
+                        2 => f32::from_bits(v.to_bits() - 1),
+                        _ => f32::from_bits(v.to_bits() + 1),
+                    };
+                    grp[j] = if r[j] < 0.0 { -v } else { v };
+                }
+            }
+            _ => grp.iter_mut().zip(r).for_each(|(o, &v)| *o = v * scale),
+        }
+    }
+    let mut want_q = vec![0i8; t * KV];
+    let mut want_s = vec![f16::ZERO; t * KV / 64];
+    for (g, grp) in x.chunks_exact(64).enumerate() {
+        let amax = grp.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d16 = f16::from_f64(amax as f64 / 127.0);
+        want_s[g] = d16;
+        let d = d16.to_f64();
+        for (j, &v) in grp.iter().enumerate() {
+            let q = if d > 0.0 { (v as f64 / d).round().clamp(-127.0, 127.0) } else { 0.0 };
+            want_q[g * 64 + j] = q as i8;
+        }
+    }
+    let src = up(&s, x, &[t, KV])?;
+    let zeros = |n: usize| vec![0f32; n];
+    let state = up(&s, zeros(3 * KV), &[3, KV])?;
+    let new_state = up(&s, zeros(3 * KV), &[3, KV])?;
+    let wl = up(&s, zeros(4 * KV), &[4, KV])?;
+    let cache = up(&s, vec![f16::ZERO; NKV * HD], &[NKV, 1, HD])?;
+    let pos = up(&s, vec![0i32], &[1])?;
+    let cache8 = up(&s, vec![0i8; NKV * t * HD], &[NKV, t, HD])?;
+    let scale8 = up(&s, vec![f16::ZERO; NKV * t * 2], &[NKV, t, 2])?;
+    unsafe {
+        kv_conv_cache(
+            &*cache, &*src, &*state, &*wl, 0i32, 0i32, 0i32, 1.0f32, 1i32, 1.0e30f32, 1.0e-6f32, &*pos,
+            &*new_state, t as f32, (t + 1) as i32, &*cache8, &*scale8, 1i32,
+        )
+        .grid((t as u32, NKV as u32, 1))
+        .sync_on(&s)?;
+    }
+    let got_q = cache8.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?;
+    let got_s = scale8.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?;
+    // Device layout is [head, row, ch]; the host groups are [row, head, ch].
+    let (mut bad_s, mut bad_q, mut bad_q_random, mut bad_q_sub) = (0, 0, 0, 0);
+    for row in 0..t {
+        for h in 0..NKV {
+            for gi in 0..2 {
+                let g = (row * NKV + h) * 2 + gi;
+                let dg = (h * t + row) * 2 + gi;
+                bad_s += (got_s[dg].to_bits() != want_s[g].to_bits()) as usize;
+                for j in 0..64 {
+                    let bad = got_q[dg * 64 + j] != want_q[g * 64 + j];
+                    bad_q += bad as usize;
+                    bad_q_random += (bad && g % 7 >= 4) as usize;
+                    bad_q_sub += (bad && want_s[g].to_bits() & 0x7c00 == 0) as usize;
+                }
+            }
+        }
+    }
+    eprintln!("int8 KV: {bad_s} scale and {bad_q} code mismatches ({bad_q_random} on random groups, {bad_q_sub} in groups with an f16-subnormal scale) of {} groups", t * KV / 64);
+    assert_eq!((bad_s, bad_q), (0, 0), "int8 KV scale / code mismatches");
     Ok(())
 }

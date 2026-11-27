@@ -203,8 +203,17 @@ fn speculative_greedy_matches_plain_greedy() -> Result<()> {
 #[test]
 #[ignore = "needs a GPU and the Inkling-2-Mini checkpoint with mtp.safetensors"]
 fn speculative_sampling_reproduces_plain_sampling() -> Result<()> {
-    use grout::inkling::engine::SamplingParams;
-    let mut e = engine()?;
+    use grout::inkling::engine::{KvDtype, SamplingParams};
+    // f16 KV: this test checks the rejection logic against plain sampling
+    // token for token. With int8 KV, verify (which attends to its own rows
+    // as they are written) and plain decode (which reads them back rounded)
+    // break more near-ties differently: 10/18 identical against 12/18 with
+    // f16 (2026-11-27), with the sampled distribution unaffected
+    // (tests/inkling_rejection.rs).
+    let model = PathBuf::from(
+        std::env::var("GROUT_INKLING_MODEL").context("set GROUT_INKLING_MODEL to the checkpoint")?,
+    );
+    let mut e = InklingEngine::load_with_kv(&model, 4096, 1024, KvDtype::F16)?;
     let prompts = [
         PROMPT,
         "Write a short poem about a lighthouse.",

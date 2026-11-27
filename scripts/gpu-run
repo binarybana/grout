@@ -1,0 +1,92 @@
+#!/bin/bash
+# gpu-run: drop-in for `flock /tmp/gpu.lock CMD...` that also logs telemetry.
+#
+#   gpu-run [-m "reason"] [-n] [--] CMD ARGS...     (-n: don't sample the GPU while held)
+#
+# Same lock file and semantics as plain `flock /tmp/gpu.lock` (exclusive flock), so it interoperates
+# with plain flock users. Typical use (the memory guard nests inside):
+#   gpu-run -m "tg128 A/B" -- systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -- ./bench
+#
+# Log: ${GPU_RUN_LOG:-/tmp/gpu-lock.jsonl}, one JSON line per hold: requested/acquired/released (epoch s),
+# wait_s, held_s, rc, pid, cwd, reason, cmd (shell-quoted), argv, gpu_busy_s / gpu_samples (1 Hz
+# nvidia-smi utilization.gpu > 5% while held; null when no samples, e.g. -n or no nvidia-smi), peak GPU MiB.
+# Summarize with gpu-lock-report.
+#
+# Behavior:
+# - The exit status is the command's (128+N if it died of signal N); 2 for usage errors, 75 if the lock
+#   can't be opened or taken.
+# - The lock fd is not inherited by CMD, so a server CMD leaves in the background doesn't keep the lock
+#   after gpu-run returns. In exchange CMD gets PDEATHSIG=TERM: if gpu-run itself is killed (even
+#   SIGKILL) CMD is terminated instead of running on the GPU unlocked. (Grandchildren CMD detaches are
+#   CMD's business; `systemd-run --scope` execs in place, so it is covered.)
+# - SIGINT/SIGTERM/SIGHUP to gpu-run are forwarded to CMD; gpu-run still waits for CMD, logs, and
+#   releases the lock when CMD exits.
+LOCK=${GPU_LOCK:-/tmp/gpu.lock}; LOG=${GPU_RUN_LOG:-/tmp/gpu-lock.jsonl}
+usage() { echo "usage: gpu-run [-m reason] [-n] [--] cmd args..." >&2; exit 2; }
+reason=""; sample=1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m) [ $# -ge 2 ] || usage; reason=$2; shift 2;;
+    -n) sample=0; shift;;
+    -h|--help) usage;;
+    --) shift; break;;
+    -*) echo "gpu-run: unknown option $1 (put the command after --)" >&2; usage;;
+    *) break;;
+  esac
+done
+[ $# -gt 0 ] || usage
+t_req=$(date +%s.%N)
+exec {fd}>>"$LOCK" || { echo "gpu-run: cannot open $LOCK" >&2; exit 75; }
+flock "$fd" || { echo "gpu-run: flock $LOCK failed" >&2; exit 75; }
+t_acq=$(date +%s.%N)
+
+smp=""; spid=""
+cleanup() {
+  [ -n "$spid" ] && { pkill -P "$spid" 2>/dev/null; kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; }
+  spid=""
+}
+if [ $sample = 1 ] && command -v nvidia-smi >/dev/null 2>&1; then
+  smp=$(mktemp "${TMPDIR:-/tmp}/gpu-run.XXXXXX")
+  # The reader stops once gpu-run is gone (even after SIGKILL), and nvidia-smi then dies of SIGPIPE.
+  # (nvidia-smi ignores PDEATHSIG, so setpriv can't do this.)
+  ( nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader,nounits -lms 1000 2>/dev/null |
+      while IFS= read -r l; do kill -0 $$ 2>/dev/null || exit; printf '%s\n' "$l"; done > "$smp" ) {fd}>&- </dev/null &
+  spid=$!
+fi
+trap 'rm -f "$smp"' EXIT
+
+# Async commands start with SIGINT/SIGQUIT ignored and stdin on /dev/null when job control is off:
+# restore both, so CMD behaves as it would in the foreground.
+( trap - INT QUIT; exec setpriv --pdeathsig TERM -- "$@" ) 0<&0 {fd}>&- &
+cpid=$!
+fwd() { kill -s "$1" "$cpid" 2>/dev/null; }
+trap 'fwd INT' INT; trap 'fwd TERM' TERM; trap 'fwd HUP' HUP
+while :; do
+  wait "$cpid"; rc=$?
+  # wait returns >128 early when a trapped signal arrives; keep waiting while CMD is alive.
+  if [ $rc -gt 128 ] && kill -0 "$cpid" 2>/dev/null; then continue; fi
+  break
+done
+trap '' INT TERM HUP
+t_rel=$(date +%s.%N)
+cleanup
+flock -u "$fd"; exec {fd}>&-
+
+busy=""; n=0; peak=""
+if [ -n "$smp" ] && [ -s "$smp" ]; then
+  read -r busy n peak < <(awk -F', *' '$1 ~ /^[0-9]+$/ {n++; if ($1+0 > 5) b++; if ($2+0 > p) p = $2+0}
+    END {print b+0, n+0, p+0}' "$smp")
+  [ "${n:-0}" -gt 0 ] || { busy=""; peak=""; n=0; }
+fi
+python3 -I - "$t_req" "$t_acq" "$t_rel" "$rc" "$$" "$PWD" "$reason" "$busy" "$n" "$peak" "$@" >> "$LOG" <<'PY' || true
+import json, shlex, sys
+a = sys.argv
+r, q, l = float(a[1]), float(a[2]), float(a[3])
+num = lambda s: int(s) if s else None
+argv = a[11:]
+print(json.dumps(dict(requested=round(r, 2), acquired=round(q, 2), released=round(l, 2),
+    wait_s=round(q - r, 1), held_s=round(l - q, 1), rc=int(a[4]), pid=int(a[5]), cwd=a[6], reason=a[7],
+    gpu_busy_s=num(a[8]), gpu_samples=int(a[9] or 0), gpu_peak_mib=num(a[10]),
+    cmd=shlex.join(argv)[:1000], argv=[x[:500] for x in argv[:64]])))
+PY
+exit $rc

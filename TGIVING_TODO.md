@@ -88,7 +88,7 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
 
   | global KV | KiB/token | GiB at 500K | KV alone | with Q8_0 weights |
   | --- | --- | --- | --- | --- |
-  | f16 (today) | 32 | 15.6 | 0.56e-3 | 2.33e-3 |
+  | f16 | 32 | 15.6 | 0.56e-3 | 2.33e-3 |
   | int8, f16 scale / 64 | 16.5 | 8.1 | 1.47e-3 | 2.27e-3 |
   | fp8 E4M3, scale / 32 | 16.5 | 8.1 | 2.18e-3 | |
   | fp8 E4M3, unit scale | 16 | 7.8 | 2.32e-3 | |
@@ -100,21 +100,55 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
   96.8%). Quantizing the sliding rings too roughly doubles int8's cost.
   Goal: >500K tokens on the 5090. ~10 GiB is free for global KV, so int8g64
   fits to ~600K; 1M needs int4 (or a smaller prefill chunk and rings).
-  Done: `GROUT_INKLING_KV=int8` (see `src/inkling/NUMERICS.md`): about the
-  same accuracy, decode +6% at 131K, prefill within ~1.5% of f16. Next: make
-  it the default (and expose it in grout-server), check KL at 128K-500K grout
-  against grout, then fit and test a >500K session.
-- Lead from the loader work (unchecked): cuTile's `true_div` lowers to an
-  approximate divide that flushes subnormals to zero (plain `/` is the IEEE
-  divide), and the int8 KV quantization in `kv_conv_cache` uses `true_div`.
-  See whether it changes any codes or scales before making int8 the default.
+  **Done (2026-11-27): int8g64 is the default.** Opt out with
+  `GROUT_INKLING_KV=f16` or `grout-server --kv-dtype f16` (flag > env >
+  int8). Group size kept at 64: the emulation already shows it free on top
+  of the Q8_0 weights, so blocks of 32 (+0.5 KiB/token) weren't measured.
+  Results (details in `src/inkling/NUMERICS.md`):
+  - Grout against grout (f16-KV run as the reference, wikitext): int8 KL
+    1.76e-3 at 128K and 1.82e-3 at 192K, top-1 98.28 / 98.26%; f16 at another
+    prefill chunk (the noise floor) is 1.79e-3 / 1.85e-3. No growth with
+    depth (128K-192K bucket 1.92e-3 vs 1.95e-3 floor). f16 KV at 262K didn't
+    fit next to the KL harness, so 192K is the deepest comparison.
+  - Speed at 128K (A B B): decode 105.8 -> 112.9 / 113.9 tok/s (+7%),
+    pp4096 @ d131072 4974 -> 4852 / 4913 (-1-2%), whole 128K prefill 6578 ->
+    6601 / 6579. KV at 128K: 4.81 -> 2.86 GiB.
+  - The `true_div` lead: it lowers to `divf approx` + flush-to-zero, but
+    alone it changed only 2 of 3,704 bad codes. The real write-path bugs were
+    an unclamped f32 -> int8 conversion that wrapped (130 -> -126) in groups
+    with an f16-subnormal scale (amax < 7.8e-3), and `x * inv + 0.5` double
+    rounding at ties. Fixed (IEEE `/`, clamp, exact rounding); bit-exact test
+    `kv_int8_rounding_matches_exact_host`. Real K / V groups are almost never
+    that small, so KL didn't move (16K vs fp32: 2.26e-3, was 2.28e-3).
+  - The KL harness' host side is pipelined and parallel now (128K scoring
+    172.6 s -> 47.4 s, bit-identical output).
+- **Not done: the >500K session** (stopped to free the shared GPU). Estimate
+  for `--max-seq-len 540672` (528K), plain decode: weights 16.7 GiB + int8
+  global KV 8.5 GiB + rings 0.8 GiB + prefill activations ~2 GiB (chunk 4096)
+  + CUDA context ~0.5 GiB = ~28.5 GiB (~30.6 GB), next to ~1.6 GB of desktop
+  GPU use on a 32.6 GB card: it should just fit; `--prefill-chunk 2048` buys
+  ~1.3 GB (smaller activations and rings, 5120 -> 3072 ring rows) if not.
+  ~600K is the ceiling. `--mtp` does not fit: the DSpark draft KV is f16
+  `[8, max_seq, 128]` for all 3 draft layers (12 KiB/token, 6.2 GiB at 528K);
+  the smallest fix is rings for its sliding layers 0 and 2 (window-sized)
+  plus int8 for layer 1 (-> ~2 KiB/token). Expected (extrapolated, not
+  measured): prefill ~2.5 min, decode ~65 tok/s at 520K depth. To run
+  (scripts in `../hf_models/kld/results/long_session/`: `make_long_txt.sh`
+  builds the ~976K-token corpus, `needle.py` sends a prompt with three facts
+  planted at the start and one third in, `server_session.sh` does it all
+  and logs GPU memory):
+  ```sh
+  flock /tmp/gpu.lock systemd-run --user --scope -q -p MemoryMax=9G -p MemorySwapMax=0 -- \
+    target/release/grout-server --model ../hf_models/inkling_2_mini --max-seq-len 540672
+  python3 needle.py long.txt 2050000 8080 200     # ~520K-token prompt
+  ```
 - Offload old KV pages to host memory, or use sparse / top-k page selection
   for the global layers, if quantization alone isn't enough.
 - Smaller footprint elsewhere at long context: the prefill chunk (~2 GB of
   activations at 4096; also sizes the rings), the DSpark draft KV (its
   sliding layers 0 and 2 could use rings too, and layer 1 is 4 KiB/token).
 - Decode cost at 1M: global attention reads all of that KV every token
-  (107 tok/s at 128K today). Re-tune the split counts for long contexts.
+  (113 tok/s at 128K with int8). Re-tune the split counts for long contexts.
 
 ## 3. Server startup in 1-2 seconds
 
@@ -458,75 +492,12 @@ greedy (that predates this change). Long n-gram rounds at T=1 help json
 (+15%) but not quote / rename. Varies a lot with the seed (rename reps
 135-363 t/s): the thinking part is prose.
 
-## 4. Numerics study against the gold reference
-
-Gold reference: transformers fp32 via `scripts/inkling_reference.py`
-(`--dtype float32`; run under `systemd-run --user --scope -p MemoryMax=24G`,
-see the inkling-validation notes; stock loading OOMs the machine).
-- Known: decode logits rel err mean 1.6e-2 (short) / 5.0e-2 (long), and the
-  long-prompt run fails the test's 0.03 decode-mean gate.
-- Metrics: per-token KL divergence and top-1 agreement over a corpus
-  (teacher-forced), like llama.cpp's KLD runs, so the numbers compare to
-  UD-Q4_K_XL / UD-Q8_K_XL.
-- Coverage: short and long contexts, past 1024 (window, ring wrap) and 8192
-  (log-scaled queries), 32K+; prefill at several chunk sizes, decode, MTP
-  verify, session resume.
-- Attribution: which approximation costs what (two-term FP4 / MXFP8
-  activations in prefill MoE, Q8_0 dense weights, f16 for the rest, f16 KV).
-
-Results (2026-11-26; full tables in `src/inkling/NUMERICS.md`). Harness: `scripts/inkling_kld_reference.py` (fp32
-top-256 reference; `--emulate`, `--kv` round the reference like grout would)
-and `examples/inkling_kld.rs` (scores grout's prefill / decode / verify).
-KL(fp32 || x), 4K wikitext unless noted:
-- grout: 1.4-1.55e-3, top-1 ~98.2%, about the same for prefill at chunks
-  256-4096, decode, verify, and verify with partial commits (rollback is clean).
-- Isolated: Q8_0 q/k/v/o 1.40e-3 (all of it); Q8_0 head 1e-5; f16 for the
-  rest 4e-7; grout's kernels (incl. FP4 prefill activations) add ~1-3e-4.
-  transformers bf16 is 1.9e-3.
-- 16K: KL rises past 8192 (wikitext 3.2e-3) and the code corpus has outliers
-  (pos 13657: KL ~7), but Q8_0 emulation and transformers bf16 show the same,
-  so they are sensitive positions, not grout bugs. The long-prompt rel-err
-  gate failure is that sensitivity, not a correctness bug.
-- The fp32 reference OOMs past ~20K tokens (KV growth); deeper checks have to
-  be grout against grout.
-
-## 5. Clean up the uncommitted files
-
-The default workspace (`/home/jason/src/grout`, on top of `inkling-combined`)
-has uncommitted Qwen3-side edits: `src/kernels.rs`, `src/model.rs`,
-`examples/inkling_step_bench.rs` (22+/38-). Decide whether to keep them
-(describe and split into their own change) or abandon them. Also clean up the
-`perf` workspace (`../grout-perf`), whose work has landed on
-`inkling-combined` as `kxypozpy`.
-
-## 6. System-wide CLAUDE.md: always jj, never git (done 2026-11-26)
-
-Added to `~/.claude/CLAUDE.md`: use `jj` for all version
-control (status, diff, log, commits, workspaces, rebases), never `git`, even in
-colocated repos.
-
-## 7. Fix sampling: agents shouldn't need temperature 0
-
-With grout-server and pi (2026-11-26), agent turns at the checkpoint's
-default sampling (temperature 1.0, top_p 1.0, from
-`generation_config.json`) put garbage tokens into tool-call arguments and
-the task failed; greedy with `--mtp` solved the same task cleanly. The
-prefix cache was ruled out (`tests/inkling_prefix_cache.rs`). Whether the
-sampler is wrong or T=1 is simply too loose for this model was never
-checked.
-- Check the sampler first. Plain temperature samples on the device;
-  top-k / top-p go to the host (`engine.rs`, around the `greedy` /
-  `host_sampling` split, and the host sampler with its 40-temperature
-  floor). Draw many samples from fixed logits and compare the empirical
-  distribution with softmax(logits / T) (KL or chi-square), for both
-  paths. Also check RNG seeding / advancing per step and per verify row,
-  and that sampled decoding reads the same logits as greedy.
-- Compare with the reference: sample the same agent prompts at T=1 in
-  transformers (or a trusted engine) and see how often tool arguments break.
-- If the sampler is right: pick server defaults that work for agents (e.g.
-  lower temperature, top_p 0.95, or min_p), and make sure per-request
-  parameters are honored.
-- Speculative decoding (DSpark, n-gram) is greedy-only, so sampled requests
-  lose its speedup. Add rejection sampling so sampling keeps it.
-- Gate: an agent task run at sampled settings (several seeds) through pi
-  succeeds about as often as greedy.
+Follow-ups found during integration (2026-11-27):
+- `tests/inkling_prefix_cache.rs` `prefix_cache_matches_fresh_prefill_mtp`
+  still flakes on its sampled turn with the Gumbel fix in (1 of 3 runs:
+  argmax 200006 vs 200001, cosine 0.99962). It's a near-tie between cached
+  and fresh paths, not the sampler bug; seed the turn or compare top-k
+  instead of argmax.
+- The 16-row n-gram verify graph isn't captured during server warmup, so
+  the first long-copy round of a server's life stalls ~1 s.
+- The model-loading tests need `-- --ignored --test-threads 1`.

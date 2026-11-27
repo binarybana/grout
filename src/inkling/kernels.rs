@@ -89,6 +89,11 @@ pub mod inkling_kernels {
         inv_n: f32,
         eps: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); ids.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let id_tile: Tile<u32, { [1] }> = ids.partition(const_shape![1]).load([t]);
@@ -117,6 +122,144 @@ pub mod inkling_kernels {
         }
     }
 
+    /// `depth_attn` for short chunks (decode, verify), one output chunk of OCH
+    /// channels per CTA, split around the PDL wait: the finished blocks
+    /// (`st_old`, slots written by slot copies at least two launches back) and
+    /// the queries are read and reduced before `gdc_wait_tko`; only the partial
+    /// state (`st`, the same buffer, written by the kernel just before) is
+    /// read after it, then folded in. Same arithmetic order as `depth_attn`.
+    /// Grid: (T, NQ, ceil(H / OCH)).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn depth_attn_rows<const CH: i32, const OCH: i32>(
+        st: &Tensor<f32, { [-1, -1, -1] }>,
+        st_old: &Tensor<f32, { [-1, -1, -1] }>,
+        queries: &Tensor<f32, { [-1, -1] }>,
+        block_mask: i32,
+        partial_slot: i32,
+        out_slot0: i32,
+        nch: i32,
+        inv_n: f32,
+        eps: f32,
+        scale: f32,
+        q0: i32,
+        xin: &Tensor<f16, { [-1, -1] }>,
+        norm_w: &Tensor<f16, { [-1] }>,
+        xin_row0: i32,
+        norm_eps: f32,
+        do_norm: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let q: i32 = q0 + pid.1;
+        let c: i32 = pid.2;
+        let p8 = st_old.partition(const_shape![8, 1, CH]);
+        let qp = queries.partition(const_shape![1, CH]);
+        let lane: Tile<i32, { [8] }> = iota(const_shape![8]);
+        let mask_t: Tile<i32, { [8] }> = broadcast_scalar(block_mask, const_shape![8]);
+        let one_i: Tile<i32, { [8] }> = constant(1i32, const_shape![8]);
+        let bits: Tile<i32, { [8] }> = andi(shri(mask_t, lane), one_i);
+        let valid: Tile<bool, { [8] }> = eq_tile(bits, one_i);
+        let valid2: Tile<bool, { [8, 1] }> = valid.reshape(const_shape![8, 1]);
+        let valid_b: Tile<bool, { [8, CH] }> = valid2.broadcast(const_shape![8, CH]);
+        let zero_x: Tile<f32, { [8, CH] }> = constant(0.0f32, const_shape![8, CH]);
+        // Before the wait: the blocks' sums of squares and scores, and this
+        // CTA's output chunk of the blocks.
+        let mut ss: Tile<f32, { [8] }> = constant(0.0f32, const_shape![8]);
+        let mut dot: Tile<f32, { [8] }> = constant(0.0f32, const_shape![8]);
+        for ci in 0i32..nch {
+            let xb: Tile<f32, { [8, 1, CH] }> = p8.load([0i32, t, ci]);
+            let xb: Tile<f32, { [8, CH] }> = xb.reshape(const_shape![8, CH]);
+            let x: Tile<f32, { [8, CH] }> = select(valid_b, xb, zero_x);
+            let qv: Tile<f32, { [1, CH] }> = qp.load([q, ci]);
+            let qb: Tile<f32, { [8, CH] }> = qv.broadcast(const_shape![8, CH]);
+            let s1: Tile<f32, { [8] }> = reduce_sum(x * x, 1i32);
+            let d1: Tile<f32, { [8] }> = reduce_sum(x * qb, 1i32);
+            ss = ss + s1;
+            dot = dot + d1;
+        }
+        let valid_o: Tile<bool, { [8, OCH] }> = valid2.broadcast(const_shape![8, OCH]);
+        let zero_o: Tile<f32, { [8, OCH] }> = constant(0.0f32, const_shape![8, OCH]);
+        let xo: Tile<f32, { [8, 1, OCH] }> = st_old.partition(const_shape![8, 1, OCH]).load([0i32, t, c]);
+        let xo: Tile<f32, { [8, OCH] }> = select(valid_o, xo.reshape(const_shape![8, OCH]), zero_o);
+
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { st.set_token(tok); xin.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
+
+        // After the wait: the partial state.
+        let p1 = st.partition(const_shape![1, 1, CH]);
+        let mut ssp: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
+        let mut dotp: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
+        for ci in 0i32..nch {
+            let qv: Tile<f32, { [1, CH] }> = qp.load([q, ci]);
+            let pv: Tile<f32, { [1, 1, CH] }> = p1.load([partial_slot, t, ci]);
+            let pv: Tile<f32, { [1, CH] }> = pv.reshape(const_shape![1, CH]);
+            let s2: Tile<f32, { [1] }> = reduce_sum(pv * pv, 1i32);
+            let d2: Tile<f32, { [1] }> = reduce_sum(pv * qv, 1i32);
+            ssp = ssp + s2;
+            dotp = dotp + d2;
+        }
+        let inv_n8: Tile<f32, { [8] }> = broadcast_scalar(inv_n, const_shape![8]);
+        let eps8: Tile<f32, { [8] }> = broadcast_scalar(eps, const_shape![8]);
+        let inv: Tile<f32, { [8] }> = rsqrt(ss * inv_n8 + eps8, ftz::Disabled);
+        let invp: f32 = inv_rms(ssp, inv_n, eps);
+        let scale8: Tile<f32, { [8] }> = broadcast_scalar(scale, const_shape![8]);
+        let neg: Tile<f32, { [8] }> = constant(-1.0e30f32, const_shape![8]);
+        let logit: Tile<f32, { [8] }> = select(valid, dot * inv * scale8, neg);
+        let dotp_s: f32 = tile_to_scalar(dotp.reshape(const_shape![]));
+        let lp: f32 = dotp_s * invp * scale;
+        let mx8: Tile<f32, { [1] }> = reduce_max(logit, 0i32);
+        let mx8_s: f32 = tile_to_scalar(mx8.reshape(const_shape![]));
+        let mx_t: Tile<f32, { [] }> = max_tile(scalar_to_tile(mx8_s), scalar_to_tile(lp));
+        let mx: f32 = tile_to_scalar(mx_t);
+        let mxb: Tile<f32, { [8] }> = broadcast_scalar(mx, const_shape![8]);
+        let e: Tile<f32, { [8] }> = exp(logit - mxb);
+        let ep_t: Tile<f32, { [] }> = exp(scalar_to_tile(lp - mx));
+        let ep: f32 = tile_to_scalar(ep_t);
+        let esum: Tile<f32, { [1] }> = reduce_sum(e, 0i32);
+        let esum_s: f32 = tile_to_scalar(esum.reshape(const_shape![]));
+        let denom: f32 = esum_s + ep;
+        let denom8: Tile<f32, { [8] }> = broadcast_scalar(denom, const_shape![8]);
+        let coef: Tile<f32, { [8] }> = true_div(e * inv, denom8);
+        let coefp: f32 = ep * invp / denom;
+        let coef2: Tile<f32, { [8, 1] }> = coef.reshape(const_shape![8, 1]);
+        let coefb: Tile<f32, { [8, OCH] }> = coef2.broadcast(const_shape![8, OCH]);
+        let coefpb: Tile<f32, { [1, OCH] }> = coefp.broadcast(const_shape![1, OCH]);
+        let acc: Tile<f32, { [OCH] }> = reduce_sum(xo * coefb, 0i32);
+        let acc: Tile<f32, { [1, OCH] }> = acc.reshape(const_shape![1, OCH]);
+        let pv: Tile<f32, { [1, 1, OCH] }> = st.partition(const_shape![1, 1, OCH]).load([partial_slot, t, c]);
+        let pv: Tile<f32, { [1, OCH] }> = pv.reshape(const_shape![1, OCH]);
+        let y: Tile<f32, { [1, OCH] }> = acc + pv * coefpb;
+        let mut op = unsafe { st.partition_full_mut(const_shape![1, 1, OCH]) };
+        op.store(y.reshape(const_shape![1, 1, OCH]), [out_slot0 + q, t, c]);
+        if do_norm == 1i32 {
+            // mix_norm: the weighted RMS norm of the whole mixed row (every
+            // chunk recomputed from L2 for its sum of squares) into the f16
+            // GEMM input row `xin_row0 + t`.
+            let p8o = st_old.partition(const_shape![8, 1, OCH]);
+            let p1o = st.partition(const_shape![1, 1, OCH]);
+            let mut ssy: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
+            for cc in 0i32..9i32 {
+                let x2: Tile<f32, { [8, 1, OCH] }> = p8o.load([0i32, t, cc]);
+                let x2: Tile<f32, { [8, OCH] }> = select(valid_o, x2.reshape(const_shape![8, OCH]), zero_o);
+                let a2: Tile<f32, { [OCH] }> = reduce_sum(x2 * coefb, 0i32);
+                let a2: Tile<f32, { [1, OCH] }> = a2.reshape(const_shape![1, OCH]);
+                let p2: Tile<f32, { [1, 1, OCH] }> = p1o.load([partial_slot, t, cc]);
+                let y2: Tile<f32, { [1, OCH] }> = a2 + p2.reshape(const_shape![1, OCH]) * coefpb;
+                let s3: Tile<f32, { [1] }> = reduce_sum(y2 * y2, 1i32);
+                ssy = ssy + s3;
+            }
+            let invy: f32 = inv_rms(ssy, inv_n, norm_eps);
+            let w16: Tile<f16, { [OCH] }> = norm_w.partition(const_shape![OCH]).load([c]);
+            let wv: Tile<f32, { [OCH] }> = convert_tile(w16);
+            let yn: Tile<f32, { [1, OCH] }> =
+                y * invy.broadcast(const_shape![1, OCH]) * wv.reshape(const_shape![1, OCH]);
+            let y16: Tile<f16, { [1, OCH] }> = convert_tile(yn);
+            let mut xp = unsafe { xin.partition_full_mut(const_shape![1, OCH]) };
+            xp.store(y16, [xin_row0 + t, c]);
+        }
+    }
+
     /// `Inkling2LoopBlockAttentionResidual` / `Inkling2LoopMessageAttentionResidual`:
     /// softmax attention over depth with learned queries. Keys and values are
     /// the unweighted-RMS-normalized states: the block slots selected by
@@ -138,6 +281,11 @@ pub mod inkling_kernels {
         scale: f32,
         out_chunks: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { st.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let q: i32 = pid.1;
@@ -236,6 +384,11 @@ pub mod inkling_kernels {
         inv_n: f32,
         eps: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); src.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
         let src_row0: i32 = convert_scalar(src_row0);
         let pid: (i32, i32, i32) = get_tile_block_id();
@@ -377,36 +530,41 @@ pub mod inkling_kernels {
         inv_n: f32,
         eps: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { g.set_token(tok); src.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let sp = src.partition(const_shape![1, KC]);
         let dp = down.partition(const_shape![RB, KC]);
+        // One pass: the norms scale the two dot products afterwards, so the
+        // activations are read once (with the sums of squares alongside).
         let mut ssh: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
         let mut ssm: Tile<f32, { [1] }> = constant(0.0f32, const_shape![1]);
-        for c in 0i32..nch {
-            let h: Tile<f32, { [1, KC] }> = sp.load([h_row0 + t, c]);
-            let m: Tile<f32, { [1, KC] }> = sp.load([m_row0 + t, c]);
-            let s1: Tile<f32, { [1] }> = reduce_sum(h * h, 1i32);
-            let s2: Tile<f32, { [1] }> = reduce_sum(m * m, 1i32);
-            ssh = ssh + s1;
-            ssm = ssm + s2;
-        }
-        let invh: f32 = inv_rms(ssh, inv_n, eps);
-        let invm: f32 = inv_rms(ssm, inv_n, eps);
-        let invhb: Tile<f32, { [RB, KC] }> = invh.broadcast(const_shape![RB, KC]);
-        let invmb: Tile<f32, { [RB, KC] }> = invm.broadcast(const_shape![RB, KC]);
-        let mut acc: Tile<f32, { [RB, KC] }> = constant(0.0f32, const_shape![RB, KC]);
+        let mut acch: Tile<f32, { [RB, KC] }> = constant(0.0f32, const_shape![RB, KC]);
+        let mut accm: Tile<f32, { [RB, KC] }> = constant(0.0f32, const_shape![RB, KC]);
         for c in 0i32..nch {
             let h: Tile<f32, { [1, KC] }> = sp.load([h_row0 + t, c]);
             let m: Tile<f32, { [1, KC] }> = sp.load([m_row0 + t, c]);
             let dh16: Tile<f16, { [RB, KC] }> = dp.load([pid.1, c]);
             let dm16: Tile<f16, { [RB, KC] }> = dp.load([pid.1, half_chunks + c]);
+            let s1: Tile<f32, { [1] }> = reduce_sum(h * h, 1i32);
+            let s2: Tile<f32, { [1] }> = reduce_sum(m * m, 1i32);
+            ssh = ssh + s1;
+            ssm = ssm + s2;
             let dh: Tile<f32, { [RB, KC] }> = convert_tile(dh16);
             let dm: Tile<f32, { [RB, KC] }> = convert_tile(dm16);
-            acc = acc + dh * h.broadcast(const_shape![RB, KC]) * invhb
-                + dm * m.broadcast(const_shape![RB, KC]) * invmb;
+            acch = acch + dh * h.broadcast(const_shape![RB, KC]);
+            accm = accm + dm * m.broadcast(const_shape![RB, KC]);
         }
-        let y: Tile<f32, { [RB] }> = reduce_sum(acc, 1i32);
+        let invh: f32 = inv_rms(ssh, inv_n, eps);
+        let invm: f32 = inv_rms(ssm, inv_n, eps);
+        let yh: Tile<f32, { [RB] }> = reduce_sum(acch, 1i32);
+        let ym: Tile<f32, { [RB] }> = reduce_sum(accm, 1i32);
+        let y: Tile<f32, { [RB] }> =
+            yh * invh.broadcast(const_shape![RB]) + ym * invm.broadcast(const_shape![RB]);
         let mut op = unsafe { g.partition_full_mut(const_shape![1, RB]) };
         op.store(y.reshape(const_shape![1, RB]), [t, pid.1]);
     }
@@ -424,6 +582,11 @@ pub mod inkling_kernels {
         m_row0: i32,
         out_row0: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { st.set_token(tok); g.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;
@@ -457,6 +620,11 @@ pub mod inkling_kernels {
         alpha: f32,
         inv_n_floor: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); qs.set_token(tok); pos.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let h: i32 = pid.1;
@@ -495,6 +663,11 @@ pub mod inkling_kernels {
         alpha: f32,
         inv_n_floor: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); qs.set_token(tok); pos.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let tb: i32 = pid.0;
         let h: i32 = pid.1;
@@ -545,8 +718,9 @@ pub mod inkling_kernels {
     /// Position p is stored at cache row `p % ring` (sliding layers keep a
     /// ring; global layers pass a `ring` past any position). With `q8 == 1`
     /// the row goes to the int8 cache `cache8` instead: per 64-channel group,
-    /// an f16 scale `d = amax / 127` in `scale8[h, row, group]` and codes
-    /// `round(x / d)` (half away from zero). Grid: (T, kv_heads).
+    /// an f16 scale `d = f16(amax / 127)` in `scale8[h, row, group]` and codes
+    /// `round(x / d)` (half away from zero, clamped to 127), rounded exactly
+    /// (`kv_int8_rounding_matches_exact_host`). Grid: (T, kv_heads).
     #[cutile::entry(print_ir = false)]
     unsafe fn kv_conv_cache(
         cache: &Tensor<f16, { [-1, -1, -1] }>,
@@ -568,6 +742,11 @@ pub mod inkling_kernels {
         scale8: &Tensor<f16, { [-1, -1, -1] }>,
         q8: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { cache.set_token(tok); src.set_token(tok); state.set_token(tok); pos.set_token(tok); new_state.set_token(tok); cache8.set_token(tok); scale8.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
         let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
@@ -619,23 +798,40 @@ pub mod inkling_kernels {
         let pos0: i32 = load_pos(pos);
         let row: i32 = (pos0 + t) % ring;
         if q8 == 1i32 {
+            // Exact: d = f16(amax / 127) with IEEE division (`true_div` is
+            // an approximate divide), codes round(|y| / d) half away from
+            // zero and clamped to 127 (an f16-subnormal d can put amax / d
+            // past 127.5, and an out-of-range ftoi corrupted the whole row).
+            // The f32 quotient can land on a k + 0.5 tie or an integer it
+            // is not on, so the rounded code r is checked against
+            // (r -+ 0.5) * d, which is exact in f32 (9 x 11 bits).
             let y3: Tile<f32, { [1, 2, 64] }> = yo.reshape(const_shape![1, 2, 64]);
-            let amax: Tile<f32, { [1, 2] }> = reduce_max(absf(y3), 2i32);
-            let i127: Tile<f32, { [1, 2] }> = broadcast_scalar(1.0f32 / 127.0f32, const_shape![1, 2]);
-            let d16: Tile<f16, { [1, 2] }> = convert_tile(amax * i127);
+            let ay: Tile<f32, { [1, 2, 64] }> = absf(y3);
+            let amax: Tile<f32, { [1, 2] }> = reduce_max(ay, 2i32);
+            let c127: Tile<f32, { [1, 2] }> = constant(127.0f32, const_shape![1, 2]);
+            let d16: Tile<f16, { [1, 2] }> = convert_tile(amax / c127);
             let d: Tile<f32, { [1, 2] }> = convert_tile(d16);
             let zero2: Tile<f32, { [1, 2] }> = constant(0.0f32, const_shape![1, 2]);
             let one2: Tile<f32, { [1, 2] }> = constant(1.0f32, const_shape![1, 2]);
-            let pos_d: Tile<bool, { [1, 2] }> = gt_tile(d, zero2);
-            let d_safe: Tile<f32, { [1, 2] }> = select(pos_d, d, one2);
-            let inv: Tile<f32, { [1, 2] }> = select(pos_d, true_div(one2, d_safe), zero2);
-            let inv3: Tile<f32, { [1, 2, 1] }> = inv.reshape(const_shape![1, 2, 1]);
-            let x: Tile<f32, { [1, 2, 64] }> = y3 * inv3.broadcast(const_shape![1, 2, 64]);
+            let d_safe: Tile<f32, { [1, 2] }> = select(gt_tile(d, zero2), d, one2);
+            let db: Tile<f32, { [1, 2, 64] }> = d_safe.reshape(const_shape![1, 2, 1]).broadcast(const_shape![1, 2, 64]);
+            let ax: Tile<f32, { [1, 2, 64] }> = ay / db;
             let zero3: Tile<f32, { [1, 2, 64] }> = constant(0.0f32, const_shape![1, 2, 64]);
-            let ph: Tile<f32, { [1, 2, 64] }> = constant(0.5f32, const_shape![1, 2, 64]);
-            let nh: Tile<f32, { [1, 2, 64] }> = constant(-0.5f32, const_shape![1, 2, 64]);
-            let half: Tile<f32, { [1, 2, 64] }> = select(ge_tile(x, zero3), ph, nh);
-            let codes: Tile<i8, { [1, 2, 64] }> = ftoi(x + half, rounding::NearestIntToZero);
+            let one3: Tile<f32, { [1, 2, 64] }> = constant(1.0f32, const_shape![1, 2, 64]);
+            let half3: Tile<f32, { [1, 2, 64] }> = constant(0.5f32, const_shape![1, 2, 64]);
+            let max3: Tile<f32, { [1, 2, 64] }> = constant(127.0f32, const_shape![1, 2, 64]);
+            let axc: Tile<f32, { [1, 2, 64] }> = min_tile(ax, max3);
+            let ti: Tile<i32, { [1, 2, 64] }> = ftoi(axc, rounding::NearestIntToZero);
+            let tr: Tile<f32, { [1, 2, 64] }> = itof(ti, rounding::NearestEven);
+            let r: Tile<f32, { [1, 2, 64] }> = tr + select(ge_tile(axc - tr, half3), one3, zero3);
+            let r: Tile<f32, { [1, 2, 64] }> = r - select(gt_tile((r - half3) * db, ay), one3, zero3);
+            let up_ok: Tile<bool, { [1, 2, 64] }> = lt_tile(r, max3);
+            let r: Tile<f32, { [1, 2, 64] }> =
+                r + select(up_ok, select(ge_tile(ay, (r + half3) * db), one3, zero3), zero3);
+            let dpos: Tile<bool, { [1, 2, 64] }> = gt_tile(d.reshape(const_shape![1, 2, 1]).broadcast(const_shape![1, 2, 64]), zero3);
+            let r: Tile<f32, { [1, 2, 64] }> = select(dpos, r, zero3);
+            let rs: Tile<f32, { [1, 2, 64] }> = select(lt_tile(y3, zero3), zero3 - r, r);
+            let codes: Tile<i8, { [1, 2, 64] }> = ftoi(rs, rounding::NearestIntToZero);
             let mut cp = unsafe { cache8.partition_full_mut(const_shape![1, 1, 128]) };
             cp.store(codes.reshape(const_shape![1, 1, 128]), [h, row, 0i32]);
             let mut scp = unsafe { scale8.partition_full_mut(const_shape![1, 1, 2]) };
@@ -690,6 +886,11 @@ pub mod inkling_kernels {
         new_state: &Tensor<f32, { [-1, -1] }>,
         t_len: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); src.set_token(tok); state.set_token(tok); new_state.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
         let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
@@ -768,6 +969,9 @@ pub mod inkling_kernels {
         vs8: &Tensor<f16, { [-1, -1, -1] }>,
         kv_q8: i32,
     ) {
+        // No PDL wait: token-ordering the KV cache loads after `gdc_wait_tko`
+        // made this kernel 5-22% slower (worse load pipelining), more than the
+        // overlap saves, so it is launched normally.
         // f32 so lengths don't each JIT their own copy (see `engine::hint_free`).
         let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
@@ -949,6 +1153,11 @@ pub mod inkling_kernels {
         gate_chunk0: i32,
         sink_col: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); part_acc.set_token(tok); part_m.set_token(tok); part_l.set_token(tok); qs.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let h: i32 = pid.1;
@@ -1221,6 +1430,11 @@ pub mod inkling_kernels {
         bias: &Tensor<f32, { [-1] }>,
         route_scale: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { idx_out.set_token(tok); w_out.set_token(tok); logits.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let lg: Tile<f32, { [1, 128] }> = logits.partition(const_shape![1, 128]).load([t, 0i32]);
@@ -1229,32 +1443,31 @@ pub mod inkling_kernels {
         let zero: Tile<f32, { [128] }> = constant(0.0f32, const_shape![128]);
         let sc: Tile<f32, { [128] }> = true_div(one, one + exp(zero - lg));
         let b: Tile<f32, { [128] }> = bias.partition(const_shape![128]).load([0i32]);
-        let mut sel: Tile<f32, { [128] }> = sc + b;
+        let sel: Tile<f32, { [128] }> = sc + b;
+        // Rank of each expert in one step (no serial arg-max loop): the
+        // number that beat it (higher score, or equal with a lower index),
+        // so ranks 0..8 are the top 8 in the order the loop picked them.
         let lane: Tile<i32, { [128] }> = iota(const_shape![128]);
-        let lane8: Tile<i32, { [8] }> = iota(const_shape![8]);
-        let big: Tile<i32, { [128] }> = constant(100000i32, const_shape![128]);
-        let neg: Tile<f32, { [128] }> = constant(-1.0e30f32, const_shape![128]);
-        let mut ids8: Tile<i32, { [8] }> = constant(0i32, const_shape![8]);
-        let mut ws8: Tile<f32, { [8] }> = constant(0.0f32, const_shape![8]);
-        for k in 0i32..8i32 {
-            let mx: Tile<f32, { [1] }> = reduce_max(sel, 0i32);
-            let mx: f32 = tile_to_scalar(mx.reshape(const_shape![]));
-            let mxb: Tile<f32, { [128] }> = broadcast_scalar(mx, const_shape![128]);
-            let cand: Tile<i32, { [128] }> = select(eq_tile(sel, mxb), lane, big);
-            let ix: Tile<i32, { [1] }> = reduce_min(cand, 0i32);
-            let ix: i32 = tile_to_scalar(ix.reshape(const_shape![]));
-            let ixb: Tile<i32, { [128] }> = broadcast_scalar(ix, const_shape![128]);
-            let hit: Tile<bool, { [128] }> = eq_tile(lane, ixb);
-            let wv: Tile<f32, { [1] }> = reduce_sum(select(hit, sc, zero), 0i32);
-            let wv: f32 = tile_to_scalar(wv.reshape(const_shape![]));
-            let kb: Tile<i32, { [8] }> = broadcast_scalar(k, const_shape![8]);
-            let kmask: Tile<bool, { [8] }> = eq_tile(lane8, kb);
-            let ix8: Tile<i32, { [8] }> = broadcast_scalar(ix, const_shape![8]);
-            let wv8: Tile<f32, { [8] }> = broadcast_scalar(wv, const_shape![8]);
-            ids8 = select(kmask, ix8, ids8);
-            ws8 = select(kmask, wv8, ws8);
-            sel = select(hit, neg, sel);
-        }
+        let si: Tile<f32, { [128, 128] }> = sel.reshape(const_shape![128, 1]).broadcast(const_shape![128, 128]);
+        let sj: Tile<f32, { [128, 128] }> = sel.reshape(const_shape![1, 128]).broadcast(const_shape![128, 128]);
+        let li: Tile<i32, { [128, 128] }> = lane.reshape(const_shape![128, 1]).broadcast(const_shape![128, 128]);
+        let lj: Tile<i32, { [128, 128] }> = lane.reshape(const_shape![1, 128]).broadcast(const_shape![128, 128]);
+        let one2: Tile<i32, { [128, 128] }> = constant(1i32, const_shape![128, 128]);
+        let zero2: Tile<i32, { [128, 128] }> = constant(0i32, const_shape![128, 128]);
+        let gt: Tile<i32, { [128, 128] }> = select(gt_tile(sj, si), one2, zero2);
+        let tie: Tile<i32, { [128, 128] }> = select(lt_tile(lj, li), one2, zero2);
+        let tie: Tile<i32, { [128, 128] }> = select(eq_tile(sj, si), tie, zero2);
+        let rank: Tile<i32, { [128] }> = reduce_sum(gt + tie, 1i32);
+        let k1: Tile<i32, { [8] }> = iota(const_shape![8]);
+        let k8: Tile<i32, { [8, 128] }> = k1.reshape(const_shape![8, 1]).broadcast(const_shape![8, 128]);
+        let r8: Tile<i32, { [8, 128] }> = rank.reshape(const_shape![1, 128]).broadcast(const_shape![8, 128]);
+        let hit8: Tile<bool, { [8, 128] }> = eq_tile(r8, k8);
+        let l8: Tile<i32, { [8, 128] }> = lane.reshape(const_shape![1, 128]).broadcast(const_shape![8, 128]);
+        let sc8: Tile<f32, { [8, 128] }> = sc.reshape(const_shape![1, 128]).broadcast(const_shape![8, 128]);
+        let zi8: Tile<i32, { [8, 128] }> = constant(0i32, const_shape![8, 128]);
+        let zf8: Tile<f32, { [8, 128] }> = constant(0.0f32, const_shape![8, 128]);
+        let ids8: Tile<i32, { [8] }> = reduce_sum(select(hit8, l8, zi8), 1i32);
+        let ws8: Tile<f32, { [8] }> = reduce_sum(select(hit8, sc8, zf8), 1i32);
         let wsum: Tile<f32, { [1] }> = reduce_sum(ws8, 0i32);
         let wsum_s: f32 = tile_to_scalar(wsum.reshape(const_shape![]));
         let wsum: f32 = wsum_s + 1.0e-20f32;
@@ -1333,6 +1546,11 @@ pub mod inkling_kernels {
         gate_cap: f32,
         up_cap: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { act.set_token(tok); x.set_token(tok); order.set_token(tok); idx.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let (a, e): (i32, i32) = assignment(order, idx, pid.0);
         let t: i32 = a / top_k;
@@ -1381,6 +1599,11 @@ pub mod inkling_kernels {
         gate_cap: f32,
         up_cap: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { act.set_token(tok); x.set_token(tok); order.set_token(tok); idx.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let (a, e): (i32, i32) = assignment(order, idx, pid.0);
         let t: i32 = a / top_k;
@@ -1422,6 +1645,11 @@ pub mod inkling_kernels {
         row_tiles_per_expert: i32,
         k_tiles: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); act.set_token(tok); order.set_token(tok); idx.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let (a, e): (i32, i32) = assignment(order, idx, pid.0);
         let rt: i32 = e * row_tiles_per_expert + pid.1;
@@ -1540,6 +1768,11 @@ pub mod inkling_kernels {
         gate_cap: f32,
         up_cap: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { act.set_token(tok); x.set_token(tok); idx.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let a: i32 = pid.0;
         let e_t: Tile<i32, { [1] }> = idx.partition(const_shape![1]).load([a]);
@@ -1586,6 +1819,11 @@ pub mod inkling_kernels {
         row_tiles_per_expert: i32,
         k_tiles: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); act.set_token(tok); idx.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let a: i32 = pid.0;
         let e_t: Tile<i32, { [1] }> = idx.partition(const_shape![1]).load([a]);
@@ -1617,6 +1855,11 @@ pub mod inkling_kernels {
         n_assign: i32,
         top_k: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { pos.set_token(tok); idx.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let a: i32 = pid.0;
         let e_t: Tile<i32, { [1] }> = idx.partition(const_shape![1]).load([a]);
@@ -1639,6 +1882,11 @@ pub mod inkling_kernels {
         row_tiles_per_expert: i32,
         k_tiles: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); act.set_token(tok); order.set_token(tok); idx.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let (a, e): (i32, i32) = assignment(order, idx, pid.0);
         let rt: i32 = e * row_tiles_per_expert + pid.1;
@@ -2327,6 +2575,11 @@ pub mod inkling_kernels {
         out_row0: i32,
         hidden: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); expert_out.set_token(tok); weights.set_token(tok); pos.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;
@@ -2366,6 +2619,11 @@ pub mod inkling_kernels {
         out_row: i32,
         k_tiles: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); x.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let wp = w.partition(const_shape![BR, BK]);
         let sp = s.partition(const_shape![BR, BKS]);
@@ -2406,6 +2664,11 @@ pub mod inkling_kernels {
         out_tile: i32,
         k_tiles: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); x.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let wp = w.partition(const_shape![BR, BK]);
         let sp = s.partition(const_shape![BR, BKS]);
@@ -2464,6 +2727,11 @@ pub mod inkling_kernels {
         vocab: i32,
         cap: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { logits.set_token(tok); block_val.set_token(tok); block_idx.set_token(tok); samp.set_token(tok); pos.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let b: i32 = pid.0;
         let x: Tile<f32, { [BS] }> = logits.partition(const_shape![BS]).load([b]);
@@ -2540,6 +2808,11 @@ pub mod inkling_kernels {
         block_idx: &Tensor<i32, { [-1] }>,
         nblocks: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); block_val.set_token(tok); block_idx.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let v: Tile<f32, { [NB] }> = block_val.partition(const_shape![NB]).load([0i32]);
         let ix: Tile<i32, { [NB] }> = block_idx.partition(const_shape![NB]).load([0i32]);
         let lane: Tile<i32, { [NB] }> = iota(const_shape![NB]);

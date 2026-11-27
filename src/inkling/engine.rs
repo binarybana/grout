@@ -43,7 +43,7 @@ use super::dspark_kernels::{
     argmax_final, conv_commit, conv_history, rms_norm_f32out, sample_partial,
 };
 use super::kernels::{
-    attention_merge_grouped, attention_prefill, attention_split_grouped, depth_attn, embed_norm,
+    attention_merge_grouped, attention_prefill, attention_split_grouped, depth_attn, depth_attn_rows, embed_norm,
     gemm_q8_rows, gemv_q8, hidden_conv, kv_conv_cache, logits_select, moe_combine, moe_count,
     moe_down_fp4, moe_down_mx8, moe_down_mxfp8, moe_down_nvfp4, moe_pack_fp4, moe_pack_mx8,
     moe_plan, moe_quant_fp4, moe_quant_mx8, moe_up_fp4, moe_up_mx8, moe_up_mxfp8, moe_up_nvfp4,
@@ -257,9 +257,6 @@ struct KvSegments {
     tiles: usize,
 }
 
-/// Global KV cache format, from `GROUT_INKLING_KV` (`f16`, the default, or
-/// `int8`). Sliding rings always stay f16: quantizing them roughly doubles
-/// int8's accuracy cost for ~0.8 GiB (see `NUMERICS.md`).
 fn ngram_from_env(var: &str, default: Option<usize>) -> Result<Option<usize>> {
     match std::env::var(var) {
         Err(_) => Ok(default),
@@ -272,11 +269,47 @@ fn ngram_from_env(var: &str, default: Option<usize>) -> Result<Option<usize>> {
     }
 }
 
-fn global_kv_int8() -> Result<bool> {
-    match std::env::var("GROUT_INKLING_KV").as_deref() {
-        Err(_) | Ok("f16") => Ok(false),
-        Ok("int8") => Ok(true),
-        Ok(other) => bail!("GROUT_INKLING_KV={other}: expected f16 or int8"),
+/// Global KV cache format. `Int8` (the default) stores int8 codes plus an
+/// f16 scale per 64 channels: 16.5 KiB per token for the 8 global layer
+/// visits instead of 32 KiB, at no measurable accuracy cost on top of the
+/// Q8_0 attention weights (see `NUMERICS.md`). Sliding rings always stay
+/// f16: quantizing them roughly doubles int8's accuracy cost for ~0.8 GiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvDtype {
+    F16,
+    Int8,
+}
+
+impl std::str::FromStr for KvDtype {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "f16" => Ok(Self::F16),
+            "int8" | "q8" | "q8_0" => Ok(Self::Int8),
+            other => bail!("KV dtype {other:?}: expected f16 or int8"),
+        }
+    }
+}
+
+impl KvDtype {
+    /// `explicit` if given, else `GROUT_INKLING_KV` (`f16` or `int8`), else
+    /// int8.
+    pub fn resolve(explicit: Option<KvDtype>) -> Result<KvDtype> {
+        if let Some(k) = explicit {
+            return Ok(k);
+        }
+        match std::env::var("GROUT_INKLING_KV") {
+            Err(_) => Ok(Self::Int8),
+            Ok(v) => v.parse().with_context(|| format!("GROUT_INKLING_KV={v}")),
+        }
+    }
+
+    /// Bytes per token of one global cache (K + V, all KV heads).
+    pub fn bytes_per_token(self) -> usize {
+        match self {
+            Self::F16 => 2 * NUM_KV_HEADS * HEAD_DIM * 2,
+            Self::Int8 => 2 * NUM_KV_HEADS * (HEAD_DIM + 2 * 2),
+        }
     }
 }
 
@@ -338,6 +371,31 @@ fn moe_dedup() -> bool {
     *ON.get_or_init(|| std::env::var("GROUT_INKLING_MOE_DEDUP").map_or(true, |v| v != "0"))
 }
 
+/// `GROUT_INKLING_PDL=0` launches every kernel normally. Otherwise the
+/// kernels that start with `gdc_wait_tko` (every cuTile kernel of the t = 1
+/// decode step but `attention_split_grouped`; see `inkling_kernels`) are
+/// launched with programmatic
+/// dependent launch, so each one's CTAs are scheduled, and its weight loads
+/// issued, while the kernel before it finishes.
+fn pdl_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_INKLING_PDL").map_or(true, |v| v != "0"))
+}
+
+/// `pdl!(launcher)`: the launcher with programmatic dependent launch when
+/// `pdl_on()`. Only for kernels whose every activation access is
+/// token-ordered after their `gdc_wait_tko`.
+macro_rules! pdl {
+    ($l:expr) => {{
+        let l = $l;
+        // SAFETY: the kernel orders every predecessor-dependent access after
+        // its `gdc_wait_tko` (see `inkling_kernels`).
+        #[allow(unused_unsafe)]
+        let l = if pdl_on() { unsafe { l.programmatic_dependent_launch() } } else { l };
+        l
+    }};
+}
+
 /// `gemv_q8` K step (divides every Q8_0 weight's K) and load latency hint.
 const Q8_BK: usize = 256;
 const Q8_LATENCY: usize = 2;
@@ -365,6 +423,31 @@ pub(super) fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
 
 pub(super) fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
     move |e| anyhow!("kernel `{name}` failed: {e:?}")
+}
+
+/// Side streams and events for concurrent branches in the t = 1 decode graph
+/// (`GROUT_INKLING_BRANCHES=0` turns them off): the key and value projection
+/// + conv chains of each layer visit fork off the main stream and join
+/// before the attention; on loop visits the message depth attention runs
+/// beside the attention-input one, and message gates 1 and 2 (+ their norms)
+/// beside gate 0. Only the graph capture uses them (`side_ctx`).
+pub(super) struct Branches {
+    side: [Arc<Stream>; 2],
+    fork: cutile::cuda_core::Event,
+    join: [cutile::cuda_core::Event; 2],
+}
+
+/// `GROUT_INKLING_MIX_NORM=1` runs the input norms inside the short-chunk
+/// depth attention (`depth_attn_rows` with a norm). Off by default: each CTA
+/// re-reads the whole mixed row after the PDL wait for its sum of squares,
+/// and decode got 4.4% slower (163.6 -> 156.5 tok/s, 2026-11-27).
+fn mix_norm_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_INKLING_MIX_NORM").is_ok_and(|v| v == "1"))
+}
+
+fn branches_on() -> bool {
+    std::env::var("GROUT_INKLING_BRANCHES").map_or(true, |v| v != "0")
 }
 
 /// A CUDA graph captured and replayed through the driver API directly.
@@ -575,6 +658,9 @@ pub(super) struct Buffers {
     /// and `rms(message)` each zero-padded to `ROW_CH` columns.
     gcat: DTensor<f16>,
     g64: DTensor<f32>,
+    /// Rank-64 scratch of message gates 1 and 2 when they run on branch
+    /// streams beside gate 0 (which uses `g64`).
+    g64_side: [DTensor<f32>; 2],
     /// f16 scratch for each dequantized Q8_0 weight shape `(rows, cols)`
     /// used by prefill GEMMs.
     wdq: Vec<(usize, usize, DTensor<f16>)>,
@@ -736,6 +822,12 @@ pub struct InklingEngine {
     decode_warm: bool,
     pub(super) use_cuda_graphs: bool,
     moe_tiles: MoeTiles,
+    /// Concurrent decode-graph branches (`Branches`), if enabled.
+    branches: Option<Branches>,
+    /// Execution contexts of the branch streams while a decode graph is
+    /// being captured (kept outside the capture so their leases are
+    /// released with the streams idle).
+    side_ctx: std::sync::Mutex<Option<[ExecutionContext; 2]>>,
     attn_splits: AttnSplits,
     /// Layer visits whose input `h` is tapped for the draft (the fourth tap
     /// is the final-norm output).
@@ -767,13 +859,24 @@ pub struct InklingEngine {
     /// Conv-state snapshots in increasing `pos` order, and spare buffers.
     snapshots: Vec<ConvSnapshot>,
     spare_snapshots: Vec<(DTensor<f32>, DTensor<f32>)>,
+    /// Writes the JIT prewarm manifest when the engine is dropped.
+    _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
 impl InklingEngine {
     /// Loads the model. `t_max` bounds the prefill chunk (and activation
-    /// buffers); `max_seq` sizes the KV caches.
+    /// buffers); `max_seq` sizes the KV caches. The global KV format comes
+    /// from `KvDtype::resolve(None)` (`GROUT_INKLING_KV`, else int8).
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
+        Self::load_with_kv(model_dir, max_seq, t_max, KvDtype::resolve(None)?)
+    }
+
+    /// `load` with an explicit global KV cache format.
+    pub fn load_with_kv(model_dir: &Path, max_seq: usize, t_max: usize, kv_dtype: KvDtype) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
+        // Compile the kernels the last run of this tree recorded on a thread
+        // pool while the weights load (once per process).
+        crate::jit_prewarm::start();
         let cfg = InklingConfig::from_model_dir(model_dir)?;
         let lc = &cfg.text.loop_config;
         let block = cfg.text.n_layers_per_attn_res_block;
@@ -803,6 +906,14 @@ impl InklingEngine {
         let stream = device
             .new_stream()
             .map_err(|e| anyhow!("stream creation failed: {e:?}"))?;
+
+        let branches = if branches_on() {
+            let ns = || device.new_stream().map_err(|e| anyhow!("stream creation failed: {e:?}"));
+            let ne = || device.new_event().map_err(|e| anyhow!("event creation failed: {e:?}"));
+            Some(Branches { side: [ns()?, ns()?], fork: ne()?, join: [ne()?, ne()?] })
+        } else {
+            None
+        };
 
         let t0 = Instant::now();
         let w = weights::load(model_dir, &cfg, &stream)?;
@@ -984,6 +1095,7 @@ impl InklingEngine {
             expert_out: zeros_f32(&[moe_rows, HIDDEN])?,
             gcat: zeros_f16(&[t_max, 2 * ROW_CH])?,
             g64: zeros_f32(&[t_max, super::config::GATE_RANK])?,
+            g64_side: [zeros_f32(&[t_max, super::config::GATE_RANK])?, zeros_f32(&[t_max, super::config::GATE_RANK])?],
             wdq: [
                 (Q_SIDE_ROWS, HIDDEN),
                 (KV_DIM, HIDDEN),
@@ -1070,7 +1182,7 @@ impl InklingEngine {
             }
         }
         ensure!(cache_rows.iter().all(|&r| r > 0), "unmapped KV cache slot");
-        let kv_int8 = global_kv_int8()?;
+        let kv_int8 = kv_dtype == KvDtype::Int8;
         let zeros_i8 = |shape: &[usize]| -> Result<DTensor<i8>> {
             Ok(Arc::new(
                 api::zeros::<i8>(shape)
@@ -1117,14 +1229,14 @@ impl InklingEngine {
             if kv_int8 && rows == max_seq && !cache_sliding[ci] {
                 kv.push(f16_stub.clone());
                 kv8.push(kv8_set(rows, true)?);
-                kv_bytes += 2 * NUM_KV_HEADS * rows * (HEAD_DIM + 2 * 2);
+                kv_bytes += rows * KvDtype::Int8.bytes_per_token();
             } else {
                 kv.push((
                     zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
                     zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
                 ));
                 kv8.push(kv8_stub.clone());
-                kv_bytes += 2 * NUM_KV_HEADS * rows * HEAD_DIM * 2;
+                kv_bytes += rows * KvDtype::F16.bytes_per_token();
             }
             let pair = |all: &DTensor<f32>, c: usize, which: usize| -> [DTensor<f32>; 2] {
                 [0, 1].map(|par| state_view(all, c, conv_block(n_cache, par, ci, which)))
@@ -1138,9 +1250,9 @@ impl InklingEngine {
         }
         let n_ring = cache_rows.iter().filter(|&&r| r < max_seq).count();
         eprintln!(
-            "inkling: KV caches for {max_seq} tokens ({} full{}, {n_ring} sliding rings of {}) = {:.2} GiB; prefill chunk {t_max}",
+            "inkling: KV caches for {max_seq} tokens ({} full {}, {n_ring} sliding rings of {} f16) = {:.2} GiB; prefill chunk {t_max}",
             n_cache - n_ring,
-            if kv_int8 { " int8" } else { "" },
+            if kv_int8 { "int8" } else { "f16" },
             sliding_ring.unwrap_or(max_seq),
             kv_bytes as f64 / (1u64 << 30) as f64
         );
@@ -1177,6 +1289,8 @@ impl InklingEngine {
             decode_warm: false,
             use_cuda_graphs: true,
             moe_tiles: MoeTiles::from_env()?,
+            branches,
+            side_ctx: std::sync::Mutex::new(None),
             attn_splits,
             tap_visits,
             dspark: None,
@@ -1191,6 +1305,7 @@ impl InklingEngine {
             speculative: true,
             snapshots: Vec::new(),
             spare_snapshots: Vec::new(),
+            _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         let identity_order: Vec<i32> = (0..(GEMV_MOE_TOKENS * TOP_K) as i32).collect();
         engine.upload_order(&identity_order)?;
@@ -1525,7 +1640,7 @@ impl InklingEngine {
                 _ => 32,
             };
             unsafe {
-                gemv_q8(
+                pdl!(gemv_q8(
                     out,
                     x,
                     &*w.q,
@@ -1540,7 +1655,7 @@ impl InklingEngine {
                     (Q8_BK / 32).to_string(),
                     Q8_LATENCY.to_string(),
                 ])
-                .grid((m.div_ceil(br) as u32, 1, 1))
+                ).grid((m.div_ceil(br) as u32, 1, 1))
                 .execute(ctx)
             }
             .map_err(kerr("gemv_q8"))?;
@@ -1604,14 +1719,14 @@ impl InklingEngine {
     ) -> Result<()> {
         let (m, k) = (q8.rows, q8.cols);
         unsafe {
-            gemm_q8_rows(out, x, &*q8.q, &*q8.s, x_tile as i32, out_tile as i32, (k / Q8_BK) as i32)
+            pdl!(gemm_q8_rows(out, x, &*q8.q, &*q8.s, x_tile as i32, out_tile as i32, (k / Q8_BK) as i32)
                 .generics(vec![
                     Q8_ROWS_BR.to_string(),
                     Q8_BK.to_string(),
                     (Q8_BK / 32).to_string(),
                     nr.to_string(),
                 ])
-                .grid((m.div_ceil(Q8_ROWS_BR) as u32, 1, 1))
+                ).grid((m.div_ceil(Q8_ROWS_BR) as u32, 1, 1))
                 .execute(ctx)
         }
         .map_err(kerr("gemm_q8_rows"))?;
@@ -1628,6 +1743,9 @@ impl InklingEngine {
         out_slot0: usize,
         t: usize,
     ) -> Result<()> {
+        if t < TOKEN_BLOCK {
+            return self.depth_attn_rows(ctx, queries, 0, nq, block_mask, partial, out_slot0, t, None);
+        }
         // Decode spreads the output over CTAs; long chunks have parallelism.
         let (och, out_chunks, ctas) = if t < TOKEN_BLOCK {
             (CHUNK, 1, NCH as usize)
@@ -1635,7 +1753,7 @@ impl InklingEngine {
             (DEPTH_CH, chunks(DEPTH_CH) as usize, 1)
         };
         unsafe {
-            depth_attn(
+            pdl!(depth_attn(
                 &*self.b.st3,
                 queries,
                 block_mask as i32,
@@ -1648,10 +1766,58 @@ impl InklingEngine {
                 out_chunks as i32,
             )
             .generics(vec![DEPTH_CH.to_string(), och.to_string()])
-            .grid((t as u32, nq as u32, ctas as u32))
+            ).grid((t as u32, nq as u32, ctas as u32))
             .execute(ctx)
         }
         .map_err(kerr("depth_attn"))?;
+        Ok(())
+    }
+
+    /// `depth_attn_rows` for queries `q0..q0 + nq` (chunks shorter than
+    /// `TOKEN_BLOCK`). With `norm = Some((w, block))` (`nq == 1`) it also
+    /// writes the weighted RMS norm of the output to `xin` row block `block`.
+    #[allow(clippy::too_many_arguments)]
+    fn depth_attn_rows(
+        &self,
+        ctx: &ExecutionContext,
+        queries: &Tensor<f32>,
+        q0: usize,
+        nq: usize,
+        block_mask: u32,
+        partial: usize,
+        out_slot0: usize,
+        t: usize,
+        norm: Option<(&Tensor<f16>, usize)>,
+    ) -> Result<()> {
+        debug_assert!(norm.is_none() || nq == 1);
+        let (w, block, on) = match norm {
+            Some((w, b)) => (w, b, 1i32),
+            None => (&*self.w.final_norm, 0, 0i32),
+        };
+        unsafe {
+            pdl!(depth_attn_rows(
+                &*self.b.st3,
+                &*self.b.st3,
+                queries,
+                block_mask as i32,
+                partial as i32,
+                out_slot0 as i32,
+                chunks(DEPTH_CH),
+                1.0 / HIDDEN as f32,
+                1.0e-6f32,
+                1.0 / (HIDDEN as f32).sqrt(),
+                q0 as i32,
+                &*self.b.xin,
+                w,
+                (block * self.t_max) as i32,
+                self.cfg.text.rms_norm_eps,
+                on,
+            )
+            .generics(vec![DEPTH_CH.to_string(), CHUNK.to_string()])
+            ).grid((t as u32, nq as u32, NCH as u32))
+            .execute(ctx)
+        }
+        .map_err(kerr("depth_attn_rows"))?;
         Ok(())
     }
 
@@ -1669,7 +1835,7 @@ impl InklingEngine {
             (ROW_CH, 1)
         };
         unsafe {
-            rms_norm_f16out(
+            pdl!(rms_norm_f16out(
                 &*self.b.xin,
                 &*self.b.st,
                 w,
@@ -1680,7 +1846,7 @@ impl InklingEngine {
                 self.cfg.text.rms_norm_eps,
             )
             .generics(vec![ROW_CH.to_string(), och.to_string()])
-            .grid((t as u32, ctas as u32, 1))
+            ).grid((t as u32, ctas as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("rms_norm_f16out"))?;
@@ -1696,6 +1862,7 @@ impl InklingEngine {
         m_slot: usize,
         out_slot: usize,
         t: usize,
+        g64: &Tensor<f32>,
     ) -> Result<()> {
         let rank = super::config::GATE_RANK;
         if t >= TOKEN_BLOCK {
@@ -1722,14 +1889,18 @@ impl InklingEngine {
                 &self.b.gcat,
                 0,
                 t,
-                dptr(&self.b.g64),
+                dptr(g64),
             )?;
         } else {
-            // One rank row per CTA (64 CTAs) streaming 1024-wide chunks.
-            let (rb, kc) = (1usize, 1024usize);
+            // One rank row per CTA (64 CTAs) for decode, streaming 1024-wide
+            // chunks; verify rows take 4 rank rows per CTA, so each CTA reads
+            // its token's activations once for 4 outputs (8 rows: 11.7 ->
+            // 8.0 us a call, about 0.36 ms of a 14.4 ms verify).
+            let rb = if t == 1 { 1usize } else { 4 };
+            let kc = 1024usize;
             unsafe {
-                msg_gate_down_rows(
-                    &*self.b.g64,
+                pdl!(msg_gate_down_rows(
+                    g64,
                     &*self.b.st,
                     &*gate.down,
                     self.slot_row0(h_slot),
@@ -1740,7 +1911,7 @@ impl InklingEngine {
                     self.cfg.text.rms_norm_eps,
                 )
                 .generics(vec![rb.to_string(), kc.to_string()])
-                .grid((t as u32, (rank / rb) as u32, 1))
+                ).grid((t as u32, (rank / rb) as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("msg_gate_down_rows"))?;
@@ -1749,7 +1920,7 @@ impl InklingEngine {
             unsafe {
                 msg_gate_apply(
                     &*self.b.st3,
-                    &*self.b.g64,
+                    g64,
                     &*gate.forget,
                     &*gate.gain,
                     h_slot as i32,
@@ -1764,9 +1935,9 @@ impl InklingEngine {
         } else {
             const CW: usize = 32;
             unsafe {
-                msg_gate_apply_rows(
+                pdl!(msg_gate_apply_rows(
                     &*self.b.st,
-                    &*self.b.g64,
+                    g64,
                     &*gate.forget,
                     &*gate.gain,
                     self.slot_row0(h_slot),
@@ -1774,7 +1945,7 @@ impl InklingEngine {
                     self.slot_row0(out_slot),
                 )
                 .generics(vec![CW.to_string()])
-                .grid((t as u32, (HIDDEN / CW) as u32, 1))
+                ).grid((t as u32, (HIDDEN / CW) as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("msg_gate_apply_rows"))?;
@@ -1803,7 +1974,7 @@ impl InklingEngine {
             return Ok(());
         };
         unsafe {
-            conv_history(
+            pdl!(conv_history(
                 hist,
                 old,
                 src,
@@ -1811,7 +1982,7 @@ impl InklingEngine {
                 src_row0,
                 t as i32,
             )
-            .grid(((channels / 128) as u32, 1, 1))
+            ).grid(((channels / 128) as u32, 1, 1))
             .execute(ctx)
         }
         .map_err(kerr("conv_history"))?;
@@ -1842,11 +2013,42 @@ impl InklingEngine {
         let ci = cfg.cache_index(l, pass);
         let par = self.parity;
 
+        // Graph branches (decode graph capture only): side-stream contexts.
+        let side = if t == 1 && !verify {
+            self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            None
+        };
+        let ev = |e: Result<(), cutile::cuda_core::DriverError>| {
+            e.map_err(|e| anyhow!("branch event failed: {e:?}"))
+        };
+        let branch = side.as_ref().zip(self.branches.as_ref());
+
         // --- attention inputs: depth attention over block states (+ messages)
+        if let (true, Some((sc, br))) = (messages, branch) {
+            // The message depth attention reads only slots copied at the pass
+            // start: on side 0, beside the attention-input depth attention.
+            let j = l - tc.loop_config.core_start;
+            ev(br.fork.record(&self.stream))?;
+            ev(br.side[0].wait_event(&br.fork))?;
+            self.depth_attn(&sc[0], &self.w.message_queries[j], 4, 1u32 << SLOT_PREV_BLOCK, SLOT_HPREV, SLOT_MSG, t)?;
+            ev(br.join[0].record(&br.side[0]))?;
+        }
         let (mut xq, mut xk, mut xv) = (h_slot, h_slot, h_slot);
+        // mix_norm: with no message gate in between, the input norms run
+        // inside the depth attention (one launch per query).
+        let mut normed = false;
         if let Some(queries) = &lw.attn_queries {
             let nq = if sliding { 1 } else { 3 };
-            self.depth_attn(ctx, queries, nq, block_mask, h_slot, SLOT_BAR, t)?;
+            if !messages && t < TOKEN_BLOCK && mix_norm_on() {
+                for q in 0..nq {
+                    let w = &lw.input_norms[if sliding { 0 } else { q }];
+                    self.depth_attn_rows(ctx, queries, q, 1, block_mask, h_slot, SLOT_BAR, t, Some((w, q)))?;
+                }
+                normed = true;
+            } else {
+                self.depth_attn(ctx, queries, nq, block_mask, h_slot, SLOT_BAR, t)?;
+            }
             if sliding {
                 (xq, xk, xv) = (SLOT_BAR, SLOT_BAR, SLOT_BAR);
             } else {
@@ -1856,28 +2058,47 @@ impl InklingEngine {
         if messages {
             let j = l - tc.loop_config.core_start;
             let prev_mask = 1u32 << SLOT_PREV_BLOCK;
-            self.depth_attn(
-                ctx,
-                &self.w.message_queries[j],
-                4,
-                prev_mask,
-                SLOT_HPREV,
-                SLOT_MSG,
-                t,
-            )?;
             let gates = lw
                 .message_gates
                 .as_ref()
                 .context("loop layer without message gates")?;
-            for (i, x) in [xq, xk, xv].into_iter().enumerate() {
-                self.message_gate(ctx, &gates[i], x, SLOT_MSG + i, SLOT_GATED + i, t)?;
+            let msg_attn = |c: &ExecutionContext| {
+                self.depth_attn(c, &self.w.message_queries[j], 4, prev_mask, SLOT_HPREV, SLOT_MSG, t)
+            };
+            let norm_w = |i: usize| &lw.input_norms[if sliding { 0 } else { i }];
+            if let Some((sc, br)) = branch {
+                // The message depth attention (forked above) joins before the gates.
+                ev(self.stream.wait_event(&br.join[0]))?;
+                // Gates 1 and 2 (and their norms) on the side streams beside
+                // gate 0, each with its own rank-64 scratch.
+                ev(br.fork.record(&self.stream))?;
+                let xs = [xq, xk, xv];
+                for i in 0..2 {
+                    ev(br.side[i].wait_event(&br.fork))?;
+                    let g = &self.b.g64_side[i];
+                    self.message_gate(&sc[i], &gates[i + 1], xs[i + 1], SLOT_MSG + i + 1, SLOT_GATED + i + 1, t, g)?;
+                    self.rms_norm(&sc[i], SLOT_GATED + i + 1, norm_w(i + 1), i + 1, t)?;
+                    ev(br.join[i].record(&br.side[i]))?;
+                }
+                self.message_gate(ctx, &gates[0], xs[0], SLOT_MSG, SLOT_GATED, t, &self.b.g64)?;
+                self.rms_norm(ctx, SLOT_GATED, norm_w(0), 0, t)?;
+                for jn in &br.join {
+                    ev(self.stream.wait_event(jn))?;
+                }
+                normed = true;
+            } else {
+                msg_attn(ctx)?;
+                for (i, x) in [xq, xk, xv].into_iter().enumerate() {
+                    self.message_gate(ctx, &gates[i], x, SLOT_MSG + i, SLOT_GATED + i, t, &self.b.g64)?;
+                }
             }
             (xq, xk, xv) = (SLOT_GATED, SLOT_GATED + 1, SLOT_GATED + 2);
         }
 
         // --- input norms -> f16 GEMM inputs (row blocks 0/1/2 of xin)
         let shared_kv_input = xk == xq && xv == xq;
-        if sliding {
+        if normed {
+        } else if sliding {
             self.rms_norm(ctx, xq, &lw.input_norms[0], 0, t)?;
             if !shared_kv_input {
                 self.rms_norm(ctx, xk, &lw.input_norms[0], 1, t)?;
@@ -1894,56 +2115,53 @@ impl InklingEngine {
             (1, 2)
         };
 
-        // --- projections
+        // --- projections, q post-processing, key/value short convs -> KV cache
         let a = &lw.attn;
         debug_assert_eq!(a.q_side.rows, Q_SIDE_ROWS);
-        self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
         let (ks, vs) = if a.dynamic_conv {
             (&self.b.ks_dynamic, &self.b.vs_dynamic)
         } else {
             (&self.b.ks_static, &self.b.vs_static)
         };
         debug_assert_eq!(ks.shape()[1] as usize, a.kv_rows);
-        self.dense(ctx, &a.k_side, &self.b.xin, k_block * self.t_max, t, ks, 0, verify)?;
-        self.dense(ctx, &a.v_side, &self.b.xin, v_block * self.t_max, t, vs, 0, verify)?;
-
         let log_scale = if sliding { 0i32 } else { 1i32 };
         let inv_n_floor = 1.0 / tc.log_scaling_n_floor;
-        unsafe {
-            q_post(
-                &*self.b.q16,
-                &*self.b.qs,
-                &*a.q_scale,
-                &*self.b.pos,
-                log_scale,
-                tc.qk_l2_clip_threshold,
-                tc.log_scaling_alpha,
-                inv_n_floor,
-            )
-            .grid((t as u32, NUM_HEADS as u32, 1))
-            .execute(ctx)
-        }
-        .map_err(kerr("q_post"))?;
-        unsafe {
-            rel_table(
-                &*self.b.rel,
-                &*self.b.qs,
-                &*a.rel_scale,
-                &*a.rel_proj,
-                (QS_REL / super::config::D_REL) as i32,
-                &*self.b.pos,
-                log_scale,
-                tc.rel_l2_clip_threshold,
-                tc.log_scaling_alpha,
-                inv_n_floor,
-            )
-            .generics(vec![TOKEN_BLOCK.to_string()])
-            .grid((t.div_ceil(TOKEN_BLOCK) as u32, NUM_HEADS as u32, 1))
-            .execute(ctx)
-        }
-        .map_err(kerr("rel_table"))?;
-
-        // --- key/value short convs -> KV cache
+        let q_post_rel = |c: &ExecutionContext| -> Result<()> {
+            unsafe {
+                pdl!(q_post(
+                    &*self.b.q16,
+                    &*self.b.qs,
+                    &*a.q_scale,
+                    &*self.b.pos,
+                    log_scale,
+                    tc.qk_l2_clip_threshold,
+                    tc.log_scaling_alpha,
+                    inv_n_floor,
+                )
+                ).grid((t as u32, NUM_HEADS as u32, 1))
+                .execute(c)
+            }
+            .map_err(kerr("q_post"))?;
+            unsafe {
+                pdl!(rel_table(
+                    &*self.b.rel,
+                    &*self.b.qs,
+                    &*a.rel_scale,
+                    &*a.rel_proj,
+                    (QS_REL / super::config::D_REL) as i32,
+                    &*self.b.pos,
+                    log_scale,
+                    tc.rel_l2_clip_threshold,
+                    tc.log_scaling_alpha,
+                    inv_n_floor,
+                )
+                .generics(vec![TOKEN_BLOCK.to_string()])
+                ).grid((t.div_ceil(TOKEN_BLOCK) as u32, NUM_HEADS as u32, 1))
+                .execute(c)
+            }
+            .map_err(kerr("rel_table"))?;
+            Ok(())
+        };
         let dynamic = a.dynamic_conv;
         let inv_div = if dynamic {
             1.0 / ((2 * CONV_K + 1) as f32).sqrt()
@@ -1960,12 +2178,15 @@ impl InklingEngine {
             _ => (NO_RING, NO_RING),
         };
         let cs = &self.conv[ci];
-        for (is_key, (src, state, wl, cache), (cache8, scale8)) in [
-            (1i32, (ks, &cs.k, &a.k_conv, kc), (&k8.k, &k8.ks)),
-            (0i32, (vs, &cs.v, &a.v_conv, vc), (&k8.v, &k8.vs)),
-        ] {
+        // The key (`is_key == 1`) or value conv into the cache.
+        let kv_conv = |c: &ExecutionContext, is_key: i32| -> Result<()> {
+            let (src, state, wl, cache, cache8, scale8) = if is_key == 1 {
+                (ks, &cs.k, &a.k_conv, kc, &k8.k, &k8.ks)
+            } else {
+                (vs, &cs.v, &a.v_conv, vc, &k8.v, &k8.vs)
+            };
             unsafe {
-                kv_conv_cache(
+                pdl!(kv_conv_cache(
                     &**cache,
                     &**src,
                     &*state[par],
@@ -1985,12 +2206,38 @@ impl InklingEngine {
                     &**scale8,
                     q8,
                 )
-                .grid((t as u32, NUM_KV_HEADS as u32, 1))
-                .execute(ctx)
+                ).grid((t as u32, NUM_KV_HEADS as u32, 1))
+                .execute(c)
             }
             .map_err(kerr("kv_conv_cache"))?;
             let hist = verify.then(|| (&*self.b.hist_kv, ci * 2 + (1 - is_key as usize)));
-            self.conv_history(ctx, &state[par], src, 0, KV_DIM, t, hist)?;
+            self.conv_history(c, &state[par], src, 0, KV_DIM, t, hist)
+        };
+        if let Some((sc, br)) = branch {
+            // Graph branches: the key and value chains run on side streams
+            // beside the query chain, joined before the attention.
+            ev(br.fork.record(&self.stream))?;
+            for (i, (w, blk, out)) in [(&a.k_side, k_block, ks), (&a.v_side, v_block, vs)]
+                .into_iter()
+                .enumerate()
+            {
+                ev(br.side[i].wait_event(&br.fork))?;
+                self.dense(&sc[i], w, &self.b.xin, blk * self.t_max, t, out, 0, verify)?;
+                kv_conv(&sc[i], 1 - i as i32)?;
+                ev(br.join[i].record(&br.side[i]))?;
+            }
+            self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
+            q_post_rel(ctx)?;
+            for j in &br.join {
+                ev(self.stream.wait_event(j))?;
+            }
+        } else {
+            self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
+            self.dense(ctx, &a.k_side, &self.b.xin, k_block * self.t_max, t, ks, 0, verify)?;
+            self.dense(ctx, &a.v_side, &self.b.xin, v_block * self.t_max, t, vs, 0, verify)?;
+            q_post_rel(ctx)?;
+            kv_conv(ctx, 1)?;
+            kv_conv(ctx, 0)?;
         }
 
         // --- attention (+ sinks, relative bias, output gate) and o_proj
@@ -2113,7 +2360,7 @@ impl InklingEngine {
             }
             .map_err(kerr("attention_split_grouped"))?;
             unsafe {
-                attention_merge_grouped(
+                pdl!(attention_merge_grouped(
                     &*self.b.attn16,
                     &*parts.acc,
                     &*parts.m,
@@ -2124,7 +2371,7 @@ impl InklingEngine {
                     QS_SINK as i32,
                 )
                 .generics(vec![splits.to_string(), parts.bm.to_string()])
-                .grid((t as u32, NUM_HEADS as u32, 1))
+                ).grid((t as u32, NUM_HEADS as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("attention_merge_grouped"))?;
@@ -2134,7 +2381,7 @@ impl InklingEngine {
         // --- post-attention conv; boundary layers stash their input as a block
         let resid = if boundary { -1 } else { self.slot_row0(h_slot) };
         unsafe {
-            hidden_conv(
+            pdl!(hidden_conv(
                 &*self.b.st,
                 &*self.b.st,
                 &*cs.attn[par],
@@ -2146,7 +2393,7 @@ impl InklingEngine {
                 &*cs.attn[1 - par],
                 hint_free(t),
             )
-            .grid((t as u32, NCH as u32, 1))
+            ).grid((t as u32, NCH as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("hidden_conv"))?;
@@ -2168,17 +2415,24 @@ impl InklingEngine {
         }
 
         // --- MLP input: depth attention (+ message gate) -> norm
-        self.depth_attn(ctx, &lw.mlp_query, 1, mask, SLOT_RESID, SLOT_BAR, t)?;
+        let mlp_fused = !messages && t < TOKEN_BLOCK && mix_norm_on();
+        if mlp_fused {
+            self.depth_attn_rows(ctx, &lw.mlp_query, 0, 1, mask, SLOT_RESID, SLOT_BAR, t, Some((&lw.post_attn_norm, 0)))?;
+        } else {
+            self.depth_attn(ctx, &lw.mlp_query, 1, mask, SLOT_RESID, SLOT_BAR, t)?;
+        }
         let mut m_slot = SLOT_BAR;
         if messages {
             let gates = lw
                 .message_gates
                 .as_ref()
                 .context("loop layer without message gates")?;
-            self.message_gate(ctx, &gates[3], SLOT_BAR, SLOT_MSG + 3, SLOT_GATED + 3, t)?;
+            self.message_gate(ctx, &gates[3], SLOT_BAR, SLOT_MSG + 3, SLOT_GATED + 3, t, &self.b.g64)?;
             m_slot = SLOT_GATED + 3;
         }
-        self.rms_norm(ctx, m_slot, &lw.post_attn_norm, 0, t)?;
+        if !mlp_fused {
+            self.rms_norm(ctx, m_slot, &lw.post_attn_norm, 0, t)?;
+        }
 
         // --- router + experts
         self.gemm(
@@ -2192,14 +2446,14 @@ impl InklingEngine {
             dptr(&self.b.router_logits),
         )?;
         unsafe {
-            route_topk(
+            pdl!(route_topk(
                 &*self.b.topk_idx,
                 &*self.b.topk_w,
                 &*self.b.router_logits,
                 &*lw.router_bias,
                 tc.route_scale,
             )
-            .grid((t as u32, 1, 1))
+            ).grid((t as u32, 1, 1))
             .execute(ctx)
         }
         .map_err(kerr("route_topk"))?;
@@ -2219,7 +2473,7 @@ impl InklingEngine {
             &self.b.order2
         };
         unsafe {
-            moe_combine(
+            pdl!(moe_combine(
                 &*self.b.st,
                 &*self.b.expert_out,
                 &*self.b.topk_w,
@@ -2227,14 +2481,14 @@ impl InklingEngine {
                 self.slot_row0(SLOT_TMP),
                 HIDDEN as i32,
             )
-            .grid((t as u32, NCH as u32, 1))
+            ).grid((t as u32, NCH as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("moe_combine"))?;
 
         // --- post-MLP conv + residual
         unsafe {
-            hidden_conv(
+            pdl!(hidden_conv(
                 &*self.b.st,
                 &*self.b.st,
                 &*cs.mlp[par],
@@ -2246,7 +2500,7 @@ impl InklingEngine {
                 &*cs.mlp[1 - par],
                 hint_free(t),
             )
-            .grid((t as u32, NCH as u32, 1))
+            ).grid((t as u32, NCH as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("hidden_conv"))?;
@@ -2430,7 +2684,7 @@ impl InklingEngine {
         let (br, bk) = (self.moe_tiles.dedup_br, self.moe_tiles.dedup_bk);
         let up_rows = 2 * INTERMEDIATE / br;
         unsafe {
-            moe_up_nvfp4_dedup(
+            pdl!(moe_up_nvfp4_dedup(
                 &*self.b.moe.h,
                 &*self.b.xin,
                 &*self.b.topk_idx_flat,
@@ -2453,13 +2707,13 @@ impl InklingEngine {
                 na.to_string(),
                 self.moe_tiles.latency.to_string(),
             ])
-            .grid((n_assign as u32, up_rows as u32, 1))
+            ).grid((n_assign as u32, up_rows as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("moe_up_nvfp4_dedup"))?;
         let down_rows = HIDDEN / br;
         unsafe {
-            moe_down_nvfp4_dedup(
+            pdl!(moe_down_nvfp4_dedup(
                 &*self.b.expert_out,
                 &*self.b.moe.h,
                 &*self.b.topk_idx_flat,
@@ -2479,14 +2733,14 @@ impl InklingEngine {
                 na.to_string(),
                 self.moe_tiles.latency.to_string(),
             ])
-            .grid((n_assign as u32, down_rows as u32, 1))
+            ).grid((n_assign as u32, down_rows as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("moe_down_nvfp4_dedup"))?;
         unsafe {
-            moe_dedup_pos(&*self.b.dedup_pos, &*self.b.topk_idx_flat, n_assign as i32, TOP_K as i32)
+            pdl!(moe_dedup_pos(&*self.b.dedup_pos, &*self.b.topk_idx_flat, n_assign as i32, TOP_K as i32)
                 .generics(vec![nt.to_string(), na.to_string()])
-                .grid((n_assign as u32, 1, 1))
+                ).grid((n_assign as u32, 1, 1))
                 .execute(ctx)
         }
         .map_err(kerr("moe_dedup_pos"))?;
@@ -2520,7 +2774,7 @@ impl InklingEngine {
                     mt.latency.to_string(),
                 ]);
                 unsafe {
-                    moe_up_nvfp4(
+                    pdl!(moe_up_nvfp4(
                         &*self.b.act16,
                         &*self.b.xin,
                         &*self.b.order,
@@ -2535,7 +2789,7 @@ impl InklingEngine {
                         tc.mlp_up_softcap,
                     )
                     .generics(gen_up)
-                    .grid((n_assign as u32, up_rows as u32, 1))
+                    ).grid((n_assign as u32, up_rows as u32, 1))
                     .execute(ctx)
                 }
                 .map_err(kerr("moe_up_nvfp4"))?;
@@ -2547,7 +2801,7 @@ impl InklingEngine {
                     mt.latency.to_string(),
                 ];
                 unsafe {
-                    moe_down_nvfp4(
+                    pdl!(moe_down_nvfp4(
                         &*self.b.expert_out,
                         &*self.b.act16,
                         &*self.b.order,
@@ -2559,7 +2813,7 @@ impl InklingEngine {
                         (INTERMEDIATE / mt.down_bk) as i32,
                     )
                     .generics(gen_down)
-                    .grid((n_assign as u32, down_rows as u32, 1))
+                    ).grid((n_assign as u32, down_rows as u32, 1))
                     .execute(ctx)
                 }
                 .map_err(kerr("moe_down_nvfp4"))?;
@@ -2568,7 +2822,7 @@ impl InklingEngine {
                 let mut gen_up = g_up.clone();
                 gen_up.extend([(mt.up_bk / 32).to_string(), mt.latency.to_string()]);
                 unsafe {
-                    moe_up_mxfp8(
+                    pdl!(moe_up_mxfp8(
                         &*self.b.act16,
                         &*self.b.xin,
                         &*self.b.order,
@@ -2582,7 +2836,7 @@ impl InklingEngine {
                         tc.mlp_up_softcap,
                     )
                     .generics(gen_up)
-                    .grid((n_assign as u32, up_rows as u32, 1))
+                    ).grid((n_assign as u32, up_rows as u32, 1))
                     .execute(ctx)
                 }
                 .map_err(kerr("moe_up_mxfp8"))?;
@@ -2593,7 +2847,7 @@ impl InklingEngine {
                     mt.latency.to_string(),
                 ];
                 unsafe {
-                    moe_down_mxfp8(
+                    pdl!(moe_down_mxfp8(
                         &*self.b.expert_out,
                         &*self.b.act16,
                         &*self.b.order,
@@ -2604,7 +2858,7 @@ impl InklingEngine {
                         (INTERMEDIATE / mt.down_bk) as i32,
                     )
                     .generics(gen_down)
-                    .grid((n_assign as u32, down_rows as u32, 1))
+                    ).grid((n_assign as u32, down_rows as u32, 1))
                     .execute(ctx)
                 }
                 .map_err(kerr("moe_down_mxfp8"))?;
@@ -2754,7 +3008,7 @@ impl InklingEngine {
         self.depth_attn(ctx, &self.w.final_query, 1, mask, h, SLOT_BAR, t)?;
         if mode.taps {
             unsafe {
-                rms_norm_f32out(
+                pdl!(rms_norm_f32out(
                     &*self.b.taps2,
                     &*self.b.st,
                     &*self.w.final_norm,
@@ -2765,14 +3019,14 @@ impl InklingEngine {
                     tc.rms_norm_eps,
                 )
                 .generics(vec![CHUNK.to_string()])
-                .grid((t as u32, 1, 1))
+                ).grid((t as u32, 1, 1))
                 .execute(ctx)
             }
             .map_err(kerr("rms_norm_f32out"))?;
         }
         let (row0, rows) = if verify { (0, t) } else { (t - 1, 1) };
         unsafe {
-            rms_norm_f16out(
+            pdl!(rms_norm_f16out(
                 &*self.b.xin,
                 &*self.b.st,
                 &*self.w.final_norm,
@@ -2783,7 +3037,7 @@ impl InklingEngine {
                 tc.rms_norm_eps,
             )
             .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
-            .grid((rows as u32, NCH as u32, 1))
+            ).grid((rows as u32, NCH as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("rms_norm_f16out"))?;
@@ -2863,7 +3117,7 @@ impl InklingEngine {
     /// (greedy or Gumbel-max sampling, per `b.samp`) to `b.next`.
     fn select_next(&self, ctx: &ExecutionContext) -> Result<()> {
         unsafe {
-            logits_select(
+            pdl!(logits_select(
                 &*self.b.logits1,
                 &*self.b.sel_val,
                 &*self.b.sel_idx,
@@ -2873,19 +3127,19 @@ impl InklingEngine {
                 self.cfg.text.final_logit_softcapping,
             )
             .generics(vec![SELECT_BS.to_string()])
-            .grid((self.sel_blocks as u32, 1, 1))
+            ).grid((self.sel_blocks as u32, 1, 1))
             .execute(ctx)
         }
         .map_err(kerr("logits_select"))?;
         unsafe {
-            select_reduce(
+            pdl!(select_reduce(
                 &*self.b.next,
                 &*self.b.sel_val,
                 &*self.b.sel_idx,
                 self.sel_blocks as i32,
             )
             .generics(vec![self.sel_nb.to_string()])
-            .grid((1, 1, 1))
+            ).grid((1, 1, 1))
             .execute(ctx)
         }
         .map_err(kerr("select_reduce"))?;
@@ -2954,6 +3208,10 @@ impl InklingEngine {
     fn capture_decode_graphs(&mut self) -> Result<()> {
         let saved = self.parity;
         let mut graphs = Vec::with_capacity(2);
+        if let Some(br) = &self.branches {
+            let sc = [ExecutionContext::new(br.side[0].clone()), ExecutionContext::new(br.side[1].clone())];
+            *self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(sc);
+        }
         for parity in 0..2 {
             self.parity = parity;
             let graph = RawGraph::capture(&self.stream, |ctx| {
@@ -2969,6 +3227,15 @@ impl InklingEngine {
         }
         self.parity = saved;
         self.decode_graphs = graphs;
+        // The branch streams are idle (capture only records): dropping their
+        // contexts releases the capture-time leases.
+        let sc = self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let (Some(sc), Some(br)) = (sc, &self.branches) {
+            for s in &br.side {
+                s.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
+            }
+            drop(sc);
+        }
         Ok(())
     }
 
@@ -3100,60 +3367,109 @@ impl InklingEngine {
 
     /// Feeds `tokens` (chunked by `t_max`, through the prefill path) and
     /// calls `on_rows(pos, logits)` with the softcapped logits of every fed
-    /// token, up to `MTP_BLOCK` rows at a time: `logits` holds `n * vocab`
-    /// values for positions `pos..pos + n`. For numerics studies
-    /// (`examples/inkling_kld.rs`); slow next to [`Self::feed`].
+    /// token, up to `FEED_HOST_ROWS` rows at a time: `logits` holds
+    /// `n * vocab` values for positions `pos..pos + n`, in order. For
+    /// numerics studies (`examples/inkling_kld.rs`); slow next to
+    /// [`Self::feed`].
+    ///
+    /// The host side runs on its own thread: while it softcaps a batch (on
+    /// the rayon pool) and runs `on_rows`, this thread already computes the
+    /// next batch's logits on the GPU. Two batch buffers (~100 MB each at
+    /// 128 rows) circulate between the threads.
     pub fn feed_all_logits(
         &mut self,
         tokens: &[u32],
-        on_rows: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+        on_rows: &mut (dyn FnMut(usize, &[f32]) -> Result<()> + Send),
     ) -> Result<()> {
+        use rayon::prelude::*;
+        use std::sync::mpsc;
+        const FEED_HOST_ROWS: usize = 128;
         ensure!(!tokens.is_empty(), "prefill needs at least one token");
         let tc = &self.cfg.text;
         let (vocab, cap, eps) = (tc.unpadded_vocab_size, tc.final_logit_softcapping, tc.rms_norm_eps);
-        let mut host = vec![0f32; MTP_BLOCK * vocab];
-        for chunk in tokens.chunks(self.t_max) {
-            let pos0 = self.pos;
-            self.forward_chunk(chunk, None)?;
-            if self.dspark.is_some() {
-                self.write_draft_context(pos0, chunk.len())?;
-            }
-            // `forward_chunk` normalized only the last row; the final depth
-            // attention output of every row is still in `SLOT_BAR`.
-            let ctx = ExecutionContext::new(self.stream.clone());
-            unsafe {
-                rms_norm_f16out(
-                    &*self.b.xin,
-                    &*self.b.st,
-                    &*self.w.final_norm,
-                    hint_free(self.slot_row0(SLOT_BAR) as usize),
-                    0i32,
-                    chunks(ROW_CH),
-                    1.0 / HIDDEN as f32,
-                    eps,
-                )
-                .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
-                .grid((chunk.len() as u32, NCH as u32, 1))
-                .execute(&ctx)
-            }
-            .map_err(kerr("rms_norm_f16out"))?;
-            for r0 in (0..chunk.len()).step_by(MTP_BLOCK) {
-                let n = MTP_BLOCK.min(chunk.len() - r0);
-                self.dense(&ctx, &self.w.unembed, &self.b.xin, r0, n, &self.b.logits, 0, false)?;
-                unsafe {
-                    memcpy_dtoh_async(host.as_mut_ptr(), dptr(&self.b.logits), n * vocab, &self.stream)
-                        .map_err(|e| anyhow!("logits D2H failed: {e:?}"))?;
-                }
-                self.sync()?;
-                let rows = &mut host[..n * vocab];
-                for x in rows.iter_mut() {
-                    *x = cap * (*x / cap).tanh();
-                }
-                on_rows(pos0 + r0, rows)?;
-            }
-            drop(ctx);
+        let (full_tx, full_rx) = mpsc::sync_channel::<(usize, usize, PinnedHostBuffer<f32>)>(1);
+        let (empty_tx, empty_rx) = mpsc::channel::<PinnedHostBuffer<f32>>();
+        for _ in 0..2 {
+            // Pinned, so the D2H copies run at full PCIe speed.
+            let b = PinnedHostBuffer::zeroed(self.stream.context(), FEED_HOST_ROWS * vocab)
+                .map_err(|e| anyhow!("pinned alloc: {e:?}"))?;
+            empty_tx.send(b).expect("receiver alive");
         }
-        Ok(())
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(move || -> Result<()> {
+                for (pos, n, mut buf) in full_rx {
+                    let rows = &mut buf.as_mut_slice()[..n * vocab];
+                    rows.par_chunks_mut(vocab).for_each(|row| {
+                        for x in row.iter_mut() {
+                            *x = cap * (*x / cap).tanh();
+                        }
+                    });
+                    on_rows(pos, rows)?;
+                    // The GPU side may already have finished.
+                    let _ = empty_tx.send(buf);
+                }
+                Ok(())
+            });
+            let gpu = (|| -> Result<()> {
+                let take = || empty_rx.recv().map_err(|_| anyhow!("logits worker exited"));
+                let (mut buf, mut batch_pos, mut filled) = (take()?, self.pos, 0usize);
+                for chunk in tokens.chunks(self.t_max) {
+                    let pos0 = self.pos;
+                    self.forward_chunk(chunk, None)?;
+                    if self.dspark.is_some() {
+                        self.write_draft_context(pos0, chunk.len())?;
+                    }
+                    // `forward_chunk` normalized only the last row; the final
+                    // depth attention output of every row is still in
+                    // `SLOT_BAR`.
+                    let ctx = ExecutionContext::new(self.stream.clone());
+                    unsafe {
+                        rms_norm_f16out(
+                            &*self.b.xin,
+                            &*self.b.st,
+                            &*self.w.final_norm,
+                            hint_free(self.slot_row0(SLOT_BAR) as usize),
+                            0i32,
+                            chunks(ROW_CH),
+                            1.0 / HIDDEN as f32,
+                            eps,
+                        )
+                        .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
+                        .grid((chunk.len() as u32, NCH as u32, 1))
+                        .execute(&ctx)
+                    }
+                    .map_err(kerr("rms_norm_f16out"))?;
+                    for r0 in (0..chunk.len()).step_by(MTP_BLOCK) {
+                        let n = MTP_BLOCK.min(chunk.len() - r0);
+                        if filled + n > FEED_HOST_ROWS {
+                            full_tx.send((batch_pos, filled, buf)).map_err(|_| anyhow!("logits worker exited"))?;
+                            (buf, batch_pos, filled) = (take()?, pos0 + r0, 0);
+                        }
+                        self.dense(&ctx, &self.w.unembed, &self.b.xin, r0, n, &self.b.logits, 0, false)?;
+                        unsafe {
+                            memcpy_dtoh_async(
+                                buf.as_mut_slice()[filled * vocab..].as_mut_ptr(),
+                                dptr(&self.b.logits),
+                                n * vocab,
+                                &self.stream,
+                            )
+                            .map_err(|e| anyhow!("logits D2H failed: {e:?}"))?;
+                        }
+                        self.sync()?;
+                        filled += n;
+                    }
+                    drop(ctx);
+                }
+                if filled > 0 {
+                    full_tx.send((batch_pos, filled, buf)).map_err(|_| anyhow!("logits worker exited"))?;
+                }
+                Ok(())
+            })();
+            drop(full_tx);
+            let host = worker.join().map_err(|_| anyhow!("logits worker panicked"))?;
+            // A worker error explains a GPU-side "worker exited".
+            host.and(gpu)
+        })
     }
 
     /// One decode step; returns the token's logits.

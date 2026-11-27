@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use grout::inkling::engine::SamplingParams;
+use grout::inkling::engine::{KvDtype, SamplingParams};
 use grout::server::http::{AppState, router};
 use grout::server::parse::SpecialTokens;
 use grout::server::template::ChatTemplate;
@@ -29,11 +29,19 @@ struct Args {
     #[arg(long, default_value = "inkling-2-mini")]
     model_name: String,
 
-    /// Context length. Global-attention layers keep every position (32 KiB
-    /// per token); sliding-window layers keep fixed rings, so 131072 needs
-    /// about 4.8 GiB of KV.
+    /// Context length. Global-attention layers keep every position (16.5
+    /// KiB per token with the int8 KV cache, 32 KiB with f16); sliding-window
+    /// layers keep fixed rings (~0.8 GiB), so 131072 needs about 2.8 GiB of
+    /// KV in int8 (4.8 GiB in f16). Past ~600K the 32 GB card runs out.
     #[arg(long, default_value_t = 65536)]
     max_seq_len: usize,
+
+    /// Global-attention KV cache format: int8 (codes plus an f16 scale per
+    /// 64 values; about the accuracy of f16 on top of the Q8_0 weights) or
+    /// f16. Default: `GROUT_INKLING_KV` if set, else int8. Sliding-window
+    /// rings are always f16.
+    #[arg(long)]
+    kv_dtype: Option<KvDtype>,
 
     /// Prefill chunk size (tokens per forward pass; also sizes the activation
     /// buffers, about 2 GB at 4096).
@@ -110,6 +118,7 @@ async fn main() -> Result<()> {
             model_dir: args.model.clone(),
             max_seq: args.max_seq_len,
             prefill_chunk: args.prefill_chunk,
+            kv_dtype: KvDtype::resolve(args.kv_dtype)?,
             mtp: args.mtp,
             prefix_cache: !args.no_prefix_cache,
             prefill_warmup: !args.skip_prefill_warmup,
