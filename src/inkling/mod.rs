@@ -7,12 +7,14 @@
 //! - `engine`:  the forward pass, caches, and generation loop
 //! - `dspark`:  speculative decoding with the checkpoint's DSpark draft head
 //!   (`mtp.safetensors`), with its kernels in `dspark_kernels`
+//! - `ngram`:   the prompt-lookup drafter that forces DSpark's leading drafts
 
 pub mod config;
 pub mod dspark;
 pub mod dspark_kernels;
 pub mod engine;
 pub mod kernels;
+pub mod ngram;
 pub mod weights;
 
 pub use engine::InklingEngine;

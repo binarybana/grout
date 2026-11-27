@@ -646,32 +646,50 @@ pub mod dspark_kernels {
         latent: &Tensor<f32, { [-1, -1] }>,
         base: &Tensor<f32, { [-1, -1] }>,
         bf: &Tensor<f32, { [-1] }>,
+        ids: &Tensor<u32, { [-1] }>,
+        spec: &Tensor<i32, { [-1] }>,
         step: i32,
         vocab: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let b: i32 = pid.0;
-        let w16: Tile<f16, { [BR, 256] }> = wf.partition(const_shape![BR, 256]).load([b, 0i32]);
-        let w: Tile<f32, { [BR, 256] }> = convert_tile(w16);
-        let lat: Tile<f32, { [1, 256] }> = latent.partition(const_shape![1, 256]).load([0i32, 0i32]);
-        let dot: Tile<f32, { [BR] }> = reduce_sum(w * lat.broadcast(const_shape![BR, 256]), 1i32);
-        // Row 0 of `base` is the anchor; the mask rows' base logits start at 1.
-        let bs: Tile<f32, { [1, BR] }> = base.partition(const_shape![1, BR]).load([step + 1i32, b]);
-        let bv: Tile<f32, { [BR] }> = bf.partition(const_shape![BR]).load([b]);
-        let x: Tile<f32, { [BR] }> = dot + bs.reshape(const_shape![BR]) + bv;
-        let lane: Tile<i32, { [BR] }> = iota(const_shape![BR]);
-        let base_t: Tile<i32, { [BR] }> = broadcast_scalar(b * BR, const_shape![BR]);
-        let idx: Tile<i32, { [BR] }> = base_t + lane;
-        let v_t: Tile<i32, { [BR] }> = broadcast_scalar(vocab, const_shape![BR]);
-        let ok: Tile<bool, { [BR] }> = lt_tile(idx, v_t);
-        let neg: Tile<f32, { [BR] }> = constant(-3.0e38f32, const_shape![BR]);
-        let x: Tile<f32, { [BR] }> = select(ok, x, neg);
-        let mx: Tile<f32, { [1] }> = reduce_max(x, 0i32);
-        let mx_s: f32 = tile_to_scalar(mx.reshape(const_shape![]));
-        let mxb: Tile<f32, { [BR] }> = broadcast_scalar(mx_s, const_shape![BR]);
-        let big: Tile<i32, { [BR] }> = constant(2147483647i32, const_shape![BR]);
-        let cand: Tile<i32, { [BR] }> = select(eq_tile(x, mxb), idx, big);
-        let ix: Tile<i32, { [1] }> = reduce_min(cand, 0i32);
+        let mut mx: Tile<f32, { [1] }> = constant(-3.0e38f32, const_shape![1]);
+        let mut ix: Tile<i32, { [1] }> = constant(0i32, const_shape![1]);
+        // Draft `step + 1` is forced (an n-gram token already in `ids`):
+        // block 0 reports it as the maximum and the rest report nothing.
+        let forced_n: i32 = load_i32_at(spec, 4i32);
+        if step + 1i32 <= forced_n {
+            let tok: i32 = load_u32_as_i32(ids, step + 1i32);
+            ix = broadcast_scalar(tok, const_shape![1]);
+            if b == 0i32 {
+                mx = constant(3.0e38f32, const_shape![1]);
+            }
+        } else {
+            let w16: Tile<f16, { [BR, 256] }> = wf.partition(const_shape![BR, 256]).load([b, 0i32]);
+            let w: Tile<f32, { [BR, 256] }> = convert_tile(w16);
+            let lat: Tile<f32, { [1, 256] }> = latent.partition(const_shape![1, 256]).load([0i32, 0i32]);
+            let dot: Tile<f32, { [BR] }> = reduce_sum(w * lat.broadcast(const_shape![BR, 256]), 1i32);
+            // Row 0 of `base` is the anchor; the mask rows' base logits start at 1.
+            let bs: Tile<f32, { [1, BR] }> = base.partition(const_shape![1, BR]).load([step + 1i32, b]);
+            let bv: Tile<f32, { [BR] }> = bf.partition(const_shape![BR]).load([b]);
+            let x: Tile<f32, { [BR] }> = dot + bs.reshape(const_shape![BR]) + bv;
+            let lane: Tile<i32, { [BR] }> = iota(const_shape![BR]);
+            let base_t: Tile<i32, { [BR] }> = broadcast_scalar(b * BR, const_shape![BR]);
+            let idx: Tile<i32, { [BR] }> = base_t + lane;
+            let v_t: Tile<i32, { [BR] }> = broadcast_scalar(vocab, const_shape![BR]);
+            let ok: Tile<bool, { [BR] }> = lt_tile(idx, v_t);
+            let neg: Tile<f32, { [BR] }> = constant(-3.0e38f32, const_shape![BR]);
+            let x: Tile<f32, { [BR] }> = select(ok, x, neg);
+            let mx1: Tile<f32, { [1] }> = reduce_max(x, 0i32);
+            let mx_s: f32 = tile_to_scalar(mx1.reshape(const_shape![]));
+            mx = broadcast_scalar(mx_s, const_shape![1]);
+            let mxb: Tile<f32, { [BR] }> = broadcast_scalar(mx_s, const_shape![BR]);
+            let big: Tile<i32, { [BR] }> = constant(2147483647i32, const_shape![BR]);
+            let cand: Tile<i32, { [BR] }> = select(eq_tile(x, mxb), idx, big);
+            let ix1: Tile<i32, { [1] }> = reduce_min(cand, 0i32);
+            let ix_s: i32 = tile_to_scalar(ix1.reshape(const_shape![]));
+            ix = broadcast_scalar(ix_s, const_shape![1]);
+        }
         let mut vp = unsafe { part_v.partition_full_mut(const_shape![1, 1]) };
         let mut ip = unsafe { part_i.partition_full_mut(const_shape![1, 1]) };
         vp.store(mx.reshape(const_shape![1, 1]), [0i32, b]);

@@ -6,8 +6,8 @@
 //!     flock /tmp/gpu.lock cargo test --release --test inkling_mtp -- --ignored --nocapture --test-threads 1
 //! ```
 //!
-//! Exact equality is impossible: verify runs 8 tokens per forward (grouped
-//! MoE, other kernel paths) while decode runs one, and the model has MoE
+//! Exact equality is impossible: verify runs 8 or 16 tokens per forward
+//! (other kernel paths) while decode runs one, and the model has MoE
 //! routing near-ties. So the gates are logit error and argmax agreement.
 
 use anyhow::{Context, Result, ensure};
@@ -62,7 +62,7 @@ fn verify_and_commit_match_sequential_decode() -> Result<()> {
     let ids = e.encode(&e.render_prompt(PROMPT))?;
     // toks[j] is the greedy token after the prompt and toks[..j]; seq[j] the
     // logits after feeding toks[j].
-    let (toks, seq) = sequential(&mut e, &ids, 16)?;
+    let (toks, seq) = sequential(&mut e, &ids, 24)?;
 
     // verify(toks[0..8]) row j must match the logits after feeding toks[j].
     e.reset()?;
@@ -107,6 +107,31 @@ fn verify_and_commit_match_sequential_decode() -> Result<()> {
         ensure!(v2[j] == argmax(&seq[3 + j]), "second verify row {j} argmax differs");
         ensure!(err < 0.03, "second verify row {j}: rel err {err:.3e}");
     }
+
+    // 16-row verifies (long n-gram copies), mixed with 8-row ones.
+    e.reset()?;
+    e.prefill(&ids)?;
+    let v16 = e.verify(&toks[..16])?;
+    let rows16 = e.verify_logits()?;
+    for j in 0..16 {
+        let err = rel_err(&rows16[j], &seq[j]);
+        println!("16-row verify row {j}: rel err {err:.3e}");
+        ensure!(v16[j] == argmax(&rows16[j]), "device argmax disagrees in 16-row verify row {j}");
+        ensure!(v16[j] == argmax(&seq[j]), "16-row verify row {j} argmax differs from decode");
+        ensure!(err < 0.03, "16-row verify row {j}: rel err {err:.3e}");
+    }
+    e.commit(13)?;
+    let v3 = e.verify(&toks[13..21])?;
+    e.commit(8)?;
+    for j in 0..8 {
+        ensure!(v3[j] == argmax(&seq[13 + j]), "8-row verify after a 16-row commit: row {j} differs");
+    }
+    for j in 21..24 {
+        let l = e.step(toks[j])?;
+        let err = rel_err(&l, &seq[j]);
+        println!("after 16 + 8 commits: step {j} rel err {err:.3e}");
+        ensure!(argmax(&l) == argmax(&seq[j]) && err < 0.03, "step {j} after 16 + 8 commits differs");
+    }
     Ok(())
 }
 
@@ -118,6 +143,9 @@ fn speculative_greedy_matches_plain_greedy() -> Result<()> {
         PROMPT,
         "Write a Python function that returns the n-th Fibonacci number.",
         "List three facts about the Moon.",
+        // Copies its input, so n-gram rounds run.
+        "Repeat this list exactly, then say done: alpha_one beta_two gamma_three delta_four \
+         epsilon_five zeta_six eta_seven theta_eight iota_nine kappa_ten lambda_eleven mu_twelve.",
     ];
     let n = 96;
     let mut plain = Vec::new();
@@ -141,6 +169,7 @@ fn speculative_greedy_matches_plain_greedy() -> Result<()> {
             spec.decode_tps(),
             base.decode_tps(),
         );
+        println!("  n-gram rounds {} ({} drafts accepted)", spec.spec_ngram_rounds, spec.spec_ngram_accepted);
         ensure!(spec.spec_rounds > 0, "no speculative rounds ran");
         if same < base.token_ids.len().min(spec.token_ids.len()) {
             // A divergence must be a near-tie in plain decode's own logits.

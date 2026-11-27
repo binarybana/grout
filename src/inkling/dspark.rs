@@ -37,7 +37,7 @@
 //! bf16 throughout.
 
 use super::config::{
-    HEAD_DIM, HIDDEN, KV_DIM, MTP_BLOCK, MTP_INTERMEDIATE, MTP_LAYERS, MTP_RANK, MTP_TAPS,
+    HEAD_DIM, HIDDEN, KV_DIM, MTP_BLOCK, VERIFY_ROWS, MTP_INTERMEDIATE, MTP_LAYERS, MTP_RANK, MTP_TAPS,
     NUM_HEADS, NUM_KV_HEADS, Q_DIM,
 };
 use super::dspark_kernels::{
@@ -68,6 +68,16 @@ pub(super) const SPEC_FRNN_ROW: usize = 1;
 pub(super) const SPEC_ANCHOR_POS: usize = 2;
 /// Tokens of the last verify to commit.
 pub(super) const SPEC_COMMIT_N: usize = 3;
+/// Leading drafts forced by the n-gram drafter (already in `b.ids[1..]`).
+pub(super) const SPEC_FORCED_N: usize = 4;
+
+/// A `VERIFY_ROWS` n-gram round costs ~1.3x a DSpark round (draft + 8-row
+/// verify; 20.4 vs 15.3 ms verify on an RTX 5090), which accepts ~6-7
+/// tokens on copied text: below this many tokens per n-gram round (EMA
+/// weight `NGRAM_EMA`), only `NGRAM_MAX_MATCH`-token matches draft.
+const NGRAM_BREAKEVEN: f64 = 9.0;
+const NGRAM_EMA: f64 = 0.25;
+const NGRAM_MAX_MATCH: usize = super::ngram::MAX_MATCH;
 
 /// Draft tokens per round.
 pub const DRAFT_TOKENS: usize = MTP_BLOCK - 1;
@@ -125,11 +135,12 @@ pub struct Dspark {
     ctxkv: DTensor<f32>,
 }
 
-/// Lazily captured graphs of the speculative phases, per conv parity.
+/// Lazily captured graphs of the speculative phases, per block size
+/// (`MTP_BLOCK` or `VERIFY_ROWS` rows) and conv parity.
 #[derive(Default)]
 pub struct SpecGraphs {
-    warm: [bool; 3],
-    graphs: [[Option<RawGraph>; 2]; 3],
+    warm: [[bool; 2]; 3],
+    graphs: [[[Option<RawGraph>; 2]; 2]; 3],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +149,12 @@ enum Phase {
     Commit = 0,
     Draft = 1,
     Verify = 2,
+}
+
+/// `SpecGraphs` index of a verify block size.
+fn rows_idx(rows: usize) -> usize {
+    debug_assert!(rows == MTP_BLOCK || rows == VERIFY_ROWS);
+    usize::from(rows == VERIFY_ROWS)
 }
 
 impl InklingEngine {
@@ -310,17 +327,19 @@ impl InklingEngine {
         self.dspark.as_ref().context("DSpark draft not loaded")
     }
 
-    /// Uploads `b.spec[0..4]` and the anchor to `b.ids[0]` and `pos` to
-    /// `b.pos` (the latter two only when given).
-    fn upload_spec(&mut self, spec: [i32; 4], anchor: Option<u32>, pos: Option<usize>) -> Result<()> {
+    /// Uploads `b.spec[0..5]`, `block` (the anchor, then any forced
+    /// drafts) to `b.ids` and `pos` to `b.pos` (the latter two only when
+    /// given). `SPEC_FORCED_N` is the number of forced drafts.
+    fn upload_spec(&mut self, spec: [i32; 4], block: Option<&[u32]>, pos: Option<usize>) -> Result<()> {
+        debug_assert!(block.is_none_or(|b| (1..=VERIFY_ROWS).contains(&b.len())));
         self.spec_host[..4].copy_from_slice(&spec);
-        let anchor = anchor.map(|a| [a]);
+        self.spec_host[SPEC_FORCED_N] = block.map_or(0, |b| b.len() as i32 - 1);
         let pos = pos.map(|p| [p as i32]);
         unsafe {
-            memcpy_htod_async(dptr(&self.b.spec), self.spec_host.as_ptr(), 4, &self.stream)
+            memcpy_htod_async(dptr(&self.b.spec), self.spec_host.as_ptr(), 5, &self.stream)
                 .map_err(|e| anyhow!("spec H2D failed: {e:?}"))?;
-            if let Some(a) = &anchor {
-                memcpy_htod_async(dptr(&self.b.ids), a.as_ptr(), 1, &self.stream)
+            if let Some(a) = block {
+                memcpy_htod_async(dptr(&self.b.ids), a.as_ptr(), a.len(), &self.stream)
                     .map_err(|e| anyhow!("anchor H2D failed: {e:?}"))?;
             }
             if let Some(p) = &pos {
@@ -606,6 +625,8 @@ impl InklingEngine {
                     &*d.latent,
                     &*d.base8,
                     &*d.bf,
+                    &*self.b.ids,
+                    &*self.b.spec,
                     i as i32,
                     vocab as i32,
                 )
@@ -625,16 +646,17 @@ impl InklingEngine {
         Ok(())
     }
 
-    fn phase_body(&self, ctx: &ExecutionContext, phase: Phase) -> Result<()> {
+    /// `rows`: the verify block size (for Commit, the last verify's).
+    fn phase_body(&self, ctx: &ExecutionContext, phase: Phase, rows: usize) -> Result<()> {
         match phase {
             Phase::Commit => {
                 self.conv_commit(ctx)?;
-                self.write_ctx_body(ctx, MTP_BLOCK)
+                self.write_ctx_body(ctx, rows)
             }
             Phase::Draft => self.draft_body(ctx),
             Phase::Verify => self.forward_body(
                 ctx,
-                MTP_BLOCK,
+                rows,
                 FwdMode {
                     taps: true,
                     verify: true,
@@ -647,20 +669,20 @@ impl InklingEngine {
     /// Runs a phase eagerly (and synchronized) the first time, JIT-compiling
     /// its kernels, then as a CUDA graph captured per conv parity, enqueued
     /// without synchronizing.
-    fn run_phase(&mut self, phase: Phase) -> Result<()> {
-        let p = phase as usize;
-        if !self.use_cuda_graphs || !self.spec_graphs.warm[p] {
-            self.spec_graphs.warm[p] = true;
-            return self.eager(|ctx| self.phase_body(ctx, phase));
+    fn run_phase(&mut self, phase: Phase, rows: usize) -> Result<()> {
+        let (p, r) = (phase as usize, rows_idx(rows));
+        if !self.use_cuda_graphs || !self.spec_graphs.warm[p][r] {
+            self.spec_graphs.warm[p][r] = true;
+            return self.eager(|ctx| self.phase_body(ctx, phase, rows));
         }
-        if self.spec_graphs.graphs[p][self.parity].is_none() {
-            let graph = RawGraph::capture(&self.stream, |ctx| self.phase_body(ctx, phase))
+        if self.spec_graphs.graphs[p][r][self.parity].is_none() {
+            let graph = RawGraph::capture(&self.stream, |ctx| self.phase_body(ctx, phase, rows))
                 .with_context(|| format!("{phase:?} graph capture failed"))?;
-            self.spec_graphs.graphs[p][self.parity] = Some(graph);
+            self.spec_graphs.graphs[p][r][self.parity] = Some(graph);
         }
         // Enqueue only: the round's readback synchronizes, so the phases run
         // back to back on the GPU.
-        let graph = self.spec_graphs.graphs[p][self.parity]
+        let graph = self.spec_graphs.graphs[p][r][self.parity]
             .as_ref()
             .expect("captured above");
         // SAFETY: the graph only references engine- and draft-owned buffers.
@@ -679,22 +701,26 @@ impl InklingEngine {
         Ok(out)
     }
 
-    /// Runs `tokens` (exactly `MTP_BLOCK`) through the target at the current
-    /// position without advancing it, and returns each row's argmax. Follow
-    /// with `commit`. Eager; for tests and tools.
+    /// Runs `tokens` (`MTP_BLOCK` or `VERIFY_ROWS` of them) through the
+    /// target at the current position without advancing it, and returns
+    /// each row's argmax. Follow with `commit`. Eager; for tests and tools.
     pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
-        ensure!(tokens.len() == MTP_BLOCK, "verify takes {MTP_BLOCK} tokens");
+        let rows = tokens.len();
+        ensure!(
+            rows == MTP_BLOCK || rows == VERIFY_ROWS,
+            "verify takes {MTP_BLOCK} or {VERIFY_ROWS} tokens"
+        );
         self.upload_inputs(tokens)?;
-        self.note_kv_write(self.pos + MTP_BLOCK);
+        self.note_kv_write(self.pos + rows);
         self.pending_verify = tokens.to_vec();
-        self.eager(|ctx| self.phase_body(ctx, Phase::Verify))?;
-        self.read_u32(&self.b.vids, MTP_BLOCK)
+        self.eager(|ctx| self.phase_body(ctx, Phase::Verify, rows))?;
+        self.read_u32(&self.b.vids, rows)
     }
 
     /// Softcapped logits of every row of the last `verify`.
     pub fn verify_logits(&self) -> Result<Vec<Vec<f32>>> {
         let vocab = self.cfg.text.unpadded_vocab_size;
-        let mut all = vec![0f32; MTP_BLOCK * vocab];
+        let mut all = vec![0f32; self.pending_verify.len().max(1) * vocab];
         unsafe {
             memcpy_dtoh_async(all.as_mut_ptr(), dptr(&self.b.logits), all.len(), &self.stream)
                 .map_err(|e| anyhow!("logits D2H failed: {e:?}"))?;
@@ -707,12 +733,12 @@ impl InklingEngine {
             .collect())
     }
 
-    /// Keeps the first `n` tokens of the last `verify` (`1..=MTP_BLOCK`):
+    /// Keeps the first `n` tokens of the last `verify` (`1..=` its length):
     /// rolls the conv states to the one after token `n - 1`, writes the draft
     /// context for those tokens (when the draft is loaded) and advances the
     /// position. Eager.
     pub fn commit(&mut self, n: usize) -> Result<()> {
-        ensure!((1..=MTP_BLOCK).contains(&n), "commit of {n} tokens");
+        ensure!((1..=VERIFY_ROWS).contains(&n), "commit of {n} tokens");
         let mut spec = [0i32; 4];
         spec.copy_from_slice(&self.spec_host[..4]);
         spec[SPEC_COMMIT_N] = n as i32;
@@ -741,7 +767,7 @@ impl InklingEngine {
         spec.copy_from_slice(&self.spec_host[..4]);
         spec[SPEC_FRNN_ROW] = frnn_row as i32;
         spec[SPEC_ANCHOR_POS] = self.pos as i32;
-        self.upload_spec(spec, Some(anchor), Some(self.pos))?;
+        self.upload_spec(spec, Some(&[anchor]), Some(self.pos))?;
         self.eager(|ctx| self.draft_body(ctx))?;
         Ok(self.read_u32(&self.b.ids, MTP_BLOCK)?[1..].to_vec())
     }
@@ -819,20 +845,38 @@ impl InklingEngine {
         self.feed(&ids[cached..])?;
         self.take_snapshot()?;
         let mut anchor = self.next_token()?;
+        if let Some(&r0) = self.spec_reference.as_ref().and_then(|r| r.first()) {
+            anchor = r0;
+        }
         let prompt_elapsed = t0.elapsed();
         let t1 = Instant::now();
         let mut out = Vec::with_capacity(max_new_tokens + MTP_BLOCK);
         out.push(anchor);
+        // The n-gram drafter's index covers `ids` then `out`.
+        let (ngram_min, ngram_long) = (self.ngram_min, self.ngram_long);
+        let use_ngram = ngram_min.is_some() || ngram_long.is_some();
+        if use_ngram {
+            self.ngram.sync(ids);
+            self.ngram.push(anchor);
+        }
+        let mut block = Vec::with_capacity(VERIFY_ROWS);
         let mut stopped = !on_token(anchor);
         // Taps row of the last prompt token within the last prefill chunk.
         let mut frnn_row = (fed - 1) % self.t_max;
         let (mut rounds, mut accepted) = (0usize, 0usize);
-        let mut pending: Option<(usize, usize)> = None; // (verify pos, commit n)
+        let (mut ng_rounds, mut ng_accepted) = (0usize, 0usize);
+        // Tokens per recent `VERIFY_ROWS` n-gram round (optimistic start).
+        let mut ng_ema = VERIFY_ROWS as f64;
+        // (verify pos, commit n, verify rows)
+        let mut pending: Option<(usize, usize, usize)> = None;
         let done = |out: &Vec<u32>, stopped: bool| {
             stopped || out.last() == Some(&eos) || out.len() >= max_new_tokens
         };
         // GROUT_MTP_TIMING=1: host-side wall time per round phase.
         let timing = std::env::var("GROUT_MTP_TIMING").is_ok_and(|v| v == "1");
+        // GROUT_MTP_TRACE=1: one stderr line per round, `mtp-round <anchor
+        // pos> <forced drafts> <accepted drafts> <wall ms>`.
+        let trace = std::env::var("GROUT_MTP_TRACE").is_ok_and(|v| v == "1");
         let mut tm = [0f64; 5];
         let mut tick = Instant::now();
         let mut lap = |i: usize| {
@@ -845,7 +889,7 @@ impl InklingEngine {
             let p = self.pos;
             if p + MTP_BLOCK > self.max_seq {
                 // No room for a block: finish with plain decode steps.
-                if let Some((vp, n)) = pending.take() {
+                if let Some((vp, n, _)) = pending.take() {
                     self.pos = vp;
                     self.commit(n)?;
                 }
@@ -859,46 +903,95 @@ impl InklingEngine {
                 }
                 break;
             }
-            let (ctx_pos, n) = pending.unwrap_or((0, 0));
+            let round_t0 = Instant::now();
+            let (ctx_pos, n, prev_rows) = pending.unwrap_or((0, 0, MTP_BLOCK));
+            // A long n-gram match verifies `VERIFY_ROWS` copied tokens and
+            // skips the draft. Otherwise DSpark drafts a block, its leading
+            // drafts optionally forced by a shorter n-gram match.
+            block.clear();
+            block.push(anchor);
+            let mut rows = MTP_BLOCK;
+            // Back off to near-exact matches while recent n-gram rounds
+            // accept less than a DSpark round would pay for.
+            let long_min = ngram_long.map(|l| if ng_ema < NGRAM_BREAKEVEN { NGRAM_MAX_MATCH } else { l });
+            if let Some(long) = long_min
+                && p + VERIFY_ROWS <= self.max_seq
+                && let Some(m) = self.ngram.lookup()
+                && m.len >= long
+                && self.ngram.seq().len() - m.start >= VERIFY_ROWS - 1
+            {
+                block.extend_from_slice(&self.ngram.seq()[m.start..m.start + VERIFY_ROWS - 1]);
+                rows = VERIFY_ROWS;
+            } else if let Some(min) = ngram_min {
+                block.extend_from_slice(self.ngram.propose(DRAFT_TOKENS, min));
+            }
+            let forced = block.len() - 1;
             lap(4);
             self.upload_spec(
                 [ctx_pos as i32, frnn_row as i32, p as i32, n as i32],
-                Some(anchor),
+                Some(&block),
                 Some(p),
             )?;
             lap(0);
             if pending.is_some() {
-                self.run_phase(Phase::Commit)?;
+                self.run_phase(Phase::Commit, prev_rows)?;
                 self.history.extend_from_slice(&self.pending_verify[..n]);
             }
             lap(1);
-            self.run_phase(Phase::Draft)?;
+            if forced < DRAFT_TOKENS {
+                self.run_phase(Phase::Draft, MTP_BLOCK)?;
+            }
             lap(2);
-            self.note_kv_write(p + MTP_BLOCK);
-            self.run_phase(Phase::Verify)?;
+            self.note_kv_write(p + rows);
+            self.run_phase(Phase::Verify, rows)?;
             lap(3);
-            let mut both = self.read_u32(&self.b.ids, MTP_BLOCK)?;
-            both.extend(self.read_u32(&self.b.vids, MTP_BLOCK)?);
+            let mut both = self.read_u32(&self.b.ids, rows)?;
+            both.extend(self.read_u32(&self.b.vids, rows)?);
             lap(0);
-            let (drafts, target) = both.split_at(MTP_BLOCK);
-            // `drafts` is the verified block: the anchor, then 7 drafts.
+            let (drafts, target) = both.split_at_mut(rows);
+            if let Some(r) = &self.spec_reference {
+                // Teacher forcing: score the drafts against the reference
+                // reply instead of the target's argmaxes.
+                let at = p + 1 - ids.len();
+                if at + rows > r.len() {
+                    // This round's commit already ran; drop the verify.
+                    pending = None;
+                    break;
+                }
+                target.copy_from_slice(&r[at..at + rows]);
+            }
+            let (drafts, target) = (&*drafts, &*target);
+            // `drafts` is the verified block: the anchor, then the drafts.
             self.pending_verify.clear();
             self.pending_verify.extend_from_slice(drafts);
             let mut k = 0;
-            while k < DRAFT_TOKENS && drafts[k + 1] == target[k] {
+            while k < rows - 1 && drafts[k + 1] == target[k] {
                 k += 1;
+            }
+            if trace {
+                eprintln!("mtp-round {p} {forced} {k} {:.3}", round_t0.elapsed().as_secs_f64() * 1e3);
             }
             rounds += 1;
             accepted += k;
+            if forced > 0 {
+                ng_rounds += 1;
+                ng_accepted += k;
+            }
+            if rows == VERIFY_ROWS {
+                ng_ema += NGRAM_EMA * ((k + 1) as f64 - ng_ema);
+            }
             for &tok in drafts[1..=k].iter().chain(std::iter::once(&target[k])) {
                 if done(&out, stopped) {
                     break;
                 }
                 out.push(tok);
+                if use_ngram {
+                    self.ngram.push(tok);
+                }
                 stopped |= !on_token(tok);
             }
             anchor = target[k];
-            pending = Some((p, k + 1));
+            pending = Some((p, k + 1, rows));
             frnn_row = k;
             self.pos = p + k + 1;
         }
@@ -907,7 +1000,7 @@ impl InklingEngine {
         // have stopped mid-block at EOS or max tokens), so the caches hold
         // the prompt plus a prefix of `out` and the next turn, whose prompt
         // contains this reply, extends them instead of rolling back.
-        if let Some((vp, n)) = pending {
+        if let Some((vp, n, _)) = pending {
             self.pos = vp;
             self.commit(n.min(out.len() - (vp - ids.len())))?;
         }
@@ -937,6 +1030,8 @@ impl InklingEngine {
             decode_elapsed,
             spec_rounds: rounds,
             spec_accepted: accepted,
+            spec_ngram_rounds: ng_rounds,
+            spec_ngram_accepted: ng_accepted,
         })
     }
 }

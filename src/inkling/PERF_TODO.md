@@ -96,7 +96,15 @@ verify forward. `--mtp` wins only on high-acceptance text: on the CLI (128
 tokens, 2026-11-26) plain decode runs at ~152 tok/s and `--mtp` at ~162
 tok/s for ~3.1 tokens/round but ~123 tok/s for ~2.4.
 
-Verify now runs its MoE on the per-assignment GEMVs (decode's kernels):
+**2026-11-26/27:** verify's NVFP4 MoE runs expert-deduplicated kernels
+(`moe_up_nvfp4_dedup` / `moe_down_nvfp4_dedup`: one CTA per distinct expert
+dequantizes each weight tile to f16 once and runs an MMA over every row of
+the block). Eager verify + commit at ctx 2048, ABBA: 8 rows 19.0 -> 15.3 ms,
+16 rows 29.1 -> 20.4 ms (BR=128, BK=128; `GROUT_INKLING_MOE_DEDUP=0` for the
+old path). MXFP8 layers (20-23) still use the per-assignment GEMVs. Long
+n-gram copies verify 16 rows (`VERIFY_ROWS`), see `TGIVING_TODO.md` item 1.
+
+Before that, verify ran its MoE on the per-assignment GEMVs (decode's kernels):
 with the basalt merge the old f16-MMA grouped verify kernels are gone, and
 the block-scaled prefill kernels pad each expert's one or two verify rows to
 a 64-row tile: ~25 vs ~19 ms per round (that option has since been removed).

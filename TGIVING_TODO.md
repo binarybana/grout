@@ -8,6 +8,39 @@ and the long-prompt gate failure may be a bug), then 1, 3, 2. 5 and 6 are done.
 
 ## 1. N-gram speculator, combined with the DSpark (MTP) drafter
 
+**Done (2026-11-27), as long-copy rounds, not a forced prefix.** Results
+from `inkling_bench --spec --forced` (copy-heavy prompts; every setting
+teacher-forced to the same reference reply), tok/s, mean of 2:
+
+| task | DSpark | + n-gram l12 | |
+| --- | --: | --: | --: |
+| rename (whole-file rewrite) | 403 | 475 | +18% |
+| edit (whole-file rewrite) | 352 | 401 | +14% |
+| json edit | 412 | 457 | +11% |
+| quote (test log) | 414 | 412 | 0 |
+| free writing | 126 | 127 | 0 |
+
+(These include the MoE dedup speedup in both columns; plain DSpark itself
+went e.g. free 99 -> 120, rename 292 -> 359 tok/s from it.)
+
+What the data showed:
+- DSpark already copies well (5.3-6.9 tokens/round of 8 on copy tasks); at
+  7 tokens the n-gram beat it at no matched-suffix length (offline sim over
+  traced rounds), and forcing an n-gram prefix (`GROUT_INKLING_NGRAM=N`,
+  kept off by default, Markov kernel skips forced steps) lowered
+  throughput at N = 3 and 8.
+- The win is past the 8-token cap: a suffix match of >= 12 tokens
+  (`GROUT_INKLING_NGRAM_LONG`, 0 = off) verifies 16 copied rows with no
+  draft (~14 tokens/round on file rewrites). A 16-row round costs ~1.3x a
+  DSpark round, so an EMA of tokens per n-gram round below 9 backs off to
+  32-token matches (protects text with repeated prefixes, like test logs).
+- Greedy outputs drift between settings (16-row verifies round
+  differently), so untreated A/B runs are confounded: compare with
+  `--forced`.
+- Not done: n-gram-only without `mtp.safetensors`; MXFP8 dedup; sampling.
+
+Original plan:
+
 Prompt-lookup drafting: match the last 1-4 tokens of the history (prompt
 plus generated) against earlier context with a host-side suffix hash map over
 the engine's `history`, and propose the tokens that followed. It costs

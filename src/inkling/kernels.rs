@@ -1451,6 +1451,182 @@ pub mod inkling_kernels {
         op.store(acc.reshape(const_shape![1, BR]), [a, pid.1]);
     }
 
+    /// The first of the `n_assign` assignments (`idx`, padded to `NA`)
+    /// that routes to expert `e`.
+    fn first_assignment<const NA: i32>(idx: &Tensor<i32, { [-1] }>, e: i32, n_assign: i32) -> i32 {
+        let ids: Tile<i32, { [NA] }> = idx.partition(const_shape![NA]).load([0i32]);
+        let lane: Tile<i32, { [NA] }> = iota(const_shape![NA]);
+        let n_t: Tile<i32, { [NA] }> = broadcast_scalar(n_assign, const_shape![NA]);
+        let e_t: Tile<i32, { [NA] }> = broadcast_scalar(e, const_shape![NA]);
+        let big: Tile<i32, { [NA] }> = constant(2147483647i32, const_shape![NA]);
+        let cand: Tile<i32, { [NA] }> = select(lt_tile(lane, n_t) & eq_tile(ids, e_t), lane, big);
+        let f: Tile<i32, { [1] }> = reduce_min(cand, 0i32);
+        tile_to_scalar(f.reshape(const_shape![]))
+    }
+
+    /// `softcapped_swiglu` of every row of `acc` (`[NT, BR]`, interleaved
+    /// gate/up columns).
+    fn softcapped_swiglu_rows<const NT: i32, const BR: i32, const HBR: i32>(
+        acc: Tile<f32, { [NT, BR] }>,
+        gate_cap: f32,
+        up_cap: f32,
+    ) -> Tile<f32, { [NT, HBR] }> {
+        let acc3: Tile<f32, { [NT, HBR, 2] }> = acc.reshape(const_shape![NT, HBR, 2]);
+        let col: Tile<i32, { [2] }> = iota(const_shape![2]);
+        let col: Tile<i32, { [1, 1, 2] }> = col.reshape(const_shape![1, 1, 2]);
+        let col: Tile<i32, { [NT, HBR, 2] }> = col.broadcast(const_shape![NT, HBR, 2]);
+        let zero_i: Tile<i32, { [NT, HBR, 2] }> = constant(0i32, const_shape![NT, HBR, 2]);
+        let zero3: Tile<f32, { [NT, HBR, 2] }> = constant(0.0f32, const_shape![NT, HBR, 2]);
+        let is_gate: Tile<bool, { [NT, HBR, 2] }> = eq_tile(col, zero_i);
+        let g: Tile<f32, { [NT, HBR] }> = reduce_sum(select(is_gate, acc3, zero3), 2i32);
+        let u: Tile<f32, { [NT, HBR] }> = reduce_sum(select(is_gate, zero3, acc3), 2i32);
+        let gc: Tile<f32, { [NT, HBR] }> = broadcast_scalar(gate_cap, const_shape![NT, HBR]);
+        let uc: Tile<f32, { [NT, HBR] }> = broadcast_scalar(up_cap, const_shape![NT, HBR]);
+        let one: Tile<f32, { [NT, HBR] }> = constant(1.0f32, const_shape![NT, HBR]);
+        let zero: Tile<f32, { [NT, HBR] }> = constant(0.0f32, const_shape![NT, HBR]);
+        let sig: Tile<f32, { [NT, HBR] }> = true_div(one, one + exp(zero - g));
+        let gcap: Tile<f32, { [NT, HBR] }> = tanh(true_div(g, gc)) * gc;
+        let ucap: Tile<f32, { [NT, HBR] }> = tanh(true_div(u, uc)) * uc;
+        gcap * sig * ucap
+    }
+
+    /// An NVFP4 weight tile `[BR, BK]` dequantized to f16 (exact: an E2M1
+    /// code times an e4m3 scale fits f16's mantissa; the per-expert factor
+    /// is applied to the result).
+    fn nvfp4_tile_f16<const BR: i32, const BK: i32, const BKP: i32, const BKS: i32, const LAT: i32>(
+        w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        rt: i32,
+        kk: i32,
+    ) -> Tile<f16, { [BR, BK] }> {
+        let packed: Tile<f4e2m1fnx2, { [BR, BKP] }> = w.partition(const_shape![BR, BKP]).load_pipelined::<LAT>([rt, kk]);
+        let codes: Tile<f4e2m1fn, { [BR, BK] }> = packed.unpack(const_shape![BR, BK]);
+        let wv: Tile<f32, { [BR, BK] }> = convert_tile(codes);
+        let sc8: Tile<f8e4m3fn, { [BR, BKS] }> = s.partition(const_shape![BR, BKS]).load_pipelined::<LAT>([rt, kk]);
+        let sc: Tile<f32, { [BR, BKS] }> = convert_tile(sc8);
+        let sc3: Tile<f32, { [BR, BKS, 1] }> = sc.reshape(const_shape![BR, BKS, 1]);
+        let w3: Tile<f32, { [BR, BKS, 16] }> = wv.reshape(const_shape![BR, BKS, 16]);
+        let w3: Tile<f32, { [BR, BKS, 16] }> = w3 * sc3.broadcast(const_shape![BR, BKS, 16]);
+        let wd: Tile<f32, { [BR, BK] }> = w3.reshape(const_shape![BR, BK]);
+        convert_tile(wd)
+    }
+
+    /// Expert-deduplicated NVFP4 gate_up + softcapped SwiGLU for a verify
+    /// block of `NT` tokens: the CTA of an expert's first assignment `f`
+    /// dequantizes each weight tile once and multiplies it with every token
+    /// row of `x` (tensor cores), writing all `NT` rows to region `f` of
+    /// `act` (rows `f * NT ..`; rows of tokens not routed to the expert are
+    /// unused). Other assignments' CTAs exit. Grid: (assignments, 2I / BR).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_up_nvfp4_dedup<
+        const BR: i32,
+        const HBR: i32,
+        const BK: i32,
+        const BKP: i32,
+        const BKS: i32,
+        const NT: i32,
+        const NA: i32,
+        const LAT: i32,
+    >(
+        act: &Tensor<f16, { [-1, -1] }>,
+        x: &Tensor<f16, { [-1, -1] }>,
+        idx: &Tensor<i32, { [-1] }>,
+        w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        g: &Tensor<f32, { [-1] }>,
+        n_assign: i32,
+        row_tiles_per_expert: i32,
+        k_tiles: i32,
+        gate_cap: f32,
+        up_cap: f32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let a: i32 = pid.0;
+        let e_t: Tile<i32, { [1] }> = idx.partition(const_shape![1]).load([a]);
+        let e: i32 = tile_to_scalar(e_t.reshape(const_shape![]));
+        if first_assignment::<NA>(idx, e, n_assign) == a {
+            let rt: i32 = e * row_tiles_per_expert + pid.1;
+            let xp = x.partition(const_shape![NT, BK]);
+            let mut acc: Tile<f32, { [BR, NT] }> = constant(0.0f32, const_shape![BR, NT]);
+            for kk in 0i32..k_tiles {
+                let wd16: Tile<f16, { [BR, BK] }> = nvfp4_tile_f16::<BR, BK, BKP, BKS, LAT>(w, s, rt, kk);
+                let x16: Tile<f16, { [NT, BK] }> = xp.load([0i32, kk]);
+                acc = mma(wd16, x16.transpose(), acc);
+            }
+            let gf_t: Tile<f32, { [1] }> = g.partition(const_shape![1]).load([e]);
+            let gf: f32 = tile_to_scalar(gf_t.reshape(const_shape![]));
+            let acc: Tile<f32, { [NT, BR] }> = acc.transpose() * broadcast_scalar(gf, const_shape![NT, BR]);
+            let y: Tile<f32, { [NT, HBR] }> = softcapped_swiglu_rows::<NT, BR, HBR>(acc, gate_cap, up_cap);
+            let y16: Tile<f16, { [NT, HBR] }> = convert_tile(y);
+            let mut op = unsafe { act.partition_full_mut(const_shape![NT, HBR]) };
+            op.store(y16, [a, pid.1]);
+        }
+    }
+
+    /// The down projection of `moe_up_nvfp4_dedup`'s regions: region `f` of
+    /// `act` times expert `idx[f]`'s weights into region `f` of `out`.
+    /// Grid: (assignments, H / BR).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_down_nvfp4_dedup<
+        const BR: i32,
+        const BK: i32,
+        const BKP: i32,
+        const BKS: i32,
+        const NT: i32,
+        const NA: i32,
+        const LAT: i32,
+    >(
+        out: &Tensor<f32, { [-1, -1] }>,
+        act: &Tensor<f16, { [-1, -1] }>,
+        idx: &Tensor<i32, { [-1] }>,
+        w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        s: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        g: &Tensor<f32, { [-1] }>,
+        n_assign: i32,
+        row_tiles_per_expert: i32,
+        k_tiles: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let a: i32 = pid.0;
+        let e_t: Tile<i32, { [1] }> = idx.partition(const_shape![1]).load([a]);
+        let e: i32 = tile_to_scalar(e_t.reshape(const_shape![]));
+        if first_assignment::<NA>(idx, e, n_assign) == a {
+            let rt: i32 = e * row_tiles_per_expert + pid.1;
+            let xp = act.partition(const_shape![NT, BK]);
+            let mut acc: Tile<f32, { [BR, NT] }> = constant(0.0f32, const_shape![BR, NT]);
+            for kk in 0i32..k_tiles {
+                let wd16: Tile<f16, { [BR, BK] }> = nvfp4_tile_f16::<BR, BK, BKP, BKS, LAT>(w, s, rt, kk);
+                let x16: Tile<f16, { [NT, BK] }> = xp.load([a, kk]);
+                acc = mma(wd16, x16.transpose(), acc);
+            }
+            let gf_t: Tile<f32, { [1] }> = g.partition(const_shape![1]).load([e]);
+            let gf: f32 = tile_to_scalar(gf_t.reshape(const_shape![]));
+            let acc: Tile<f32, { [NT, BR] }> = acc.transpose() * broadcast_scalar(gf, const_shape![NT, BR]);
+            let mut op = unsafe { out.partition_full_mut(const_shape![NT, BR]) };
+            op.store(acc, [a, pid.1]);
+        }
+    }
+
+    /// `pos[t, j]` for `moe_combine` after the dedup kernels: row
+    /// `f * NT + t` of their output, `f` the first assignment of the
+    /// expert of assignment `t * TOP_K + j`. Grid: (assignments,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_dedup_pos<const NT: i32, const NA: i32>(
+        pos: &Tensor<i32, { [-1] }>,
+        idx: &Tensor<i32, { [-1] }>,
+        n_assign: i32,
+        top_k: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let a: i32 = pid.0;
+        let e_t: Tile<i32, { [1] }> = idx.partition(const_shape![1]).load([a]);
+        let e: i32 = tile_to_scalar(e_t.reshape(const_shape![]));
+        let f: i32 = first_assignment::<NA>(idx, e, n_assign);
+        let row: Tile<i32, { [1] }> = broadcast_scalar(f * NT + a / top_k, const_shape![1]);
+        let mut op = unsafe { pos.partition_full_mut(const_shape![1]) };
+        op.store(row, [a]);
+    }
+
     /// MXFP8 expert down-projection GEMV. Grid: (assignments, hidden / BR).
     #[cutile::entry(print_ir = false)]
     unsafe fn moe_down_mxfp8<const BR: i32, const BK: i32, const BKS: i32, const LAT: i32>(

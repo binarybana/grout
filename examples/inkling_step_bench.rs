@@ -4,6 +4,7 @@
 //! cargo run --release --example inkling_step_bench -- <model_dir> [ctx] [reps]
 //! MODE=nsys T=<t>: one prefill, then `reps` eager t-token chunks after a 2 s
 //! idle gap (split the profile on that gap).
+//! MODE=verify: eager 8- and 16-row speculative verifies.
 
 use anyhow::Result;
 use grout::inkling::InklingEngine;
@@ -24,6 +25,33 @@ fn main() -> Result<()> {
     let ids = all[..ctx].to_vec();
     let tail = &all[ctx..];
 
+    if std::env::var("MODE").as_deref() == Ok("verify") {
+        // MODE=verify: eager speculative verifies of 8 and 16 rows (each
+        // committing one token), timed and, under nsys, split by NVTX-free
+        // 1 s idle gaps: 8 rows, then 16.
+        for t in [8usize, 16] {
+            e.reset()?;
+            e.prefill(&ids)?;
+            let mut off = 0;
+            let mut run = |e: &mut InklingEngine| -> Result<()> {
+                e.verify(&tail[off..off + t])?;
+                e.commit(1)?;
+                off += 1;
+                Ok(())
+            };
+            for _ in 0..3 {
+                run(&mut e)?;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                run(&mut e)?;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / reps as f64;
+            println!("ctx={ctx} eager verify t={t:>2} + commit: {ms:7.2} ms");
+        }
+        return Ok(());
+    }
     if std::env::var("MODE").as_deref() == Ok("nsys") {
         let t: usize = std::env::var("T").ok().map(|s| s.parse().unwrap()).unwrap_or(1);
         e.set_cuda_graphs_enabled(false);

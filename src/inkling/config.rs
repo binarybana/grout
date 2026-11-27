@@ -295,6 +295,9 @@ pub const MAX_BLOCK_SLOTS: usize = 8;
 /// DSpark draft (`mtp_config`): anchor + 7 masks per block, 3 dense layers,
 /// 4 target taps, rank-256 recurrent Markov head.
 pub const MTP_BLOCK: usize = 8;
+/// Most tokens one speculative verify checks: a DSpark block (`MTP_BLOCK`)
+/// or a long n-gram copy.
+pub const VERIFY_ROWS: usize = 16;
 pub const MTP_LAYERS: usize = 3;
 pub const MTP_TAPS: usize = 4;
 pub const MTP_INTERMEDIATE: usize = 9216;
