@@ -122,6 +122,61 @@ kernels on first use (the first request pays for it, and graph capture).
   cold, so 1-2 s needs the file in the page cache (PCIe 5 H2D is much faster)
   or smaller weights to read.
 
+Findings so far (2026-11-26, `startup` workspace `../grout-startup`):
+- Disk is slower than assumed: O_DIRECT reads of the checkpoint top out at
+  ~3.5 GB/s (1, 4 or 8 readers alike; 990 EVO Plus on btrfs with
+  `compress=zstd:1`, so decompression may be the cap). Cold floor for
+  16.7 GiB is ~5 s. Store any device-format file uncompressed (`chattr +m`
+  on its directory before writing) and re-measure.
+- Page cache can't be relied on: 31 GB RAM, the 18.2 GB checkpoint was 4.7 GB
+  resident, ~10 GB available. 1-2 s needs a host that keeps the file
+  resident, or a smaller file. Report cold and warm numbers separately.
+- `weights::load` is fully serial: per tensor it faults in the mmap,
+  converts on the host (bf16 -> f32 -> Q8_0 for q/k/v/o and the
+  unembedding), copies into a fresh pageable `Vec`, and does a synchronous
+  H2D. Nothing overlaps.
+- JIT: the cuTile disk cache is content-addressed on the *bytecode*
+  (`jit_cache::l2_key`), so a hit still runs the frontend (stage 1). Stage 1
+  also builds the launch-check validator, so a pre-frontend cache in cuTile
+  would have to persist that too. Alternatives: run stage 1 for all kernels
+  in parallel (24 cores; `compile_from_context` is public but needs each
+  kernel's exact generics/spec args), or listen first and warm up in the
+  background.
+- Instrumented: `weights::load` prints convert / h2d / other time, and
+  `GROUT_LOAD_PREFAULT=1` reads the whole mmap first and times that alone.
+
+Measured breakdown (grout-server --mtp, process start to listening; JIT
+disk cache warm):
+
+| phase | partly cached (7.9 of 18.2 GB) | cold (after drop_caches) |
+| --- | --- | --- |
+| tokenizer, CUDA init | 1.0 s | 1.0 s |
+| weights: host conversion | 9.5 s | 9.0 s |
+| weights: H2D (sync, pageable) | 1.85 s | 1.7 s |
+| weights: other | 0.5 s | 0.5 s |
+| KV alloc + DSpark | 1.5 s | 1.4 s |
+| warmup: JIT stage 1 (118 disk hits) | 15.8 s | 14.8 s |
+| warmup: runs, graphs, tileiras/load | 5.3 s | 4.9 s |
+| total | 35.4 s | 33.4 s |
+
+- Conversion is CPU-bound: 9.5 s even after prefaulting the whole file
+  (prefault alone 6.0 s). Disk reads are fully hidden today, even cold
+  (18.2 GB in 11.3 s = 1.6 GB/s, under the 3.5 GB/s cap); they become the
+  floor once conversion moves offline.
+- Slowest stage 1 compiles: six `attention_split_grouped` variants at
+  ~0.6 s each, then `attention_prefill` (0.5 s) and `moe_pack_fp4` (0.3 s).
+
+Plan:
+1. (done) Breakdown, partly cached and cold.
+2. Device-format file: one uncompressed blob in upload order, 4 KiB
+   aligned, written by a converter example from the safetensors. Load = one
+   device allocation, O_DIRECT reads into 2-4 pinned staging buffers,
+   async H2D overlapped with the reads, tensors as views into the
+   allocation. Gate: bit-identical greedy output (same Q8_0 rounding, done
+   offline).
+3. JIT: on a warm cache, time stage 1 per kernel (`CUTILE_JIT_TIMING=1`),
+   then choose parallel precompile or background warmup.
+
 ## 4. Numerics study against the gold reference
 
 Gold reference: transformers fp32 via `scripts/inkling_reference.py`

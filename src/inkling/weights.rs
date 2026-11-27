@@ -30,6 +30,39 @@ use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// Wall time (ns) `load` spends converting on the host (including first-touch
+/// page faults on the mmap, unless `GROUT_LOAD_PREFAULT=1` reads it first)
+/// and in H2D copies (including device allocation).
+static CONVERT_NS: AtomicU64 = AtomicU64::new(0);
+static H2D_NS: AtomicU64 = AtomicU64::new(0);
+/// Sub-buckets of CONVERT_NS: raw byte copies (experts), dtype widening,
+/// Q8_0 rounding, and concatenating fused projections.
+static RAW_NS: AtomicU64 = AtomicU64::new(0);
+static WIDEN_NS: AtomicU64 = AtomicU64::new(0);
+static QUANT_NS: AtomicU64 = AtomicU64::new(0);
+static CONCAT_NS: AtomicU64 = AtomicU64::new(0);
+static RAW_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn timed<R>(counter: &AtomicU64, f: impl FnOnce() -> R) -> R {
+    let t0 = Instant::now();
+    let r = f();
+    counter.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    r
+}
+
+fn secs(counter: &AtomicU64) -> f64 {
+    counter.load(Ordering::Relaxed) as f64 * 1e-9
+}
+
+/// Touches every page of `mmap` (in parallel) so later phases see no faults.
+fn prefault(mmap: &Mmap) -> u64 {
+    mmap.par_chunks(1 << 22)
+        .map(|c| c.iter().step_by(4096).map(|&b| b as u64).sum::<u64>())
+        .sum()
+}
 
 /// Column layout of the fused q-side projection (`[Q_SIDE_ROWS, H]`): the
 /// query, relative-position states, output gate and sink logits all read the
@@ -191,6 +224,10 @@ impl<'a> Checkpoint<'a> {
 }
 
 fn to_f32_vec(view: &TensorView<'_>) -> Result<Vec<f32>> {
+    timed(&CONVERT_NS, || timed(&WIDEN_NS, || to_f32_vec_inner(view)))
+}
+
+fn to_f32_vec_inner(view: &TensorView<'_>) -> Result<Vec<f32>> {
     let data = view.data();
     Ok(match view.dtype() {
         Dtype::BF16 => data
@@ -210,6 +247,10 @@ fn to_f32_vec(view: &TensorView<'_>) -> Result<Vec<f32>> {
 }
 
 fn to_f16_vec(view: &TensorView<'_>) -> Result<Vec<f16>> {
+    timed(&CONVERT_NS, || timed(&WIDEN_NS, || to_f16_vec_inner(view)))
+}
+
+fn to_f16_vec_inner(view: &TensorView<'_>) -> Result<Vec<f16>> {
     let data = view.data();
     Ok(match view.dtype() {
         Dtype::BF16 => data
@@ -244,9 +285,10 @@ impl Uploader<'_> {
             "upload shape {shape:?} mismatch"
         );
         self.bytes += host.len() * size_of::<T>();
-        let t = api::copy_host_vec_to_device(&Arc::new(host))
-            .sync_on(self.stream)
-            .map_err(|e| anyhow::anyhow!("H2D copy failed: {e:?}"))?;
+        let t = timed(&H2D_NS, || {
+            api::copy_host_vec_to_device(&Arc::new(host)).sync_on(self.stream)
+        })
+        .map_err(|e| anyhow::anyhow!("H2D copy failed: {e:?}"))?;
         let t = t
             .reshape(shape)
             .map_err(|e| anyhow::anyhow!("reshape failed: {e:?}"))?;
@@ -259,7 +301,8 @@ impl Uploader<'_> {
         view: &TensorView<'_>,
         shape: &[usize],
     ) -> Result<DTensor<T>> {
-        let bytes: Vec<u8> = view.data().to_vec();
+        let bytes: Vec<u8> = timed(&CONVERT_NS, || timed(&RAW_NS, || view.data().to_vec()));
+        RAW_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let n = bytes.len();
         let raw = self.upload::<u8>(bytes, &[n])?;
         raw.reinterpret::<T>(shape)
@@ -268,7 +311,7 @@ impl Uploader<'_> {
 
     fn q8(&mut self, w: Vec<f32>, rows: usize, cols: usize) -> Result<Q8Weight> {
         ensure!(w.len() == rows * cols, "q8 shape mismatch");
-        let (q, sc) = quantize_q8_0(&w, cols);
+        let (q, sc) = timed(&CONVERT_NS, || timed(&QUANT_NS, || quantize_q8_0(&w, cols)));
         Ok(Q8Weight {
             q: self.upload(q, &[rows, cols])?,
             s: self.upload(sc, &[rows, cols / Q8_BLOCK])?,
@@ -314,6 +357,10 @@ fn concat_rows(parts: &[Vec<f16>]) -> Vec<f16> {
 }
 
 pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Result<ModelWeights> {
+    let t_start = Instant::now();
+    for c in [&CONVERT_NS, &H2D_NS, &RAW_NS, &WIDEN_NS, &QUANT_NS, &CONCAT_NS, &RAW_BYTES] {
+        c.store(0, Ordering::Relaxed);
+    }
     let index_path = model_dir.join("model.safetensors.index.json");
     let index_text = std::fs::read_to_string(&index_path)
         .with_context(|| format!("failed to read {}", index_path.display()))?;
@@ -336,6 +383,13 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
                 .with_context(|| format!("failed to mmap {}", path.display()))
         })
         .collect::<Result<_>>()?;
+    let mut prefault_s = None;
+    if std::env::var("GROUT_LOAD_PREFAULT").is_ok_and(|v| v != "0") {
+        let t0 = Instant::now();
+        let sink: u64 = mmaps.iter().map(prefault).sum();
+        std::hint::black_box(sink);
+        prefault_s = Some(t0.elapsed().as_secs_f64());
+    }
     let mut tensors = HashMap::new();
     for (name, mmap) in shard_names.iter().zip(&mmaps) {
         let st = SafeTensors::deserialize(&mmap[..])
@@ -430,7 +484,8 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
                     ck.expect_shape(&format!("{a}.attn_sink_proj.weight"), &[NUM_HEADS, h])?,
                 )?,
             ];
-            up.q8(parts.concat(), Q_SIDE_ROWS, h)?
+            let cat = timed(&CONVERT_NS, || timed(&CONCAT_NS, || parts.concat()));
+            up.q8(cat, Q_SIDE_ROWS, h)?
         };
         let dynamic_conv = !sliding;
         let kv_rows = if dynamic_conv {
@@ -450,7 +505,7 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
                     ck.expect_shape(&format!("{a}.{which}_sconv.static_w"), &[CONV_K, KV_DIM])?,
                 )?;
                 Ok((
-                    up.q8([lin, proj].concat(), KV_SIDE_ROWS_MAX, h)?,
+                    up.q8(timed(&CONVERT_NS, || timed(&CONCAT_NS, || [lin, proj].concat())), KV_SIDE_ROWS_MAX, h)?,
                     up.upload(stat, &[CONV_K, KV_DIM])?,
                 ))
             } else {
@@ -611,9 +666,22 @@ pub fn load(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> Resu
             message_gates,
         });
     }
+    let total = t_start.elapsed().as_secs_f64();
+    let (convert, h2d) = (secs(&CONVERT_NS), secs(&H2D_NS));
+    let read = prefault_s.map_or(String::new(), |s| format!("prefault {s:.2}s, "));
     eprintln!(
-        "inkling: uploaded {:.2} GiB of weights",
-        up.bytes as f64 / (1u64 << 30) as f64
+        "inkling: uploaded {:.2} GiB of weights in {total:.2}s ({read}convert {convert:.2}s, \
+         h2d {h2d:.2}s, other {:.2}s)",
+        up.bytes as f64 / (1u64 << 30) as f64,
+        total - convert - h2d - prefault_s.unwrap_or(0.0),
+    );
+    eprintln!(
+        "inkling: convert = raw copy {:.2}s ({:.2} GiB) + widen {:.2}s + q8_0 {:.2}s + concat {:.2}s",
+        secs(&RAW_NS),
+        RAW_BYTES.load(Ordering::Relaxed) as f64 / (1u64 << 30) as f64,
+        secs(&WIDEN_NS),
+        secs(&QUANT_NS),
+        secs(&CONCAT_NS),
     );
     Ok(ModelWeights {
         embed,
