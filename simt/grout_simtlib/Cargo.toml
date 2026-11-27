@@ -1,0 +1,12 @@
+[package]
+name = "grout_simtlib"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+cuda-device = { path = "/home/jason/src/cuda-rust/cuda-oxide/crates/cuda-device" }
+
+[features]
+redux = []

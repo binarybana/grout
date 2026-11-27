@@ -1047,3 +1047,75 @@ KL(fp32 || x), 4K wikitext unless noted:
   gate failure is that sensitivity, not a correctness bug.
 - The fp32 reference OOMs past ~20K tokens (KV growth); deeper checks have to
   be grout against grout.
+
+## Tile <-> SIMT interop (2026-11-27; prototype code carried in this change, `GROUT_INKLING_SIMT`)
+
+cuTile 0.5 can call SIMT device functions from a tile kernel
+(`#[cutile::foreign]` + a `.tilelib`, linked by `tileiras --preview=simt
+-l`), and cuda-oxide kernels can run on the same stream. Both work here
+(RTX 5090, CUDA 13.5): `simt/build.sh` builds `simt/grout_simtlib`
+(`#[tile_export]` functions -> `target/simt/grout_simtlib.tilelib`) and
+`simt/grout_simtk` (whole `#[kernel]`s -> `target/simt/grout_simtk.ptx`);
+`src/inkling/simt.rs` declares and launches them; `tests/inkling_simt.rs`
+checks a per-element call, a warp-shuffle call, a call under PDL, and
+`route_topk_simt` bit for bit against `route_topk`.
+
+What crosses the boundary (intra-kernel call): 1D tiles of f16/f32/f64/ints
+(no bf16, no 2D: reshape), as per-thread register fragments; scalars as
+rank-0 tiles. Sync scope is "none" or "warp": shuffles, `redux.sync`, ballot
+work; shared memory, `__syncthreads`, cross-warp reductions and pointer
+operands (cuTile 0.6 adds those) do not. Each call is a full memory-ordering
+point for the kernel. NVIDIA's docs call custom SIMT implementations
+unsupported in 13.5, and 13.5 preview bytecode will not run on 13.6+. A whole
+cuda-oxide kernel has none of these limits (shared memory, block sync,
+atomics, `dp4a`, cooperative grid sync, PDL via `AsyncKernelLaunchBuilder`).
+
+Prototype, `route_topk` (`GROUT_INKLING_SIMT=1`: tile kernel with the top-8
+on one warp via `topk8_128`; `=2`: whole SIMT kernel `route_topk_warp`).
+`simt_topk_microbench`, us per kernel in a 200-launch graph:
+
+| T | tile (8 serial rounds) | tile rank (grout-fusion) | tile + SIMT call | SIMT call, 1-warp CTA | whole SIMT kernel |
+|--:|--:|--:|--:|--:|--:|
+| 1 | 3.29 | 1.97 | 2.38 | 2.22 | 2.54 |
+| 8 | 3.34 | 2.01 | 2.43 | 2.27 | 2.59 |
+| 64 | 3.42 | 2.09 | 2.51 | 2.34 | 2.64 |
+| 4096 | 72.79 | 39.70 | 9.83 | 9.45 | 4.22 |
+
+JIT: the SIMT-call kernel takes ~57 ms frontend + ~150 ms tileiras (with
+the library link), against ~78 + ~98 ms for `route_topk` and ~97 + ~198 ms
+for the rank version; the disk cache keys it on the library's path and
+SHA-256.
+
+The tilelib version is bit-identical (selection only on the warp; sigmoid,
+weight sum and scaling stay in tile code). The whole kernel picks the same
+experts; ~1/3 of its weights differ in the last bit (libdevice `expf`, its
+own sum order). Decode in the engine (`inkling_bench`, ABAB):
+
+| `GROUT_INKLING_SIMT` (2 interleaved rounds, mean) | pp512 | tg128 | pp512 @ d4096 | tg128 @ d4096 |
+|---|--:|--:|--:|--:|
+| 0 (tile `route_topk`) | 7326 | 153.25 | 6811 | 147.34 |
+| 1 (tile + SIMT call) | 7364 | 154.09 | 6858 | 148.18 |
+| 2 (whole SIMT kernel) | 7370 | 154.01 | 6860 | 148.14 |
+
++0.5% decode (-0.035 ms/step, 48 visits x ~0.9 us, as the microbench
+predicts) and +0.5-0.7% prefill; this workspace has no PDL. The rank tile
+kernel from grout-fusion would save ~1.3 us per visit, more than either SIMT
+version. Greedy 300-token CLI output: mode 1 identical to mode 0 (plain and
+`--mtp`); mode 2 diverges after a few lines (last-bit weight differences).
+
+Conclusions:
+- At t = 1 every variant sits at the ~2 us per-kernel floor of a graph
+  launch; the tile rank formulation is already the fastest. SIMT does not
+  lower the floor, so latency-bound glue (norms, convs, gates, routing,
+  `depth_attn`) is better served by PDL, fusion and wider grids in tile.
+- SIMT wins where the work is real: route_topk at T = 4096 is 17x faster as a
+  whole SIMT kernel (but that is ~3 ms of a ~400 ms 4096-token chunk).
+- The big decode lever SIMT opens is weight streaming: whole-kernel
+  MMVQ-style GEMVs (vector loads, warp per row, chosen occupancy, optional
+  `dp4a`) for `gemv_q8` (0.66-1.21 TB/s) and the NVFP4 MoE GEMVs (~1 TB/s),
+  where tile shape cliffs cap us; ~1.3 ms/step at 1.6 TB/s. Next to that,
+  device top-k / top-p sampling (today a host round trip) and block scans.
+- Intra-kernel calls are not worth productizing yet: preview-only, no
+  measured gain, a second toolchain (pinned rustc 1.99.1 + rustc-dev,
+  RUSTC_BOOTSTRAP) and out-of-cargo artifacts. Revisit when NVIDIA's CCCL
+  Coop (sort / scan / top-k) tile libraries ship.

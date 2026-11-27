@@ -2445,18 +2445,47 @@ impl InklingEngine {
             t,
             dptr(&self.b.router_logits),
         )?;
-        unsafe {
-            pdl!(route_topk(
-                &*self.b.topk_idx,
-                &*self.b.topk_w,
-                &*self.b.router_logits,
-                &*lw.router_bias,
-                tc.route_scale,
-            )
-            ).grid((t as u32, 1, 1))
-            .execute(ctx)
+        if super::simt::simt_mode() == 2 {
+            unsafe {
+                super::simt::route_topk_warp(
+                    ctx,
+                    &self.b.topk_idx,
+                    &self.b.topk_w,
+                    &self.b.router_logits,
+                    &lw.router_bias,
+                    tc.route_scale,
+                    t,
+                )?;
+            }
+        } else if super::simt::simt_mode() == 1 {
+            let opts = super::simt::with_tilelib()?;
+            unsafe {
+                super::simt::simt_kernels::route_topk_simt(
+                    &*self.b.topk_idx,
+                    &*self.b.topk_w,
+                    &*self.b.router_logits,
+                    &*lw.router_bias,
+                    tc.route_scale,
+                )
+                .grid((t as u32, 1, 1))
+                .compile_options(opts)
+                .execute(ctx)
+            }
+            .map_err(kerr("route_topk_simt"))?;
+        } else {
+            unsafe {
+                pdl!(route_topk(
+                    &*self.b.topk_idx,
+                    &*self.b.topk_w,
+                    &*self.b.router_logits,
+                    &*lw.router_bias,
+                    tc.route_scale,
+                ))
+                .grid((t as u32, 1, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("route_topk"))?;
         }
-        .map_err(kerr("route_topk"))?;
         let n_assign = t * TOP_K;
         // Verify runs decode's per-assignment GEMVs, so verify logits track
         // decode's. (The block-scaled prefill kernels pad each expert's one or
