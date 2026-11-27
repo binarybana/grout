@@ -41,7 +41,8 @@ struct Args {
     prefill_chunk: usize,
 
     /// Load the DSpark draft head (`mtp.safetensors`) for speculative
-    /// decoding. Applies to greedy requests (temperature 0).
+    /// decoding. Applies to greedy and plain temperature requests (no top-k /
+    /// top-p / min-p), sampled ones by exact rejection sampling.
     #[arg(long, default_value_t = false)]
     mtp: bool,
 

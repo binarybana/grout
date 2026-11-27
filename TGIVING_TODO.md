@@ -38,7 +38,10 @@ What the data showed:
 - Greedy outputs drift between settings (16-row verifies round
   differently), so untreated A/B runs are confounded: compare with
   `--forced`.
-- Not done: n-gram-only without `mtp.safetensors`; MXFP8 dedup; sampling.
+- Not done: n-gram-only without `mtp.safetensors`; MXFP8 dedup.
+- **Sampling done (2026-11-27, see item 7):** plain-temperature requests
+  (the server default, T=1) now speculate with both drafters by exact
+  rejection sampling, plus an adaptive fallback to plain decoding.
 
 Original plan:
 
@@ -379,9 +382,81 @@ non-Latin script pieces, which is the garbage seen in tool arguments.
 - Defaults unchanged (T=1, top_p=1, as in generation_config.json): with the
   fix they match greedy and stay on the fast device path. min-p is available
   but costs ~21% decode on the host path, with no measured benefit here.
-- Left: (a) rejection sampling, so sampled requests keep the DSpark / n-gram
-  speedup; (b) device-side top-p / min-p, if anyone uses them (a second
-  pass with the max from `select_reduce` would do min-p).
+- Left: device-side top-p / min-p, if anyone uses them (a second pass with
+  the max from `select_reduce` would do min-p); those requests still decode
+  without speculation.
+
+**Rejection sampling for speculative decoding (done 2026-11-27).** Requests
+at plain temperature (any T > 0, no top-k / top-p / min-p; pi and Claude
+Code send no sampling fields, so the server's T=1 default) use `--mtp` and
+the n-gram drafter. Design (`dspark.rs` module doc):
+- Both drafters are deterministic, so q is a point mass and rejection
+  sampling reduces to: sample `y ~ p_i` in verify row `i`, accept the draft
+  iff `y == x_i`, else emit `y` (accept w.p. p(x); y | y != x is p with x
+  removed). The host loop is the greedy one unchanged; only the verify
+  selection samples (`sample_partial`, `dspark_kernels.rs`, in the verify
+  graph, branching on `inv_temp == 0` to the old argmax). No extra syncs,
+  no logit copies.
+- RNG: each row's Gumbel noise is keyed exactly like plain decoding,
+  hash(seed, fed position, token). So every committed token is the same
+  function of (context, seed) as in plain sampling: speculation reproduces
+  plain sampling's text for a seed up to verify-path numerics, and
+  exactness holds through 16-row n-gram rounds, rollback, EOS and the
+  capped final commit with no case analysis. Separate accept / residual
+  streams aren't needed (one draw per row does both).
+- Phase two, Gumbel-coupled drafting: DSpark samples its drafts with the
+  same noise (`markov_logits_argmax`, `GROUT_INKLING_GUMBEL_DRAFT=0` turns
+  it off). It needs no draft probabilities and can't affect the output.
+  Measured at T=1, 6 reps x 2: free 1.73 vs 1.64 tokens/round (114.6 vs
+  108.0 t/s, +6%), json 5.98 vs 5.84, rename 3.74 vs 3.75: a small win,
+  kept on; nothing like vLLM's 15-25% for probabilistic drafting (that is
+  for its own drafter; first-draft accept here is 0.46 vs 0.40 on prose).
+- Adaptive fallback (new; there was none before): at T > 0, EMAs of tokens
+  per DSpark round and of round / step wall time switch to plain decode
+  steps (`Phase::Step`: a t=1 forward that also writes the token's draft
+  context, so rounds can resume) for 32 tokens, doubling to 128 while 4-round
+  probes keep losing; an 8-token n-gram match ends a plain run.
+  `GROUT_INKLING_SPEC_FALLBACK=1` enables it for greedy too (free greedy
+  124.8 -> 146.6 t/s), off by default there to keep greedy output unchanged.
+
+Gates:
+- Unit (`tests/inkling_rejection.rs`, 200,058 vocab): verify-row samples
+  equal the plain sampler at the same position 960/960; accepted-length
+  distribution, row-0 replacement and bonus vs the exact host computation,
+  20K draws: chi2 6.2 (7 dof), 9.6 (3), 3.3 (4) at T=1; 6.4, 3.9, 6.6 at
+  T=0.6.
+- Distribution (`examples/inkling_spec_dist.rs` + `scripts/spec_dist_chi2.py`,
+  2500 plain vs 2500 speculative draws, disjoint seeds, first 8-12 tokens):
+  free prose T=1 / T=0.6 and a copy prompt with random slots (n-gram rounds
+  in 81-99% of rounds) at T=1 / T=0.6: every test p >= 0.09 (min p
+  0.091 over 40 position / joint tests), joint first-3 p = 0.14-0.85. Same-seed pairs agree
+  through 8 tokens in 295-300 of 300.
+- `tests/inkling_mtp.rs` `speculative_sampling_reproduces_plain_sampling`:
+  12/18 runs (96 tokens) identical to plain sampling, the rest diverge at
+  near-ties (verify numerics), like greedy.
+- Greedy: `inkling_bench --spec` token dumps (4 tasks x off/l12, 1219-1500
+  tokens each) byte-identical to the parent build.
+- pi gate at server defaults with `--mtp` (T=1): inventory 18/18, ledger
+  18/18; plain T=1 5/5 + 5/5. Wall time per task 4.6 vs 7.2 s (inventory),
+  7.7 vs 15.4 s (ledger); decode 282-297 vs 147 t/s, 5.3-5.6 tok/round.
+
+Speed at T=1, `inkling_bench --spec --temp 1 -n 2000`, seeds 0-2, tok/s,
+two interleaved rounds (identical to +-1%):
+
+| task | plain | spec (DSpark) | spec + n-gram l12 | no fallback (DSpark / l12) | greedy spec (DSpark / l12) |
+| --- | --: | --: | --: | --: | --: |
+| rename | 147 | 317 | 328 | 315 / 325 | 382 / 480 |
+| quote | 148 | 441 | 414 | 442 / 415 | 432 / 419 |
+| json | 148 | 398 | 459 | 410 / 466 | 394 / 419 |
+| free | 151 | 147 | 148 | 114 / 118 | 123 / 127 |
+
+Tokens per round at T=1 (DSpark): rename 5.7, quote 7.2, json 6.8, free
+1.7-2.1 (greedy: 6.0, 7.0, 6.6, 1.9). Accept rate per draft position at T=1:
+0.9-0.98 on quote / json, 0.75-0.9 on rename, 0.35-0.6 on prose.
+Free-form text was slower than plain decoding without the fallback, also
+greedy (that predates this change). Long n-gram rounds at T=1 help json
+(+15%) but not quote / rename. Varies a lot with the seed (rename reps
+135-363 t/s): the thinking part is prose.
 
 ## 4. Numerics study against the gold reference
 

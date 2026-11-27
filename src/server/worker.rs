@@ -14,7 +14,8 @@ use tokio::sync::mpsc;
 pub struct Job {
     pub ids: Vec<u32>,
     pub max_new_tokens: usize,
-    /// `None` is greedy (and uses the DSpark drafter when loaded).
+    /// `None` is greedy. Greedy and plain temperature use the DSpark drafter
+    /// when loaded.
     pub sampling: Option<SamplingParams>,
     pub events: mpsc::UnboundedSender<Event>,
 }

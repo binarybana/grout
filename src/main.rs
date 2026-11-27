@@ -70,8 +70,9 @@ struct Args {
     #[arg(long)]
     seed: Option<u64>,
 
-    /// Inkling only: speculative greedy decoding with the checkpoint's DSpark
-    /// draft head (`mtp.safetensors`). Ignored with --sample.
+    /// Inkling only: speculative decoding with the checkpoint's DSpark draft
+    /// head (`mtp.safetensors`), greedy or plain temperature sampling (exact
+    /// rejection sampling). Ignored with top-k / top-p / min-p.
     #[arg(long, default_value_t = false)]
     mtp: bool,
 }
@@ -114,8 +115,8 @@ fn run_inkling(args: &Args) -> Result<()> {
         eprintln!("note: --device-argmax and --profile apply to the Qwen3 engine only");
     }
     if args.mtp {
-        if args.sample {
-            eprintln!("note: --mtp only applies to greedy decoding; ignored with --sample");
+        if args.sample && (args.top_k > 0 || args.top_p < 1.0 || args.min_p > 0.0) {
+            eprintln!("note: --mtp applies to greedy and plain temperature sampling; ignored with top-k / top-p / min-p");
         } else {
             engine.load_mtp()?;
         }

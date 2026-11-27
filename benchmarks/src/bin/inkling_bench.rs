@@ -31,7 +31,9 @@
 //! prompt: decode tokens/second, tokens per verify round, and the rounds
 //! the n-gram drafter forced. Greedy outputs drift apart between settings
 //! (16-row verifies round differently), so `--forced` teacher-forces them
-//! all to one reference reply.
+//! all to one reference reply. `--temp T` samples instead (exact rejection
+//! sampling; `plain` in `--ngram` is non-speculative decoding), with seed
+//! `r` for rep `r` of every setting.
 
 use anyhow::Result;
 use clap::Parser;
@@ -88,6 +90,7 @@ struct Args {
     spec: bool,
 
     /// `--spec`: n-gram drafter settings to compare (see the module doc).
+    /// `plain` decodes without speculation.
     #[arg(long, value_delimiter = ',', default_value = "off,l16")]
     ngram: Vec<String>,
 
@@ -95,6 +98,12 @@ struct Args {
     /// prompt (DSpark alone, generated first), so they decode the same text.
     #[arg(long)]
     forced: bool,
+
+    /// `--spec`: sampling temperature (0 = greedy). Rep `r` of every
+    /// setting uses seed `r`, so settings sample the same noise (and, being
+    /// exact, nearly the same text).
+    #[arg(long, default_value_t = 0.0)]
+    temp: f32,
 
     /// `--spec`: prompts to run (comma separated; default all).
     #[arg(long, value_delimiter = ',')]
@@ -308,6 +317,14 @@ fn spec_tasks() -> Result<Vec<(&'static str, String)>> {
 
 fn spec_main(args: &Args, engine: &mut InklingEngine) -> Result<()> {
     engine.load_mtp()?;
+    anyhow::ensure!(!(args.forced && args.temp > 0.0), "--forced is greedy only");
+    let sampling = |rep: usize| {
+        (args.temp > 0.0).then(|| grout::inkling::engine::SamplingParams {
+            temperature: args.temp,
+            seed: Some(rep as u64),
+            ..Default::default()
+        })
+    };
     engine.set_reasoning_effort(0.0)?;
     let n_out = args.n_gen.iter().copied().max().unwrap_or(512).max(1);
     let tasks: Vec<_> = spec_tasks()?
@@ -322,12 +339,14 @@ fn spec_main(args: &Args, engine: &mut InklingEngine) -> Result<()> {
         engine.set_spec_reference(None);
         if args.forced {
             engine.set_ngram(None, None);
+            engine.set_sampling(None);
             let r = engine.generate_ids_speculative(&ids, n_out)?;
             engine.set_spec_reference(Some(r.token_ids));
         }
         for setting in &args.ngram {
             let (mut pmin, mut long) = (None, None);
-            for part in setting.split('+').filter(|p| *p != "off") {
+            engine.set_speculative(setting != "plain");
+            for part in setting.split('+').filter(|p| *p != "off" && *p != "plain") {
                 let n = part[1..].parse::<usize>().ok();
                 match part.as_bytes()[0] {
                     b'p' => pmin = n,
@@ -340,8 +359,11 @@ fn spec_main(args: &Args, engine: &mut InklingEngine) -> Result<()> {
             let mut tps = Vec::new();
             let mut last = None;
             for rep in 0..args.warmup + args.reps {
+                // Marks GROUT_MTP_TRACE round lines on stderr.
+                eprintln!("bench-run {name} {setting} {rep}");
                 // Keep the prompt's caches; only the reply is rolled back.
-                let o = engine.generate_ids_speculative(&ids, n_out)?;
+                engine.set_sampling(sampling(rep));
+                let o = engine.generate_ids(&ids, n_out)?;
                 if rep >= args.warmup {
                     tps.push(o.decode_tps());
                 }

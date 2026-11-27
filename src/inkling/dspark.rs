@@ -1,4 +1,4 @@
-//! Speculative greedy decoding with Inkling-2-Mini's own draft head
+//! Speculative decoding (greedy or plain temperature) with Inkling-2-Mini's own draft head
 //! (`mtp.safetensors`, `mtp_config`): a DSpark/DFlare block drafter.
 //!
 //! # Draft
@@ -28,6 +28,21 @@
 //! states after token `k` and writes the draft context K/V for the 8
 //! verified rows (rows past `k` are overwritten by the next block). The next
 //! anchor is the target's argmax at row `k`.
+//!
+//! # Sampling (T > 0)
+//! Plain temperature sampling speculates too, by exact rejection sampling.
+//! The drafts are deterministic (a point-mass `q`), so "draw `y ~ p_i` from
+//! verify row `i`, accept the draft iff `y` equals it, else emit `y`" is the
+//! textbook rule: accept with `p_i(x)`, otherwise a draw from `p_i` with `x`
+//! removed; the last row's draw is the bonus. `verify_select` draws each row
+//! by Gumbel-max with the noise plain decoding uses at that position (hash
+//! of seed, fed position, token id), so every committed token is the same
+//! function of its context and the seed as in plain decoding: one seed gives
+//! the same text up to the verify path's numerics, through n-gram rounds,
+//! rollback and EOS alike. DSpark draws its drafts with that same noise
+//! (Gumbel coupling, `GROUT_INKLING_GUMBEL_DRAFT`), which changes only the
+//! acceptance rate, never the output. Where rounds don't pay, the loop
+//! decodes plainly for a while (see `FALLBACK_EMA`).
 //!
 //! Every per-round scalar lives in `Buffers::spec` (`SPEC_*` slots), so the
 //! commit, draft and verify phases are each captured once as CUDA graphs.
@@ -78,6 +93,24 @@ pub(super) const SPEC_FORCED_N: usize = 4;
 const NGRAM_BREAKEVEN: f64 = 9.0;
 const NGRAM_EMA: f64 = 0.25;
 const NGRAM_MAX_MATCH: usize = super::ngram::MAX_MATCH;
+
+/// Fallback to plain decoding where DSpark rounds don't pay (free-form
+/// text, especially sampled: ~1.7 tokens per round at T = 1 against a round
+/// costing ~2.3 plain steps). An EMA (weight `FALLBACK_EMA`) of tokens per
+/// DSpark round and of the wall time of rounds and of plain steps decides,
+/// every `PROBE_ROUNDS` rounds, whether to decode `plain_run` tokens plainly
+/// (`PLAIN_MIN`, doubling up to `PLAIN_MAX` while probes keep losing). An
+/// n-gram match of `PLAIN_COPY_BREAK` tokens ends a plain run early. `GROUT_INKLING_SPEC_FALLBACK`:
+/// `1` also for greedy (off by default there: greedy output stays the
+/// verify path's), `0` never.
+const FALLBACK_EMA: f64 = 0.25;
+const PROBE_ROUNDS: usize = 4;
+const PLAIN_MIN: usize = 32;
+const PLAIN_MAX: usize = 128;
+/// A plain run ends early at an n-gram match this long (copied text).
+const PLAIN_COPY_BREAK: usize = 8;
+/// Initial guess of a DSpark round's cost in plain steps.
+const ROUND_STEPS: f64 = 2.3;
 
 /// Draft tokens per round.
 pub const DRAFT_TOKENS: usize = MTP_BLOCK - 1;
@@ -133,14 +166,17 @@ pub struct Dspark {
     // Context K/V staging, `t_max` rows.
     ctx16: DTensor<f16>,
     ctxkv: DTensor<f32>,
+    /// At T > 0, sample drafts with the target's Gumbel noise instead of
+    /// taking the draft's argmax (`GROUT_INKLING_GUMBEL_DRAFT`, default on).
+    gumbel_draft: bool,
 }
 
 /// Lazily captured graphs of the speculative phases, per block size
 /// (`MTP_BLOCK` or `VERIFY_ROWS` rows) and conv parity.
 #[derive(Default)]
 pub struct SpecGraphs {
-    warm: [[bool; 2]; 3],
-    graphs: [[[Option<RawGraph>; 2]; 2]; 3],
+    warm: [[bool; 2]; 4],
+    graphs: [[[Option<RawGraph>; 2]; 2]; 4],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +185,9 @@ enum Phase {
     Commit = 0,
     Draft = 1,
     Verify = 2,
+    /// A plain one-token decode step that also writes the token's draft
+    /// context (the fallback below `PLAIN_BREAKEVEN`).
+    Step = 3,
 }
 
 /// `SpecGraphs` index of a verify block size.
@@ -311,6 +350,7 @@ impl InklingEngine {
             mp_i: zeros_i32(&[1, nb])?,
             ctx16: zeros_f16(&[t_max, HIDDEN])?,
             ctxkv: zeros_f32(&[t_max, 2 * KV_DIM])?,
+            gumbel_draft: std::env::var("GROUT_INKLING_GUMBEL_DRAFT").map_or(true, |v| v != "0"),
             w,
         };
         self.dspark = Some(d);
@@ -627,8 +667,11 @@ impl InklingEngine {
                     &*d.bf,
                     &*self.b.ids,
                     &*self.b.spec,
+                    &*self.b.samp,
                     i as i32,
                     vocab as i32,
+                    tc.final_logit_softcapping,
+                    d.gumbel_draft as i32,
                 )
                 .generics(vec![LOGITS_BR.to_string()])
                 .grid((nb as u32, 1, 1))
@@ -663,6 +706,18 @@ impl InklingEngine {
                 },
                 None,
             ),
+            Phase::Step => {
+                self.forward_body(
+                    ctx,
+                    1,
+                    FwdMode {
+                        taps: true,
+                        verify: false,
+                    },
+                    None,
+                )?;
+                self.write_ctx_body(ctx, 1)
+            }
         }
     }
 
@@ -688,6 +743,26 @@ impl InklingEngine {
         // SAFETY: the graph only references engine- and draft-owned buffers.
         unsafe { graph.launch(&self.stream) }
             .with_context(|| format!("{phase:?} graph launch failed"))
+    }
+
+    /// Plain decode of `token` at the current position (`Phase::Step`),
+    /// writing its draft context so speculation can resume after it.
+    /// Returns the selected next token; the sampling noise is plain
+    /// decoding's, so mixing steps and rounds keeps the output exact.
+    fn plain_step(&mut self, token: u32) -> Result<u32> {
+        let p = self.pos;
+        ensure!(p < self.max_seq, "reached max_seq {}", self.max_seq);
+        let mut spec = [0i32; 4];
+        spec.copy_from_slice(&self.spec_host[..4]);
+        spec[SPEC_CTX_POS] = p as i32;
+        self.upload_spec(spec, Some(&[token]), Some(p))?;
+        self.note_kv_write(p + 1);
+        self.run_phase(Phase::Step, MTP_BLOCK)?;
+        let next = self.read_u32(&self.b.next, 1)?[0];
+        self.pos += 1;
+        self.history.push(token);
+        self.parity ^= 1;
+        Ok(next)
     }
 
     /// Reads `n` u32 from `src`.
@@ -814,9 +889,10 @@ impl InklingEngine {
         Ok(out)
     }
 
-    /// Greedy generation with DSpark speculative decoding. The output
-    /// matches plain greedy decoding up to kernel-path numerics (verify
-    /// runs 8 tokens per forward).
+    /// Generation with DSpark speculative decoding, greedy or at the plain
+    /// temperature of `SamplingParams` (no top-k / top-p / min-p). The
+    /// output matches plain decoding (greedy, or sampled with the same seed)
+    /// up to kernel-path numerics (verify runs 8 or 16 tokens per forward).
     pub fn generate_ids_speculative(
         &mut self,
         ids: &[u32],
@@ -835,10 +911,17 @@ impl InklingEngine {
     ) -> Result<InklingOutput> {
         ensure!(max_new_tokens > 0, "max_new_tokens must be positive");
         self.dsp()?;
+        ensure!(
+            !self.sampling.is_some_and(|sp| sp.needs_host()),
+            "speculative decoding supports greedy and plain temperature sampling"
+        );
         let eos = self.cfg.eos_token_id;
-        // Greedy device selection (the prompt's next token, and plain decode
-        // steps near max_seq).
-        self.upload_selection(0.0, 0)?;
+        // Device selection for the prompt's next token, every verify row and
+        // plain decode steps near max_seq: greedy, or a temperature sample
+        // keyed by (seed, position), so a verify row samples exactly what
+        // plain decoding would at its position (see `verify_select`).
+        let (mut rng, inv_temp) = self.selection_rng();
+        self.upload_selection(inv_temp, rand::Rng::r#gen(&mut rng))?;
         let t0 = Instant::now();
         let cached = self.resume(ids)?;
         let fed = ids.len() - cached;
@@ -877,6 +960,14 @@ impl InklingEngine {
         // GROUT_MTP_TRACE=1: one stderr line per round, `mtp-round <anchor
         // pos> <forced drafts> <accepted drafts> <wall ms>`.
         let trace = std::env::var("GROUT_MTP_TRACE").is_ok_and(|v| v == "1");
+        let fallback = match std::env::var("GROUT_INKLING_SPEC_FALLBACK").as_deref() {
+            Ok("0") => false,
+            Ok("1") => true,
+            _ => inv_temp > 0.0,
+        };
+        // Tokens per DSpark round and seconds per round / plain step.
+        let (mut ema_tok, mut ema_round, mut ema_step) = (4.0f64, None::<f64>, None::<f64>);
+        let (mut probe, mut plain_run, mut plain_tokens) = (0usize, PLAIN_MIN, 0usize);
         let mut tm = [0f64; 5];
         let mut tick = Instant::now();
         let mut lap = |i: usize| {
@@ -903,6 +994,54 @@ impl InklingEngine {
                 }
                 break;
             }
+            // Long n-gram copies are worth a round whatever DSpark does.
+            let long_min = ngram_long.map(|l| if ng_ema < NGRAM_BREAKEVEN { NGRAM_MAX_MATCH } else { l });
+            let long_match = |ng: &super::ngram::NgramIndex| {
+                long_min.and_then(|long| ng.lookup().filter(|m| m.len >= long && ng.seq().len() - m.start >= VERIFY_ROWS - 1))
+            };
+            if fallback && probe >= PROBE_ROUNDS {
+                let round = ema_round.unwrap_or(0.0);
+                let step = ema_step.unwrap_or(round / ROUND_STEPS);
+                if ema_tok * step < round && long_match(&self.ngram).is_none() {
+                    // Plain decoding beats these rounds: finish the last
+                    // round's commit, then decode `plain_run` tokens.
+                    if let Some((vp, n, _)) = pending.take() {
+                        self.pos = vp;
+                        self.commit(n)?;
+                    }
+                    let t_plain = Instant::now();
+                    let mut steps = 0;
+                    while steps < plain_run && !done(&out, stopped) && self.pos + MTP_BLOCK < self.max_seq {
+                        let next = self.plain_step(anchor)?;
+                        steps += 1;
+                        out.push(next);
+                        if use_ngram {
+                            self.ngram.push(next);
+                        }
+                        stopped |= !on_token(next);
+                        anchor = next;
+                        // Copying resumed (DSpark copies well too): probe.
+                        if use_ngram && self.ngram.lookup().is_some_and(|m| m.len >= PLAIN_COPY_BREAK) {
+                            break;
+                        }
+                    }
+                    if steps > 0 {
+                        let per = t_plain.elapsed().as_secs_f64() / steps as f64;
+                        ema_step = Some(ema_step.map_or(per, |e| e + FALLBACK_EMA * (per - e)));
+                    }
+                    if trace {
+                        eprintln!("mtp-plain {p} {steps} {:.3}", t_plain.elapsed().as_secs_f64() * 1e3);
+                    }
+                    plain_tokens += steps;
+                    plain_run = (plain_run * 2).min(PLAIN_MAX);
+                    // The anchor's predecessor was fed by the last step.
+                    frnn_row = 0;
+                    probe = 0;
+                    continue;
+                }
+                plain_run = PLAIN_MIN;
+                probe = 0;
+            }
             let round_t0 = Instant::now();
             let (ctx_pos, n, prev_rows) = pending.unwrap_or((0, 0, MTP_BLOCK));
             // A long n-gram match verifies `VERIFY_ROWS` copied tokens and
@@ -912,13 +1051,9 @@ impl InklingEngine {
             block.push(anchor);
             let mut rows = MTP_BLOCK;
             // Back off to near-exact matches while recent n-gram rounds
-            // accept less than a DSpark round would pay for.
-            let long_min = ngram_long.map(|l| if ng_ema < NGRAM_BREAKEVEN { NGRAM_MAX_MATCH } else { l });
-            if let Some(long) = long_min
-                && p + VERIFY_ROWS <= self.max_seq
-                && let Some(m) = self.ngram.lookup()
-                && m.len >= long
-                && self.ngram.seq().len() - m.start >= VERIFY_ROWS - 1
+            // accept less than a DSpark round would pay for (`long_min`).
+            if p + VERIFY_ROWS <= self.max_seq
+                && let Some(m) = long_match(&self.ngram)
             {
                 block.extend_from_slice(&self.ngram.seq()[m.start..m.start + VERIFY_ROWS - 1]);
                 rows = VERIFY_ROWS;
@@ -979,6 +1114,11 @@ impl InklingEngine {
             }
             if rows == VERIFY_ROWS {
                 ng_ema += NGRAM_EMA * ((k + 1) as f64 - ng_ema);
+            } else if forced == 0 {
+                ema_tok += FALLBACK_EMA * ((k + 1) as f64 - ema_tok);
+                let dt = round_t0.elapsed().as_secs_f64();
+                ema_round = Some(ema_round.map_or(dt, |e| e + FALLBACK_EMA * (dt - e)));
+                probe += 1;
             }
             for &tok in drafts[1..=k].iter().chain(std::iter::once(&target[k])) {
                 if done(&out, stopped) {
@@ -1006,6 +1146,9 @@ impl InklingEngine {
         }
         debug_assert_eq!(self.history.len(), self.pos);
         let decode_elapsed = t1.elapsed();
+        if trace && plain_tokens > 0 {
+            eprintln!("mtp-fallback {plain_tokens} plain tokens");
+        }
         if timing && rounds > 0 {
             let ms = |x: f64| x * 1e3 / rounds as f64;
             eprintln!(

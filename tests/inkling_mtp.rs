@@ -194,3 +194,58 @@ fn speculative_greedy_matches_plain_greedy() -> Result<()> {
     }
     Ok(())
 }
+
+/// Speculative sampling at T > 0 keys every verify row's Gumbel noise like
+/// plain decoding at that position, so with one seed both decode the same
+/// tokens until a near-tie in the score resolves differently (verify runs
+/// other kernel paths). Distribution-level checks are in
+/// `examples/inkling_spec_dist.rs` and `tests/inkling_rejection.rs`.
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint with mtp.safetensors"]
+fn speculative_sampling_reproduces_plain_sampling() -> Result<()> {
+    use grout::inkling::engine::SamplingParams;
+    let mut e = engine()?;
+    let prompts = [
+        PROMPT,
+        "Write a short poem about a lighthouse.",
+        "Repeat this list exactly, then say done: alpha_one beta_two gamma_three delta_four \
+         epsilon_five zeta_six eta_seven theta_eight iota_nine kappa_ten lambda_eleven mu_twelve.",
+    ];
+    let n = 96;
+    let mut runs = Vec::new();
+    for temp in [1.0f32, 0.6] {
+        for p in prompts {
+            for seed in 0..3u64 {
+                runs.push((temp, p, seed));
+            }
+        }
+    }
+    let run_one = |e: &mut InklingEngine, &(temp, p, seed): &(f32, &str, u64)| {
+        e.set_sampling(Some(SamplingParams { temperature: temp, seed: Some(seed), ..Default::default() }));
+        e.generate(p, n)
+    };
+    let mut plain = Vec::new();
+    for r in &runs {
+        plain.push(run_one(&mut e, r)?);
+    }
+    e.load_mtp()?;
+    let (mut full, mut rounds) = (0, 0);
+    for (r, base) in runs.iter().zip(&plain) {
+        let spec = run_one(&mut e, r)?;
+        let same = spec.token_ids.iter().zip(&base.token_ids).take_while(|(a, b)| a == b).count();
+        let len = base.token_ids.len().min(spec.token_ids.len());
+        full += usize::from(same == len);
+        rounds += spec.spec_rounds;
+        println!(
+            "T={} seed {} {:?}: {same}/{len} tokens match, {:.2} tokens/round",
+            r.0,
+            r.2,
+            &r.1[..24],
+            spec.mean_accepted_len().unwrap_or(0.0)
+        );
+    }
+    println!("{full}/{} runs identical", runs.len());
+    ensure!(rounds > 0, "no speculative rounds ran");
+    ensure!(full * 3 >= runs.len() * 2, "only {full}/{} sampled runs match plain sampling", runs.len());
+    Ok(())
+}

@@ -40,7 +40,7 @@ use super::config::{
 };
 use super::dspark::Dspark;
 use super::dspark_kernels::{
-    argmax_final, argmax_partial, conv_commit, conv_history, rms_norm_f32out,
+    argmax_final, conv_commit, conv_history, rms_norm_f32out, sample_partial,
 };
 use super::kernels::{
     attention_merge_grouped, attention_prefill, attention_split_grouped, depth_attn, embed_norm,
@@ -453,7 +453,7 @@ impl Drop for RawGraph {
 /// Rows of conv-input history a verify records per conv: the 3 state rows
 /// plus one per verified token.
 pub(super) const HIST_ROWS: usize = CONV_K - 1 + VERIFY_ROWS;
-/// Vocabulary columns per `argmax_partial` block.
+/// Vocabulary columns per `sample_partial` block.
 pub(super) const ARGMAX_BR: usize = 1024;
 /// Partial maxima reduced per `argmax_final` chunk.
 pub(super) const ARGMAX_NP: usize = 1024;
@@ -590,11 +590,11 @@ pub(super) struct Buffers {
     /// the selected token id.
     sel_val: DTensor<f32>,
     sel_idx: DTensor<i32>,
-    samp: DTensor<i32>,
-    next: DTensor<u32>,
+    pub(super) samp: DTensor<i32>,
+    pub(super) next: DTensor<u32>,
     /// Device argmax of each verify row.
     pub(super) vids: DTensor<u32>,
-    /// `argmax_partial` per-block maxima `[VERIFY_ROWS, nb]`.
+    /// `sample_partial` per-block maxima `[VERIFY_ROWS, nb]`.
     am_v: DTensor<f32>,
     am_i: DTensor<i32>,
     /// Draft features `[MTP_TAPS, t_max, H]`: the partial-block hidden state at
@@ -646,7 +646,7 @@ pub struct SamplingParams {
 impl SamplingParams {
     /// Whether selection needs the logits on the host (any truncation
     /// beyond plain temperature).
-    fn needs_host(&self) -> bool {
+    pub(super) fn needs_host(&self) -> bool {
         self.temperature > 0.0 && (self.top_k > 0 || self.top_p < 1.0 || self.min_p > 0.0)
     }
 }
@@ -723,7 +723,7 @@ pub struct InklingEngine {
     pub(super) parity: usize,
     /// Tokens already in the caches.
     pub(super) pos: usize,
-    sampling: Option<SamplingParams>,
+    pub(super) sampling: Option<SamplingParams>,
     reasoning_effort: f32,
     chat_template: bool,
     host: HostStaging,
@@ -761,6 +761,9 @@ pub struct InklingEngine {
     pub(super) ngram_long: Option<usize>,
     /// Benchmarking: a reply speculative decoding is teacher-forced to.
     pub(super) spec_reference: Option<Vec<u32>>,
+    /// With the draft loaded, `generate_ids*` decodes speculatively (off:
+    /// plain decoding, for A/B tests).
+    speculative: bool,
     /// Conv-state snapshots in increasing `pos` order, and spare buffers.
     snapshots: Vec<ConvSnapshot>,
     spare_snapshots: Vec<(DTensor<f32>, DTensor<f32>)>,
@@ -1185,6 +1188,7 @@ impl InklingEngine {
             ngram_min: ngram_from_env("GROUT_INKLING_NGRAM", None)?,
             ngram_long: ngram_from_env("GROUT_INKLING_NGRAM_LONG", Some(12))?,
             spec_reference: None,
+            speculative: true,
             snapshots: Vec::new(),
             spare_snapshots: Vec::new(),
         };
@@ -1208,6 +1212,12 @@ impl InklingEngine {
 
     pub fn set_sampling(&mut self, sampling: Option<SamplingParams>) {
         self.sampling = sampling;
+    }
+
+    /// Whether `generate_ids*` uses speculative decoding when the draft is
+    /// loaded and the sampling allows it (default on).
+    pub fn set_speculative(&mut self, on: bool) {
+        self.speculative = on;
     }
 
     /// Shortest suffix matches the n-gram drafter drafts from during
@@ -2778,37 +2788,42 @@ impl InklingEngine {
         }
         .map_err(kerr("rms_norm_f16out"))?;
         if verify {
-            // Every row's logits (raw: the draft compares argmaxes) and their
-            // device argmaxes.
+            // Every row's logits (raw) and their device selection: argmax, or
+            // a sample at `b.samp`'s temperature (see `verify_select`).
             self.dense(ctx, &self.w.unembed, &self.b.xin, 0, rows, &self.b.logits, 0, verify)?;
-            self.argmax_rows(ctx, &self.b.logits, rows, &self.b.vids, 0)
+            self.verify_select(ctx, rows)
         } else {
             self.dense(ctx, &self.w.unembed, &self.b.xin, 0, 1, &self.b.logits, 0, false)?;
             self.select_next(ctx)
         }
     }
 
-    /// Device argmax of the first `rows` rows of `logits` (`[_, vocab]`) into
-    /// `ids[out0 + row]`.
-    pub(super) fn argmax_rows(
-        &self,
-        ctx: &ExecutionContext,
-        logits: &Tensor<f32>,
-        rows: usize,
-        ids: &Tensor<u32>,
-        out0: usize,
-    ) -> Result<()> {
+    /// Device selection for each of the first `rows` verify rows of
+    /// `b.logits` into `b.vids[row]`: the argmax of the raw logits when
+    /// `b.samp` is greedy, else a Gumbel-max sample of the softcapped row
+    /// with the noise plain decoding would use at that row's position, so
+    /// accepting a draft iff it equals the sample is exact rejection
+    /// sampling (`sample_partial`).
+    pub(super) fn verify_select(&self, ctx: &ExecutionContext, rows: usize) -> Result<()> {
         let vocab = self.cfg.text.unpadded_vocab_size;
         let nb = vocab.div_ceil(ARGMAX_BR);
         unsafe {
-            argmax_partial(&*self.b.am_v, &*self.b.am_i, logits, vocab as i32)
-                .generics(vec![ARGMAX_BR.to_string()])
-                .grid((rows as u32, nb as u32, 1))
-                .execute(ctx)
+            sample_partial(
+                &*self.b.am_v,
+                &*self.b.am_i,
+                &*self.b.logits,
+                &*self.b.samp,
+                &*self.b.pos,
+                vocab as i32,
+                self.cfg.text.final_logit_softcapping,
+            )
+            .generics(vec![ARGMAX_BR.to_string()])
+            .grid((rows as u32, nb as u32, 1))
+            .execute(ctx)
         }
-        .map_err(kerr("argmax_partial"))?;
+        .map_err(kerr("sample_partial"))?;
         unsafe {
-            argmax_final(ids, &*self.b.am_v, &*self.b.am_i, nb as i32, out0 as i32)
+            argmax_final(&*self.b.vids, &*self.b.am_v, &*self.b.am_i, nb as i32, 0i32)
                 .generics(vec![ARGMAX_NP.to_string()])
                 .grid((rows as u32, 1, 1))
                 .execute(ctx)
@@ -3153,6 +3168,23 @@ impl InklingEngine {
         self.decode_step(token)
     }
 
+    /// The request's RNG (seeded by `SamplingParams::seed`, else from the
+    /// OS) and the device selection's `inv_temp`: `1 / T` for plain
+    /// temperature sampling, 0 for greedy and host-side sampling. The
+    /// device seed is the RNG's first draw, so plain and speculative
+    /// decoding with one seed use the same Gumbel noise.
+    pub(super) fn selection_rng(&self) -> (rand::rngs::StdRng, f32) {
+        let rng = match self.sampling.and_then(|sp| sp.seed) {
+            Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
+            None => rand::rngs::StdRng::from_entropy(),
+        };
+        let inv_temp = match self.sampling {
+            Some(sp) if sp.temperature > 0.0 && !sp.needs_host() => 1.0 / sp.temperature,
+            _ => 0.0,
+        };
+        (rng, inv_temp)
+    }
+
     /// Writes `[inv_temp bits, seed]` for the device-side selection.
     pub(super) fn upload_selection(&mut self, inv_temp: f32, seed: i32) -> Result<()> {
         self.host.samp[0] = inv_temp.to_bits() as i32;
@@ -3184,21 +3216,14 @@ impl InklingEngine {
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<InklingOutput> {
         ensure!(max_new_tokens > 0, "max_new_tokens must be positive");
-        let greedy = self.sampling.is_none_or(|sp| sp.temperature <= 0.0);
-        if self.dspark.is_some() && greedy {
-            return self.generate_ids_speculative_streaming(ids, max_new_tokens, on_token);
-        }
-        let mut rng = match self.sampling.and_then(|sp| sp.seed) {
-            Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
-            None => rand::rngs::StdRng::from_entropy(),
-        };
         // Greedy and plain temperature sampling select on the device; top-k /
         // top-p / min-p sampling reads the logits back and picks on the host.
         let host_sampling = self.sampling.filter(SamplingParams::needs_host);
-        let inv_temp = match self.sampling {
-            Some(sp) if sp.temperature > 0.0 && host_sampling.is_none() => 1.0 / sp.temperature,
-            _ => 0.0,
-        };
+        if self.speculative && self.dspark.is_some() && host_sampling.is_none() {
+            // Greedy, or plain temperature via rejection sampling.
+            return self.generate_ids_speculative_streaming(ids, max_new_tokens, on_token);
+        }
+        let (mut rng, inv_temp) = self.selection_rng();
         self.upload_selection(inv_temp, rng.r#gen())?;
         let t0 = Instant::now();
         let cached = self.resume(ids)?;

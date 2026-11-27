@@ -119,23 +119,96 @@ pub mod dspark_kernels {
         }
     }
 
-    /// Per-block argmax of `logits[row, :vocab]`: the max and the smallest
-    /// index attaining it. Grid: (rows, ceil(vocab / BR)).
+    /// `lowbias32` on i32 bits; the same hash as `inkling_kernels::hash_i32`
+    /// (see there for why i32).
+    fn hash_i32<const BS: i32>(x: Tile<i32, { [BS] }>) -> Tile<i32, { [BS] }> {
+        let s16: Tile<i32, { [BS] }> = constant(16i32, const_shape![BS]);
+        let s15: Tile<i32, { [BS] }> = constant(15i32, const_shape![BS]);
+        let lo16: Tile<i32, { [BS] }> = constant(0xffffi32, const_shape![BS]);
+        let lo17: Tile<i32, { [BS] }> = constant(0x1ffffi32, const_shape![BS]);
+        let m1: Tile<i32, { [BS] }> = constant(0x7feb352di32, const_shape![BS]);
+        let m2: Tile<i32, { [BS] }> = constant(-2073254261i32, const_shape![BS]);
+        let x: Tile<i32, { [BS] }> = xori(x, andi(shri(x, s16), lo16));
+        let x: Tile<i32, { [BS] }> = x * m1;
+        let x: Tile<i32, { [BS] }> = xori(x, andi(shri(x, s15), lo17));
+        let x: Tile<i32, { [BS] }> = x * m2;
+        xori(x, andi(shri(x, s16), lo16))
+    }
+
+    /// `z * inv_t + gumbel(seed, p, idx)`: the Gumbel-max sampling score of
+    /// capped logits `z`, with exactly the noise `logits_select` uses when
+    /// the token at position `p` is fed (keep the two in sync: equal noise
+    /// makes speculative sampling reproduce plain sampling's tokens).
+    fn gumbel_score<const BS: i32>(
+        z: Tile<f32, { [BS] }>,
+        idx: Tile<i32, { [BS] }>,
+        p: i32,
+        seed: i32,
+        inv_t: f32,
+    ) -> Tile<f32, { [BS] }> {
+        let pb: Tile<i32, { [BS] }> = broadcast_scalar(p, const_shape![BS]);
+        let sb: Tile<i32, { [BS] }> = broadcast_scalar(seed, const_shape![BS]);
+        let hp: Tile<i32, { [BS] }> = hash_i32::<BS>(pb);
+        let hs: Tile<i32, { [BS] }> = hash_i32::<BS>(xori(hp, sb));
+        let h: Tile<i32, { [BS] }> = hash_i32::<BS>(xori(hs, idx));
+        let s9: Tile<i32, { [BS] }> = constant(9i32, const_shape![BS]);
+        let lo23: Tile<i32, { [BS] }> = constant(0x7fffffi32, const_shape![BS]);
+        let h23: Tile<i32, { [BS] }> = andi(shri(h, s9), lo23);
+        let h23f: Tile<f32, { [BS] }> = itof(h23, rounding::NearestEven);
+        let half: Tile<f32, { [BS] }> = constant(0.5f32, const_shape![BS]);
+        let ulp: Tile<f32, { [BS] }> = constant(1.1920929e-7f32, const_shape![BS]);
+        let u: Tile<f32, { [BS] }> = (h23f + half) * ulp;
+        let zero: Tile<f32, { [BS] }> = constant(0.0f32, const_shape![BS]);
+        let e_min: Tile<f32, { [BS] }> = constant(1.4901161e-8f32, const_shape![BS]);
+        let e: Tile<f32, { [BS] }> = max_tile(zero - log(u), e_min);
+        let g: Tile<f32, { [BS] }> = zero - log(e);
+        let itb: Tile<f32, { [BS] }> = broadcast_scalar(inv_t, const_shape![BS]);
+        z * itb + g
+    }
+
+    /// `inv_temp` from `samp = [inv_temp as f32 bits, seed]` (`Buffers::samp`).
+    fn load_inv_temp(samp: &Tensor<i32, { [-1] }>) -> f32 {
+        let it_i: Tile<i32, { [1] }> = samp.partition(const_shape![1]).load([0i32]);
+        let it_f: Tile<f32, { [1] }> = bitcast(it_i);
+        tile_to_scalar(it_f.reshape(const_shape![]))
+    }
+
+    /// Verify selection, first stage: per-block argmax of raw `logits[row]`
+    /// (the max and the smallest index attaining it) when `inv_temp == 0`
+    /// (greedy), otherwise of the Gumbel-max score of
+    /// the softcapped row, keyed like plain decoding of the row's input
+    /// token at position `pos[0] + row`. One sample per row is exact
+    /// rejection sampling for a deterministic draft: the draft token is
+    /// accepted iff the sample equals it (probability `p(x)`), and a
+    /// different sample is then a draw from `p` with `x` removed.
+    /// Grid: (rows, ceil(vocab / BR)).
     #[cutile::entry(print_ir = false)]
-    unsafe fn argmax_partial<const BR: i32>(
+    unsafe fn sample_partial<const BR: i32>(
         part_v: &Tensor<f32, { [-1, -1] }>,
         part_i: &Tensor<i32, { [-1, -1] }>,
         logits: &Tensor<f32, { [-1, -1] }>,
+        samp: &Tensor<i32, { [-1] }>,
+        pos: &Tensor<i32, { [-1] }>,
         vocab: i32,
+        cap: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let r: i32 = pid.0;
         let b: i32 = pid.1;
         let x: Tile<f32, { [1, BR] }> = logits.partition(const_shape![1, BR]).load([r, b]);
-        let x: Tile<f32, { [BR] }> = x.reshape(const_shape![BR]);
+        let mut x: Tile<f32, { [BR] }> = x.reshape(const_shape![BR]);
         let lane: Tile<i32, { [BR] }> = iota(const_shape![BR]);
         let base: Tile<i32, { [BR] }> = broadcast_scalar(b * BR, const_shape![BR]);
         let idx: Tile<i32, { [BR] }> = base + lane;
+        let inv_t: f32 = load_inv_temp(samp);
+        if inv_t > 0.0f32 {
+            let seed: i32 = load_i32_at(samp, 1i32);
+            let p: i32 = load_i32_at(pos, 0i32) + r;
+            let inv_cap: Tile<f32, { [BR] }> = broadcast_scalar(1.0f32 / cap, const_shape![BR]);
+            let capb: Tile<f32, { [BR] }> = broadcast_scalar(cap, const_shape![BR]);
+            let z: Tile<f32, { [BR] }> = tanh(x * inv_cap) * capb;
+            x = gumbel_score::<BR>(z, idx, p, seed, inv_t);
+        }
         let v_t: Tile<i32, { [BR] }> = broadcast_scalar(vocab, const_shape![BR]);
         let ok: Tile<bool, { [BR] }> = lt_tile(idx, v_t);
         let neg: Tile<f32, { [BR] }> = constant(-3.0e38f32, const_shape![BR]);
@@ -637,7 +710,9 @@ pub mod dspark_kernels {
 
     /// Markov-corrected draft logits for one step and their per-block
     /// argmax: `base[step + 1] + bf + wf @ latent` over BR vocab rows (the
-    /// final softcap is monotonic, so it is skipped). Grid: (ceil(V / BR),).
+    /// final softcap is monotonic, so it is skipped), or with `gumbel` set
+    /// and `inv_temp > 0`, their per-block Gumbel-max sample (see below).
+    /// Grid: (ceil(V / BR),).
     #[cutile::entry(print_ir = false)]
     unsafe fn markov_logits_argmax<const BR: i32>(
         part_v: &Tensor<f32, { [-1, -1] }>,
@@ -648,8 +723,11 @@ pub mod dspark_kernels {
         bf: &Tensor<f32, { [-1] }>,
         ids: &Tensor<u32, { [-1] }>,
         spec: &Tensor<i32, { [-1] }>,
+        samp: &Tensor<i32, { [-1] }>,
         step: i32,
         vocab: i32,
+        cap: f32,
+        gumbel: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let b: i32 = pid.0;
@@ -672,10 +750,26 @@ pub mod dspark_kernels {
             // Row 0 of `base` is the anchor; the mask rows' base logits start at 1.
             let bs: Tile<f32, { [1, BR] }> = base.partition(const_shape![1, BR]).load([step + 1i32, b]);
             let bv: Tile<f32, { [BR] }> = bf.partition(const_shape![BR]).load([b]);
-            let x: Tile<f32, { [BR] }> = dot + bs.reshape(const_shape![BR]) + bv;
+            let mut x: Tile<f32, { [BR] }> = dot + bs.reshape(const_shape![BR]) + bv;
             let lane: Tile<i32, { [BR] }> = iota(const_shape![BR]);
             let base_t: Tile<i32, { [BR] }> = broadcast_scalar(b * BR, const_shape![BR]);
             let idx: Tile<i32, { [BR] }> = base_t + lane;
+            // Gumbel drafting at T > 0: sample the draft from its own
+            // softmax(softcap(x) / T) with the noise the target's verify row
+            // uses for the same position (anchor `p`: this step's token sits
+            // at `p + step + 1`, sampled when `p + step` is fed). Shared
+            // noise couples draft and target samples: they agree with
+            // probability >= (1 - TV) / (1 + TV), against p(argmax q) for
+            // an argmax draft. The output distribution doesn't depend on it.
+            let inv_t: f32 = load_inv_temp(samp);
+            if gumbel != 0i32 && inv_t > 0.0f32 {
+                let seed: i32 = load_i32_at(samp, 1i32);
+                let p: i32 = load_i32_at(spec, 2i32) + step;
+                let inv_cap: Tile<f32, { [BR] }> = broadcast_scalar(1.0f32 / cap, const_shape![BR]);
+                let capb: Tile<f32, { [BR] }> = broadcast_scalar(cap, const_shape![BR]);
+                let z: Tile<f32, { [BR] }> = tanh(x * inv_cap) * capb;
+                x = gumbel_score::<BR>(z, idx, p, seed, inv_t);
+            }
             let v_t: Tile<i32, { [BR] }> = broadcast_scalar(vocab, const_shape![BR]);
             let ok: Tile<bool, { [BR] }> = lt_tile(idx, v_t);
             let neg: Tile<f32, { [BR] }> = constant(-3.0e38f32, const_shape![BR]);
