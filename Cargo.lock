@@ -825,6 +825,7 @@ dependencies = [
  "cudarc",
  "cutile",
  "futures-util",
+ "libc",
  "libloading 0.8.9",
  "memmap2",
  "minijinja",

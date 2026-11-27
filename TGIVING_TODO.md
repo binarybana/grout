@@ -174,8 +174,51 @@ Plan:
    async H2D overlapped with the reads, tensors as views into the
    allocation. Gate: bit-identical greedy output (same Q8_0 rounding, done
    offline).
-3. JIT: on a warm cache, time stage 1 per kernel (`CUTILE_JIT_TIMING=1`),
-   then choose parallel precompile or background warmup.
+3. (done, `src/jit_prewarm.rs`) JIT: parallel precompile from a manifest.
+
+JIT results (2026-11-26, `jit` workspace `../grout-jit`):
+- Yes, cuTile 0.5 compiles different kernels in parallel: the frontend has
+  no global lock (pure-Rust IR, no MLIR context), the in-memory cache is a
+  `DashMap` of single-flight slots, and the module ASTs are built per call
+  on the calling thread. Standalone, all 118 kernels from the disk cache
+  (`examples/jit_prewarm_bench.rs`): 1 thread 19.4 s, 2 9.9 s, 4 5.2 s,
+  8 3.2 s, 12 3.0 s, 24 2.8 s (i9-12900K: 8 P-cores; per-kernel stage 1
+  inflates from ~0.12 s to ~0.4 s past 8 threads). The serial 19.4 s is
+  more than the 15 s stage 1 sum: ~37 ms per kernel goes to re-parsing the
+  module ASTs (`CUDATileModules::from_kernel`), outside the timed stages.
+- How: `jit_prewarm::record()` lists cuTile's L1 keys after warmup
+  (`retain_kernels` with an always-true predicate; all key fields are pub
+  except the source hash, which comes from each module's `_SOURCE_HASH`)
+  and writes `~/.cache/grout/jit_manifest.json`, merged with the previous
+  manifest's still-valid entries. `jit_prewarm::start()` (first thing in
+  `worker::load`) compiles it with the public `compile_from_context` on a
+  niced pool (`GROUT_JIT_PREWARM_THREADS`, default half the CPUs), while
+  the weights load. Same inputs give the same `TileFunctionKey`, so the
+  launch is an L1 hit: in the logs, all 118 key hashes and launch-check
+  counts (`checks_hoisted` etc.) match a natural warmup, the warmup does
+  `jit +0`, and the validator is the one the compile produced, so launch
+  checks are still enforced. An entry whose module source changed is
+  skipped. Greedy output is byte-identical. `GROUT_JIT_PREWARM=0` turns it
+  off.
+- grout-server --mtp, interleaved runs, JIT disk cache warm: warmup 19.6-20.7 s
+  -> 0.5 s; process start to listening 34.2-35.4 s -> 14.9-16.4 s. The pool
+  (4.0-4.4 s on 12 threads) is fully hidden behind the weight load, but
+  slows that load by ~1 s (12.0-13.0 s -> 12.9-13.8 s; 4 threads: ~0.7 s;
+  niceness barely helps, so it is probably contention for memory bandwidth, not CPU).
+  Cold (empty cubin cache): warmup 58.8 s -> 0.5 s, listening 73.5 s -> 17.2 s
+  (tileiras also runs on the pool, 8.9 s).
+- Remaining JIT cost: ~3 s of wall time on 12 threads. It reaches the
+  critical path only once the weight load is faster than that. It could be cut further by
+  (a) dropping the ~48 same-generics variants (upper bound: some differ in
+  tensor spec bits, not only in scalar hints; ~4.7 s of serial stage 1),
+  (b) caching the parsed module ASTs across compiles (needs cuTile:
+  `from_kernel` re-parses the dependency modules on every compile), or (c) a
+  stage 1 cache in cuTile keyed on the `TileFunctionKey` that stores
+  bytecode plus a serialized validator (not prototyped; not needed while
+  the weights take more than 3 s).
+- Listening first and warming up in the background would also work now
+  (the warmup itself is 0.5 s), but it doesn't make the first fast response
+  arrive any sooner.
 
 ## 4. Numerics study against the gold reference
 

@@ -4,6 +4,7 @@ mod flash_decode;
 mod loader;
 
 pub mod inkling;
+pub mod jit_prewarm;
 pub mod kernels;
 pub mod model;
 pub mod server;
