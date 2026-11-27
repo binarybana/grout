@@ -43,6 +43,11 @@ pub mod dspark_kernels {
         inv_n: f32,
         eps: f32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(tok); src.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let sp = src.partition(const_shape![1, CH]);
@@ -78,6 +83,11 @@ pub mod dspark_kernels {
         src_row0: i32,
         t_len: i32,
     ) {
+        // PDL: every access to an activation buffer is token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { hist.set_token(tok); old.set_token(tok); src.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let c: i32 = pid.0;
         let op_ = old.partition(const_shape![1, 128]);
