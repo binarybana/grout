@@ -2490,16 +2490,23 @@ pub mod inkling_kernels {
         let hp: Tile<i32, { [BS] }> = hash_i32::<BS>(pb);
         let hs: Tile<i32, { [BS] }> = hash_i32::<BS>(xori(hp, sb));
         let h: Tile<i32, { [BS] }> = hash_i32::<BS>(xori(hs, idx));
-        // u = (top 24 bits + 0.5) / 2^24, strictly inside (0, 1).
-        let s8: Tile<i32, { [BS] }> = constant(8i32, const_shape![BS]);
-        let lo24: Tile<i32, { [BS] }> = constant(0xffffffi32, const_shape![BS]);
-        let h24: Tile<i32, { [BS] }> = andi(shri(h, s8), lo24);
-        let h24f: Tile<f32, { [BS] }> = itof(h24, rounding::NearestEven);
+        // u = (top 23 bits + 0.5) / 2^23, strictly inside (0, 1) in f32.
+        // Not 24 bits: h + 0.5 needs 25 significant bits above 2^23 and
+        // rounds, so u came out exactly 1.0 for one hash in 2^24, giving
+        // g = +inf; over 200K vocabulary entries that replaced ~1.2% of all
+        // sampled tokens with a uniformly random one. `e` is also clamped
+        // above 0 in case `log` rounds 1 - 2^-24 to 0.
+        let s9: Tile<i32, { [BS] }> = constant(9i32, const_shape![BS]);
+        let lo23: Tile<i32, { [BS] }> = constant(0x7fffffi32, const_shape![BS]);
+        let h23: Tile<i32, { [BS] }> = andi(shri(h, s9), lo23);
+        let h23f: Tile<f32, { [BS] }> = itof(h23, rounding::NearestEven);
         let half: Tile<f32, { [BS] }> = constant(0.5f32, const_shape![BS]);
-        let ulp: Tile<f32, { [BS] }> = constant(5.9604645e-8f32, const_shape![BS]);
-        let u: Tile<f32, { [BS] }> = (h24f + half) * ulp;
+        let ulp: Tile<f32, { [BS] }> = constant(1.1920929e-7f32, const_shape![BS]);
+        let u: Tile<f32, { [BS] }> = (h23f + half) * ulp;
         let zero: Tile<f32, { [BS] }> = constant(0.0f32, const_shape![BS]);
-        let g: Tile<f32, { [BS] }> = zero - log(zero - log(u));
+        let e_min: Tile<f32, { [BS] }> = constant(1.4901161e-8f32, const_shape![BS]);
+        let e: Tile<f32, { [BS] }> = max_tile(zero - log(u), e_min);
+        let g: Tile<f32, { [BS] }> = zero - log(e);
         let itb: Tile<f32, { [BS] }> = broadcast_scalar(inv_t, const_shape![BS]);
         let sample: Tile<bool, { [BS] }> = gt_tile(itb, zero);
         let score: Tile<f32, { [BS] }> = select(sample, z * itb + g, z);

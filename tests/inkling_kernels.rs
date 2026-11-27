@@ -803,3 +803,55 @@ fn load_conversions_match_host_bit_for_bit() -> Result<()> {
     assert_eq!((bad_s, bad_q), (0, 0), "Q8_0 scale / code mismatches");
     Ok(())
 }
+
+/// Empirical distribution of the device sampler over the full Inkling
+/// vocabulary against the exact softmax(softcap(logits) / T): chi-square
+/// over the top tokens plus the tail as one bucket, and the tail mass on its
+/// own. Ran with `--nocapture` this prints the numbers.
+#[test]
+fn logits_select_matches_softmax_full_vocab() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let vocab = 200_058usize;
+    // A peaked head over a long tail (about 13% of the mass at bg = -2,
+    // almost none at bg = -12), like a confident LM step.
+    let head = [(101usize, 14.0f32), (70_001, 13.0), (150_000, 12.0), (7, 10.5), (199_999, 9.0)];
+    for &(temp, seed, bg) in &[(1.0f32, 12345i32, -2.0f32), (1.0, 999, -12.0), (0.6, -77, -2.0)] {
+        let mut logits: Vec<f32> = lcg(3, vocab, 4.0).iter().map(|x| x + bg).collect();
+        for &(i, l) in &head {
+            logits[i] = l;
+        }
+        let capped: Vec<f64> = logits.iter().map(|&x| 30.0 * (x as f64 / 30.0).tanh()).collect();
+        let mx = capped.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let w: Vec<f64> = capped.iter().map(|z| ((z - mx) / temp as f64).exp()).collect();
+        let tot: f64 = w.iter().sum();
+        let p: Vec<f64> = head.iter().map(|&(i, _)| w[i] / tot).collect();
+        let p_tail = 1.0 - p.iter().sum::<f64>();
+        let n = 20_000usize;
+        let mut counts = vec![0usize; head.len() + 1];
+        for i in 0..n {
+            let (tok, _) = select_token(&s, &logits, 1.0 / temp, seed, i as i32)?;
+            let k = head.iter().position(|&(h, _)| h == tok as usize).unwrap_or(head.len());
+            counts[k] += 1;
+        }
+        let mut chi2 = 0.0;
+        for (k, &c) in counts.iter().enumerate() {
+            let e = n as f64 * if k < head.len() { p[k] } else { p_tail };
+            chi2 += (c as f64 - e).powi(2) / e;
+        }
+        let tail = counts[head.len()] as f64 / n as f64;
+        let sd = (p_tail * (1.0 - p_tail) / n as f64).sqrt();
+        eprintln!(
+            "T={temp} bg={bg}: counts {counts:?}, expected {:?}; tail {tail:.5} vs {p_tail:.5} \
+             ({:.1} sd); chi2 {chi2:.1} (5 dof, p=0.001 at 20.5)",
+            p.iter().chain([p_tail].iter()).map(|q| (q * n as f64).round()).collect::<Vec<_>>(),
+            (tail - p_tail) / sd,
+        );
+        // The tail bucket's expected count is ~0 at bg = -12, where
+        // chi-square means nothing: bound the tail directly.
+        assert!((tail - p_tail).abs() < 5.0 * sd + 5.0 / n as f64, "T={temp} bg={bg}: tail {tail} vs {p_tail}");
+        if bg > -5.0 {
+            assert!(chi2 < 20.5, "T={temp}: chi2 {chi2}");
+        }
+    }
+    Ok(())
+}

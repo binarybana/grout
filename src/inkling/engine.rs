@@ -67,7 +67,7 @@ use cutile::cuda_core::{
 use cutile::cuda_core::{f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::Tensor;
 use cutile::tile_kernel::TileKernel;
-use rand::Rng;
+use rand::{Rng, SeedableRng};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -636,6 +636,19 @@ pub struct SamplingParams {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    /// Drop tokens whose probability (at `temperature`) is below `min_p`
+    /// times the top token's; 0 disables.
+    pub min_p: f32,
+    /// Seeds the sampler for a reproducible stream; `None` draws from the OS.
+    pub seed: Option<u64>,
+}
+
+impl SamplingParams {
+    /// Whether selection needs the logits on the host (any truncation
+    /// beyond plain temperature).
+    fn needs_host(&self) -> bool {
+        self.temperature > 0.0 && (self.top_k > 0 || self.top_p < 1.0 || self.min_p > 0.0)
+    }
 }
 
 impl Default for SamplingParams {
@@ -645,6 +658,8 @@ impl Default for SamplingParams {
             temperature: 1.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
+            seed: None,
         }
     }
 }
@@ -3173,12 +3188,13 @@ impl InklingEngine {
         if self.dspark.is_some() && greedy {
             return self.generate_ids_speculative_streaming(ids, max_new_tokens, on_token);
         }
-        let mut rng = rand::thread_rng();
+        let mut rng = match self.sampling.and_then(|sp| sp.seed) {
+            Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
+            None => rand::rngs::StdRng::from_entropy(),
+        };
         // Greedy and plain temperature sampling select on the device; top-k /
-        // top-p sampling reads the logits back and picks on the host.
-        let host_sampling = self
-            .sampling
-            .filter(|sp| sp.temperature > 0.0 && (sp.top_k > 0 || sp.top_p < 1.0));
+        // top-p / min-p sampling reads the logits back and picks on the host.
+        let host_sampling = self.sampling.filter(SamplingParams::needs_host);
         let inv_temp = match self.sampling {
             Some(sp) if sp.temperature > 0.0 && host_sampling.is_none() => 1.0 / sp.temperature,
             _ => 0.0,
@@ -3232,7 +3248,8 @@ impl InklingEngine {
 }
 
 
-/// Host-side sampling with top-k / top-p from softcapped logits.
+/// Host-side sampling from softcapped logits: softmax at `temperature`, then
+/// top-k, top-p and min-p truncation (transformers' warper order).
 fn pick(sp: SamplingParams, logits: &[f32], rng: &mut impl Rng) -> u32 {
     if sp.temperature <= 0.0 {
         return argmax(logits) as u32;
@@ -3252,28 +3269,31 @@ fn pick(sp: SamplingParams, logits: &[f32], rng: &mut impl Rng) -> u32 {
     if sp.top_k > 0 {
         cand.truncate(sp.top_k);
     }
-    let max = cand[0].1;
-    let mut probs: Vec<f32> = cand
+    let mut probs: Vec<f64> = cand
         .iter()
-        .map(|(_, l)| ((l - max) / sp.temperature).exp())
+        .map(|(_, l)| (((l - max) / sp.temperature) as f64).exp())
         .collect();
-    let total: f32 = probs.iter().sum();
+    let total: f64 = probs.iter().sum();
     probs.iter_mut().for_each(|p| *p /= total);
+    // Each truncation keeps a prefix of the sorted candidates.
+    let mut keep = probs.len();
     if sp.top_p < 1.0 {
         let mut acc = 0.0;
-        let mut keep = probs.len();
         for (i, p) in probs.iter().enumerate() {
             acc += p;
-            if acc >= sp.top_p {
+            if acc >= sp.top_p as f64 {
                 keep = i + 1;
                 break;
             }
         }
-        probs.truncate(keep);
-        let s: f32 = probs.iter().sum();
-        probs.iter_mut().for_each(|p| *p /= s);
     }
-    let mut r: f32 = rng.r#gen();
+    if sp.min_p > 0.0 {
+        let cut = sp.min_p as f64 * probs[0];
+        keep = keep.min(probs.iter().take_while(|&&p| p >= cut).count().max(1));
+    }
+    probs.truncate(keep);
+    let s: f64 = probs.iter().sum();
+    let mut r: f64 = rng.r#gen::<f64>() * s;
     for (i, p) in probs.iter().enumerate() {
         r -= p;
         if r <= 0.0 {
@@ -3304,5 +3324,85 @@ mod tests {
         assert!(NUM_SLOTS <= 32);
         assert_eq!(HIDDEN % CHUNK, 0);
         assert_eq!(weights::KV_DYN_COLS, 32);
+    }
+
+    /// Exact truncated softmax for `pick`'s parameters, by brute force.
+    fn exact(sp: SamplingParams, logits: &[f32]) -> Vec<f64> {
+        let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let w: Vec<f64> = logits.iter().map(|&l| ((l as f64 - mx) / sp.temperature as f64).exp()).collect();
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+        if sp.top_k > 0 {
+            order.truncate(sp.top_k);
+        }
+        let tot: f64 = order.iter().map(|&i| w[i]).sum();
+        let mut keep = Vec::new();
+        let mut acc = 0.0;
+        for &i in &order {
+            keep.push(i);
+            acc += w[i] / tot;
+            if sp.top_p < 1.0 && acc >= sp.top_p as f64 {
+                break;
+            }
+        }
+        let top = w[keep[0]];
+        keep.retain(|&i| w[i] >= sp.min_p as f64 * top);
+        let mut p = vec![0.0; logits.len()];
+        let s: f64 = keep.iter().map(|&i| w[i]).sum();
+        for &i in &keep {
+            p[i] = w[i] / s;
+        }
+        p
+    }
+
+    /// `pick`'s empirical distribution against the exact one: chi-square
+    /// over the tokens with expected count >= 5, the rest pooled, and no
+    /// excluded token ever drawn.
+    #[test]
+    fn host_sampler_matches_exact_distribution() {
+        let logits: Vec<f32> = (0..5000u32)
+            .map(|i| {
+                let h = i.wrapping_mul(2654435761) >> 8;
+                (h % 1000) as f32 / 100.0 - 8.0 + if i % 97 == 0 { 6.0 } else { 0.0 }
+            })
+            .collect();
+        let base = SamplingParams::default();
+        let cases = [
+            SamplingParams { temperature: 1.0, ..base },
+            SamplingParams { temperature: 0.7, top_p: 0.9, ..base },
+            SamplingParams { temperature: 1.0, top_k: 20, ..base },
+            SamplingParams { temperature: 1.0, min_p: 0.05, ..base },
+            SamplingParams { temperature: 0.6, top_p: 0.95, min_p: 0.1, top_k: 50, ..base },
+        ];
+        let n = 100_000usize;
+        for (ci, sp) in cases.iter().enumerate() {
+            let want = exact(*sp, &logits);
+            let mut rng = rand::rngs::StdRng::seed_from_u64(ci as u64);
+            let mut got = vec![0usize; logits.len()];
+            for _ in 0..n {
+                got[pick(*sp, &logits, &mut rng) as usize] += 1;
+            }
+            let (mut chi2, mut dof, mut pool_e, mut pool_o) = (0.0, 0usize, 0.0, 0.0);
+            for (i, &p) in want.iter().enumerate() {
+                let e = p * n as f64;
+                if p == 0.0 {
+                    assert_eq!(got[i], 0, "case {ci}: sampled excluded token {i}");
+                } else if e >= 5.0 {
+                    chi2 += (got[i] as f64 - e).powi(2) / e;
+                    dof += 1;
+                } else {
+                    pool_e += e;
+                    pool_o += got[i] as f64;
+                }
+            }
+            if pool_e > 0.0 {
+                chi2 += (pool_o - pool_e).powi(2) / pool_e;
+                dof += 1;
+            }
+            // Chi-square has mean dof and sd sqrt(2 dof): allow 5 sd.
+            let bound = dof as f64 + 5.0 * (2.0 * dof as f64).sqrt();
+            eprintln!("case {ci}: chi2 {chi2:.1} over {dof} cells (bound {bound:.1})");
+            assert!(chi2 < bound, "case {ci}: chi2 {chi2:.1} over {dof} cells");
+        }
     }
 }

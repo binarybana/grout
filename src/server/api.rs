@@ -41,6 +41,11 @@ pub struct ChatRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<i64>,
+    /// min-p truncation (vLLM / llama.cpp extension).
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
     /// A named level (`none`..`max`) or a number in `[0, 0.99]`.
     #[serde(default)]
     pub reasoning_effort: Option<Json>,

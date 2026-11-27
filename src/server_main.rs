@@ -58,6 +58,10 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     top_k: usize,
 
+    /// Default min-p when a request sets none (0 disables).
+    #[arg(long, default_value_t = 0.0)]
+    min_p: f32,
+
     /// Default thinking effort when a request sets none (none, minimal, low,
     /// medium, high, xhigh, max, or a number in [0, 0.99]). Unset leaves the
     /// template's default (0.9).
@@ -92,11 +96,13 @@ async fn main() -> Result<()> {
         Ok(x) => serde_json::json!(x),
         Err(_) => serde_json::json!(e.trim()),
     });
-    let default_sampling = (args.temperature > 0.0).then_some(SamplingParams {
+    let default_sampling = SamplingParams {
         temperature: args.temperature,
         top_k: args.top_k,
         top_p: args.top_p,
-    });
+        min_p: args.min_p,
+        seed: None,
+    };
 
     let jobs = worker::spawn(
         WorkerConfig {

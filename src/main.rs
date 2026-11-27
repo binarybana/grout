@@ -62,6 +62,14 @@ struct Args {
     #[arg(long, default_value_t = 1.0)]
     top_p: f32,
 
+    /// Inkling only: min-p cutoff for sampling (0 disables).
+    #[arg(long, default_value_t = 0.0)]
+    min_p: f32,
+
+    /// Inkling only: sampling seed (default: random).
+    #[arg(long)]
+    seed: Option<u64>,
+
     /// Inkling only: speculative greedy decoding with the checkpoint's DSpark
     /// draft head (`mtp.safetensors`). Ignored with --sample.
     #[arg(long, default_value_t = false)]
@@ -94,7 +102,13 @@ fn run_inkling(args: &Args) -> Result<()> {
     engine.set_chat_template_enabled(!args.raw_prompt);
     engine.set_reasoning_effort(parse_reasoning_effort(&args.reasoning_effort)?)?;
     if args.sample {
-        engine.set_sampling(Some(SamplingParams { temperature: args.temperature, top_k: args.top_k, top_p: args.top_p }));
+        engine.set_sampling(Some(SamplingParams {
+            temperature: args.temperature,
+            top_k: args.top_k,
+            top_p: args.top_p,
+            min_p: args.min_p,
+            seed: args.seed,
+        }));
     }
     if args.device_argmax || args.profile {
         eprintln!("note: --device-argmax and --profile apply to the Qwen3 engine only");

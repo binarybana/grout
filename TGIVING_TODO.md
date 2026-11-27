@@ -5,7 +5,7 @@ Items saved for later (2026-11-26). Inkling performance background is in
 
 Order: 4 (numerics: its KL harness gates 2's KV formats and 3's weight file,
 and the long-prompt gate failure may be a bug), then 1, 3, 2, 7. Done: 1, 3
-(7-8 s startup; 1-2 s only with the checkpoint in page cache), 4, 5, 6.
+(7-8 s startup; 1-2 s only with the checkpoint in page cache), 4, 5, 6, 7.
 
 ## 1. N-gram speculator, combined with the DSpark (MTP) drafter
 
@@ -286,6 +286,102 @@ JIT results (2026-11-26, `jit` workspace `../grout-jit`):
 - Listening first and warming up in the background would also work now
   (the warmup itself is 0.5 s), but it doesn't make the first fast response
   arrive any sooner.
+
+## 4. Numerics study against the gold reference
+
+Gold reference: transformers fp32 via `scripts/inkling_reference.py`
+(`--dtype float32`; run under `systemd-run --user --scope -p MemoryMax=24G`,
+see the inkling-validation notes; stock loading OOMs the machine).
+- Known: decode logits rel err mean 1.6e-2 (short) / 5.0e-2 (long), and the
+  long-prompt run fails the test's 0.03 decode-mean gate.
+- Metrics: per-token KL divergence and top-1 agreement over a corpus
+  (teacher-forced), like llama.cpp's KLD runs, so the numbers compare to
+  UD-Q4_K_XL / UD-Q8_K_XL.
+- Coverage: short and long contexts, past 1024 (window, ring wrap) and 8192
+  (log-scaled queries), 32K+; prefill at several chunk sizes, decode, MTP
+  verify, session resume.
+- Attribution: which approximation costs what (two-term FP4 / MXFP8
+  activations in prefill MoE, Q8_0 dense weights, f16 for the rest, f16 KV).
+
+Results (2026-11-26; full tables in `src/inkling/NUMERICS.md`). Harness: `scripts/inkling_kld_reference.py` (fp32
+top-256 reference; `--emulate`, `--kv` round the reference like grout would)
+and `examples/inkling_kld.rs` (scores grout's prefill / decode / verify).
+KL(fp32 || x), 4K wikitext unless noted:
+- grout: 1.4-1.55e-3, top-1 ~98.2%, about the same for prefill at chunks
+  256-4096, decode, verify, and verify with partial commits (rollback is clean).
+- Isolated: Q8_0 q/k/v/o 1.40e-3 (all of it); Q8_0 head 1e-5; f16 for the
+  rest 4e-7; grout's kernels (incl. FP4 prefill activations) add ~1-3e-4.
+  transformers bf16 is 1.9e-3.
+- 16K: KL rises past 8192 (wikitext 3.2e-3) and the code corpus has outliers
+  (pos 13657: KL ~7), but Q8_0 emulation and transformers bf16 show the same,
+  so they are sensitive positions, not grout bugs. The long-prompt rel-err
+  gate failure is that sensitivity, not a correctness bug.
+- The fp32 reference OOMs past ~20K tokens (KV growth); deeper checks have to
+  be grout against grout.
+
+## 5. Clean up the uncommitted files
+
+The default workspace (`/home/jason/src/grout`, on top of `inkling-combined`)
+has uncommitted Qwen3-side edits: `src/kernels.rs`, `src/model.rs`,
+`examples/inkling_step_bench.rs` (22+/38-). Decide whether to keep them
+(describe and split into their own change) or abandon them. Also clean up the
+`perf` workspace (`../grout-perf`), whose work has landed on
+`inkling-combined` as `kxypozpy`.
+
+## 6. System-wide CLAUDE.md: always jj, never git (done 2026-11-26)
+
+Added to `~/.claude/CLAUDE.md`: use `jj` for all version
+control (status, diff, log, commits, workspaces, rebases), never `git`, even in
+colocated repos.
+
+## 7. Fix sampling: agents shouldn't need temperature 0
+
+**Done (2026-11-27): it was a sampler bug, not the model.** The device
+Gumbel-max sampler (`logits_select`, `kernels.rs`) built its uniform as
+`(h24 + 0.5) / 2^24` in f32. Above 2^23, `h24 + 0.5` needs 25 bits and
+rounds, so `h24 = 2^24 - 1` gave `u = 1.0` and noise `-log(-log u) = +inf`:
+that token won whatever its logit. Over 200,058 vocabulary entries this
+replaced 1.19% of all sampled tokens with a uniformly random one, mostly
+non-Latin script pieces, which is the garbage seen in tool arguments.
+- Evidence: `tests/inkling_kernels.rs`
+  `logits_select_matches_softmax_full_vocab` (full vocab, 20K draws). Before
+  the fix, tail mass 1.16% against 0.0014% expected (440 sd). After: tail
+  within 1.5 sd and chi-square 7.1-7.6 on 5 dof, at T = 1 and 0.6. The old
+  5000-token test missed it (one bad draw per ~3400).
+- Fix: 23-bit uniform (max 1 - 2^-24, exact in f32), with `-log u` floored
+  above 0.
+- Host sampler (`pick`, top-k / top-p): it was correct. It's now f64, applies
+  min-p after top-p (transformers' order), and has a chi-square unit test
+  against the exact truncated softmax (5 settings, 100K draws each).
+- Plumbing checked: request temperature / top_p / top_k are honored, and
+  `--temperature` / `--top-p` set the defaults. pi sends no temperature, so
+  the server defaults apply. Speculative decoding stays greedy-only and
+  uploads `inv_temp = 0` itself. Sampled and greedy decoding share one
+  `select_next` on the same logits buffer; only `inv_temp` differs.
+- Added `min_p` and `seed` (request fields; `--min-p` on both CLIs, `--seed`
+  on `grout`). A request that sets only a temperature now gets the server's
+  top-k / top-p / min-p defaults.
+- Gate: pi on two tasks, every run an independent random seed. `inventory`
+  fixes 5 bugs in a small module (`gate.sh`). `ledger` implements 6 functions
+  from docstrings (`gate2.sh`). Both use the scratchpad `sampling/` dir from
+  the 2026-11-27 session.
+
+  | setting | inventory | ledger | decode t/s |
+  |---|---|---|---|
+  | pre-fix binary, T=1 | 2/5 | 0/5 | 142 |
+  | fixed, T=1 top_p=1 (defaults) | 13/13 | 10/10 | 141 |
+  | greedy | 10/10 | 10/10 | 147 |
+  | greedy + `--mtp` | 5/5 | - | - |
+  | fixed, T=1 min_p=0.05 | - | 10/10 | 111 (host path) |
+
+  The pre-fix failures were tool calls like `{"name قطع","args":...}` and
+  `{"nameGuangxi",...}`.
+- Defaults unchanged (T=1, top_p=1, as in generation_config.json): with the
+  fix they match greedy and stay on the fast device path. min-p is available
+  but costs ~21% decode on the host path, with no measured benefit here.
+- Left: (a) rejection sampling, so sampled requests keep the DSpark / n-gram
+  speedup; (b) device-side top-p / min-p, if anyone uses them (a second
+  pass with the max from `select_reduce` would do min-p).
 
 ## 4. Numerics study against the gold reference
 

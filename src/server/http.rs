@@ -28,8 +28,10 @@ pub struct AppState {
     pub max_seq: usize,
     /// Template `reasoning_effort` when a request sets none.
     pub default_effort: Option<JsonValue>,
-    /// Sampling when a request sets no temperature.
-    pub default_sampling: Option<SamplingParams>,
+    /// Sampling when a request sets no temperature (greedy when its
+    /// temperature is 0); its top-k / top-p / min-p also apply to requests
+    /// that set only a temperature.
+    pub default_sampling: SamplingParams,
     pub verbose: bool,
 }
 
@@ -103,15 +105,25 @@ fn prepare(st: &AppState, req: &ChatRequest) -> Result<Prepared, Response> {
     let max_new_tokens = req.max_new_tokens().unwrap_or(room).clamp(1, room);
     let sampling = match req.temperature {
         Some(t) if t <= 0.0 => None,
-        Some(t) => Some(SamplingParams {
-            temperature: t,
-            top_k: req.top_k.filter(|&k| k > 0).map_or(0, |k| k as usize),
-            top_p: req.top_p.unwrap_or(1.0).clamp(0.0, 1.0),
-        }),
-        None => st.default_sampling.map(|sp| SamplingParams {
+        // A request temperature without top_k / top_p / min_p gets the
+        // server's truncation defaults, so `--top-p` / `--min-p` also cover
+        // clients that send a temperature alone.
+        Some(t) => {
+            let d = st.default_sampling;
+            Some(SamplingParams {
+                temperature: t,
+                top_k: req.top_k.filter(|&k| k > 0).map_or(d.top_k, |k| k as usize),
+                top_p: req.top_p.unwrap_or(d.top_p).clamp(0.0, 1.0),
+                min_p: req.min_p.unwrap_or(d.min_p).clamp(0.0, 1.0),
+                seed: req.seed,
+            })
+        }
+        None => Some(st.default_sampling).filter(|sp| sp.temperature > 0.0).map(|sp| SamplingParams {
             temperature: sp.temperature,
             top_k: req.top_k.filter(|&k| k > 0).map_or(sp.top_k, |k| k as usize),
-            top_p: req.top_p.unwrap_or(sp.top_p),
+            top_p: req.top_p.unwrap_or(sp.top_p).clamp(0.0, 1.0),
+            min_p: req.min_p.unwrap_or(sp.min_p).clamp(0.0, 1.0),
+            seed: req.seed,
         }),
     };
     Ok(Prepared { ids, max_new_tokens, sampling })
