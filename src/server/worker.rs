@@ -73,6 +73,9 @@ pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Send
 }
 
 fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
+    // Compile the kernels the last run recorded on a thread pool while the
+    // weights load, so the warmup below finds them in cuTile's cache.
+    crate::jit_prewarm::start();
     let mut engine = InklingEngine::load(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk)?;
     if cfg.mtp {
         engine.load_mtp()?;
@@ -81,6 +84,9 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     // capture; do it now rather than in the first request.
     let t0 = std::time::Instant::now();
     eprintln!("grout-server: warming up (JIT + graph capture)...");
+    if let Some(r) = crate::jit_prewarm::wait() {
+        eprintln!("grout-server: JIT prewarm: {r} (waited {:.2}s)", t0.elapsed().as_secs_f64());
+    }
     let mut step = WarmupLog::new();
     let ids = engine.encode(&engine.render_prompt("Hello"))?;
     engine.set_sampling(None);
@@ -114,6 +120,9 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     }
     engine.reset()?;
     step.finish();
+    if let Err(e) = crate::jit_prewarm::record() {
+        eprintln!("grout-server: JIT manifest not written: {e:#}");
+    }
     eprintln!("grout-server: warm in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(engine)
 }

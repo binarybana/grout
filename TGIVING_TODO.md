@@ -4,7 +4,8 @@ Items saved for later (2026-11-26). Inkling performance background is in
 `src/inkling/PERF_TODO.md`.
 
 Order: 4 (numerics: its KL harness gates 2's KV formats and 3's weight file,
-and the long-prompt gate failure may be a bug), then 1, 3, 2. 5 and 6 are done.
+and the long-prompt gate failure may be a bug), then 1, 3, 2, 7. Done: 1, 3
+(7-8 s startup; 1-2 s only with the checkpoint in page cache), 4, 5, 6.
 
 ## 1. N-gram speculator, combined with the DSpark (MTP) drafter
 
@@ -100,6 +101,10 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
   same accuracy, decode +6% at 131K, prefill within ~1.5% of f16. Next: make
   it the default (and expose it in grout-server), check KL at 128K-500K grout
   against grout, then fit and test a >500K session.
+- Lead from the loader work (unchecked): cuTile's `true_div` lowers to an
+  approximate divide that flushes subnormals to zero (plain `/` is the IEEE
+  divide), and the int8 KV quantization in `kv_conv_cache` uses `true_div`.
+  See whether it changes any codes or scales before making int8 the default.
 - Offload old KV pages to host memory, or use sparse / top-k page selection
   for the global layers, if quantization alone isn't enough.
 - Smaller footprint elsewhere at long context: the prefill chunk (~2 GB of
@@ -217,8 +222,70 @@ Plan:
 1. (done) Breakdown, partly cached and cold.
 2. (done without a new format, see above) Streaming loader. A device-format
    file would now only save the 0.93 GB of extra bf16 reads (~0.25 s cold).
-3. JIT: on a warm cache, time stage 1 per kernel (`CUTILE_JIT_TIMING=1`),
-   then choose parallel precompile or background warmup.
+3. (done, `src/jit_prewarm.rs`) JIT: parallel precompile from a manifest.
+
+Combined (merge `vymyzssw`, grout-server --mtp, interleaved with the
+pre-change build, JIT disk cache warm, 4-5 GB of the checkpoint resident):
+
+| | baseline | merged, 12-thread pool | merged, 8-thread pool |
+| --- | --- | --- | --- |
+| `weights::load` | 11.2-12.0 s | 5.8-6.4 s | 5.3-5.4 s |
+| warmup | 19.4 s | 0.5 s | 0.5 s |
+| process start to listening | 33.0-33.8 s | 8.0-8.5 s | 7.3 s |
+
+- Greedy output identical (two 96-token prompts at T=0, through the API).
+- The 12-thread pool slows the streaming load by ~0.5-1 s; 8 threads (the
+  P-core count) is better here, n=2. The pool always finished first (it
+  never made the warmup wait).
+- After any edit to a kernel module, that module's manifest entries are
+  stale: the first start compiles them serially (15.7 s warmup here) and
+  re-records them.
+- Left: ~1 s before the load (tokenizer x2, CUDA init), ~0.5 s DSpark
+  (`load_mtp` still on the host path), 0.5 s warmup runs.
+
+JIT results (2026-11-26, `jit` workspace `../grout-jit`):
+- Yes, cuTile 0.5 compiles different kernels in parallel: the frontend has
+  no global lock (pure-Rust IR, no MLIR context), the in-memory cache is a
+  `DashMap` of single-flight slots, and the module ASTs are built per call
+  on the calling thread. Standalone, all 118 kernels from the disk cache
+  (`examples/jit_prewarm_bench.rs`): 1 thread 19.4 s, 2 9.9 s, 4 5.2 s,
+  8 3.2 s, 12 3.0 s, 24 2.8 s (i9-12900K: 8 P-cores; per-kernel stage 1
+  inflates from ~0.12 s to ~0.4 s past 8 threads). The serial 19.4 s is
+  more than the 15 s stage 1 sum: ~37 ms per kernel goes to re-parsing the
+  module ASTs (`CUDATileModules::from_kernel`), outside the timed stages.
+- How: `jit_prewarm::record()` lists cuTile's L1 keys after warmup
+  (`retain_kernels` with an always-true predicate; all key fields are pub
+  except the source hash, which comes from each module's `_SOURCE_HASH`)
+  and writes `~/.cache/grout/jit_manifest.json`, merged with the previous
+  manifest's still-valid entries. `jit_prewarm::start()` (first thing in
+  `worker::load`) compiles it with the public `compile_from_context` on a
+  niced pool (`GROUT_JIT_PREWARM_THREADS`, default half the CPUs), while
+  the weights load. Same inputs give the same `TileFunctionKey`, so the
+  launch is an L1 hit: in the logs, all 118 key hashes and launch-check
+  counts (`checks_hoisted` etc.) match a natural warmup, the warmup does
+  `jit +0`, and the validator is the one the compile produced, so launch
+  checks are still enforced. An entry whose module source changed is
+  skipped. Greedy output is byte-identical. `GROUT_JIT_PREWARM=0` turns it
+  off.
+- grout-server --mtp, interleaved runs, JIT disk cache warm: warmup 19.6-20.7 s
+  -> 0.5 s; process start to listening 34.2-35.4 s -> 14.9-16.4 s. The pool
+  (4.0-4.4 s on 12 threads) is fully hidden behind the weight load, but
+  slows that load by ~1 s (12.0-13.0 s -> 12.9-13.8 s; 4 threads: ~0.7 s;
+  niceness barely helps, so it is probably contention for memory bandwidth, not CPU).
+  Cold (empty cubin cache): warmup 58.8 s -> 0.5 s, listening 73.5 s -> 17.2 s
+  (tileiras also runs on the pool, 8.9 s).
+- Remaining JIT cost: ~3 s of wall time on 12 threads. It reaches the
+  critical path only once the weight load is faster than that. It could be cut further by
+  (a) dropping the ~48 same-generics variants (upper bound: some differ in
+  tensor spec bits, not only in scalar hints; ~4.7 s of serial stage 1),
+  (b) caching the parsed module ASTs across compiles (needs cuTile:
+  `from_kernel` re-parses the dependency modules on every compile), or (c) a
+  stage 1 cache in cuTile keyed on the `TileFunctionKey` that stores
+  bytecode plus a serialized validator (not prototyped; not needed while
+  the weights take more than 3 s).
+- Listening first and warming up in the background would also work now
+  (the warmup itself is 0.5 s), but it doesn't make the first fast response
+  arrive any sooner.
 
 ## 4. Numerics study against the gold reference
 
@@ -266,3 +333,29 @@ has uncommitted Qwen3-side edits: `src/kernels.rs`, `src/model.rs`,
 Added to `~/.claude/CLAUDE.md`: use `jj` for all version
 control (status, diff, log, commits, workspaces, rebases), never `git`, even in
 colocated repos.
+
+## 7. Fix sampling: agents shouldn't need temperature 0
+
+With grout-server and pi (2026-11-26), agent turns at the checkpoint's
+default sampling (temperature 1.0, top_p 1.0, from
+`generation_config.json`) put garbage tokens into tool-call arguments and
+the task failed; greedy with `--mtp` solved the same task cleanly. The
+prefix cache was ruled out (`tests/inkling_prefix_cache.rs`). Whether the
+sampler is wrong or T=1 is simply too loose for this model was never
+checked.
+- Check the sampler first. Plain temperature samples on the device;
+  top-k / top-p go to the host (`engine.rs`, around the `greedy` /
+  `host_sampling` split, and the host sampler with its 40-temperature
+  floor). Draw many samples from fixed logits and compare the empirical
+  distribution with softmax(logits / T) (KL or chi-square), for both
+  paths. Also check RNG seeding / advancing per step and per verify row,
+  and that sampled decoding reads the same logits as greedy.
+- Compare with the reference: sample the same agent prompts at T=1 in
+  transformers (or a trusted engine) and see how often tool arguments break.
+- If the sampler is right: pick server defaults that work for agents (e.g.
+  lower temperature, top_p 0.95, or min_p), and make sure per-request
+  parameters are honored.
+- Speculative decoding (DSpark, n-gram) is greedy-only, so sampled requests
+  lose its speedup. Add rejection sampling so sampling keeps it.
+- Gate: an agent task run at sampled settings (several seeds) through pi
+  succeeds about as often as greedy.

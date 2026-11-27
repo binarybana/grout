@@ -7,10 +7,10 @@ autobins = false
 
 [dependencies]
 libloading = "0.8"
+libc = "0.2"
 anyhow = "1.0.102"
 clap = { version = "4.5.60", features = ["derive"] }
 memmap2 = "0.9.10"
-libc = "0.2"
 rand = "0.8.5"
 rayon = "1.11.0"
 safetensors = "0.7.0"
