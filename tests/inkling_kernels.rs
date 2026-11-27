@@ -72,6 +72,38 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
+/// Host int8 KV rounding as `kv_conv_cache` with `q8 == 1`: codes, the f16
+/// scale of each 64-channel group, and the f16 values the attention kernels
+/// dequantize the codes to.
+fn q8_kv(c: &[f32]) -> (Vec<i8>, Vec<f16>, Vec<f32>) {
+    let (mut codes, mut scales, mut deq) = (Vec::new(), Vec::new(), Vec::new());
+    for g in c.chunks_exact(64) {
+        let amax = g.iter().fold(0f32, |m, x| m.max(x.abs()));
+        let d16 = f16::from_f32(amax / 127.0);
+        let d = d16.to_f32();
+        scales.push(d16);
+        for &x in g {
+            let q = if d > 0.0 { (x / d).round() as i8 } else { 0 };
+            codes.push(q);
+            deq.push(f16::from_f32(q as f32 * d).to_f32());
+        }
+    }
+    (codes, scales, deq)
+}
+
+/// Device int8 K / V (codes, scales) for `[NKV, rows, HD]` host caches.
+type Kv8 = (Arc<Tensor<i8>>, Arc<Tensor<f16>>, Arc<Tensor<i8>>, Arc<Tensor<f16>>);
+fn up_kv8(s: &Arc<Stream>, k: &[f32], v: &[f32], rows: usize) -> Result<Kv8> {
+    let (kc, ks, _) = q8_kv(k);
+    let (vc, vs, _) = q8_kv(v);
+    Ok((
+        up(s, kc, &[NKV, rows, HD])?,
+        up(s, ks, &[NKV, rows, 2])?,
+        up(s, vc, &[NKV, rows, HD])?,
+        up(s, vs, &[NKV, rows, 2])?,
+    ))
+}
+
 /// Packs a linear `[NKV, max_seq, HD]` cache into a `[NKV, ring, HD]` ring
 /// the way the engine writes it: positions `0..=last` in order, position p
 /// at row `p % ring`, so older positions are overwritten.
@@ -172,8 +204,18 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
     let ring = 1088usize;
     for pos0 in [1490usize, 2] {
         for (splits, min_tiles) in [(1usize, 1i32), (4, 1), (16, 1), (16, 4)] {
-            for (window, ringed) in [(1024usize, false), (1024, true), (0, false)] {
-                let (kd, vd, ring_tiles) = if ringed {
+            for (window, ringed, q8) in
+                [(1024usize, false, false), (1024, true, false), (0, false, false), (0, false, true)]
+            {
+                // int8 global caches: the kernels see the stand-in f16 tiles
+                // and the int8 set; the reference attends to the rounded values.
+                let (kq, vq) = (q8_kv(&k).2, q8_kv(&v).2);
+                let (kref, vref) = if q8 { (&kq, &vq) } else { (&k, &v) };
+                let k8 = if q8 { up_kv8(&s, &k, &v, max_seq)? } else { up_kv8(&s, &vec![0.0; NKV * 64 * HD], &vec![0.0; NKV * 64 * HD], 64)? };
+                let (kd, vd, ring_tiles) = if q8 {
+                    let stub = up(&s, vec![f16::from_f32(0.0); NKV * 64 * HD], &[NKV, 64, HD])?;
+                    (stub.clone(), stub, NO_RING)
+                } else if ringed {
                     let last = pos0 + t_len - 1;
                     (
                         up(&s, f16v(&to_ring(&k, max_seq, ring, last)), &[NKV, ring, HD])?,
@@ -207,6 +249,11 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
                         min_tiles,
                         1.0 / (HD as f32).sqrt(),
                         ring_tiles,
+                        k8.0,
+                        k8.1,
+                        k8.2,
+                        k8.3,
+                        q8 as i32,
                     )
                     .generics(vec![bm.to_string(), "64".to_string(), splits.to_string()])
                     .grid((NKV as u32, splits as u32, 1))
@@ -235,14 +282,14 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
                 for t in 0..t_len {
                     for h in 0..NH {
                         want.extend(host_attention(
-                            &q, &k, &v, &rel, &qs, max_seq, t, h, pos0, window,
+                            &q, kref, vref, &rel, &qs, max_seq, t, h, pos0, window,
                         ));
                     }
                 }
                 let err = max_abs_diff(&got, &want);
                 assert!(
                     err < 2e-3,
-                    "pos0={pos0} splits={splits} min_tiles={min_tiles} window={window} ring={ringed}: max abs err {err}"
+                    "pos0={pos0} splits={splits} min_tiles={min_tiles} window={window} ring={ringed} q8={q8}: max abs err {err}"
                 );
             }
         }
@@ -263,36 +310,57 @@ fn prefill_attention_matches_host() -> Result<()> {
     let qs = lcg(45, t_max * QS_COLS, 3.0);
     // Ring of 18 64-key tiles (>= window + t_len - 1 rows).
     let ring = 1152usize;
-    for (window, ringed) in [(1024usize, false), (1024, true), (0, false)] {
+    // `split`: the global case in two key segments (the int8-cache path's
+    // launches, here over a dequantized copy) carrying the softmax state.
+    let (kq, vq) = (q8_kv(&k).2, q8_kv(&v).2);
+    let rows_p = t_max.next_multiple_of(64);
+    let st_m = Arc::new(api::zeros::<f32>(&[rows_p, NH]).sync_on(&s)?);
+    let st_l = Arc::new(api::zeros::<f32>(&[rows_p, NH]).sync_on(&s)?);
+    let st_acc = Arc::new(api::zeros::<f32>(&[rows_p, NH, HD]).sync_on(&s)?);
+    for (window, ringed, split) in [(1024usize, false, false), (1024, true, false), (0, false, false), (0, false, true)] {
         let out = Arc::new(api::zeros::<f16>(&[t_max, NH * HD]).sync_on(&s)?);
         let last = pos0 + t_len - 1;
+        let (kref, vref) = if split { (&kq, &vq) } else { (&k, &v) };
         let (kc, vc, rows, ring_tiles) = if ringed {
             (to_ring(&k, max_seq, ring, last), to_ring(&v, max_seq, ring, last), ring, (ring / 64) as i32)
         } else {
-            (k.clone(), v.clone(), max_seq, NO_RING)
+            (kref.clone(), vref.clone(), max_seq, NO_RING)
         };
-        unsafe {
-            attention_prefill(
-                out.clone(),
-                up(&s, f16v(&q), &[t_max, NH, HD])?,
-                up(&s, f16v(&kc), &[NKV, rows, HD])?,
-                up(&s, f16v(&vc), &[NKV, rows, HD])?,
-                up(&s, rel.clone(), &[t_max, NH, REL])?,
-                up(&s, qs.clone(), &[t_max, QS_COLS])?,
-                up(&s, vec![pos0 as i32], &[1])?,
-                t_len as f32,
-                window as i32,
-                (NH / NKV) as i32,
-                NH as i32,
-                REL as i32,
-                (QS_GATE / HD) as i32,
-                QS_SINK as i32,
-                1.0 / (HD as f32).sqrt(),
-                ring_tiles,
-            )
-            .generics(vec!["64".to_string(), "64".to_string()])
-            .grid((t_len.div_ceil(64) as u32, NH as u32, 1))
-            .sync_on(&s)?;
+        let total = last / 64 + 1;
+        let segments: Vec<(usize, usize)> = if split { vec![(0, 12), (12, total)] } else { vec![(0, 1 << 23)] };
+        let (kd, vd) = (up(&s, f16v(&kc), &[NKV, rows, HD])?, up(&s, f16v(&vc), &[NKV, rows, HD])?);
+        for (i, &(s0, s1)) in segments.iter().enumerate() {
+            unsafe {
+                attention_prefill(
+                    out.clone(),
+                    up(&s, f16v(&q), &[t_max, NH, HD])?,
+                    kd.clone(),
+                    vd.clone(),
+                    up(&s, rel.clone(), &[t_max, NH, REL])?,
+                    up(&s, qs.clone(), &[t_max, QS_COLS])?,
+                    up(&s, vec![pos0 as i32], &[1])?,
+                    t_len as f32,
+                    window as i32,
+                    (NH / NKV) as i32,
+                    NH as i32,
+                    REL as i32,
+                    (QS_GATE / HD) as i32,
+                    QS_SINK as i32,
+                    1.0 / (HD as f32).sqrt(),
+                    ring_tiles,
+                    0.0,
+                    s0 as f32,
+                    s1 as f32,
+                    st_m.clone(),
+                    st_l.clone(),
+                    st_acc.clone(),
+                    (i == 0) as i32,
+                    (i + 1 == segments.len()) as i32,
+                )
+                .generics(vec!["64".to_string(), "64".to_string()])
+                .grid((t_len.div_ceil(64) as u32, NH as u32, 1))
+                .sync_on(&s)?;
+            }
         }
         let got: Vec<f32> = out
             .to_host_vec()
@@ -303,13 +371,14 @@ fn prefill_attention_matches_host() -> Result<()> {
         let mut worst = 0f32;
         for t in 0..t_len {
             for h in 0..NH {
-                let want = host_attention(&q, &k, &v, &rel, &qs, max_seq, t, h, pos0, window);
+                let (kref, vref) = if split { (&kq, &vq) } else { (&k, &v) };
+                let want = host_attention(&q, kref, vref, &rel, &qs, max_seq, t, h, pos0, window);
                 let g = &got[(t * NH + h) * HD..][..HD];
                 worst = worst.max(max_abs_diff(g, &want));
             }
         }
         // P is rounded to f16 for the PV MMA.
-        assert!(worst < 5e-3, "window={window} ring={ringed}: max abs err {worst}");
+        assert!(worst < 5e-3, "window={window} ring={ringed} split={split}: max abs err {worst}");
     }
     Ok(())
 }

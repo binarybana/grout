@@ -63,6 +63,10 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
   96.8%). Quantizing the sliding rings too roughly doubles int8's cost.
   Goal: >500K tokens on the 5090. ~10 GiB is free for global KV, so int8g64
   fits to ~600K; 1M needs int4 (or a smaller prefill chunk and rings).
+  Done: `GROUT_INKLING_KV=int8` (see `src/inkling/NUMERICS.md`): about the
+  same accuracy, decode +6% at 131K, prefill within ~1.5% of f16. Next: make
+  it the default (and expose it in grout-server), check KL at 128K-500K grout
+  against grout, then fit and test a >500K session.
 - Offload old KV pages to host memory, or use sparse / top-k page selection
   for the global layers, if quantization alone isn't enough.
 - Smaller footprint elsewhere at long context: the prefill chunk (~2 GB of

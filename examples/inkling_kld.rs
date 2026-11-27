@@ -37,9 +37,24 @@ enum Mode {
 struct Args {
     #[arg(long, default_value = "../hf_models/inkling_2_mini")]
     model: PathBuf,
-    /// Reference dump from `scripts/inkling_kld_reference.py`.
-    #[arg(long = "ref")]
-    reference: PathBuf,
+    /// Reference dump from `scripts/inkling_kld_reference.py` (or `--save-ref`).
+    #[arg(long = "ref", required_unless_present = "save_ref")]
+    reference: Option<PathBuf>,
+    /// Instead of scoring, write this run's own top-k as a reference dump
+    /// (prefill path over `--text-file`), for grout-against-grout checks past
+    /// the fp32 reference's context limit.
+    #[arg(long, requires = "text_file")]
+    save_ref: Option<PathBuf>,
+    /// `--save-ref`: UTF-8 corpus, tokenized raw.
+    #[arg(long)]
+    text_file: Option<PathBuf>,
+    /// `--save-ref`: corpus tokens to use, after skipping `--offset`.
+    #[arg(long, default_value_t = 131072)]
+    tokens: usize,
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    #[arg(long, default_value_t = 256)]
+    topk: usize,
     #[arg(long, value_enum, default_value = "prefill")]
     mode: Mode,
     /// Prefill chunk (the engine's t_max).
@@ -152,12 +167,76 @@ fn report(label: &str, s: &[Score], r: &Reference) {
     );
 }
 
+/// `--save-ref`: this run's top-k log-probs, in the reference file format.
+fn save_reference(args: &Args, out: &PathBuf) -> Result<()> {
+    use safetensors::{Dtype, tensor::TensorView};
+    let text = std::fs::read_to_string(args.text_file.as_ref().expect("clap requires it"))?;
+    let max_seq = (args.tokens + 64).next_multiple_of(1024);
+    let mut engine = InklingEngine::load(&args.model, max_seq, args.chunk)?;
+    let all = engine.encode(&text)?;
+    ensure!(all.len() >= args.offset + args.tokens, "corpus has {} tokens", all.len());
+    let ids = all[args.offset..args.offset + args.tokens].to_vec();
+    let (t, k) = (ids.len(), args.topk);
+    let vocab = engine.config().text.unpadded_vocab_size;
+    let (mut topk_ids, mut topk_lp) = (vec![0i32; t * k], vec![0f32; t * k]);
+    let (mut tail, mut next_lp) = (vec![0f32; t], vec![0f32; t - 1]);
+    engine.reset()?;
+    let start = Instant::now();
+    engine.feed_all_logits(&ids, &mut |pos, rows| {
+        let rows: Vec<(Vec<i32>, Vec<f32>, f32, f32)> = rows
+            .par_chunks_exact(vocab)
+            .enumerate()
+            .map(|(i, l)| {
+                let max = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+                let lse = max + l.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln();
+                let mut idx: Vec<usize> = (0..l.len()).collect();
+                idx.select_nth_unstable_by(k, |&a, &b| l[b].total_cmp(&l[a]));
+                idx.truncate(k);
+                idx.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+                let lps: Vec<f32> = idx.iter().map(|&j| (l[j] as f64 - lse) as f32).collect();
+                let mass: f64 = lps.iter().map(|&x| (x as f64).exp()).sum();
+                let nxt = ids.get(pos + i + 1).map_or(0.0, |&n| (l[n as usize] as f64 - lse) as f32);
+                (idx.iter().map(|&j| j as i32).collect(), lps, (1.0 - mass).max(0.0) as f32, nxt)
+            })
+            .collect();
+        for (i, (ti, tl, ta, nx)) in rows.into_iter().enumerate() {
+            let p = pos + i;
+            topk_ids[p * k..(p + 1) * k].copy_from_slice(&ti);
+            topk_lp[p * k..(p + 1) * k].copy_from_slice(&tl);
+            tail[p] = ta;
+            if p + 1 < t {
+                next_lp[p] = nx;
+            }
+        }
+        Ok(())
+    })?;
+    let ids64: Vec<u8> = ids.iter().flat_map(|&x| (x as i64).to_le_bytes()).collect();
+    let tid: Vec<u8> = topk_ids.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let tlp: Vec<u8> = topk_lp.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let tl: Vec<u8> = tail.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let nl: Vec<u8> = next_lp.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let views = vec![
+        ("input_ids", TensorView::new(Dtype::I64, vec![t], &ids64)?),
+        ("topk_ids", TensorView::new(Dtype::I32, vec![t, k], &tid)?),
+        ("topk_logprobs", TensorView::new(Dtype::F32, vec![t, k], &tlp)?),
+        ("tail_mass", TensorView::new(Dtype::F32, vec![t], &tl)?),
+        ("next_logprob", TensorView::new(Dtype::F32, vec![t - 1], &nl)?),
+    ];
+    safetensors::serialize_to_file(views, None, out)?;
+    let ppl = (-next_lp.iter().map(|&x| x as f64).sum::<f64>() / (t - 1) as f64).exp();
+    println!("wrote {} ({t} tokens, top-{k}, ppl {ppl:.3}) in {:.0}s", out.display(), start.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    let r = load_reference(&args.reference)?;
+    if let Some(out) = &args.save_ref {
+        return save_reference(&args, out);
+    }
+    let r = load_reference(args.reference.as_ref().expect("clap requires it"))?;
     let t = r.ids.len();
     ensure!(t >= 2, "reference has {t} tokens");
-    let max_seq = (t + 64).next_power_of_two().max(1024);
+    let max_seq = (t + 64).next_multiple_of(1024);
     let mut engine = InklingEngine::load(&args.model, max_seq, args.chunk)?;
     engine.reset()?;
 

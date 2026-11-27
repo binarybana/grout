@@ -48,7 +48,7 @@ use super::kernels::{
     moe_down_fp4, moe_down_mx8, moe_down_mxfp8, moe_down_nvfp4, moe_pack_fp4, moe_pack_mx8,
     moe_plan, moe_quant_fp4, moe_quant_mx8, moe_up_fp4, moe_up_mx8, moe_up_mxfp8, moe_up_nvfp4,
     msg_gate_apply, msg_gate_apply_rows, msg_gate_down_rows, msg_gate_prep, q8_dequant, q_post,
-    rel_table, rms_norm_f16out, route_topk, select_reduce,
+    rel_table, rms_norm_f16out, route_topk, select_reduce, kv_dequant,
 };
 use super::weights::{
     self, DTensor, ExpertWeights, KV_SIDE_ROWS_MAX, LayerWeights, MessageGate, ModelWeights, Q8Weight,
@@ -205,6 +205,60 @@ const ATTN_GROUP_BMS: [usize; 3] = [16, 32, 64];
 const PREFILL_ATTN_MIN_TOKENS: usize = 16;
 const PREFILL_ATTN_BM: usize = 64;
 const PREFILL_ATTN_BN: usize = 64;
+/// An int8 KV cache pair: codes `[kv_heads, rows, 128]` and an f16 scale
+/// per 64-channel group `[kv_heads, rows, 2]` (see `kv_conv_cache`).
+#[derive(Clone)]
+struct Kv8 {
+    k: DTensor<i8>,
+    ks: DTensor<f16>,
+    v: DTensor<i8>,
+    vs: DTensor<f16>,
+    /// Whether this is a real cache (false: the placeholder).
+    on: bool,
+}
+
+/// Keys per `attention_prefill` segment of an int8 global cache: the size of
+/// the f16 scratch each segment is dequantized into (K + V for all 8 KV
+/// heads: 64 MiB), once instead of once per (query block, head) CTA.
+/// (Segmenting f16 caches the same way measured ~1% slower, so they run in
+/// one pass.)
+/// `GROUT_INKLING_KV_SEG_KEYS` overrides it (a multiple of 64), e.g. to test
+/// many segments at short context.
+const KV_SEG_KEYS: usize = 16384;
+
+fn kv_seg_keys() -> Result<usize> {
+    let keys = match std::env::var("GROUT_INKLING_KV_SEG_KEYS") {
+        Ok(v) => v.parse().with_context(|| format!("GROUT_INKLING_KV_SEG_KEYS={v} is not a number"))?,
+        Err(_) => KV_SEG_KEYS,
+    };
+    ensure!(keys > 0 && keys % ATTN_BN == 0, "GROUT_INKLING_KV_SEG_KEYS must be a positive multiple of {ATTN_BN}");
+    Ok(keys)
+}
+
+/// See `InklingEngine::kv_seg`. The scratch is a placeholder when every
+/// cache is f16; the softmax state (`[t_max, heads(, 128)]`, ~51 MiB at a
+/// 4096-token chunk) always exists.
+struct KvSegments {
+    k: DTensor<f16>,
+    v: DTensor<f16>,
+    m: DTensor<f32>,
+    l: DTensor<f32>,
+    acc: DTensor<f32>,
+    /// Key tiles per segment.
+    tiles: usize,
+}
+
+/// Global KV cache format, from `GROUT_INKLING_KV` (`f16`, the default, or
+/// `int8`). Sliding rings always stay f16: quantizing them roughly doubles
+/// int8's accuracy cost for ~0.8 GiB (see `NUMERICS.md`).
+fn global_kv_int8() -> Result<bool> {
+    match std::env::var("GROUT_INKLING_KV").as_deref() {
+        Err(_) | Ok("f16") => Ok(false),
+        Ok("int8") => Ok(true),
+        Ok(other) => bail!("GROUT_INKLING_KV={other}: expected f16 or int8"),
+    }
+}
+
 /// `ring` / `ring_tiles` for caches that never wrap.
 const NO_RING: i32 = 1 << 30;
 /// Conv-state snapshots kept for rolling a session back (`resume`).
@@ -601,7 +655,14 @@ pub struct InklingEngine {
     /// when `max_seq` is short enough that sliding caches never wrap.
     sliding_ring: Option<usize>,
     pub(super) b: Buffers,
+    /// f16 K / V per cache; a shared placeholder where the cache is int8.
     kv: Vec<(DTensor<f16>, DTensor<f16>)>,
+    /// int8 K / V caches (`GROUT_INKLING_KV=int8`, global caches only): one
+    /// placeholder set for the f16 caches.
+    kv8: Vec<Kv8>,
+    /// Prefill attention over an int8 cache: f16 scratch for one segment of
+    /// keys and the online-softmax state carried between segments.
+    kv_seg: KvSegments,
     conv: Vec<ConvStates>,
     pub(super) parity: usize,
     /// Tokens already in the caches.
@@ -920,22 +981,73 @@ impl InklingEngine {
         let sliding_ring = Some(sliding_ring_rows(cfg.text.sliding_window_size, t_max))
             .filter(|&r| ring_enabled && r < max_seq);
         let mut cache_rows = vec![0usize; n_cache];
+        let mut cache_sliding = vec![false; n_cache];
         for l in 0..cfg.text.num_hidden_layers {
             let passes = if cfg.is_loop_layer(l) { lc.num_passes } else { 1 };
             for pass in 0..passes {
-                cache_rows[cfg.cache_index(l, pass)] =
+                let ci = cfg.cache_index(l, pass);
+                cache_sliding[ci] = cfg.is_sliding(l);
+                cache_rows[ci] =
                     if cfg.is_sliding(l) { sliding_ring.unwrap_or(max_seq) } else { max_seq };
             }
         }
         ensure!(cache_rows.iter().all(|&r| r > 0), "unmapped KV cache slot");
+        let kv_int8 = global_kv_int8()?;
+        let zeros_i8 = |shape: &[usize]| -> Result<DTensor<i8>> {
+            Ok(Arc::new(
+                api::zeros::<i8>(shape)
+                    .sync_on(&stream)
+                    .map_err(|e| anyhow!("alloc: {e:?}"))?,
+            ))
+        };
+        let kv8_set = |rows: usize, on: bool| -> Result<Kv8> {
+            Ok(Kv8 {
+                k: zeros_i8(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                ks: zeros_f16(&[NUM_KV_HEADS, rows, 2])?,
+                v: zeros_i8(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                vs: zeros_f16(&[NUM_KV_HEADS, rows, 2])?,
+                on,
+            })
+        };
+        // One key tile of each format stands in for the format a cache lacks.
+        let f16_stub = (
+            zeros_f16(&[NUM_KV_HEADS, ATTN_BN, HEAD_DIM])?,
+            zeros_f16(&[NUM_KV_HEADS, ATTN_BN, HEAD_DIM])?,
+        );
+        let kv8_stub = kv8_set(ATTN_BN, false)?;
+        let kv_seg = {
+            let seg_keys = kv_seg_keys()?;
+            let keys = if kv_int8 { seg_keys.min(max_seq.next_multiple_of(ATTN_BN)) } else { ATTN_BN };
+            // cuTile checks every partition against the grid, so the state
+            // is full size even when no segment ever spills into it.
+            let rows = t_max.next_multiple_of(PREFILL_ATTN_BM);
+            KvSegments {
+                k: zeros_f16(&[NUM_KV_HEADS, keys, HEAD_DIM])?,
+                v: zeros_f16(&[NUM_KV_HEADS, keys, HEAD_DIM])?,
+                m: zeros_f32(&[rows, NUM_HEADS])?,
+                l: zeros_f32(&[rows, NUM_HEADS])?,
+                acc: zeros_f32(&[rows, NUM_HEADS, HEAD_DIM])?,
+                tiles: seg_keys / ATTN_BN,
+            }
+        };
         let mut kv = Vec::with_capacity(n_cache);
+        let mut kv8 = Vec::with_capacity(n_cache);
+        let mut kv_bytes = 0usize;
         let mut conv = Vec::with_capacity(n_cache);
         for ci in 0..n_cache {
             let rows = cache_rows[ci];
-            kv.push((
-                zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
-                zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
-            ));
+            if kv_int8 && rows == max_seq && !cache_sliding[ci] {
+                kv.push(f16_stub.clone());
+                kv8.push(kv8_set(rows, true)?);
+                kv_bytes += 2 * NUM_KV_HEADS * rows * (HEAD_DIM + 2 * 2);
+            } else {
+                kv.push((
+                    zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                    zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                ));
+                kv8.push(kv8_stub.clone());
+                kv_bytes += 2 * NUM_KV_HEADS * rows * HEAD_DIM * 2;
+            }
             let pair = |all: &DTensor<f32>, c: usize, which: usize| -> [DTensor<f32>; 2] {
                 [0, 1].map(|par| state_view(all, c, conv_block(n_cache, par, ci, which)))
             };
@@ -946,11 +1058,11 @@ impl InklingEngine {
                 mlp: pair(&b.conv_hid, HIDDEN, 1),
             });
         }
-        let kv_bytes: usize = cache_rows.iter().map(|r| 2 * NUM_KV_HEADS * r * HEAD_DIM * 2).sum();
         let n_ring = cache_rows.iter().filter(|&&r| r < max_seq).count();
         eprintln!(
-            "inkling: KV caches for {max_seq} tokens ({} full, {n_ring} sliding rings of {}) = {:.2} GiB; prefill chunk {t_max}",
+            "inkling: KV caches for {max_seq} tokens ({} full{}, {n_ring} sliding rings of {}) = {:.2} GiB; prefill chunk {t_max}",
             n_cache - n_ring,
+            if kv_int8 { " int8" } else { "" },
             sliding_ring.unwrap_or(max_seq),
             kv_bytes as f64 / (1u64 << 30) as f64
         );
@@ -972,6 +1084,8 @@ impl InklingEngine {
             sliding_ring,
             b,
             kv,
+            kv8,
+            kv_seg,
             conv,
             parity: 0,
             pos: 0,
@@ -1713,6 +1827,8 @@ impl InklingEngine {
             1.0 / ((CONV_K + 1) as f32).sqrt()
         };
         let (kc, vc) = (&self.kv[ci].0, &self.kv[ci].1);
+        let k8 = &self.kv8[ci];
+        let q8 = k8.on as i32;
         // Position p lives at row p % ring of a sliding layer's ring; global
         // caches never wrap.
         let (ring_rows, ring_tiles) = match self.sliding_ring {
@@ -1720,9 +1836,9 @@ impl InklingEngine {
             _ => (NO_RING, NO_RING),
         };
         let cs = &self.conv[ci];
-        for (is_key, (src, state, wl, cache)) in [
-            (1i32, (ks, &cs.k, &a.k_conv, kc)),
-            (0i32, (vs, &cs.v, &a.v_conv, vc)),
+        for (is_key, (src, state, wl, cache), (cache8, scale8)) in [
+            (1i32, (ks, &cs.k, &a.k_conv, kc), (&k8.k, &k8.ks)),
+            (0i32, (vs, &cs.v, &a.v_conv, vc), (&k8.v, &k8.vs)),
         ] {
             unsafe {
                 kv_conv_cache(
@@ -1741,6 +1857,9 @@ impl InklingEngine {
                     &*state[1 - par],
                     hint_free(t),
                     ring_rows,
+                    &**cache8,
+                    &**scale8,
+                    q8,
                 )
                 .grid((t as u32, NUM_KV_HEADS as u32, 1))
                 .execute(ctx)
@@ -1759,33 +1878,70 @@ impl InklingEngine {
         let group = (NUM_HEADS / NUM_KV_HEADS) as i32;
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
         if t >= PREFILL_ATTN_MIN_TOKENS {
-            unsafe {
-                attention_prefill(
-                    &*self.b.attn16,
-                    &*self.b.q16,
-                    &**kc,
-                    &**vc,
-                    &*self.b.rel,
-                    &*self.b.qs,
-                    &*self.b.pos,
-                    hint_free(t),
-                    window,
-                    group,
-                    NUM_HEADS as i32,
-                    REL_EXTENT as i32,
-                    (QS_GATE / HEAD_DIM) as i32,
-                    QS_SINK as i32,
-                    scale,
-                    ring_tiles,
-                )
-                .generics(vec![
-                    PREFILL_ATTN_BM.to_string(),
-                    PREFILL_ATTN_BN.to_string(),
-                ])
-                .grid((t.div_ceil(PREFILL_ATTN_BM) as u32, NUM_HEADS as u32, 1))
-                .execute(ctx)
+            // An int8 cache is read in segments of `seg.tiles` key tiles,
+            // each first dequantized into f16 scratch (so every key is
+            // dequantized once, not once per query-block CTA); f16 caches in
+            // one pass. Prefill chunks run eagerly, so `self.pos` is this
+            // chunk's first position.
+            let seg = &self.kv_seg;
+            let seg_tiles = seg.tiles;
+            let segments: Vec<(usize, usize)> = if k8.on {
+                let tiles = (self.pos + t - 1) / PREFILL_ATTN_BN + 1;
+                (0..tiles).step_by(seg_tiles).map(|s0| (s0, (s0 + seg_tiles).min(tiles))).collect()
+            } else {
+                vec![(0, 1 << 23)]
+            };
+            for (i, &(s0, s1)) in segments.iter().enumerate() {
+                let (kd, vd, off) = if k8.on {
+                    for (dst, codes, scales) in [(&seg.k, &k8.k, &k8.ks), (&seg.v, &k8.v, &k8.vs)] {
+                        unsafe {
+                            kv_dequant(&**dst, &**codes, &**scales, hint_free(s0))
+                                .generics(vec![PREFILL_ATTN_BN.to_string()])
+                                .grid((NUM_KV_HEADS as u32, (s1 - s0) as u32, 1))
+                                .execute(ctx)
+                        }
+                        .map_err(kerr("kv_dequant"))?;
+                    }
+                    (&seg.k, &seg.v, s0)
+                } else {
+                    (kc, vc, 0)
+                };
+                unsafe {
+                    attention_prefill(
+                        &*self.b.attn16,
+                        &*self.b.q16,
+                        &**kd,
+                        &**vd,
+                        &*self.b.rel,
+                        &*self.b.qs,
+                        &*self.b.pos,
+                        hint_free(t),
+                        window,
+                        group,
+                        NUM_HEADS as i32,
+                        REL_EXTENT as i32,
+                        (QS_GATE / HEAD_DIM) as i32,
+                        QS_SINK as i32,
+                        scale,
+                        ring_tiles,
+                        hint_free(off),
+                        hint_free(s0),
+                        hint_free(s1),
+                        &*seg.m,
+                        &*seg.l,
+                        &*seg.acc,
+                        (i == 0) as i32,
+                        (i + 1 == segments.len()) as i32,
+                    )
+                    .generics(vec![
+                        PREFILL_ATTN_BM.to_string(),
+                        PREFILL_ATTN_BN.to_string(),
+                    ])
+                    .grid((t.div_ceil(PREFILL_ATTN_BM) as u32, NUM_HEADS as u32, 1))
+                    .execute(ctx)
+                }
+                .map_err(kerr("attention_prefill"))?;
             }
-            .map_err(kerr("attention_prefill"))?;
         } else {
             let splits = if sliding {
                 self.attn_splits.sliding
@@ -1816,6 +1972,11 @@ impl InklingEngine {
                     self.attn_splits.min_tiles as i32,
                     scale,
                     ring_tiles,
+                    &*k8.k,
+                    &*k8.ks,
+                    &*k8.v,
+                    &*k8.vs,
+                    q8,
                 )
                 .generics(vec![
                     parts.bm.to_string(),

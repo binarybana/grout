@@ -126,6 +126,48 @@ Code corpus (16K, alone): f16 2.04e-3, int8 g64 4.25e-3, int4 g32 9.08e-3.
 - Not yet measured: these costs past 16K. That needs grout against grout
   (f16 KV vs int8 KV on the same 128K-500K prompt).
 
+## int8 global KV in grout (`GROUT_INKLING_KV=int8`)
+
+Global caches store int8 codes plus an f16 scale for each 64-channel group
+(16.5 KiB per token for the 8 global visits, vs 32 KiB in f16). The sliding
+rings stay f16.
+- **Writes:** `kv_conv_cache` rounds each row once: the scale is `amax / 127`,
+  rounded to f16, and each code is rounded half away from zero.
+- **Decode / verify reads:** `attention_split_grouped` dequantizes each key
+  tile to f16 inline. The product of two f16 values is exact in f32, so doing
+  it in f16 rounds exactly once.
+- **Prefill reads:** each segment of 16K keys is dequantized once into a
+  64 MiB f16 scratch (`kv_dequant`), then `attention_prefill` runs over it.
+  The f32 online-softmax state is carried between segment launches, so the
+  output is bit-identical for any segment size
+  (`GROUT_INKLING_KV_SEG_KEYS`). Dequantizing inline in prefill was 28-36%
+  slower, because every (query block, head) CTA redid the work. Keeping f16
+  K as raw codes and scaling after two 64-channel MMAs did not help.
+
+Accuracy vs the fp32 reference (16K, `results/09`, `results/11`):
+
+| Run | f16 KV | int8 KV |
+| --- | ---: | ---: |
+| wikitext, prefill 4096: KL / top-1 | 2.40e-3 / 98.10% | 2.28e-3 / 98.02% |
+| code, decode: KL / top-1 | 4.77e-3 / 98.30% | 5.22e-3 / 98.24% |
+| code, prefill 4096: KL / top-1 | 5.24e-3 / 98.24% | 5.10e-3 / 98.32% |
+
+Speed, RTX 5090, interleaved runs in A B C C B A order (`results/12`):
+
+| tok/s | f16 | int8 |
+| --- | ---: | ---: |
+| pp4096 | 10080 / 10055 | 10032 / 10040 |
+| pp4096 @ d32768 | 7985 / 8004 | 7937 / 7934 |
+| pp4096 @ d131072 | 4994 / 4990 | 4922 / 4923 |
+| tg128 | 152.9 / 152.6 | 152.5 / 153.0 |
+| tg128 @ d32768 | 134.8 / 135.0 | 137.8 / 137.8 |
+| tg128 @ d131072 | 107.4 / 107.2 | 114.1 / 114.2 |
+
+Not yet measured: grout-against-grout KL at 128K+ (`inkling_kld --save-ref`
+writes grout's own f16 run as a reference for that), and these numbers
+against the untouched parent build. An earlier "f16 3650 tok/s at d131072"
+was a build whose attention loops carried int8 branches, not the baseline.
+
 ## Reproducing
 
 ```sh
@@ -142,4 +184,8 @@ uv run inkling_kld_reference.py ... --emulate q8 --kv int8g64 \
 # grout
 flock /tmp/gpu.lock cargo run --release --example inkling_kld -- \
     --ref ../hf_models/kld/wt2_16k_fp32_k256.safetensors --mode prefill --chunk 4096
+# grout as its own reference past the fp32 limit, then int8 KV against it
+inkling_kld --save-ref ../hf_models/kld/wt2_128k_grout_f16.safetensors \
+    --text-file ../hf_models/corpora/wikitext2_test.txt --tokens 131072
+GROUT_INKLING_KV=int8 inkling_kld --ref ../hf_models/kld/wt2_128k_grout_f16.safetensors
 ```
