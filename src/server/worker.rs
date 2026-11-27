@@ -73,9 +73,9 @@ pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Send
 }
 
 fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
-    // Compile the kernels the last run recorded on a thread pool while the
-    // weights load, so the warmup below finds them in cuTile's cache.
-    crate::jit_prewarm::start();
+    // `InklingEngine::load` starts the JIT prewarm (kernels the last run
+    // recorded, compiled on a pool while the weights load); the warmup below
+    // waits for it so it finds them in cuTile's cache.
     let mut engine = InklingEngine::load(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk)?;
     if cfg.mtp {
         engine.load_mtp()?;

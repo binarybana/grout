@@ -749,6 +749,8 @@ pub struct InklingEngine {
     /// Conv-state snapshots in increasing `pos` order, and spare buffers.
     snapshots: Vec<ConvSnapshot>,
     spare_snapshots: Vec<(DTensor<f32>, DTensor<f32>)>,
+    /// Writes the JIT prewarm manifest when the engine is dropped.
+    _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
 impl InklingEngine {
@@ -756,6 +758,9 @@ impl InklingEngine {
     /// buffers); `max_seq` sizes the KV caches.
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
+        // Compile the kernels the last run of this tree recorded on a thread
+        // pool while the weights load (once per process).
+        crate::jit_prewarm::start();
         let cfg = InklingConfig::from_model_dir(model_dir)?;
         let lc = &cfg.text.loop_config;
         let block = cfg.text.n_layers_per_attn_res_block;
@@ -1172,6 +1177,7 @@ impl InklingEngine {
             spec_reference: None,
             snapshots: Vec::new(),
             spare_snapshots: Vec::new(),
+            _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         let identity_order: Vec<i32> = (0..(GEMV_MOE_TOKENS * TOP_K) as i32).collect();
         engine.upload_order(&identity_order)?;

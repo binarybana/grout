@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Summarize gpu-run telemetry (see gpu-run): per workspace (cwd), the holds, time waited, time held,
+and the share of held time the GPU was busy (nvidia-smi utilization > 5%, 1 Hz).
+
+usage: gpu-lock-report [--since HOURS] [--last N] [LOG]      (LOG defaults to $GPU_RUN_LOG or /tmp/gpu-lock.jsonl)
+
+  --since H   only holds released in the last H hours
+  --last N    also list the N most recent holds (held, busy%, wait, rc, reason, cmd)
+
+Reading it: low busy% with long held time means the lock was held for host work (JIT, weight load,
+CPU post-processing, compiling) -- move that work outside the lock. "n/a" means no GPU samples
+(gpu-run -n, or nvidia-smi missing)."""
+import argparse, json, os, sys, time
+from collections import defaultdict
+
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument('log', nargs='?', default=os.environ.get('GPU_RUN_LOG', '/tmp/gpu-lock.jsonl'))
+ap.add_argument('--since', type=float, help='hours')
+ap.add_argument('--last', type=int, default=0)
+args = ap.parse_args()
+
+rows = []
+try:
+    f = open(args.log, errors='replace')
+except OSError as e:
+    sys.exit(f'gpu-lock-report: {e}')
+cut = time.time() - args.since * 3600 if args.since else None
+for i, line in enumerate(f, 1):
+    try:
+        r = json.loads(line)
+    except ValueError:
+        print(f'gpu-lock-report: skipping bad line {i}', file=sys.stderr)
+        continue
+    if cut is None or r.get('released', 0) >= cut:
+        rows.append(r)
+
+def pct(busy, smp):
+    return f'{100 * busy / smp:5.0f}%' if smp else '  n/a'
+
+g = defaultdict(lambda: dict(n=0, wait=0.0, held=0.0, busy=0, smp=0, held_sampled=0.0))
+for r in rows:
+    for k in (r.get('cwd', '?'), '(all)'):
+        d = g[k]
+        d['n'] += 1; d['wait'] += r.get('wait_s', 0); d['held'] += r.get('held_s', 0)
+        if r.get('gpu_busy_s') is not None and r.get('gpu_samples'):
+            d['busy'] += r['gpu_busy_s']; d['smp'] += r['gpu_samples']
+if rows:
+    span = (max(r['released'] for r in rows) - min(r['acquired'] for r in rows)) / 60
+    print(f'{len(rows)} holds over {span:.1f} min from {args.log}')
+print(f"{'cwd':40} {'n':>4} {'wait_min':>8} {'held_min':>8} {'gpu_busy_of_held':>16}")
+for k, d in sorted(g.items(), key=lambda x: (x[0] != '(all)', -x[1]['held'])):
+    print(f"{k[-40:]:40} {d['n']:4} {d['wait'] / 60:8.1f} {d['held'] / 60:8.1f} {pct(d['busy'], d['smp']):>16}")
+if args.last:
+    print(f"\n{'released':8} {'held_s':>7} {'busy':>6} {'wait_s':>7} {'rc':>4}  reason | cmd")
+    for r in rows[-args.last:]:
+        t = time.strftime('%H:%M:%S', time.localtime(r.get('released', 0)))
+        print(f"{t:8} {r.get('held_s', 0):7.1f} {pct(r.get('gpu_busy_s') or 0, r.get('gpu_samples') or 0):>6} "
+              f"{r.get('wait_s', 0):7.1f} {r.get('rc', '?'):>4}  {r.get('reason', '')} | {r.get('cmd', '')[:100]}")
