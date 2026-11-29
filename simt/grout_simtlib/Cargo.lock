@@ -11,6 +11,7 @@ checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 [[package]]
 name = "cuda-device"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "bytemuck",
  "cuda-macros",
@@ -20,6 +21,7 @@ dependencies = [
 [[package]]
 name = "cuda-macros"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "oxide-tile-export",
  "proc-macro2",
@@ -31,6 +33,7 @@ dependencies = [
 [[package]]
 name = "cuda-repr"
 version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 
 [[package]]
 name = "grout_simtlib"
@@ -54,6 +57,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "oxide-tile-export"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "serde",
  "serde_json",
@@ -81,6 +85,7 @@ dependencies = [
 [[package]]
 name = "reserved-oxide-symbols"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 
 [[package]]
 name = "serde"

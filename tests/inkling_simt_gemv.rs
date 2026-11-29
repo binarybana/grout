@@ -1,7 +1,7 @@
 //! Whole-SIMT decode GEMVs (`grout::inkling::simt_gemv`) against the cuTile
 //! kernels they replace: same inputs, outputs equal up to summation order
 //! (f32) or one f16 rounding of that (the expert activations). Skipped when
-//! `simt/build.sh` has not been run.
+//! grout was built without the cuda-oxide PTX (the `oxide-kernels` feature).
 
 use anyhow::{Result, anyhow};
 use cutile::api;
@@ -11,13 +11,13 @@ use cutile::cuda_core::{Context, Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use cutile::tile_kernel::TileKernel;
 use grout::inkling::kernels::{gemv_q8, moe_down_mxfp8, moe_down_nvfp4, moe_up_mxfp8, moe_up_nvfp4};
-use grout::inkling::simt::ptx_path;
+use grout::inkling::simt::ptx;
 use grout::inkling::simt_gemv::{self, ExpertPtrs, Q8Kernel};
 use std::sync::Arc;
 
 fn gpu() -> Option<Arc<Stream>> {
-    if ptx_path().is_none() {
-        eprintln!("skipping: no SIMT PTX (run simt/build.sh)");
+    if ptx().is_none() {
+        eprintln!("skipping: no cuda-oxide PTX (built without the oxide-kernels feature)");
         return None;
     }
     match Context::device_count() {

@@ -1,12 +1,17 @@
+# Tile-library prototype (`GROUT_INKLING_SIMT=1`): cuda-oxide `#[tile_export]`
+# functions linked into cuTile kernels. Not part of the normal build; built by
+# the dev helper ../build.sh. Pinned to the same cuda-rust commit as
+# oxide-kernels/ (see build.rs `OXIDE_REV`).
 [package]
 name = "grout_simtlib"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [workspace]
 
 [dependencies]
-cuda-device = { path = "/home/jason/src/cuda-rust/cuda-oxide/crates/cuda-device" }
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "a0aecbf715c896ddda76c56b0cdbd8072a5c251d" }
 
 [features]
 redux = []

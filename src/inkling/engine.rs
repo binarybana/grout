@@ -1024,6 +1024,7 @@ impl InklingEngine {
             "inkling: weights loaded in {:.1}s",
             t0.elapsed().as_secs_f64()
         );
+        eprintln!("{}", super::simt::describe_path());
 
         let zeros_f32 = |shape: &[usize]| -> Result<DTensor<f32>> {
             Ok(Arc::new(

@@ -8,16 +8,16 @@ History.
 ## Open work
 
 Speed (details in the plan table under "Decode and verify breakdown"):
-- Whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV=all`, 2026-11-29, see
-  "Whole-SIMT decode GEMVs" below): +7-12% decode, KL unchanged. Default
-  off only because it needs the cuda-oxide PTX from `simt/build.sh`; turn it
-  on by default once that artifact ships with the build. Left: NVFP4 experts
+- Whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV`, 2026-11-29, see
+  "Whole-SIMT decode GEMVs" below): +7-12% decode, KL unchanged. On by
+  default since build.rs builds and embeds the cuda-oxide PTX
+  (`oxide-kernels/`, README "cuda-oxide kernels"); `=0` turns it off. Left: NVFP4 experts
   still ~1.3 TB/s (fixed ~3 us per launch: wait -> expert ids -> weights),
   `q_side` under the k/v graph branches ~1.25 TB/s combined. Plan items 2-3.
-- Basalt-style glue fusion as whole cuda-oxide kernels (`GROUT_INKLING_FUSE=all`,
-  2026-11-29, below): +11-14% decode, default off because it needs
-  `simt/build.sh`'s PTX. Next: make it the default when the PTX is present
-  (or ship the PTX), fold `prepare` into the attention split (Basalt's
+- Basalt-style glue fusion as whole cuda-oxide kernels (`GROUT_INKLING_FUSE`,
+  2026-11-29, below): +11-14% decode; `all` (mix, post, finish, prep) is the
+  default whenever the PTX is embedded (2026-11-29: fusion + SIMT GEMVs
+  together tg128 175 -> 231 t/s, d4096 167 -> 217). Next: fold `prepare` into the attention split (Basalt's
   `attn_fused_kernel`), find why the grid-barrier message gate loses, and
   fuse `moe_finish` into the next visit's `mix_norm`.
 - More graph branches: the three global-visit input norms (8 visits), and
@@ -348,7 +348,7 @@ branch); rework `depth_attn_rows` as above.
 | 6 | Verify: `msg_gate_apply_rows` over all rows per CTA; fold `conv_history` into `kv_conv_cache` / `hidden_conv`; MXFP8 dedup | b/a | ~1.2 ms per round | small-medium |
 | 7 | Verify `gemm_q8_rows` 0.79 -> 1.4 TB/s | c | ~1 ms per round | medium |
 | 8 | Router: replace cuBLAS with a cuTile GEMV that PDLs; fuse with `route_topk` (last-CTA-done) | a | ~0.1-0.15 ms | small |
-| 9 | Basalt-style glue: `prepare` (k/v conv + q_post + rel), `post_attn` (o conv + MLP mix + norm), `moe_finish` (combine + conv) | a | measured 0.84 ms, +13-15% with mix_norm (done as cuda-oxide kernels, `GROUT_INKLING_FUSE=all`, off by default) | done |
+| 9 | Basalt-style glue: `prepare` (k/v conv + q_post + rel), `post_attn` (o conv + MLP mix + norm), `moe_finish` (combine + conv) | a | measured 0.84 ms, +13-15% with mix_norm (done as cuda-oxide kernels, `GROUT_INKLING_FUSE=all`, default with the embedded PTX) | done |
 
 Items 2-4 are where the remaining gap to Basalt (~3.8 ms/step) mostly is:
 glue ~2.8 ms -> ~1 ms needs fewer, faster kernels under PDL, and streaming
@@ -371,7 +371,7 @@ attn.cu,experts.cu}`, `session.cpp` `run_layer`) against grout:
 | `router_logits` + `router_select_plan` (top-k + expert plan) | cuBLAS GEMV (no PDL) + `route_topk` | one-step rank top-k (done) | - |
 | experts, with `moe_finish` (combine + conv + residual) run by the down kernel's last-ticket CTAs | `moe_combine` + `hidden_conv` | not tried | folding into the down kernel is the GEMV agent's; standalone it is elementwise and fine in tile, the win is one launch |
 
-Built (`simt/grout_simtk`, launched from `src/inkling/simt.rs` with PDL on the
+Built (`simt/grout_simtk`, now `oxide-kernels/`, launched from `src/inkling/simt.rs` with PDL on the
 engine's stream, captured in the decode graph; `GROUT_INKLING_FUSE=` a comma list):
 
 - `mix`: `mix_norm_k`, one 768-thread CTA per (row, query), 3 channels a thread
@@ -1290,12 +1290,13 @@ KL(fp32 || x), 4K wikitext unless noted:
 
 ## Whole-SIMT decode GEMVs (2026-11-29, `GROUT_INKLING_SIMT_GEMV`)
 
-`simt/grout_simtk/src/gemv.rs` (cuda-oxide `#[kernel]`s, PTX via
-`simt/build.sh`), launched from `src/inkling/simt_gemv.rs` with
+`oxide-kernels/src/gemv.rs` (cuda-oxide `#[kernel]`s, PTX built and
+embedded by build.rs), launched from `src/inkling/simt_gemv.rs` with
 `AsyncKernelLaunchBuilder` (PDL when `GROUT_INKLING_PDL` is on; captured in
 the decode graphs). `GROUT_INKLING_SIMT_GEMV=q8|moe|all` switches the t = 1
 `dense` GEMV and the per-assignment expert GEMVs (`experts`: decode, and
-verify's MXFP8 layers / `GROUT_INKLING_MOE_DEDUP=0`). Default off.
+verify's MXFP8 layers / `GROUT_INKLING_MOE_DEDUP=0`). Default `all` when
+the PTX is embedded (was off until 2026-11-29); `0` turns it off.
 
 Design (llama.cpp / Basalt MMVQ, our own code): `LPR` lanes per weight row
 (Q8_0 16 or 32, NVFP4 up 8 / down 4, MXFP8 up 16 / down 8), each lane loads
@@ -1362,9 +1363,10 @@ KL (`inkling_kld`, wt2_4k fp32 ref, int8 KV): decode off 1.468e-3 (top-1
 cuTile 0.5 can call SIMT device functions from a tile kernel
 (`#[cutile::foreign]` + a `.tilelib`, linked by `tileiras --preview=simt
 -l`), and cuda-oxide kernels can run on the same stream. Both work here
-(RTX 5090, CUDA 13.5): `simt/build.sh` builds `simt/grout_simtlib`
-(`#[tile_export]` functions -> `target/simt/grout_simtlib.tilelib`) and
-`simt/grout_simtk` (whole `#[kernel]`s -> `target/simt/grout_simtk.ptx`);
+(RTX 5090, CUDA 13.5): the dev helper `simt/build.sh` builds
+`simt/grout_simtlib` (`#[tile_export]` functions ->
+`target/simt/grout_simtlib.tilelib`); the whole `#[kernel]`s (first in
+`simt/grout_simtk`, now `oxide-kernels/`) are built and embedded by build.rs;
 `src/inkling/simt.rs` declares and launches them; `tests/inkling_simt.rs`
 checks a per-element call, a warp-shuffle call, a call under PDL, and
 `route_topk_simt` bit for bit against `route_topk`.

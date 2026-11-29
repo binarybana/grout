@@ -1,2 +1,3 @@
+# cuda-oxide needs unstable rustc flags on a stable toolchain; only this crate.
 [env]
 RUSTC_BOOTSTRAP = "1"

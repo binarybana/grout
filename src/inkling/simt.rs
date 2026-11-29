@@ -2,7 +2,8 @@
 //! library). Experimental; see `src/inkling/PERF_TODO.md` ("Tile <-> SIMT").
 //!
 //! The SIMT side is `simt/grout_simtlib` (Rust `#[tile_export]` device
-//! functions), packaged by `simt/build.sh` into a static `.tilelib` that
+//! functions), packaged by `simt/build.sh` (a dev helper, not part of the
+//! normal build) into a static `.tilelib` that
 //! `tileiras --preview=simt -l` links into each kernel here. The kernels live
 //! in their own module: a `#[cutile::module]` that declares a foreign
 //! function threads an extra ordering token through its kernels, so the
@@ -15,8 +16,9 @@
 //!   `GROUT_INKLING_SIMT=1` switches the engine to it.
 //! - `simt_*_probe`: toolchain probes for the tests (`tests/inkling_simt.rs`).
 //!
-//! Whole SIMT kernels (`simt/grout_simtk`, cuda-oxide `#[kernel]`s compiled to
-//! PTX by `simt/build.sh`) are loaded with `cuda_async::load_module_from_ptx`
+//! Whole SIMT kernels (`oxide-kernels/`, cuda-oxide `#[kernel]`s compiled to
+//! PTX by grout's build.rs and embedded, see [`ptx_source`]) are loaded with
+//! `cuda_async::load_module_from_ptx`
 //! and launched with `AsyncKernelLaunchBuilder` on the caller's
 //! `ExecutionContext`, so they sit on the engine's stream (and in captured
 //! graphs) like any cuTile kernel:
@@ -167,8 +169,9 @@ pub mod simt_kernels {
     }
 }
 
-/// The tile library: `$GROUT_SIMT_TILELIB`, else `target/simt/grout_simtlib.tilelib`
-/// (what `simt/build.sh` writes). `None` when neither exists.
+/// The tile library (the `GROUT_INKLING_SIMT=1` prototype only):
+/// `$GROUT_SIMT_TILELIB`, else `target/simt/grout_simtlib.tilelib` (what the
+/// dev helper `simt/build.sh` writes). `None` when neither exists.
 pub fn tilelib_path() -> Option<PathBuf> {
     static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -199,12 +202,79 @@ pub fn simt_mode() -> u32 {
     })
 }
 
-/// The whole-kernel PTX: `$GROUT_SIMT_PTX`, else `target/simt/grout_simtk.ptx`.
-pub fn ptx_path() -> Option<PathBuf> {
-    let p = std::env::var_os("GROUT_SIMT_PTX").map(PathBuf::from).unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/simt/grout_simtk.ptx")
-    });
-    p.is_file().then_some(p)
+/// The whole-kernel PTX grout's build.rs compiled from `oxide-kernels/` and
+/// embedded (the `oxide-kernels` feature, with cargo-oxide installed).
+#[cfg(grout_oxide_ptx)]
+pub const EMBEDDED_PTX: Option<&str> =
+    Some(include_str!(concat!(env!("OUT_DIR"), "/oxide_kernels.ptx")));
+#[cfg(not(grout_oxide_ptx))]
+pub const EMBEDDED_PTX: Option<&str> = None;
+
+/// The whole-kernel PTX and where it came from: `$GROUT_SIMT_PTX` (a `.ptx`
+/// file, for kernel development: `cargo oxide build` in a copy of
+/// `oxide-kernels/`), else [`EMBEDDED_PTX`]. `None` without either; the
+/// engine then runs the cuTile kernels.
+pub fn ptx_source() -> Option<(&'static str, &'static str)> {
+    static P: OnceLock<Option<(&'static str, &'static str)>> = OnceLock::new();
+    *P.get_or_init(|| {
+        if let Some(p) = std::env::var_os("GROUT_SIMT_PTX").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(p);
+            match std::fs::read_to_string(&p) {
+                Ok(s) => {
+                    let origin = format!("GROUT_SIMT_PTX={}", p.display());
+                    return Some((Box::leak(s.into_boxed_str()) as &str, Box::leak(origin.into_boxed_str()) as &str));
+                }
+                Err(e) => eprintln!("inkling: GROUT_SIMT_PTX={}: {e}; ignoring it", p.display()),
+            }
+        }
+        EMBEDDED_PTX.map(|s| (s, "embedded"))
+    })
+}
+
+/// The whole-kernel PTX text, if any (see [`ptx_source`]).
+pub fn ptx() -> Option<&'static str> {
+    ptx_source().map(|(s, _)| s)
+}
+
+/// Loads the whole-kernel PTX module.
+pub(crate) fn load_ptx_module() -> Result<Arc<Module>> {
+    let ptx = ptx().ok_or_else(|| {
+        anyhow!(
+            "no cuda-oxide PTX: grout was built without the oxide-kernels feature or without \
+             cargo-oxide (see the build warning / README), and GROUT_SIMT_PTX is not set"
+        )
+    })?;
+    load_module_from_ptx(ptx, 0).map_err(|e| anyhow!("{e:?}"))
+}
+
+/// One line for the engine's startup log: which decode kernels are active.
+pub fn describe_path() -> String {
+    let f = fuse();
+    let (q8, moe) = super::simt_gemv::gemv_mode();
+    let on = |b: bool, n: &'static str| b.then_some(n);
+    let fl: Vec<&str> = [
+        on(f.mix, "mix"),
+        on(f.post, "post"),
+        on(f.finish, "finish"),
+        on(f.prep, "prep"),
+        on(f.gate, "gate"),
+        on(f.route, "route"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let gl: Vec<&str> = [on(q8, "q8"), on(moe, "moe")].into_iter().flatten().collect();
+    let list = |v: &[&str]| if v.is_empty() { "off".to_string() } else { v.join(",") };
+    match ptx_source() {
+        Some((_, origin)) => format!(
+            "inkling: cuda-oxide kernels ({origin} PTX): fusion {}, SIMT GEMVs {}",
+            list(&fl),
+            list(&gl)
+        ),
+        None => "inkling: no cuda-oxide PTX (built without the oxide-kernels feature or \
+                 cargo-oxide); decode glue and GEMVs on the cuTile kernels"
+            .to_string(),
+    }
 }
 
 struct SimtModule {
@@ -222,11 +292,7 @@ fn simt_module() -> Result<&'static SimtModule> {
     static M: OnceLock<std::result::Result<SimtModule, String>> = OnceLock::new();
     M.get_or_init(|| {
         let load = || -> Result<SimtModule> {
-            let p = ptx_path().ok_or_else(|| {
-                anyhow!("SIMT PTX not found: run simt/build.sh or set GROUT_SIMT_PTX")
-            })?;
-            let ptx = std::fs::read_to_string(&p)?;
-            let module = load_module_from_ptx(&ptx, 0).map_err(|e| anyhow!("{e:?}"))?;
+            let module = load_ptx_module()?;
             let f = |name: &str| -> Result<Arc<Function>> {
                 Ok(Arc::new(module.load_function(name).map_err(|e| anyhow!("{name}: {e:?}"))?))
             };
@@ -289,7 +355,9 @@ pub unsafe fn route_topk_warp(
 /// residual), `prep` (q post + relative bias + k/v conv into the cache),
 /// `gate` (a loop message gate: down + up + blend + its norm, one launch with
 /// grid barriers), `route` (router GEMV + top-k in one PDL launch instead of
-/// cuBLAS + `route_topk`), or `all`. Default: none.
+/// cuBLAS + `route_topk`), `all` (`mix,post,finish,prep`), or `0` / `none` /
+/// `off`. Default (unset or empty): `all` when the cuda-oxide PTX is
+/// available ([`ptx`]), else none. `gate` and `route` are opt-in only.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Fuse {
     pub mix: bool,
@@ -300,26 +368,41 @@ pub struct Fuse {
     pub route: bool,
 }
 
-pub fn fuse() -> Fuse {
-    static F: OnceLock<Fuse> = OnceLock::new();
-    *F.get_or_init(|| {
-        let v = std::env::var("GROUT_INKLING_FUSE").unwrap_or_default();
+impl Fuse {
+    // `gate` (10% slower) and `route` (no gain) stay out of `all`; see
+    // src/inkling/TODO.md.
+    pub const ALL: Fuse = Fuse { mix: true, post: true, finish: true, prep: true, gate: false, route: false };
+
+    /// Parses a `GROUT_INKLING_FUSE` value; `None` for unset / empty
+    /// (the default).
+    pub fn parse(v: &str) -> Option<Fuse> {
+        let v = v.trim();
+        if v.is_empty() {
+            return None;
+        }
         let mut f = Fuse::default();
         for w in v.split(',').map(str::trim) {
             match w {
-                // `gate` (10% slower) and `route` (no gain) stay out of `all`;
-                // see src/inkling/TODO.md.
-                "all" | "1" => f = Fuse { mix: true, post: true, finish: true, prep: true, gate: false, route: false },
+                "all" | "1" => f = Fuse { gate: f.gate, route: f.route, ..Fuse::ALL },
+                "0" | "none" | "off" => f = Fuse::default(),
                 "mix" => f.mix = true,
                 "post" => f.post = true,
                 "finish" => f.finish = true,
                 "prep" => f.prep = true,
                 "gate" => f.gate = true,
                 "route" => f.route = true,
-                _ => {}
+                _ => eprintln!("inkling: GROUT_INKLING_FUSE: unknown entry {w:?}"),
             }
         }
-        f
+        Some(f)
+    }
+}
+
+pub fn fuse() -> Fuse {
+    static F: OnceLock<Fuse> = OnceLock::new();
+    *F.get_or_init(|| {
+        let v = std::env::var("GROUT_INKLING_FUSE").unwrap_or_default();
+        Fuse::parse(&v).unwrap_or(if ptx().is_some() { Fuse::ALL } else { Fuse::default() })
     })
 }
 

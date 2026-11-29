@@ -1,0 +1,21 @@
+# grout's cuda-oxide kernels (whole `#[kernel]`s: the decode glue fusion and the
+# SIMT GEMVs). Compiled to PTX by grout's build.rs (`cargo oxide build`) and
+# embedded in the grout binary; see build.rs and README.md ("cuda-oxide kernels").
+#
+# Not a member of grout's workspace: it only builds through cargo-oxide's
+# codegen backend, with its own toolchain (rust-toolchain.toml) and
+# RUSTC_BOOTSTRAP (.cargo/config.toml). The cuda-oxide crates are pinned to the
+# same commit as the cargo-oxide build.rs requires (`OXIDE_REV` there); the
+# backend cargo-oxide builds follows this crate's Cargo.lock.
+[package]
+name = "grout_oxide_kernels"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "a0aecbf715c896ddda76c56b0cdbd8072a5c251d" }
+cuda-host = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "a0aecbf715c896ddda76c56b0cdbd8072a5c251d" }
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "a0aecbf715c896ddda76c56b0cdbd8072a5c251d" }

@@ -5,6 +5,12 @@ edition = "2024"
 default-run = "grout"
 autobins = false
 
+# oxide-kernels/ (cuda-oxide device code, built by build.rs with its own
+# toolchain) and simt/ (the tile-library prototype) are separate Cargo
+# projects, never compiled for the host.
+[workspace]
+exclude = ["oxide-kernels", "simt"]
+
 [dependencies]
 libloading = "0.8"
 libc = "0.2"
@@ -33,8 +39,12 @@ sha2 = { version = "0.10", optional = true }
 indicatif = { version = "0.17", optional = true }
 
 [features]
-default = ["download"]
+default = ["download", "oxide-kernels"]
 benchmarks = []
+# Build the cuda-oxide kernels in oxide-kernels/ (needs cargo-oxide; see
+# README.md and build.rs) and embed their PTX. Without it the engine runs its
+# cuTile kernels for the decode glue fusion and the SIMT GEMVs.
+oxide-kernels = []
 download = ["dep:ureq", "dep:sha2", "dep:indicatif"]
 
 [[bin]]

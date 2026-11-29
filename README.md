@@ -11,6 +11,41 @@ Qwen3 and Inkling-2-Mini inference engine built on
   cuTile Rust); the DGX Spark tutorial was tested on 13.4. Tuning records
   carry the `tileiras` fingerprint they were produced with and warn (not
   refuse) when the host's toolkit differs.
+- **Rust**: stable (`rustup`); the cuda-oxide kernels below also use Rust
+  1.99.1 with `rust-src`, `rustc-dev` and `llvm-tools`, which rustup installs
+  on first build from `oxide-kernels/rust-toolchain.toml`.
+- **cargo-oxide** (for the cuda-oxide kernels, on by default):
+
+  ```bash
+  cargo +1.99.1 install --locked --git https://github.com/NVIDIA/cuda-rust.git \
+      --rev a0aecbf715c896ddda76c56b0cdbd8072a5c251d cargo-oxide
+  ```
+
+  The rev must match the pin in `build.rs` (`OXIDE_REV`) and
+  `oxide-kernels/Cargo.toml`. On its first run cargo-oxide fetches that same
+  commit and builds its rustc codegen backend into `$CARGO_HOME/cuda-oxide/`
+  (about a minute). The kernel crate's host dependencies run `bindgen`, so
+  clang / libclang (with its resource headers) must be installed; LLVM itself
+  is not needed.
+
+### cuda-oxide kernels
+
+`oxide-kernels/` holds grout's whole-SIMT cuda-oxide kernels (the Inkling
+decode glue fusion and SIMT GEMVs). `build.rs` compiles them to PTX with
+`cargo oxide build --arch sm_120` on every `cargo build` where they changed
+(a copy of the crate under `target/oxide-kernels/`, with its own toolchain,
+target dir and a scrubbed environment) and embeds the PTX in the binary. They
+are on by default (`GROUT_INKLING_FUSE=0` / `GROUT_INKLING_SIMT_GEMV=0` turn
+them off at run time; about +30% decode t/s on an RTX 5090). Without the
+`oxide-kernels` feature (`cargo build --no-default-features --features
+download`), or with a loud build warning when no cargo-oxide at the pinned
+commit is installed, no PTX is embedded and the engine runs its cuTile
+kernels instead; the startup log says which path is active.
+`oxide-kernels/` is not a member of grout's workspace, so `cargo test`,
+`clippy` and `--workspace` never compile it for the host. Build-time knobs:
+`GROUT_CARGO_OXIDE` (a cargo-oxide binary to use as-is) and
+`GROUT_OXIDE_ARCH` (default `sm_120`); at run time `GROUT_SIMT_PTX=<file>`
+loads an external PTX instead of the embedded one (kernel development).
 
 ## Setup
 
@@ -184,14 +219,17 @@ fills D tokens of context. Each test runs in a fresh process:
 |---|---|
 | pp512 / pp2048 | ~7100 / ~9350 |
 | pp4096 / pp16384 | ~10200 / ~9700 |
-| tg128 | ~146 |
-| tg128 @ d4096 | ~142 |
-| tg128 @ d16384 | ~136 |
+| tg128 | ~231 (~175 with `GROUT_INKLING_FUSE=0 GROUT_INKLING_SIMT_GEMV=0`) |
+| tg128 @ d4096 | ~217 (~167) |
+| tg128 @ d16384 | ~136 (older measurement, before the cuda-oxide kernels) |
 
 Inkling-only environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
+| `GROUT_INKLING_FUSE` | `all` with embedded PTX, else off | Fused cuda-oxide decode glue kernels: comma list of `mix`, `post`, `finish`, `prep` (= `all`), opt-in `gate`, `route`; `0` turns them off |
+| `GROUT_INKLING_SIMT_GEMV` | `all` with embedded PTX, else off | cuda-oxide decode GEMVs: `q8`, `moe`, `all`, or `0` |
+| `GROUT_SIMT_PTX` | unset | Load the cuda-oxide kernels from this `.ptx` file instead of the embedded PTX |
 | `GROUT_INKLING_MOE_{UP,DOWN}_{BR,BK}` | `64`/`256`, `128`/`64` | Decode expert-GEMV tile shape (rows x K per step) |
 | `GROUT_INKLING_MOE_LATENCY` | `2` | Load-pipelining hint of the decode expert GEMVs |
 | `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` | `32`, `16` | Key splits of decode attention for global / sliding layers (powers of two <= 64) |

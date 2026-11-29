@@ -1,31 +1,52 @@
-//! Whole-SIMT weight-streaming decode GEMVs (`simt/grout_simtk/src/gemv.rs`):
+//! Whole-SIMT weight-streaming decode GEMVs (`oxide-kernels/src/gemv.rs`):
 //! the Q8_0 dense GEMV and the NVFP4 / MXFP8 expert gate_up and down GEMVs,
 //! MMVQ-style (a group of lanes per weight row, 128-bit non-caching weight
 //! loads, f16 activations, f32 accumulation). Same contracts as the cuTile
 //! `gemv_q8`, `moe_{up,down}_{nvfp4,mxfp8}`; only the summation order differs.
 //!
-//! The engine uses them when `GROUT_INKLING_SIMT_GEMV` is set (see
-//! [`gemv_mode`]); the kernels come from the PTX `simt/build.sh` writes
-//! ([`super::simt::ptx_path`]).
+//! The engine uses them by default when the cuda-oxide PTX is available (see
+//! [`gemv_mode`] and [`super::simt::ptx_source`]).
 #![allow(clippy::too_many_arguments)]
 
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, anyhow, ensure};
-use cutile::cuda_async::device_context::load_module_from_ptx;
 use cutile::cuda_async::device_operation::ExecutionContext;
 use cutile::cuda_async::launch::AsyncKernelLaunchBuilder;
 use cutile::cuda_core::{Function, LaunchConfig, Module};
 
 /// `GROUT_INKLING_SIMT_GEMV`: a comma-separated set of `q8` (dense Q8_0
-/// GEMVs), `moe` (NVFP4 + MXFP8 expert GEMVs), or `all`. Default: none.
+/// GEMVs), `moe` (NVFP4 + MXFP8 expert GEMVs), `all`, or `0` / `none` /
+/// `off`. Default (unset or empty): `all` when the cuda-oxide PTX is
+/// available ([`super::simt::ptx`]), else none.
 pub fn gemv_mode() -> (bool, bool) {
     static MODE: OnceLock<(bool, bool)> = OnceLock::new();
     *MODE.get_or_init(|| {
         let v = std::env::var("GROUT_INKLING_SIMT_GEMV").unwrap_or_default();
-        let has = |w: &str| v.split(',').any(|p| p.trim() == w || p.trim() == "all" || p.trim() == "1");
-        (has("q8"), has("moe"))
+        parse_gemv_mode(&v).unwrap_or_else(|| {
+            let on = super::simt::ptx().is_some();
+            (on, on)
+        })
     })
+}
+
+/// Parses a `GROUT_INKLING_SIMT_GEMV` value; `None` for unset / empty.
+pub fn parse_gemv_mode(v: &str) -> Option<(bool, bool)> {
+    let v = v.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let mut m = (false, false);
+    for w in v.split(',').map(str::trim) {
+        match w {
+            "all" | "1" => m = (true, true),
+            "0" | "none" | "off" => m = (false, false),
+            "q8" => m.0 = true,
+            "moe" => m.1 = true,
+            _ => eprintln!("inkling: GROUT_INKLING_SIMT_GEMV: unknown entry {w:?}"),
+        }
+    }
+    Some(m)
 }
 
 /// Q8_0 GEMV variants: lanes per row (`l8`, `l16`, `l32`; 16 B per lane per
@@ -93,10 +114,7 @@ fn kernels() -> Result<&'static Kernels> {
     static K: OnceLock<std::result::Result<Kernels, String>> = OnceLock::new();
     K.get_or_init(|| {
         let load = || -> Result<Kernels> {
-            let p = super::simt::ptx_path()
-                .ok_or_else(|| anyhow!("SIMT PTX not found: run simt/build.sh or set GROUT_SIMT_PTX"))?;
-            let ptx = std::fs::read_to_string(&p)?;
-            let module = load_module_from_ptx(&ptx, 0).map_err(|e| anyhow!("{e:?}"))?;
+            let module = super::simt::load_ptx_module()?;
             let f = |n: &str| -> Result<Arc<Function>> {
                 Ok(Arc::new(module.load_function(n).map_err(|e| anyhow!("{n}: {e:?}"))?))
             };

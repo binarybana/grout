@@ -1,6 +1,6 @@
 //! grout whole SIMT kernels (cuda-oxide `#[kernel]`), loaded from PTX by
 //! `grout::inkling::simt` and launched on the engine's stream between cuTile
-//! kernels. Build: `simt/build.sh` (`cargo oxide build --arch sm_120`).
+//! kernels. Built and embedded by grout's build.rs (`cargo oxide build --arch sm_120`).
 
 use cuda_device::{SharedArray, kernel, launch_bounds, thread, warp};
 use cuda_device::convert::{cvt_f16x2_f32, cvt_f32_f16x2_hi, cvt_f32_f16x2_lo};

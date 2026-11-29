@@ -1,6 +1,7 @@
 //! Tile <-> SIMT interop (`grout::inkling::simt`): cuTile kernels calling the
-//! cuda-oxide tile library built by `simt/build.sh`. Skipped when the
-//! library has not been built.
+//! cuda-oxide tile library built by the dev helper `simt/build.sh` (skipped
+//! when it has not been built), and the fused whole-row SIMT kernels from the
+//! embedded cuda-oxide PTX (skipped without it).
 
 use anyhow::Result;
 use cutile::api;
@@ -17,6 +18,10 @@ fn gpu() -> Option<Arc<Stream>> {
         eprintln!("skipping: no SIMT tile library (run simt/build.sh)");
         return None;
     }
+    device()
+}
+
+fn device() -> Option<Arc<Stream>> {
     match Context::device_count() {
         Ok(n) if n > 0 => Some(Context::new(0).ok()?.new_stream().ok()?),
         _ => {
@@ -187,11 +192,11 @@ mod fused {
     const EPS: f32 = 1.0e-5;
 
     fn ready() -> Option<(Arc<Stream>, ExecutionContext)> {
-        if simt::ptx_path().is_none() {
-            eprintln!("skipping: no SIMT PTX (run simt/build.sh)");
+        if simt::ptx().is_none() {
+            eprintln!("skipping: no cuda-oxide PTX (built without the oxide-kernels feature)");
             return None;
         }
-        let s = gpu()?;
+        let s = device()?;
         let ctx = ExecutionContext::new(s.clone());
         Some((s, ctx))
     }

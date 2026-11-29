@@ -135,6 +135,7 @@ dependencies = [
 [[package]]
 name = "cuda-artifact-finalizer"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "libnvvm-sys",
  "nvjitlink-sys",
@@ -147,6 +148,7 @@ dependencies = [
 [[package]]
 name = "cuda-bindings"
 version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "bindgen",
  "libloading",
@@ -159,6 +161,7 @@ dependencies = [
 [[package]]
 name = "cuda-core"
 version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -172,6 +175,7 @@ dependencies = [
 [[package]]
 name = "cuda-core-derive"
 version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -181,6 +185,7 @@ dependencies = [
 [[package]]
 name = "cuda-device"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "bytemuck",
  "cuda-macros",
@@ -190,6 +195,7 @@ dependencies = [
 [[package]]
 name = "cuda-host"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "cuda-artifact-finalizer",
  "cuda-core",
@@ -206,6 +212,7 @@ dependencies = [
 [[package]]
 name = "cuda-macros"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "oxide-tile-export",
  "proc-macro2",
@@ -217,14 +224,17 @@ dependencies = [
 [[package]]
 name = "cuda-repr"
 version = "0.5.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 
 [[package]]
 name = "cuda-target-spec"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 
 [[package]]
 name = "cuda-toolkit-discovery"
 version = "0.1.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 
 [[package]]
 name = "digest"
@@ -271,7 +281,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "grout_simtk"
+name = "grout_oxide_kernels"
 version = "0.1.0"
 dependencies = [
  "cuda-core",
@@ -350,6 +360,7 @@ dependencies = [
 [[package]]
 name = "libnvvm-sys"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "cuda-target-spec",
  "cuda-toolkit-discovery",
@@ -388,6 +399,7 @@ dependencies = [
 [[package]]
 name = "nvjitlink-sys"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "cuda-toolkit-discovery",
  "libloading",
@@ -418,6 +430,7 @@ dependencies = [
 [[package]]
 name = "oxide-tile-export"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 dependencies = [
  "serde",
  "serde_json",
@@ -446,6 +459,7 @@ dependencies = [
 [[package]]
 name = "ptx-parse"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 
 [[package]]
 name = "quote"
@@ -488,6 +502,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "reserved-oxide-symbols"
 version = "0.4.0"
+source = "git+https://github.com/NVIDIA/cuda-rust.git?rev=a0aecbf715c896ddda76c56b0cdbd8072a5c251d#a0aecbf715c896ddda76c56b0cdbd8072a5c251d"
 
 [[package]]
 name = "rustc-hash"
