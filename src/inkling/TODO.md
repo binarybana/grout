@@ -31,10 +31,20 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   the 11-27 build (148.5 -> 143.4 t/s at T=0, single prompt; the greedy
   trajectory changed). Check on a wider prompt set before acting.
 
+- MTP default leftovers: T=1 prose at ~1.5 tok/round runs 5-8% under
+  plain decode (fallback `Phase::Step` ~10% slower than `decode_step`);
+  greedy has no fallback (prose 0.99x at 58K); prefill with the draft head
+  2.6% slower. See "MTP on by default" under History.
+
 Features and capacity:
-- The >500K-token session (int8 KV should fit to ~600K; `--mtp` needs rings
-  for the DSpark draft KV first). Plan and commands under History, "KV cache
-  space".
+- The >500K-token session (int8 KV should fit to ~600K). Plan and commands
+  under History, "KV cache space". MTP turns itself off there (see "MTP on
+  by default" under History).
+- DSpark draft KV at long context: f16 `[8, max_seq, 128]` x 3 layers (12
+  KiB/token) caps default-on MTP at ~150K on a 32 GB card next to the
+  desktop. Rings for its sliding layers 0 and 2 plus int8 for layer 1 (~2
+  KiB/token) would keep it on to ~400K. Also: chunk the LM-head fold in
+  `load_mtp` (1.1 GiB transient f16 unembedding + f32 result).
 - Device-side top-p / min-p (those requests still decode on the host path,
   ~21% slower, without speculation).
 - Batched decode across sessions (agentic plan item 6), shared-prefix
@@ -49,8 +59,6 @@ Bugs and test hygiene:
 - `tests/inkling_prefix_cache.rs` `prefix_cache_matches_fresh_prefill_mtp`
   flakes on its sampled turn (~1 in 3; a near-tie between cached and fresh
   paths): seed the turn or compare top-k instead of argmax.
-- The 16-row n-gram verify graph isn't captured during server warmup, so the
-  first long-copy round of a server's life stalls ~1 s.
 - Model-loading tests need `-- --ignored --test-threads 1`.
 - `speculative_sampling_reproduces_plain_sampling` (`tests/inkling_mtp.rs`)
   runs with f16 KV: with int8, verify and plain decode break near-ties
@@ -359,7 +367,7 @@ t = 1.
   writing `b.ids`, the position incremented on the device), generation could
   enqueue step N+1 before reading token N.
 
-## Speculative decoding (`--mtp`)
+## Speculative decoding (DSpark; on by default since 2026-11-29, `--no-mtp`)
 
 A round is one draft (3 dense layers + 7 Markov steps) and one 8-token
 verify forward. `--mtp` wins only on high-acceptance text: on the CLI (128
@@ -610,6 +618,57 @@ divergence there are expected with any rounding change.
 
 
 # History
+
+## MTP on by default (done 2026-11-29)
+
+`grout-server` and `grout` load the DSpark head by default (`MtpMode`,
+`dspark.rs`): `--mtp` now means "require it" (fail without it), `--no-mtp`
+turns it off, and the default (`Auto`) loads it when `mtp.safetensors`
+and the config's `mtp_config` exist and it fits, else logs one
+"speculative decoding off: ..." line and decodes plainly (also when the load
+itself fails). The CLI skips it silently for top-k / top-p / min-p.
+- Fit: `mtp_device_bytes` estimates what the head keeps (file size + folded
+  head + RoPE tables + 12 KiB/token draft KV + staging; 2.66 GiB estimated vs
+  2.66 measured at 147456) and `Auto` requires `cuMemGetInfo` free memory
+  after the target's load to cover it plus 1.5 GiB (`MTP_RESERVE`, which also
+  covers the fold's 1.1 GiB transient). With ~3.7 GB of desktop GPU use:
+  131072 and 147456 load it (139K-token prompt + 256 tokens served, 2.0 GB
+  of the card left); 393216 skips it ("needs 5.53 GiB ... 0.65 GiB free")
+  and serves plainly; 540672 OOMs with or without MTP (the desktop holds
+  ~2 GB more than when the 528K estimate was made).
+- Warmup: `warm_spec_graphs` runs every phase (8 / 16-row verify and
+  commit, draft, the fallback's `Phase::Step`) eagerly and captures its
+  graphs for both conv parities (+16 kernels, ~3 s cold, recorded in the
+  JIT manifest so later starts prewarm them). Replaces the eager 16-row
+  verify + commit of the stats change, which left the graphs and the plain
+  step to the first request.
+- Server A/B, MTP on (default) vs `--no-mtp`, ABBA (two server runs each),
+  on top of the stats / fallback retune change (`unmsrpvu`): 12 prompts
+  (wikitext summaries and grout-code explanations at 1.8-2.7K, 16-21K and
+  54-59K tokens, 512 tokens out), seeds 11 and 22 at the server default T=1
+  plus greedy. A fixed seed gives the same text on both arms, so each pair
+  repeats to +-3% across runs. Decode t/s geomean: T=1 157.3 -> 198.8
+  (+26%), greedy 156.8 -> 224.3 (+43%). Per-pair on / off:
+
+  | depth | T=1 mean (min-max) | greedy mean (min-max) |
+  | --- | --- | --- |
+  | 2K | 1.34 (1.07-1.80) | 1.38 (1.19-1.73) |
+  | 16-21K | 1.23 (0.92-1.61) | 1.48 (1.09-1.95) |
+  | 54-59K | 1.31 (0.96-1.94) | 1.54 (0.99-1.98) |
+
+  Losses, all prose: wikitext 16183 at T=1 0.95 / 0.92 (1.4-1.5 tok/fwd,
+  45-54% of tokens from the fallback's plain steps), 16361 seed 22 0.95
+  (36% plain), 59012 seed 11 0.96 (43% plain), greedy 58252 0.99 (no
+  fallback for greedy; 2.40 tok/round). Code always wins (1.10-1.98).
+  Prefill with the draft head (taps + draft context K/V per prompt token)
+  is 2.6% slower on average (0.89-1.02 per request).
+  Gates: tests inkling_kernels (10), inkling_rejection (2), inkling_mtp (3),
+  inkling_sessions (4), inkling_prefix_cache (2) all pass; pi at server
+  defaults (MTP on, T=1) inventory 5/5 (3.6-5.4 s), ledger 5/5 (5.9-7.9 s).
+  CLI: default loads the head, `--no-mtp` and a model dir without
+  `mtp.safetensors` decode plainly, `--mtp` there exits with an error.
+  Open: the fallback's `Phase::Step` is ~10% slower than `decode_step`, which
+  is most of the T=1 prose loss; and greedy has no fallback by default.
 
 ## N-gram speculator, combined with DSpark (done 2026-11-27)
 

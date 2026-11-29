@@ -124,6 +124,41 @@ const ROUND_STEPS: f64 = 2.3;
 /// Draft tokens per round.
 pub const DRAFT_TOKENS: usize = MTP_BLOCK - 1;
 
+/// Whether to load the draft head (`--mtp` / `--no-mtp`, default `Auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtpMode {
+    /// Load it when `mtp.safetensors` exists and it fits in device memory
+    /// next to the target's caches; otherwise log why and decode plainly.
+    Auto,
+    /// Load it or fail.
+    On,
+    Off,
+}
+
+impl MtpMode {
+    /// From a `--mtp` / `--no-mtp` flag pair (clap keeps only the last one).
+    pub fn from_flags(on: bool, off: bool) -> Self {
+        match (on, off) {
+            (_, true) => MtpMode::Off,
+            (true, false) => MtpMode::On,
+            (false, false) => MtpMode::Auto,
+        }
+    }
+}
+
+/// Device memory `MtpMode::Auto` leaves free after the draft head is loaded
+/// (CUDA graphs, JIT modules, prefix-cache snapshots, the desktop's own
+/// fluctuations). The fold's temporaries during the load must fit too.
+const MTP_RESERVE: u64 = 3 << 29; // 1.5 GiB
+
+/// Free device memory in bytes (`cuMemGetInfo`).
+pub fn device_free() -> Result<u64> {
+    let (mut free, mut total) = (0usize, 0usize);
+    let rc = unsafe { cutile::cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) };
+    ensure!(rc as u32 == 0, "cuMemGetInfo failed: {rc:?}");
+    Ok(free as u64)
+}
+
 const CH: usize = 256;
 const ROW_CH: usize = weights::MESSAGE_GATE_HALF;
 const QKV_COLS: usize = Q_DIM + 2 * KV_DIM;
@@ -372,6 +407,127 @@ impl InklingEngine {
             self.dspark.as_ref().map(|d| d.alpha)
         );
         Ok(())
+    }
+
+    /// Device memory the draft head keeps once loaded, and the transient
+    /// extra `load_mtp` needs for the LM-head fold (f16 unembedding + f32
+    /// result): weights (about the file size), folded head, RoPE tables, the
+    /// f16 context K/V of all 3 draft layers (12 KiB per token) and staging.
+    pub fn mtp_device_bytes(&self) -> Result<(u64, u64)> {
+        let file = std::fs::metadata(self.model_dir().join("mtp.safetensors"))?.len();
+        let vocab = self.cfg.text.unpadded_vocab_size as u64;
+        let (max_seq, t_max) = (self.max_seq as u64, self.t_max as u64);
+        let (h, rank, kvd) = (HIDDEN as u64, MTP_RANK as u64, KV_DIM as u64);
+        let folded = vocab * rank * 2 + vocab * 4 + MTP_BLOCK as u64 * vocab * 4;
+        let rope = max_seq * HEAD_DIM as u64 * 4;
+        let ctx_kv = MTP_LAYERS as u64 * 2 * max_seq * kvd * 2;
+        let staging = t_max * (h * 2 + 2 * kvd * 4)
+            + (Q_ROWS.max(self.t_max) * (NUM_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM * 2) as u64;
+        let scratch = vocab * h * 2 + vocab * rank * 4;
+        Ok((file + folded + rope + ctx_kv + staging + (128 << 20), scratch))
+    }
+
+    /// Loads the draft head per `mode`. `Auto` skips it, with a log line,
+    /// when `mtp.safetensors` or the config's `mtp_config` is missing, when
+    /// it would leave less than `MTP_RESERVE` of device memory free (long
+    /// `max_seq`: the draft context K/V is 12 KiB per token), or when the
+    /// load fails. Returns whether it is loaded.
+    pub fn load_mtp_mode(&mut self, mode: MtpMode) -> Result<bool> {
+        if mode == MtpMode::Off {
+            return Ok(false);
+        }
+        if mode == MtpMode::On {
+            self.load_mtp()?;
+            return Ok(true);
+        }
+        let skip = |why: String| {
+            eprintln!("inkling: speculative decoding off: {why} (--no-mtp silences this)");
+            Ok(false)
+        };
+        if let Err(e) = self.cfg.validate_mtp() {
+            return skip(format!("{e:#}"));
+        }
+        let path = self.model_dir().join("mtp.safetensors");
+        if !path.exists() {
+            return skip(format!(
+                "{} not found (`hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir {}`)",
+                path.display(),
+                self.model_dir().display()
+            ));
+        }
+        let (keep, scratch) = self.mtp_device_bytes()?;
+        self.sync()?;
+        let free = device_free()?;
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        if free < keep + MTP_RESERVE.max(scratch) {
+            return skip(format!(
+                "the draft head needs {:.2} GiB at --max-seq-len {} and {:.2} GiB of device memory is free \
+                 (keeping {:.2} GiB spare); a shorter --max-seq-len enables it",
+                gib(keep),
+                self.max_seq,
+                gib(free),
+                gib(MTP_RESERVE)
+            ));
+        }
+        if let Err(e) = self.load_mtp() {
+            self.dspark = None;
+            return skip(format!("loading the draft head failed: {e:#}"));
+        }
+        let after = device_free()?;
+        eprintln!(
+            "inkling: device memory free {:.2} -> {:.2} GiB with the draft head (estimated {:.2} GiB)",
+            gib(free),
+            gib(after),
+            gib(keep)
+        );
+        Ok(true)
+    }
+
+    /// Runs every speculative phase once eagerly (JIT) and captures its CUDA
+    /// graphs for both conv parities and both verify sizes (`MTP_BLOCK`, and
+    /// `VERIFY_ROWS` for long n-gram copies), so no request pays for them.
+    /// Prefills `ids` first and resets afterwards: the phases run on real but
+    /// meaningless state.
+    pub fn warm_spec_graphs(&mut self, ids: &[u32]) -> Result<()> {
+        self.dsp()?;
+        ensure!(!ids.is_empty(), "warm_spec_graphs needs a prompt");
+        self.reset()?;
+        self.feed(ids)?;
+        let p = self.pos;
+        if p + VERIFY_ROWS + 1 > self.max_seq {
+            return self.reset();
+        }
+        let block = vec![ids[ids.len() - 1]; VERIFY_ROWS];
+        let phases = [
+            (Phase::Verify, MTP_BLOCK),
+            (Phase::Verify, VERIFY_ROWS),
+            (Phase::Commit, MTP_BLOCK),
+            (Phase::Commit, VERIFY_ROWS),
+            (Phase::Draft, MTP_BLOCK),
+            (Phase::Step, MTP_BLOCK),
+        ];
+        for parity in [0, 1] {
+            for &(phase, rows) in &phases {
+                self.parity = parity;
+                let blk = if matches!(phase, Phase::Step) { &block[..1] } else { &block[..rows] };
+                // Commit 1 token at p, draft from p, verify / step at p.
+                self.upload_spec([p as i32, 0, p as i32, 1], Some(blk), Some(p))?;
+                self.note_kv_write(p + rows);
+                let (pi, ri) = (phase as usize, rows_idx(rows));
+                // First call: eager (JIT); then capture this parity's graph.
+                for _ in 0..2 {
+                    if !self.use_cuda_graphs && self.spec_graphs.warm[pi][ri] {
+                        break;
+                    }
+                    if self.spec_graphs.graphs[pi][ri][parity].is_some() {
+                        break;
+                    }
+                    self.run_phase(phase, rows)?;
+                }
+                self.sync()?;
+            }
+        }
+        self.reset()
     }
 
     fn dsp(&self) -> Result<&Dspark> {
