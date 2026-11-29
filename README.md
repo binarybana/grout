@@ -283,7 +283,7 @@ thanks to the sliding-window rings).
   sessions at temperature 1.0 / top-p 1.0 occasionally sampled garbage tokens into
   tool arguments, so for agents use `--temperature 0` (or a lower top-p).
 - Prefix caching: requests run one at a time on the engine's session reuse
-  (`generate_ids` keeps its caches; see PERF_TODO.md). A prompt that extends the
+  (`generate_ids` keeps its caches; see src/inkling/TODO.md). A prompt that extends the
   previous prompt plus reply (an agent loop) prefills only the new tokens. One that
   diverges rolls back to the newest conv-state snapshot before the difference.
   `usage.prompt_tokens_details.cached_tokens` reports the reuse. `--no-prefix-cache`
