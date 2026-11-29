@@ -779,7 +779,7 @@ pub struct InklingOutput {
 /// the seconds to about `decode_elapsed`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpecStats {
-    /// DSpark rounds (draft + 8-row verify).
+    /// DSpark rounds (draft + verify of 2..=8 rows).
     pub dspark_rounds: usize,
     pub dspark_tokens: usize,
     pub dspark_secs: f64,
@@ -788,7 +788,8 @@ pub struct SpecStats {
     pub ngram_rounds: usize,
     pub ngram_tokens: usize,
     pub ngram_secs: f64,
-    /// The T > 0 fallback's plain-decode runs and their steps (one token each).
+    /// Runs of plain steps the draft policy chose (`draft_policy.rs`) and
+    /// their steps (one token each).
     pub plain_runs: usize,
     pub plain_tokens: usize,
     pub plain_secs: f64,
@@ -799,6 +800,9 @@ pub struct SpecStats {
     /// phases; included in the kinds above.
     pub cold_phases: usize,
     pub cold_secs: f64,
+    /// DSpark rounds by drafts verified (index 1..=7; 0 unused: plain steps
+    /// are `plain_tokens`).
+    pub drafts: [usize; 8],
 }
 
 impl SpecStats {
@@ -841,7 +845,7 @@ impl SpecStats {
         }
         if self.plain_tokens > 0 {
             s += &format!(
-                "; fallback {} runs {} tok {:.1} ms/tok",
+                "; plain {} runs {} tok {:.1} ms/tok",
                 self.plain_runs,
                 self.plain_tokens,
                 ms(self.plain_secs, self.plain_tokens)
@@ -849,6 +853,10 @@ impl SpecStats {
         }
         if self.tail_tokens > 0 {
             s += &format!("; tail {} tok {:.1} ms/tok", self.tail_tokens, ms(self.tail_secs, self.tail_tokens));
+        }
+        if self.dspark_rounds > 0 {
+            let k: Vec<String> = (1..8).map(|k| self.drafts[k].to_string()).collect();
+            s += &format!("; k1-7 {}", k.join("/"));
         }
         if self.cold_phases > 0 {
             s += &format!("; cold {} phases {:.0} ms", self.cold_phases, self.cold_secs * 1e3);
@@ -928,6 +936,9 @@ pub struct InklingEngine {
     pub(super) dspark: Option<Dspark>,
     /// Lazily captured speculative-round graphs (see `dspark.rs`).
     pub(super) spec_graphs: super::dspark::SpecGraphs,
+    /// Per-round draft length: measured round costs (kept across requests)
+    /// and running acceptance.
+    pub(super) draft_policy: super::draft_policy::DraftPolicy,
     /// Host staging for `b.spec` and readbacks.
     pub(super) spec_host: Vec<i32>,
     /// The tokens in the caches (`history.len() == pos` between calls).
@@ -1393,6 +1404,7 @@ impl InklingEngine {
             tap_visits,
             dspark: None,
             spec_graphs: Default::default(),
+            draft_policy: Default::default(),
             spec_host: vec![0; 8],
             history: Vec::new(),
             pending_verify: Vec::new(),
@@ -3693,15 +3705,9 @@ impl InklingEngine {
     fn capture_decode_graphs(&mut self) -> Result<()> {
         let saved = self.parity;
         let mut graphs = Vec::with_capacity(2);
-        if let Some(br) = &self.branches {
-            let sc = [ExecutionContext::new(br.side[0].clone()), ExecutionContext::new(br.side[1].clone())];
-            *self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(sc);
-        }
         for parity in 0..2 {
             self.parity = parity;
-            let graph = RawGraph::capture(&self.stream, |ctx| {
-                self.forward_body(ctx, 1, FwdMode::default(), None)
-            });
+            let graph = self.capture_graph(|ctx| self.forward_body(ctx, 1, FwdMode::default(), None));
             match graph {
                 Ok(g) => graphs.push(g),
                 Err(e) => {
@@ -3712,6 +3718,18 @@ impl InklingEngine {
         }
         self.parity = saved;
         self.decode_graphs = graphs;
+        Ok(())
+    }
+
+    /// `RawGraph::capture` with the decode-graph branches (`Branches`)
+    /// available, so a t = 1 forward in `record` (decode, the speculative
+    /// loop's plain step) runs its side chains concurrently.
+    pub(super) fn capture_graph(&self, record: impl FnOnce(&ExecutionContext) -> Result<()>) -> Result<RawGraph> {
+        if let Some(br) = &self.branches {
+            let sc = [ExecutionContext::new(br.side[0].clone()), ExecutionContext::new(br.side[1].clone())];
+            *self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(sc);
+        }
+        let graph = RawGraph::capture(&self.stream, record);
         // The branch streams are idle (capture only records): dropping their
         // contexts releases the capture-time leases.
         let sc = self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -3721,14 +3739,9 @@ impl InklingEngine {
             }
             drop(sc);
         }
-        Ok(())
+        graph
     }
 
-    /// One decode step: replays the captured graph for the current parity
-    /// (capturing on first use, after an eager step has compiled every
-    /// kernel), and returns the selected next token. One host sync per step:
-    /// token/position upload, graph, and the 4-byte token readback are all
-    /// asynchronous on the stream.
     pub(super) fn decode_step(&mut self, token: u32) -> Result<u32> {
         if !self.use_cuda_graphs || (self.decode_graphs.is_empty() && !self.decode_warm) {
             self.decode_warm = true;

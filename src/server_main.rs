@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
+use grout::inkling::dspark::MtpMode;
 use grout::inkling::engine::{KvDtype, SamplingParams};
 use grout::server::http::{AppState, router};
 use grout::server::parse::SpecialTokens;
@@ -49,11 +50,19 @@ struct Args {
     #[arg(long, default_value_t = 4096)]
     prefill_chunk: usize,
 
-    /// Load the DSpark draft head (`mtp.safetensors`) for speculative
-    /// decoding. Applies to greedy and plain temperature requests (no top-k /
-    /// top-p / min-p), sampled ones by exact rejection sampling.
-    #[arg(long, default_value_t = false)]
+    /// Require the DSpark draft head (`mtp.safetensors`): fail to start
+    /// without it. By default it is loaded when the file exists and fits in
+    /// device memory next to the KV caches (the draft's context K/V is 12
+    /// KiB per token, so very long `--max-seq-len` turns it off with a log
+    /// line). Speculation applies to greedy and plain temperature requests
+    /// (no top-k / top-p / min-p), sampled ones by exact rejection sampling,
+    /// and falls back to plain decoding where rounds don't pay.
+    #[arg(long, overrides_with = "no_mtp")]
     mtp: bool,
+
+    /// Don't load the draft head: plain decoding only.
+    #[arg(long, overrides_with = "mtp")]
+    no_mtp: bool,
 
     /// Default sampling temperature when a request sets none (0 is greedy).
     /// The checkpoint's generation_config.json uses 1.0.
@@ -121,7 +130,7 @@ async fn main() -> Result<()> {
             max_seq: args.max_seq_len,
             prefill_chunk: args.prefill_chunk,
             kv_dtype: KvDtype::resolve(args.kv_dtype)?,
-            mtp: args.mtp,
+            mtp: MtpMode::from_flags(args.mtp, args.no_mtp),
             prefix_cache: !args.no_prefix_cache,
             prefill_warmup: !args.skip_prefill_warmup,
         },

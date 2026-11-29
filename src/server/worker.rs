@@ -3,6 +3,7 @@
 //! that extends the previous one only prefills the new tokens.
 
 use crate::inkling::InklingEngine;
+use crate::inkling::dspark::MtpMode;
 use crate::inkling::engine::{KvDtype, SamplingParams, SpecStats};
 use crate::server::parse::SpecialTokens;
 use anyhow::{Result, anyhow};
@@ -44,7 +45,8 @@ pub struct WorkerConfig {
     pub prefill_chunk: usize,
     /// Global KV cache format.
     pub kv_dtype: KvDtype,
-    pub mtp: bool,
+    /// Whether to load the DSpark draft head.
+    pub mtp: MtpMode,
     pub prefix_cache: bool,
     /// Walk the prefill-length ladder at startup (see `load`).
     pub prefill_warmup: bool,
@@ -80,9 +82,8 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     // recorded, compiled on a pool while the weights load); the warmup below
     // waits for it so it finds them in cuTile's cache.
     let mut engine = InklingEngine::load_with_kv(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, cfg.kv_dtype)?;
-    if cfg.mtp {
-        engine.load_mtp()?;
-    }
+    let mtp = engine.load_mtp_mode(cfg.mtp)?;
+    eprintln!("grout-server: speculative decoding (DSpark) {}", if mtp { "on" } else { "off" });
     // The first generation of each path pays JIT compilation and CUDA-graph
     // capture; do it now rather than in the first request.
     let t0 = std::time::Instant::now();
@@ -101,18 +102,13 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     engine.set_sampling(Some(SamplingParams { top_p: 0.95, ..Default::default() }));
     engine.generate_ids(&ids, 4)?;
     step.mark("top_p");
-    if cfg.mtp {
-        // A long n-gram match verifies `VERIFY_ROWS` copied tokens, which the
-        // short generations above never draft: JIT its verify and commit
-        // here, or the first copy a request makes stalls ~1.4 s. (Its graphs
-        // are still captured on first use, a few ms.)
-        use crate::inkling::config::VERIFY_ROWS;
-        engine.reset()?;
-        engine.generate_ids(&ids, 1)?;
-        engine.verify(&[ids[ids.len() - 1]; VERIFY_ROWS])?;
-        engine.commit(VERIFY_ROWS)?;
-        engine.reset()?;
-        step.mark("verify 16");
+    if mtp {
+        // Every speculative phase's kernels and graphs, both conv parities,
+        // including the 16-row verify / commit of long n-gram copies (else
+        // the first copy a request makes stalls ~1.4 s) and the fallback's
+        // plain steps, which the short generations above don't reach.
+        engine.warm_spec_graphs(&ids)?;
+        step.mark("spec graphs");
     }
     // Prefill kernels are specialized by chunk length regime, each
     // JIT-compiled on first use: prefill one length per regime so requests,
@@ -139,7 +135,8 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     if let Err(e) = crate::jit_prewarm::record() {
         eprintln!("grout-server: JIT manifest not written: {e:#}");
     }
-    eprintln!("grout-server: warm in {:.1}s", t0.elapsed().as_secs_f64());
+    let free = crate::inkling::dspark::device_free().map_or(f64::NAN, |b| b as f64 / (1u64 << 30) as f64);
+    eprintln!("grout-server: warm in {:.1}s ({free:.2} GiB of device memory free)", t0.elapsed().as_secs_f64());
     Ok(engine)
 }
 

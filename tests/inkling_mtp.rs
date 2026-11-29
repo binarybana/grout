@@ -108,6 +108,28 @@ fn verify_and_commit_match_sequential_decode() -> Result<()> {
         ensure!(err < 0.03, "second verify row {j}: rel err {err:.3e}");
     }
 
+    // Shorter verifies (the draft policy's windows of 1..6 drafts), each
+    // committed whole and continued by decode steps.
+    for rows in 2..8 {
+        e.reset()?;
+        e.prefill(&ids)?;
+        let v = e.verify(&toks[..rows])?;
+        let r = e.verify_logits()?;
+        for j in 0..rows {
+            let err = rel_err(&r[j], &seq[j]);
+            println!("{rows}-row verify row {j}: rel err {err:.3e}");
+            ensure!(v[j] == argmax(&r[j]), "{rows}-row verify row {j}: device argmax disagrees");
+            ensure!(v[j] == argmax(&seq[j]) && err < 0.03, "{rows}-row verify row {j}: rel err {err:.3e}");
+        }
+        e.commit(rows)?;
+        for j in rows..rows + 2 {
+            let l = e.step(toks[j])?;
+            let err = rel_err(&l, &seq[j]);
+            println!("{rows}-row verify + commit: step {j} rel err {err:.3e}");
+            ensure!(argmax(&l) == argmax(&seq[j]) && err < 0.03, "{rows}-row commit: step {j} differs");
+        }
+    }
+
     // 16-row verifies (long n-gram copies), mixed with 8-row ones.
     e.reset()?;
     e.prefill(&ids)?;

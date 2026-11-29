@@ -21,8 +21,10 @@
 //! `Buffers::taps` for every token of a prefill chunk or verify.
 //!
 //! # Round
-//! `verify` runs the anchor and the 7 drafts through the target at
-//! `p .. p + 8` without advancing it: the conv inputs are recorded instead of
+//! `draft_policy.rs` picks how many of the 7 drafts to verify each round (or
+//! a plain step instead) from running acceptance and measured round costs.
+//! `verify` runs the anchor and those drafts through the target at
+//! `p .. p + k + 1` without advancing it: the conv inputs are recorded instead of
 //! advancing the conv states, and every row gets logits and a device
 //! argmax. With `k` drafts accepted, `commit(k + 1)` rebuilds the conv
 //! states after token `k` and writes the draft context K/V for the 8
@@ -42,7 +44,7 @@
 //! rollback and EOS alike. DSpark draws its drafts with that same noise
 //! (Gumbel coupling, `GROUT_INKLING_GUMBEL_DRAFT`), which changes only the
 //! acceptance rate, never the output. Where rounds don't pay, the loop
-//! decodes plainly for a while (see `FALLBACK_EMA`).
+//! verifies fewer drafts or decodes plainly (`draft_policy.rs`).
 //!
 //! Every per-round scalar lives in `Buffers::spec` (`SPEC_*` slots), so the
 //! commit, draft and verify phases are each captured once as CUDA graphs.
@@ -85,44 +87,59 @@ pub(super) const SPEC_ANCHOR_POS: usize = 2;
 pub(super) const SPEC_COMMIT_N: usize = 3;
 /// Leading drafts forced by the n-gram drafter (already in `b.ids[1..]`).
 pub(super) const SPEC_FORCED_N: usize = 4;
+/// Position of a `Phase::Step` token, whose draft context the step writes
+/// (separate from `SPEC_CTX_POS` so a Commit can precede it in one upload).
+pub(super) const SPEC_STEP_POS: usize = 5;
+/// `b.spec` slots `upload_spec` copies.
+const SPEC_SLOTS: usize = 6;
 
-/// A `VERIFY_ROWS` n-gram round costs ~1.3x a DSpark round (draft + 8-row
-/// verify; 20.4 vs 15.3 ms verify on an RTX 5090), which accepts ~6-7
-/// tokens on copied text: below this many tokens per n-gram round (EMA
-/// weight `NGRAM_EMA`), only `NGRAM_MAX_MATCH`-token matches draft.
-const NGRAM_BREAKEVEN: f64 = 9.0;
+/// N-gram rounds: EMA weight of their tokens per round, which the policy
+/// prices at the measured 16-row round cost (`DraftPolicy::ngram_rate`);
+/// while they don't pay, only `NGRAM_MAX_MATCH`-token matches draft.
 const NGRAM_EMA: f64 = 0.25;
 const NGRAM_MAX_MATCH: usize = super::ngram::MAX_MATCH;
 
-/// Fallback to plain decoding where DSpark rounds don't pay (a round costs
-/// ~2.3 plain steps: 15-16 vs 6.4-7.4 ms on an RTX 5090, 2K-60K context).
-/// An EMA (weight `FALLBACK_EMA`) of tokens per DSpark round and of the wall
-/// time of rounds and of plain steps decides, every `PROBE_ROUNDS` rounds,
-/// whether to decode `plain_run` tokens plainly (`PLAIN_MIN`, doubling up to
-/// `PLAIN_MAX` while probes keep losing). An n-gram match of
-/// `PLAIN_COPY_BREAK` tokens ends a plain run early.
-/// `GROUT_INKLING_SPEC_FALLBACK`: `1` also for greedy (off by default there:
-/// greedy output stays the verify path's), `0` never.
-///
-/// At T = 1 with Gumbel-coupled drafts, prose accepts ~2.6 tokens per round
-/// and code ~3-5, both above break-even, but per-round counts are noisy
-/// (1..8): the old 4-round probes at weight 0.25 with 32-token runs fell
-/// back on 20-80% of tokens and cost 5-12% against never falling back
-/// (2026-11-29, grout-server, 18 seeded requests). These settings match
-/// never falling back on those traces and keep most of the gain where
-/// rounds really lose (~1.7 tokens per round: ~145 t/s against 115 always
-/// speculating, 152 plain); see `SpecStats` for per-request accounting.
-const FALLBACK_EMA: f64 = 0.15;
-const PROBE_ROUNDS: usize = 6;
-const PLAIN_MIN: usize = 16;
-const PLAIN_MAX: usize = 128;
-/// A plain run ends early at an n-gram match this long (copied text).
-const PLAIN_COPY_BREAK: usize = 8;
-/// Initial guess of a DSpark round's cost in plain steps.
-const ROUND_STEPS: f64 = 2.3;
+use super::draft_policy::{
+    EXPLORE_ROUNDS, PLAIN_MARGIN, PLAIN_MAX, PLAIN_MIN, PLAIN_REFRESH, PLAIN_REFRESH_NEAR, PROBE_KEEP, PROBE_ROUNDS,
+};
 
 /// Draft tokens per round.
 pub const DRAFT_TOKENS: usize = MTP_BLOCK - 1;
+
+/// Whether to load the draft head (`--mtp` / `--no-mtp`, default `Auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtpMode {
+    /// Load it when `mtp.safetensors` exists and it fits in device memory
+    /// next to the target's caches; otherwise log why and decode plainly.
+    Auto,
+    /// Load it or fail.
+    On,
+    Off,
+}
+
+impl MtpMode {
+    /// From a `--mtp` / `--no-mtp` flag pair (clap keeps only the last one).
+    pub fn from_flags(on: bool, off: bool) -> Self {
+        match (on, off) {
+            (_, true) => MtpMode::Off,
+            (true, false) => MtpMode::On,
+            (false, false) => MtpMode::Auto,
+        }
+    }
+}
+
+/// Device memory `MtpMode::Auto` leaves free after the draft head is loaded
+/// (CUDA graphs, JIT modules, prefix-cache snapshots, the desktop's own
+/// fluctuations). The fold's temporaries during the load must fit too.
+const MTP_RESERVE: u64 = 3 << 29; // 1.5 GiB
+
+/// Free device memory in bytes (`cuMemGetInfo`).
+pub fn device_free() -> Result<u64> {
+    let (mut free, mut total) = (0usize, 0usize);
+    let rc = unsafe { cutile::cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total) };
+    ensure!(rc as u32 == 0, "cuMemGetInfo failed: {rc:?}");
+    Ok(free as u64)
+}
 
 const CH: usize = 256;
 const ROW_CH: usize = weights::MESSAGE_GATE_HALF;
@@ -180,12 +197,13 @@ pub struct Dspark {
     gumbel_draft: bool,
 }
 
-/// Lazily captured graphs of the speculative phases, per block size
-/// (`MTP_BLOCK` or `VERIFY_ROWS` rows) and conv parity.
+/// Lazily captured graphs of the speculative phases, per block size (rows
+/// `1..=VERIFY_ROWS`; Commit uses `commit_rows`, Draft and Step one size)
+/// and conv parity.
 #[derive(Default)]
 pub struct SpecGraphs {
-    warm: [[bool; 2]; 4],
-    graphs: [[[Option<RawGraph>; 2]; 2]; 4],
+    warm: [[bool; VERIFY_ROWS + 1]; 4],
+    graphs: [[[Option<RawGraph>; 2]; VERIFY_ROWS + 1]; 4],
     /// First-use eager runs and graph captures so far, and their wall time.
     cold: (usize, f64),
 }
@@ -197,14 +215,22 @@ enum Phase {
     Draft = 1,
     Verify = 2,
     /// A plain one-token decode step that also writes the token's draft
-    /// context (the fallback below `PLAIN_BREAKEVEN`).
+    /// context (a round of 0 drafts, see `draft_policy.rs`).
     Step = 3,
 }
 
-/// `SpecGraphs` index of a verify block size.
+/// `SpecGraphs` index of a block size.
 fn rows_idx(rows: usize) -> usize {
-    debug_assert!(rows == MTP_BLOCK || rows == VERIFY_ROWS);
-    usize::from(rows == VERIFY_ROWS)
+    debug_assert!((1..=VERIFY_ROWS).contains(&rows));
+    rows
+}
+
+/// Rows of draft context a commit writes after a verify of `rows`: a whole
+/// draft block (or a 16-row block), so there are two Commit graphs. Rows
+/// past the verified ones hold stale taps; their positions are past the
+/// next anchor, so no draft reads them before a later commit rewrites them.
+fn commit_rows(rows: usize) -> usize {
+    if rows > MTP_BLOCK { VERIFY_ROWS } else { MTP_BLOCK }
 }
 
 impl InklingEngine {
@@ -374,6 +400,163 @@ impl InklingEngine {
         Ok(())
     }
 
+    /// Device memory the draft head keeps once loaded, and the transient
+    /// extra `load_mtp` needs for the LM-head fold (f16 unembedding + f32
+    /// result): weights (about the file size), folded head, RoPE tables, the
+    /// f16 context K/V of all 3 draft layers (12 KiB per token) and staging.
+    pub fn mtp_device_bytes(&self) -> Result<(u64, u64)> {
+        let file = std::fs::metadata(self.model_dir().join("mtp.safetensors"))?.len();
+        let vocab = self.cfg.text.unpadded_vocab_size as u64;
+        let (max_seq, t_max) = (self.max_seq as u64, self.t_max as u64);
+        let (h, rank, kvd) = (HIDDEN as u64, MTP_RANK as u64, KV_DIM as u64);
+        let folded = vocab * rank * 2 + vocab * 4 + MTP_BLOCK as u64 * vocab * 4;
+        let rope = max_seq * HEAD_DIM as u64 * 4;
+        let ctx_kv = MTP_LAYERS as u64 * 2 * max_seq * kvd * 2;
+        let staging = t_max * (h * 2 + 2 * kvd * 4)
+            + (Q_ROWS.max(self.t_max) * (NUM_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM * 2) as u64;
+        let scratch = vocab * h * 2 + vocab * rank * 4;
+        Ok((file + folded + rope + ctx_kv + staging + (128 << 20), scratch))
+    }
+
+    /// Loads the draft head per `mode`. `Auto` skips it, with a log line,
+    /// when `mtp.safetensors` or the config's `mtp_config` is missing, when
+    /// it would leave less than `MTP_RESERVE` of device memory free (long
+    /// `max_seq`: the draft context K/V is 12 KiB per token), or when the
+    /// load fails. Returns whether it is loaded.
+    pub fn load_mtp_mode(&mut self, mode: MtpMode) -> Result<bool> {
+        if mode == MtpMode::Off {
+            return Ok(false);
+        }
+        if mode == MtpMode::On {
+            self.load_mtp()?;
+            return Ok(true);
+        }
+        let skip = |why: String| {
+            eprintln!("inkling: speculative decoding off: {why} (--no-mtp silences this)");
+            Ok(false)
+        };
+        if let Err(e) = self.cfg.validate_mtp() {
+            return skip(format!("{e:#}"));
+        }
+        let path = self.model_dir().join("mtp.safetensors");
+        if !path.exists() {
+            return skip(format!(
+                "{} not found (`hf download thinkingmachines/Inkling-2-Mini mtp.safetensors --local-dir {}`)",
+                path.display(),
+                self.model_dir().display()
+            ));
+        }
+        let (keep, scratch) = self.mtp_device_bytes()?;
+        self.sync()?;
+        let free = device_free()?;
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        if free < keep + MTP_RESERVE.max(scratch) {
+            return skip(format!(
+                "the draft head needs {:.2} GiB at --max-seq-len {} and {:.2} GiB of device memory is free \
+                 (keeping {:.2} GiB spare); a shorter --max-seq-len enables it",
+                gib(keep),
+                self.max_seq,
+                gib(free),
+                gib(MTP_RESERVE)
+            ));
+        }
+        if let Err(e) = self.load_mtp() {
+            self.dspark = None;
+            return skip(format!("loading the draft head failed: {e:#}"));
+        }
+        let after = device_free()?;
+        eprintln!(
+            "inkling: device memory free {:.2} -> {:.2} GiB with the draft head (estimated {:.2} GiB)",
+            gib(free),
+            gib(after),
+            gib(keep)
+        );
+        Ok(true)
+    }
+
+    /// Runs every speculative phase once eagerly (JIT) and captures its CUDA
+    /// graphs for both conv parities and every block size the loop uses
+    /// (verify of 2..=8 rows, 16 for long n-gram copies, their commits, the
+    /// draft, the plain step), so no request pays for them. Then times each
+    /// round size to seed `draft_policy`'s costs. Prefills `ids` first and
+    /// resets afterwards: the phases run on real but meaningless state.
+    pub fn warm_spec_graphs(&mut self, ids: &[u32]) -> Result<()> {
+        self.dsp()?;
+        ensure!(!ids.is_empty(), "warm_spec_graphs needs a prompt");
+        self.reset()?;
+        self.feed(ids)?;
+        let p = self.pos;
+        if p + VERIFY_ROWS + 1 > self.max_seq {
+            return self.reset();
+        }
+        // Distinct tokens, so verify rows route to as many experts as text.
+        let block: Vec<u32> = (0..VERIFY_ROWS).map(|i| ids[i % ids.len()]).collect();
+        let mut phases = vec![(Phase::Commit, MTP_BLOCK), (Phase::Commit, VERIFY_ROWS), (Phase::Draft, MTP_BLOCK), (Phase::Step, 1)];
+        phases.extend((2..=MTP_BLOCK).chain([VERIFY_ROWS]).map(|r| (Phase::Verify, r)));
+        let upload = |e: &mut Self, rows: usize| -> Result<()> {
+            e.spec_host[SPEC_STEP_POS] = p as i32;
+            // Commit 1 token at p, draft from p, verify / step at p.
+            e.upload_spec([p as i32, 0, p as i32, 1], Some(&block[..rows]), Some(p))?;
+            e.note_kv_write(p + rows);
+            Ok(())
+        };
+        for parity in [0, 1] {
+            for &(phase, rows) in &phases {
+                self.parity = parity;
+                upload(self, rows)?;
+                let (pi, ri) = (phase as usize, rows_idx(rows));
+                // First call: eager (JIT); then capture this parity's graph.
+                for _ in 0..2 {
+                    if !self.use_cuda_graphs && self.spec_graphs.warm[pi][ri] {
+                        break;
+                    }
+                    if self.spec_graphs.graphs[pi][ri][parity].is_some() {
+                        break;
+                    }
+                    self.run_phase(phase, rows)?;
+                }
+                self.sync()?;
+            }
+        }
+        // Round costs as the loop runs them (upload, commit, draft, verify,
+        // readback), median of a few.
+        let mut times = [None; super::draft_policy::NGRAM + 1];
+        for (i, t) in times.iter_mut().enumerate() {
+            let rows = match i {
+                0 => 1,
+                super::draft_policy::NGRAM => VERIFY_ROWS,
+                k => k + 1,
+            };
+            let mut v = Vec::new();
+            for rep in 0..7 {
+                self.parity = rep % 2;
+                let t0 = Instant::now();
+                upload(self, rows)?;
+                if i == 0 {
+                    // Plain steps mostly follow plain steps: no commit.
+                    self.run_phase(Phase::Step, 1)?;
+                    self.read_u32(&self.b.next, 1)?;
+                } else {
+                    self.run_phase(Phase::Commit, commit_rows(rows))?;
+                    if rows <= MTP_BLOCK {
+                        self.run_phase(Phase::Draft, MTP_BLOCK)?;
+                    }
+                    self.run_phase(Phase::Verify, rows)?;
+                    self.read_u32(&self.b.ids, rows)?;
+                    self.read_u32(&self.b.vids, rows)?;
+                }
+                if rep > 0 {
+                    v.push(t0.elapsed().as_secs_f64());
+                }
+            }
+            v.sort_by(f64::total_cmp);
+            *t = Some(v[v.len() / 2]);
+        }
+        self.draft_policy.calibrate(&times);
+        eprintln!("inkling: speculative round costs (drafts: expected tokens / ms) {}", self.draft_policy.table());
+        self.reset()
+    }
+
     fn dsp(&self) -> Result<&Dspark> {
         self.dspark.as_ref().context("DSpark draft not loaded")
     }
@@ -387,7 +570,7 @@ impl InklingEngine {
         self.spec_host[SPEC_FORCED_N] = block.map_or(0, |b| b.len() as i32 - 1);
         let pos = pos.map(|p| [p as i32]);
         unsafe {
-            memcpy_htod_async(dptr(&self.b.spec), self.spec_host.as_ptr(), 5, &self.stream)
+            memcpy_htod_async(dptr(&self.b.spec), self.spec_host.as_ptr(), SPEC_SLOTS, &self.stream)
                 .map_err(|e| anyhow!("spec H2D failed: {e:?}"))?;
             if let Some(a) = block {
                 memcpy_htod_async(dptr(&self.b.ids), a.as_ptr(), a.len(), &self.stream)
@@ -446,7 +629,7 @@ impl InklingEngine {
 
     /// Draft context K/V for taps rows `0..rows` at positions
     /// `b.spec[SPEC_CTX_POS] ..`, in every draft layer.
-    fn write_ctx_body(&self, ctx: &ExecutionContext, rows: usize) -> Result<()> {
+    fn write_ctx_body(&self, ctx: &ExecutionContext, rows: usize, pos_slot: usize) -> Result<()> {
         let d = self.dsp()?;
         for (l, lw) in d.w.layers.iter().enumerate() {
             self.mix(ctx, &d.ctx16, l, &lw.dflare_norm, -1, 1, 0, rows)?;
@@ -462,7 +645,7 @@ impl InklingEngine {
                     &*d.cos,
                     &*d.sin,
                     &*self.b.spec,
-                    SPEC_CTX_POS as i32,
+                    pos_slot as i32,
                     0i32,
                     d.eps,
                 )
@@ -482,7 +665,7 @@ impl InklingEngine {
         spec.copy_from_slice(&self.spec_host[..4]);
         spec[SPEC_CTX_POS] = pos0 as i32;
         self.upload_spec(spec, None, None)?;
-        self.eager(|ctx| self.write_ctx_body(ctx, rows))
+        self.eager(|ctx| self.write_ctx_body(ctx, rows, SPEC_CTX_POS))
     }
 
     /// The draft forward and Markov sampling for the anchor in `b.ids[0]` at
@@ -705,7 +888,7 @@ impl InklingEngine {
         match phase {
             Phase::Commit => {
                 self.conv_commit(ctx)?;
-                self.write_ctx_body(ctx, rows)
+                self.write_ctx_body(ctx, rows, SPEC_CTX_POS)
             }
             Phase::Draft => self.draft_body(ctx),
             Phase::Verify => self.forward_body(
@@ -727,7 +910,7 @@ impl InklingEngine {
                     },
                     None,
                 )?;
-                self.write_ctx_body(ctx, 1)
+                self.write_ctx_body(ctx, 1, SPEC_STEP_POS)
             }
         }
     }
@@ -749,7 +932,8 @@ impl InklingEngine {
         }
         if self.spec_graphs.graphs[p][r][self.parity].is_none() {
             let t = Instant::now();
-            let graph = RawGraph::capture(&self.stream, |ctx| self.phase_body(ctx, phase, rows))
+            let graph = self
+                .capture_graph(|ctx| self.phase_body(ctx, phase, rows))
                 .with_context(|| format!("{phase:?} graph capture failed"))?;
             self.spec_graphs.graphs[p][r][self.parity] = Some(graph);
             self.spec_graphs.cold.0 += 1;
@@ -765,26 +949,6 @@ impl InklingEngine {
             .with_context(|| format!("{phase:?} graph launch failed"))
     }
 
-    /// Plain decode of `token` at the current position (`Phase::Step`),
-    /// writing its draft context so speculation can resume after it.
-    /// Returns the selected next token; the sampling noise is plain
-    /// decoding's, so mixing steps and rounds keeps the output exact.
-    fn plain_step(&mut self, token: u32) -> Result<u32> {
-        let p = self.pos;
-        ensure!(p < self.max_seq, "reached max_seq {}", self.max_seq);
-        let mut spec = [0i32; 4];
-        spec.copy_from_slice(&self.spec_host[..4]);
-        spec[SPEC_CTX_POS] = p as i32;
-        self.upload_spec(spec, Some(&[token]), Some(p))?;
-        self.note_kv_write(p + 1);
-        self.run_phase(Phase::Step, MTP_BLOCK)?;
-        let next = self.read_u32(&self.b.next, 1)?[0];
-        self.pos += 1;
-        self.history.push(token);
-        self.parity ^= 1;
-        Ok(next)
-    }
-
     /// Reads `n` u32 from `src`.
     fn read_u32(&self, src: &Tensor<u32>, n: usize) -> Result<Vec<u32>> {
         let mut out = vec![0u32; n];
@@ -796,15 +960,12 @@ impl InklingEngine {
         Ok(out)
     }
 
-    /// Runs `tokens` (`MTP_BLOCK` or `VERIFY_ROWS` of them) through the
+    /// Runs `tokens` (1..=`VERIFY_ROWS` of them) through the
     /// target at the current position without advancing it, and returns
     /// each row's argmax. Follow with `commit`. Eager; for tests and tools.
     pub fn verify(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
         let rows = tokens.len();
-        ensure!(
-            rows == MTP_BLOCK || rows == VERIFY_ROWS,
-            "verify takes {MTP_BLOCK} or {VERIFY_ROWS} tokens"
-        );
+        ensure!((1..=VERIFY_ROWS).contains(&rows), "verify takes 1..={VERIFY_ROWS} tokens");
         self.upload_inputs(tokens)?;
         self.note_kv_write(self.pos + rows);
         self.pending_verify = tokens.to_vec();
@@ -842,7 +1003,7 @@ impl InklingEngine {
         self.eager(|ctx| {
             self.conv_commit(ctx)?;
             if self.dspark.is_some() {
-                self.write_ctx_body(ctx, n)?;
+                self.write_ctx_body(ctx, n, SPEC_CTX_POS)?;
             }
             Ok(())
         })?;
@@ -982,14 +1143,16 @@ impl InklingEngine {
         // GROUT_MTP_TRACE=1: one stderr line per round, `mtp-round <anchor
         // pos> <forced drafts> <accepted drafts> <wall ms>`.
         let trace = std::env::var("GROUT_MTP_TRACE").is_ok_and(|v| v == "1");
-        let fallback = match std::env::var("GROUT_INKLING_SPEC_FALLBACK").as_deref() {
-            Ok("0") => false,
-            Ok("1") => true,
-            _ => inv_temp > 0.0,
-        };
-        // Tokens per DSpark round and seconds per round / plain step.
-        let (mut ema_tok, mut ema_round, mut ema_step) = (4.0f64, None::<f64>, None::<f64>);
-        let (mut probe, mut plain_run, mut plain_tokens) = (0usize, PLAIN_MIN, 0usize);
+        // Draft length per round (`draft_policy.rs`). `GROUT_INKLING_SPEC_K`
+        // fixes it instead (0..=7; 7 is the whole block every round).
+        let fixed_k = std::env::var("GROUT_INKLING_SPEC_K").ok().and_then(|v| v.parse::<usize>().ok()).map(|k| k.min(DRAFT_TOKENS));
+        self.draft_policy.new_request();
+        // Rounds since the last exploration round; plain steps left in the
+        // current run, its length, and probe rounds left.
+        let (mut since_explore, mut plain_left, mut plain_run, mut probe_left) = (0usize, 0usize, PLAIN_MIN, 0usize);
+        let mut since_plain = 0usize;
+        let mut in_plain = false;
+        let mut plain_tokens = 0usize;
         let mut tm = [0f64; 5];
         let mut tick = Instant::now();
         let mut lap = |i: usize| {
@@ -1019,57 +1182,101 @@ impl InklingEngine {
                 st.tail_secs += t_tail.elapsed().as_secs_f64();
                 break;
             }
-            // Long n-gram copies are worth a round whatever DSpark does.
-            let long_min = ngram_long.map(|l| if ng_ema < NGRAM_BREAKEVEN { NGRAM_MAX_MATCH } else { l });
+            let (k_spec, spec_rate) = self.draft_policy.best_spec();
+            let best_rate = spec_rate.max(self.draft_policy.plain_rate());
+            // Long n-gram copies take a 16-row round while recent ones commit
+            // more per second than the best alternative; otherwise only
+            // `NGRAM_MAX_MATCH`-token (near-exact) matches do.
+            let ng_ok = self.draft_policy.ngram_rate(ng_ema) >= best_rate;
+            let long_min = ngram_long.map(|l| if ng_ok { l } else { NGRAM_MAX_MATCH });
             let long_match = |ng: &super::ngram::NgramIndex| {
                 long_min.and_then(|long| ng.lookup().filter(|m| m.len >= long && ng.seq().len() - m.start >= VERIFY_ROWS - 1))
             };
-            if fallback && probe >= PROBE_ROUNDS {
-                let round = ema_round.unwrap_or(0.0);
-                let step = ema_step.unwrap_or(round / ROUND_STEPS);
-                if ema_tok * step < round && long_match(&self.ngram).is_none() {
-                    // Plain decoding beats these rounds: finish the last
-                    // round's commit, then decode `plain_run` tokens.
-                    if let Some((vp, n, _)) = pending.take() {
-                        self.pos = vp;
-                        self.commit(n)?;
-                    }
-                    let t_plain = Instant::now();
-                    let mut steps = 0;
-                    while steps < plain_run && !done(&out, stopped) && self.pos + MTP_BLOCK < self.max_seq {
-                        let next = self.plain_step(anchor)?;
-                        steps += 1;
-                        out.push(next);
-                        if use_ngram {
-                            self.ngram.push(next);
-                        }
-                        stopped |= !on_token(next);
-                        anchor = next;
-                        // Copying resumed (DSpark copies well too): probe.
-                        if use_ngram && self.ngram.lookup().is_some_and(|m| m.len >= PLAIN_COPY_BREAK) {
-                            break;
-                        }
-                    }
-                    if steps > 0 {
-                        let per = t_plain.elapsed().as_secs_f64() / steps as f64;
-                        ema_step = Some(ema_step.map_or(per, |e| e + FALLBACK_EMA * (per - e)));
-                    }
-                    if trace {
-                        eprintln!("mtp-plain {p} {steps} {:.3}", t_plain.elapsed().as_secs_f64() * 1e3);
-                    }
-                    plain_tokens += steps;
-                    st.plain_runs += 1;
-                    st.plain_tokens += steps;
-                    st.plain_secs += t_plain.elapsed().as_secs_f64();
-                    plain_run = (plain_run * 2).min(PLAIN_MAX);
-                    // The anchor's predecessor was fed by the last step.
-                    frnn_row = 0;
-                    probe = 0;
-                    continue;
+            let k = if let Some(k) = fixed_k {
+                k
+            } else if plain_left > 0 {
+                plain_left -= 1;
+                if plain_left == 0 {
+                    // The run ends with this step; probe next.
+                    probe_left = PROBE_ROUNDS;
+                    self.draft_policy.forget(PROBE_KEEP);
                 }
+                0
+            } else if probe_left > 0 {
+                probe_left -= 1;
+                if probe_left == 0 && self.draft_policy.plain_rate() > spec_rate {
+                    // The probe lost (counting its own rounds but this
+                    // one): a longer run.
+                    plain_run = (plain_run * 2).min(PLAIN_MAX);
+                    plain_left = plain_run;
+                }
+                DRAFT_TOKENS
+            } else if self.draft_policy.plain_rate() > spec_rate * PLAIN_MARGIN {
                 plain_run = PLAIN_MIN;
-                probe = 0;
+                plain_left = plain_run - 1;
+                if plain_left == 0 {
+                    probe_left = PROBE_ROUNDS;
+                }
+                0
+            } else if since_plain >= PLAIN_REFRESH
+                && self.draft_policy.plain_rate() > spec_rate * PLAIN_REFRESH_NEAR
+            {
+                since_plain = 0;
+                0
+            } else {
+                since_explore += 1;
+                since_plain += 1;
+                if since_explore >= EXPLORE_ROUNDS && k_spec < DRAFT_TOKENS {
+                    // Positions past the window are never observed.
+                    since_explore = 0;
+                    (k_spec + 2).min(DRAFT_TOKENS)
+                } else {
+                    k_spec
+                }
+            };
+            let copy = (p + VERIFY_ROWS <= self.max_seq).then(|| long_match(&self.ngram)).flatten();
+            if k == 0 && copy.is_none() {
+                // A plain step (`Phase::Step`), after the last round's commit.
+                let step_t0 = Instant::now();
+                let (ctx_pos, n, prev_rows) = pending.unwrap_or((0, 0, MTP_BLOCK));
+                self.spec_host[SPEC_STEP_POS] = p as i32;
+                self.upload_spec([ctx_pos as i32, frnn_row as i32, p as i32, n as i32], Some(&[anchor]), Some(p))?;
+                if pending.take().is_some() {
+                    self.run_phase(Phase::Commit, commit_rows(prev_rows))?;
+                    self.history.extend_from_slice(&self.pending_verify[..n]);
+                }
+                self.note_kv_write(p + 1);
+                self.run_phase(Phase::Step, 1)?;
+                let next = self.read_u32(&self.b.next, 1)?[0];
+                self.pos = p + 1;
+                self.history.push(anchor);
+                self.parity ^= 1;
+                out.push(next);
+                if use_ngram {
+                    self.ngram.push(next);
+                }
+                stopped |= !on_token(next);
+                anchor = next;
+                // The anchor's predecessor is the step's only taps row.
+                frnn_row = 0;
+                let dt = step_t0.elapsed().as_secs_f64();
+                self.draft_policy.observe_cost(0, dt);
+                if trace {
+                    eprintln!("mtp-plain {p} 1 {:.3}", dt * 1e3);
+                }
+                st.plain_runs += usize::from(!in_plain);
+                in_plain = true;
+                st.plain_tokens += 1;
+                st.plain_secs += dt;
+                since_plain = 0;
+                plain_tokens += 1;
+                continue;
             }
+            if in_plain && copy.is_some() {
+                // Copying resumed: end the run with a probe.
+                (plain_left, probe_left) = (0, PROBE_ROUNDS);
+            }
+            in_plain = false;
             let round_t0 = Instant::now();
             let (ctx_pos, n, prev_rows) = pending.unwrap_or((0, 0, MTP_BLOCK));
             // A long n-gram match verifies `VERIFY_ROWS` copied tokens and
@@ -1077,16 +1284,13 @@ impl InklingEngine {
             // drafts optionally forced by a shorter n-gram match.
             block.clear();
             block.push(anchor);
-            let mut rows = MTP_BLOCK;
-            // Back off to near-exact matches while recent n-gram rounds
-            // accept less than a DSpark round would pay for (`long_min`).
-            if p + VERIFY_ROWS <= self.max_seq
-                && let Some(m) = long_match(&self.ngram)
-            {
+            let mut rows = k.max(1) + 1;
+            if let Some(m) = copy {
                 block.extend_from_slice(&self.ngram.seq()[m.start..m.start + VERIFY_ROWS - 1]);
                 rows = VERIFY_ROWS;
             } else if let Some(min) = ngram_min {
                 block.extend_from_slice(self.ngram.propose(DRAFT_TOKENS, min));
+                rows = rows.max(block.len());
             }
             let forced = block.len() - 1;
             lap(4);
@@ -1097,7 +1301,7 @@ impl InklingEngine {
             )?;
             lap(0);
             if pending.is_some() {
-                self.run_phase(Phase::Commit, prev_rows)?;
+                self.run_phase(Phase::Commit, commit_rows(prev_rows))?;
                 self.history.extend_from_slice(&self.pending_verify[..n]);
             }
             lap(1);
@@ -1140,13 +1344,14 @@ impl InklingEngine {
                 ng_rounds += 1;
                 ng_accepted += k;
             }
-            if rows == VERIFY_ROWS {
+            let round_secs = round_t0.elapsed().as_secs_f64();
+            if rows == VERIFY_ROWS && forced > 0 {
                 ng_ema += NGRAM_EMA * ((k + 1) as f64 - ng_ema);
+                self.draft_policy.observe_cost(super::draft_policy::NGRAM, round_secs);
             } else if forced == 0 {
-                ema_tok += FALLBACK_EMA * ((k + 1) as f64 - ema_tok);
-                let dt = round_t0.elapsed().as_secs_f64();
-                ema_round = Some(ema_round.map_or(dt, |e| e + FALLBACK_EMA * (dt - e)));
-                probe += 1;
+                self.draft_policy.observe_accept(rows - 1, k);
+                self.draft_policy.observe_cost(rows - 1, round_secs);
+                st.drafts[rows - 1] += 1;
             }
             let before = out.len();
             for &tok in drafts[1..=k].iter().chain(std::iter::once(&target[k])) {

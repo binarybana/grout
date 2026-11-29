@@ -78,12 +78,12 @@ The first run compiles all cuTile kernels (MLIR -> PTX -> CUBIN). Subsequent run
 layers, of which layers 6-17 run three times with shared weights (48 layer
 applications per token), 128 routed experts (top-8) per layer, and a hybrid
 of sliding-window (1024) and global attention. `grout` detects it from
-`config.json` and runs the text decoder, plus (with `--mtp`) the checkpoint's
+`config.json` and runs the text decoder, plus (by default, when the file is present) the checkpoint's
 multi-token-prediction head for speculative decoding; the vision tower is
 not used.
 
 Download the checkpoint (about 20 GB, plus 0.6 GB for `mtp.safetensors`,
-which only `--mtp` needs) with the bundled downloader:
+the speculative-decoding head; without it decoding is plain) with the bundled downloader:
 
 ```bash
 cargo run --release --bin grout-download -- --local-dir ../hf_models/inkling_2_mini
@@ -128,7 +128,7 @@ Inkling-only flags:
 | `--prefill-chunk <N>` | `4096` | Tokens per prefill forward pass (also sizes activation buffers, ~2 GB at 4096) |
 | `--max-seq-len <N>` | `65536` | KV-cache capacity: 8 full-length global caches plus 40 sliding-window rings of window + prefill chunk rows (8 heads x 128 dims, f16; ~2.4 GiB at 64K) |
 | `--temperature`, `--top-k`, `--top-p` | `1.0`, `0`, `1.0` | Sampling parameters (with `--sample`) |
-| `--mtp` | off | Speculative greedy decoding with the DSpark draft head (see below); ignored with `--sample` |
+| `--mtp` / `--no-mtp` | auto | Speculative decoding with the DSpark draft head (see below), greedy or plain-temperature `--sample` (not with top-k / top-p / min-p). Default: on when `mtp.safetensors` exists and fits in device memory; `--mtp` requires it, `--no-mtp` turns it off |
 
 The model fits a 32 GB GPU because the experts stay in their checkpoint
 formats (NVFP4 for layers 0-19, MXFP8 for 20-23) and are dequantized inside
@@ -197,8 +197,9 @@ Inkling-only environment variables:
 | `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` | `32`, `16` | Key splits of decode attention for global / sliding layers (powers of two <= 64) |
 | `GROUT_INKLING_ATTN_MIN_TILES` | `1` | Minimum 64-key tiles per split |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
+| `GROUT_INKLING_SPEC_K` | unset | `0`..`7`: verify that many drafts every round instead of the draft policy (`7` = whole block, `0` = plain steps) |
 
-### Speculative decoding (`--mtp`)
+### Speculative decoding (DSpark, on by default)
 
 `mtp.safetensors` is not a DeepSeek-style chained MTP head but a
 DSpark/DFlare block drafter (`src/inkling/dspark.rs`, after vLLM's
@@ -234,7 +235,22 @@ process each; acceptance depends on the text):
 
 A verify round costs ~19 ms of GPU time against ~7 ms for a decode step,
 mostly because 8 tokens route to ~51 distinct experts per layer (8 for one
-token), so `--mtp` only pays off above ~2.8 accepted tokens per round.
+token), so speculation only pays off above ~2.3-2.8 accepted tokens per round.
+Each round therefore picks how many drafts to verify (0-7, 0 being a plain
+decode step) for the most expected tokens per millisecond, from running
+per-position acceptance and round costs it measures online, seeded by
+timing every size at startup (`src/inkling/draft_policy.rs`).
+`GROUT_INKLING_SPEC_K=<0..7>` fixes the count instead.
+
+It is on by default (`--no-mtp` disables it, `--mtp` makes a missing head an
+error). Without `mtp.safetensors`, or when its draft context K/V (12 KiB per
+token) would not fit next to the KV caches at a long `--max-seq-len`, the
+engine logs `speculative decoding off: ...` and decodes plainly. On
+`grout-server` at its T=1 default (2026-11-29, 18 seeded summarize / explain
+requests on 2.5K-59K-token prompts, 512 tokens out) decode runs at 208 vs 152
+t/s (geomean; 1.06x-2.1x per request); on free-form prose, where few drafts
+are accepted, it stays within 3% of plain decoding. Prefill is
+~2.6% slower (the draft context is written for every prompt token).
 
 ### Validating against transformers
 
@@ -275,7 +291,7 @@ for agent harnesses such as [pi](https://github.com/earendil-works/pi):
 ```bash
 cargo build --release --bin grout-server
 flock /tmp/gpu.lock ./target/release/grout-server --model ../hf_models/inkling_2_mini \
-  --port 8080 --mtp --temperature 0
+  --port 8080
 ```
 
 The default context is 65536 tokens (`--max-seq-len`; 131072 needs about 4.8 GiB of KV
@@ -294,11 +310,14 @@ thanks to the sliding-window rings).
   `[0, 0.99]`), or `chat_template_kwargs`, sets the template's thinking effort.
 - `developer` messages are system messages. Image parts are rejected (the engine is text-only).
 - Sampling: `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`.
-  Temperature 0 is greedy and uses the DSpark drafter with `--mtp` (~210-320 t/s on
-  agent turns vs ~150 t/s sampled). Server-side defaults apply when a request sets
-  none: `--temperature` (1.0, the checkpoint's generation_config) and so on. Agent
-  sessions at temperature 1.0 / top-p 1.0 occasionally sampled garbage tokens into
-  tool arguments, so for agents use `--temperature 0` (or a lower top-p).
+  Server-side defaults apply when a request sets none: `--temperature` (1.0, the
+  checkpoint's generation_config) and so on. Greedy and plain-temperature requests
+  (no top-k / top-p / min-p) decode speculatively with the DSpark drafter, sampled
+  ones by exact rejection sampling (same distribution as plain sampling), falling
+  back to plain decode steps where rounds don't pay; `--no-mtp` disables it. The
+  draft head is skipped, with a log line, when `mtp.safetensors` is missing or its
+  context K/V (12 KiB per token) doesn't fit next to a long `--max-seq-len` (on a
+  32 GB card with ~4 GB of desktop use, the limit is around 150K).
 - Prefix caching: requests run one at a time on the engine's session reuse
   (`generate_ids` keeps its caches; see src/inkling/TODO.md). A prompt that extends the
   previous prompt plus reply (an agent loop) prefills only the new tokens. One that

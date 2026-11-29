@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use grout::inkling::InklingEngine;
+use grout::inkling::dspark::MtpMode;
 use grout::inkling::engine::SamplingParams;
 use grout::model::Qwen3Engine;
 use std::path::{Path, PathBuf};
@@ -72,11 +73,16 @@ struct Args {
     #[arg(long)]
     seed: Option<u64>,
 
-    /// Inkling only: speculative decoding with the checkpoint's DSpark draft
-    /// head (`mtp.safetensors`), greedy or plain temperature sampling (exact
-    /// rejection sampling). Ignored with top-k / top-p / min-p.
-    #[arg(long, default_value_t = false)]
+    /// Inkling only: require speculative decoding with the checkpoint's
+    /// DSpark draft head (`mtp.safetensors`), greedy or plain temperature
+    /// sampling (exact rejection sampling); ignored with top-k / top-p /
+    /// min-p. On by default when the file exists and fits in device memory.
+    #[arg(long, overrides_with = "no_mtp")]
     mtp: bool,
+
+    /// Inkling only: plain decoding, without the DSpark draft head.
+    #[arg(long, overrides_with = "mtp")]
+    no_mtp: bool,
 }
 
 fn model_type(model_dir: &Path) -> Result<String> {
@@ -116,11 +122,16 @@ fn run_inkling(args: &Args) -> Result<()> {
     if args.device_argmax || args.profile {
         eprintln!("note: --device-argmax and --profile apply to the Qwen3 engine only");
     }
-    if args.mtp {
-        if args.sample && (args.top_k > 0 || args.top_p < 1.0 || args.min_p > 0.0) {
+    let mtp = MtpMode::from_flags(args.mtp, args.no_mtp);
+    if args.sample && (args.top_k > 0 || args.top_p < 1.0 || args.min_p > 0.0) {
+        if mtp == MtpMode::On {
             eprintln!("note: --mtp applies to greedy and plain temperature sampling; ignored with top-k / top-p / min-p");
-        } else {
-            engine.load_mtp()?;
+        }
+    } else {
+        if engine.load_mtp_mode(mtp)? {
+            // JIT, graphs and the round costs the draft policy starts from.
+            let ids = engine.encode(&engine.render_prompt("Hello"))?;
+            engine.warm_spec_graphs(&ids)?;
         }
     }
     println!("Loaded Inkling-2-Mini from {}", engine.model_dir().display());
