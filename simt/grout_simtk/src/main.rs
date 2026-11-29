@@ -5,6 +5,8 @@
 use cuda_device::{kernel, thread, warp};
 use cuda_host::cuda_module;
 
+mod gemv;
+
 #[cuda_module]
 mod kernels {
     use super::*;

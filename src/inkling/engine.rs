@@ -1629,6 +1629,9 @@ impl InklingEngine {
         let (m, k) = (w.rows, w.cols);
         debug_assert_eq!(x.shape()[1] as usize, k);
         debug_assert_eq!(out.shape()[1] as usize, m);
+        if n == 1 && super::simt_gemv::gemv_mode().0 {
+            return self.dense_simt(ctx, w, x, x_row0, out, out_row0);
+        }
         if n == 1 {
             // Rows per CTA, measured on an RTX 5090 (`inkling_gemv_bench`):
             // k/v (1056 rows) 8, o_proj (2304) 16, q_side (6552) 64,
@@ -1689,6 +1692,84 @@ impl InklingEngine {
         .map_err(kerr("q8_dequant"))?;
         let out_ptr = dptr(out) + (out_row0 * m * 4) as u64;
         self.gemm(ctx, wdq, m, k, x, x_row0, n, out_ptr)
+    }
+
+    /// `dense` for one token on the whole-SIMT Q8_0 GEMV
+    /// (`GROUT_INKLING_SIMT_GEMV=q8`).
+    fn dense_simt(
+        &self,
+        ctx: &ExecutionContext,
+        w: &Q8Weight,
+        x: &Tensor<f16>,
+        x_row0: usize,
+        out: &Tensor<f32>,
+        out_row0: usize,
+    ) -> Result<()> {
+        let (m, k) = (w.rows, w.cols);
+        let (kern, warps) = super::simt_gemv::q8_choice(m, k);
+        unsafe {
+            super::simt_gemv::gemv_q8(
+                ctx,
+                kern,
+                dptr(out),
+                dptr(x),
+                dptr(&*w.q),
+                dptr(&*w.s),
+                m,
+                k,
+                x_row0,
+                out_row0,
+                warps,
+                pdl_on(),
+            )
+        }
+    }
+
+    /// `experts` on the whole-SIMT expert GEMVs (`GROUT_INKLING_SIMT_GEMV=moe`).
+    fn experts_simt(&self, ctx: &ExecutionContext, ex: &ExpertWeights, n_assign: usize) -> Result<()> {
+        use super::simt_gemv::{ExpertPtrs, moe_down, moe_up};
+        let tc = &self.cfg.text;
+        let (up, down) = match ex {
+            ExpertWeights::Nvfp4 { w13, s13, g13, w2, s2, g2 } => (
+                ExpertPtrs::Nvfp4 { w: dptr(&**w13), s: dptr(&**s13), g: dptr(&**g13) },
+                ExpertPtrs::Nvfp4 { w: dptr(&**w2), s: dptr(&**s2), g: dptr(&**g2) },
+            ),
+            ExpertWeights::Mxfp8 { w13, s13, w2, s2 } => (
+                ExpertPtrs::Mxfp8 { w: dptr(&**w13), s: dptr(&**s13) },
+                ExpertPtrs::Mxfp8 { w: dptr(&**w2), s: dptr(&**s2) },
+            ),
+        };
+        let (wu, wd) = super::simt_gemv::moe_warps();
+        let idx = dptr(&*self.b.topk_idx_flat);
+        unsafe {
+            moe_up(
+                ctx,
+                up,
+                dptr(&*self.b.act16),
+                dptr(&*self.b.xin),
+                idx,
+                n_assign,
+                TOP_K,
+                2 * INTERMEDIATE,
+                HIDDEN,
+                tc.mlp_gate_softcap,
+                tc.mlp_up_softcap,
+                wu,
+                pdl_on(),
+            )?;
+            moe_down(
+                ctx,
+                down,
+                dptr(&*self.b.expert_out),
+                dptr(&*self.b.act16),
+                idx,
+                n_assign,
+                HIDDEN,
+                INTERMEDIATE,
+                wd,
+                pdl_on(),
+            )
+        }
     }
 
     /// `gemm_q8_rows` over `Q8_ROWS`-row tile `x_tile` of `x` into tile
@@ -2778,6 +2859,9 @@ impl InklingEngine {
 
     fn experts(&self, ctx: &ExecutionContext, ex: &ExpertWeights, n_assign: usize) -> Result<()> {
         ensure!(n_assign <= GEMV_MOE_TOKENS * TOP_K, "{n_assign} assignments for the MoE GEMVs");
+        if super::simt_gemv::gemv_mode().1 {
+            return self.experts_simt(ctx, ex, n_assign);
+        }
         let tc = &self.cfg.text;
         let mt = self.moe_tiles;
         let up_rows = (2 * INTERMEDIATE / mt.up_br) as i32;
