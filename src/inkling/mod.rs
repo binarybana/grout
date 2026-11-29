@@ -9,6 +9,7 @@
 //!   (`mtp.safetensors`), with its kernels in `dspark_kernels`
 //! - `ngram`:   the prompt-lookup drafter that forces DSpark's leading drafts
 //! - `simt`:    tile <-> SIMT interop experiments (cuda-oxide tile library)
+//! - `simt_gemv`: whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV`)
 
 pub mod config;
 pub mod dspark;
@@ -17,6 +18,7 @@ pub mod engine;
 pub mod kernels;
 pub mod ngram;
 pub mod simt;
+pub mod simt_gemv;
 mod upload;
 pub mod weights;
 

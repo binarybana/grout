@@ -769,6 +769,94 @@ pub struct InklingOutput {
     /// and the drafts they accepted.
     pub spec_ngram_rounds: usize,
     pub spec_ngram_accepted: usize,
+    /// Where speculative decoding's tokens and wall time went.
+    pub spec: SpecStats,
+}
+
+/// Per-generation accounting of speculative decoding: tokens emitted and
+/// host wall time by kind of step. Tokens exclude the first one (selected
+/// from the prefill logits), so the kinds sum to `token_ids.len() - 1` and
+/// the seconds to about `decode_elapsed`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpecStats {
+    /// DSpark rounds (draft + 8-row verify).
+    pub dspark_rounds: usize,
+    pub dspark_tokens: usize,
+    pub dspark_secs: f64,
+    /// N-gram rounds (a 16-row verify of a copied span, or DSpark rounds
+    /// whose leading drafts the n-gram drafter forced).
+    pub ngram_rounds: usize,
+    pub ngram_tokens: usize,
+    pub ngram_secs: f64,
+    /// The T > 0 fallback's plain-decode runs and their steps (one token each).
+    pub plain_runs: usize,
+    pub plain_tokens: usize,
+    pub plain_secs: f64,
+    /// Plain steps near `max_seq`, where no verify block fits.
+    pub tail_tokens: usize,
+    pub tail_secs: f64,
+    /// First-use eager runs (JIT) and CUDA-graph captures of the round
+    /// phases; included in the kinds above.
+    pub cold_phases: usize,
+    pub cold_secs: f64,
+}
+
+impl SpecStats {
+    pub fn rounds(&self) -> usize {
+        self.dspark_rounds + self.ngram_rounds
+    }
+
+    pub fn tokens(&self) -> usize {
+        self.dspark_tokens + self.ngram_tokens + self.plain_tokens + self.tail_tokens
+    }
+
+    /// Generated tokens per forward of the target (rounds and plain steps
+    /// alike): the speedup over plain decoding, before per-forward cost.
+    pub fn tokens_per_forward(&self) -> Option<f64> {
+        let fwd = self.rounds() + self.plain_tokens + self.tail_tokens;
+        (fwd > 0).then(|| self.tokens() as f64 / fwd as f64)
+    }
+
+    /// One line: overall tokens per forward and the share decoded plainly,
+    /// then count / tokens / ms per item for each kind, and the part of
+    /// `decode_secs` outside them.
+    pub fn summary(&self, decode_secs: f64) -> String {
+        let ms = |s: f64, n: usize| if n > 0 { s * 1e3 / n as f64 } else { 0.0 };
+        let plain = self.plain_tokens + self.tail_tokens;
+        let mut s = format!(
+            "mtp {:.2} tok/fwd, {:.0}% plain; dspark {} rounds {:.2} tok/r {:.1} ms/r",
+            self.tokens_per_forward().unwrap_or(0.0),
+            100.0 * plain as f64 / self.tokens().max(1) as f64,
+            self.dspark_rounds,
+            self.dspark_tokens as f64 / self.dspark_rounds.max(1) as f64,
+            ms(self.dspark_secs, self.dspark_rounds),
+        );
+        if self.ngram_rounds > 0 {
+            s += &format!(
+                "; ngram {} rounds {:.2} tok/r {:.1} ms/r",
+                self.ngram_rounds,
+                self.ngram_tokens as f64 / self.ngram_rounds as f64,
+                ms(self.ngram_secs, self.ngram_rounds)
+            );
+        }
+        if self.plain_tokens > 0 {
+            s += &format!(
+                "; fallback {} runs {} tok {:.1} ms/tok",
+                self.plain_runs,
+                self.plain_tokens,
+                ms(self.plain_secs, self.plain_tokens)
+            );
+        }
+        if self.tail_tokens > 0 {
+            s += &format!("; tail {} tok {:.1} ms/tok", self.tail_tokens, ms(self.tail_secs, self.tail_tokens));
+        }
+        if self.cold_phases > 0 {
+            s += &format!("; cold {} phases {:.0} ms", self.cold_phases, self.cold_secs * 1e3);
+        }
+        let counted = self.dspark_secs + self.ngram_secs + self.plain_secs + self.tail_secs;
+        s += &format!("; other {:.0} ms", (decode_secs - counted) * 1e3);
+        s
+    }
 }
 
 impl InklingOutput {
@@ -1643,6 +1731,9 @@ impl InklingEngine {
         let (m, k) = (w.rows, w.cols);
         debug_assert_eq!(x.shape()[1] as usize, k);
         debug_assert_eq!(out.shape()[1] as usize, m);
+        if n == 1 && super::simt_gemv::gemv_mode().0 {
+            return self.dense_simt(ctx, w, x, x_row0, out, out_row0);
+        }
         if n == 1 {
             // Rows per CTA, measured on an RTX 5090 (`inkling_gemv_bench`):
             // k/v (1056 rows) 8, o_proj (2304) 16, q_side (6552) 64,
@@ -1703,6 +1794,84 @@ impl InklingEngine {
         .map_err(kerr("q8_dequant"))?;
         let out_ptr = dptr(out) + (out_row0 * m * 4) as u64;
         self.gemm(ctx, wdq, m, k, x, x_row0, n, out_ptr)
+    }
+
+    /// `dense` for one token on the whole-SIMT Q8_0 GEMV
+    /// (`GROUT_INKLING_SIMT_GEMV=q8`).
+    fn dense_simt(
+        &self,
+        ctx: &ExecutionContext,
+        w: &Q8Weight,
+        x: &Tensor<f16>,
+        x_row0: usize,
+        out: &Tensor<f32>,
+        out_row0: usize,
+    ) -> Result<()> {
+        let (m, k) = (w.rows, w.cols);
+        let (kern, warps) = super::simt_gemv::q8_choice(m, k);
+        unsafe {
+            super::simt_gemv::gemv_q8(
+                ctx,
+                kern,
+                dptr(out),
+                dptr(x),
+                dptr(&*w.q),
+                dptr(&*w.s),
+                m,
+                k,
+                x_row0,
+                out_row0,
+                warps,
+                pdl_on(),
+            )
+        }
+    }
+
+    /// `experts` on the whole-SIMT expert GEMVs (`GROUT_INKLING_SIMT_GEMV=moe`).
+    fn experts_simt(&self, ctx: &ExecutionContext, ex: &ExpertWeights, n_assign: usize) -> Result<()> {
+        use super::simt_gemv::{ExpertPtrs, moe_down, moe_up};
+        let tc = &self.cfg.text;
+        let (up, down) = match ex {
+            ExpertWeights::Nvfp4 { w13, s13, g13, w2, s2, g2 } => (
+                ExpertPtrs::Nvfp4 { w: dptr(&**w13), s: dptr(&**s13), g: dptr(&**g13) },
+                ExpertPtrs::Nvfp4 { w: dptr(&**w2), s: dptr(&**s2), g: dptr(&**g2) },
+            ),
+            ExpertWeights::Mxfp8 { w13, s13, w2, s2 } => (
+                ExpertPtrs::Mxfp8 { w: dptr(&**w13), s: dptr(&**s13) },
+                ExpertPtrs::Mxfp8 { w: dptr(&**w2), s: dptr(&**s2) },
+            ),
+        };
+        let (wu, wd) = super::simt_gemv::moe_warps();
+        let idx = dptr(&*self.b.topk_idx_flat);
+        unsafe {
+            moe_up(
+                ctx,
+                up,
+                dptr(&*self.b.act16),
+                dptr(&*self.b.xin),
+                idx,
+                n_assign,
+                TOP_K,
+                2 * INTERMEDIATE,
+                HIDDEN,
+                tc.mlp_gate_softcap,
+                tc.mlp_up_softcap,
+                wu,
+                pdl_on(),
+            )?;
+            moe_down(
+                ctx,
+                down,
+                dptr(&*self.b.expert_out),
+                dptr(&*self.b.act16),
+                idx,
+                n_assign,
+                HIDDEN,
+                INTERMEDIATE,
+                wd,
+                pdl_on(),
+            )
+        }
     }
 
     /// `gemm_q8_rows` over `Q8_ROWS`-row tile `x_tile` of `x` into tile
@@ -3062,6 +3231,9 @@ impl InklingEngine {
 
     fn experts(&self, ctx: &ExecutionContext, ex: &ExpertWeights, n_assign: usize) -> Result<()> {
         ensure!(n_assign <= GEMV_MOE_TOKENS * TOP_K, "{n_assign} assignments for the MoE GEMVs");
+        if super::simt_gemv::gemv_mode().1 {
+            return self.experts_simt(ctx, ex, n_assign);
+        }
         let tc = &self.cfg.text;
         let mt = self.moe_tiles;
         let up_rows = (2 * INTERMEDIATE / mt.up_br) as i32;
@@ -3897,6 +4069,7 @@ impl InklingEngine {
             spec_accepted: 0,
             spec_ngram_rounds: 0,
             spec_ngram_accepted: 0,
+            spec: SpecStats::default(),
         })
     }
 }

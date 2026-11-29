@@ -3,7 +3,7 @@
 //! that extends the previous one only prefills the new tokens.
 
 use crate::inkling::InklingEngine;
-use crate::inkling::engine::{KvDtype, SamplingParams};
+use crate::inkling::engine::{KvDtype, SamplingParams, SpecStats};
 use crate::server::parse::SpecialTokens;
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
@@ -34,8 +34,8 @@ pub struct Stats {
     pub completion_tokens: usize,
     pub prompt_elapsed: Duration,
     pub decode_elapsed: Duration,
-    /// Mean tokens per speculative round, when DSpark ran.
-    pub mean_accepted: Option<f64>,
+    /// Speculative decoding's breakdown, when DSpark ran.
+    pub spec: Option<SpecStats>,
 }
 
 pub struct WorkerConfig {
@@ -101,6 +101,19 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     engine.set_sampling(Some(SamplingParams { top_p: 0.95, ..Default::default() }));
     engine.generate_ids(&ids, 4)?;
     step.mark("top_p");
+    if cfg.mtp {
+        // A long n-gram match verifies `VERIFY_ROWS` copied tokens, which the
+        // short generations above never draft: JIT its verify and commit
+        // here, or the first copy a request makes stalls ~1.4 s. (Its graphs
+        // are still captured on first use, a few ms.)
+        use crate::inkling::config::VERIFY_ROWS;
+        engine.reset()?;
+        engine.generate_ids(&ids, 1)?;
+        engine.verify(&[ids[ids.len() - 1]; VERIFY_ROWS])?;
+        engine.commit(VERIFY_ROWS)?;
+        engine.reset()?;
+        step.mark("verify 16");
+    }
     // Prefill kernels are specialized by chunk length regime, each
     // JIT-compiled on first use: prefill one length per regime so requests,
     // including the short suffixes the prefix cache leaves, never pay it.
@@ -202,7 +215,7 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
                 completion_tokens: out.token_ids.len(),
                 prompt_elapsed: out.prompt_elapsed,
                 decode_elapsed: out.decode_elapsed,
-                mean_accepted: out.mean_accepted_len(),
+                spec: (out.spec.tokens() > 0).then_some(out.spec),
             }));
         }
         Err(e) => {

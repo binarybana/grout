@@ -10,6 +10,8 @@ use cuda_device::fence::threadfence;
 use cuda_device::grid::dependency;
 use cuda_host::cuda_module;
 
+mod gemv;
+
 #[cuda_module]
 mod kernels {
     use super::*;

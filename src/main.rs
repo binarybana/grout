@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Qwen3 and Inkling-2-Mini inference engine on cutile-rs")]
 struct Args {
+    /// Checkpoint directory, or a Hugging Face repo id (e.g.
+    /// thinkingmachines/Inkling-2-Mini) already in the HF cache.
     #[arg(long)]
     model: PathBuf,
 
@@ -148,13 +150,15 @@ fn run_inkling(args: &Args) -> Result<()> {
             out.spec_accepted,
             out.spec_rounds * grout::inkling::dspark::DRAFT_TOKENS,
         );
+        println!("{}", out.spec.summary(out.decode_elapsed.as_secs_f64()));
     }
     Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    args.model = grout::hf_cache::resolve_model_arg(&args.model)?;
     match model_type(&args.model)?.as_str() {
         "inkling2_loop" => return run_inkling(&args),
         "qwen3" | "" => {}

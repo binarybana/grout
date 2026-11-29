@@ -8,10 +8,12 @@ History.
 ## Open work
 
 Speed (details in the plan table under "Decode and verify breakdown"):
-- Decode MoE GEMV tiling: 288 / 144 CTAs per visit at 0.9-1.0 TB/s, ~0.5 ms
-  per step (+8%). Plan item 2.
-- `gemv_q8` tiling (q_side < 1 wave, k/v launches at 0.66 TB/s), ~0.3 ms.
-  Plan item 3.
+- Whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV=all`, 2026-11-29, see
+  "Whole-SIMT decode GEMVs" below): +7-12% decode, KL unchanged. Default
+  off only because it needs the cuda-oxide PTX from `simt/build.sh`; turn it
+  on by default once that artifact ships with the build. Left: NVFP4 experts
+  still ~1.3 TB/s (fixed ~3 us per launch: wait -> expert ids -> weights),
+  `q_side` under the k/v graph branches ~1.25 TB/s combined. Plan items 2-3.
 - Basalt-style glue fusion as whole cuda-oxide kernels (`GROUT_INKLING_FUSE=all`,
   2026-11-29, below): +11-14% decode, default off because it needs
   `simt/build.sh`'s PTX. Next: make it the default when the PTX is present
@@ -329,8 +331,8 @@ branch); rework `depth_attn_rows` as above.
 | # | Item | Effect | Est. saving | Effort / risk |
 |--:|---|---|---|---|
 | 1 | PDL on decode (done) | a | measured 0.3-0.4 ms, +4.7-6.5% | done |
-| 2 | MoE GEMV tiling: 288 / 144 CTAs per visit at 0.9-1.0 TB/s; repack expert tiles, 2-4 rows of experts per CTA, or split K | c | 1.6 -> ~1.1 ms: ~0.5 ms (+8%) | medium; tile-shape cliffs |
-| 3 | `gemv_q8` tiling: q_side runs 103 CTAs (< 1 wave), k/v 2.5 MB launches at 0.66 TB/s; one k+v launch, BR 32 for q_side | c/a | ~0.3 ms | small-medium |
+| 2 | MoE GEMV tiling: 288 / 144 CTAs per visit at 0.9-1.0 TB/s | c | 1.6 -> ~1.1 ms: ~0.5 ms (+8%) | done as whole-SIMT kernels (with 3: +7-12% decode, env switch) |
+| 3 | `gemv_q8` tiling: q_side runs 103 CTAs (< 1 wave), k/v 2.5 MB launches at 0.66 TB/s | c/a | ~0.3 ms | done as whole-SIMT kernels (k+v already concurrent via graph branches) |
 | 4 | `depth_attn` rewrite (latency-bound single CTA chain); then fuse the norm (mix_norm) where no message gate follows (~49 launches) | a | tried: PDL split 0, mix_norm -0.3 ms; needs fewer reductions after the wait | medium |
 | 4b | Concurrent graph branches (k/v chains, message attention + gates) | a | measured 0.46 ms, +8% (done) | done |
 | 5 | PDL for the verify graph (`gemm_q8_rows`, dedup MoE, `conv_history`, argmax) | a | measured +1.8% spec (done, argmax left out) | done |
@@ -1136,6 +1138,75 @@ KL(fp32 || x), 4K wikitext unless noted:
   gate failure is that sensitivity, not a correctness bug.
 - The fp32 reference OOMs past ~20K tokens (KV growth); deeper checks have to
   be grout against grout.
+
+## Whole-SIMT decode GEMVs (2026-11-29, `GROUT_INKLING_SIMT_GEMV`)
+
+`simt/grout_simtk/src/gemv.rs` (cuda-oxide `#[kernel]`s, PTX via
+`simt/build.sh`), launched from `src/inkling/simt_gemv.rs` with
+`AsyncKernelLaunchBuilder` (PDL when `GROUT_INKLING_PDL` is on; captured in
+the decode graphs). `GROUT_INKLING_SIMT_GEMV=q8|moe|all` switches the t = 1
+`dense` GEMV and the per-assignment expert GEMVs (`experts`: decode, and
+verify's MXFP8 layers / `GROUT_INKLING_MOE_DEDUP=0`). Default off.
+
+Design (llama.cpp / Basalt MMVQ, our own code): `LPR` lanes per weight row
+(Q8_0 16 or 32, NVFP4 up 8 / down 4, MXFP8 up 16 / down 8), each lane loads
+16-byte chunks `lane, lane + LPR, ...` with `ld.global.nc.L1::no_allocate.v4`
+and issues a whole batch (4-12 chunks) before consuming any; f16
+activations (`ld.global.v4`, coherent), f32 FMAs (ptxas fuses the f16
+widening into `FHFMA`), per-block scale, then a shuffle reduction over the
+row's lanes. Gate/up rows sit in adjacent lane groups, so SwiGLU is one
+shuffle. Q8_0 issues its first weight batch *before* `griddepcontrol.wait`;
+the MoE kernels cannot (the expert ids come from the router) and read the
+expert id directly (assignment = CTA row: the GEMV `order` is the
+identity). E2M1 decode without a table: nibbles `k` and `k + 4` of a word
+sit 16 bits apart, so one shift + mask per pair yields f16x2 bits scaled by
+2^-14 (exact), ~11 integer ops per 8 values (a per-byte version was 2x that
+and cost ~3%). No `dp4a` / q8_1 activations: nothing here is ALU-bound
+(MXFP8, with more conversion work per value, streams faster than NVFP4),
+so the activation quantization would cost numerics for no bandwidth.
+
+`inkling_gemv_bench` (L2-defeating rotation; us, GB/s; `--pdl` = launches
+under PDL, back to back):
+
+| shape | best tile | tile, PDL | SIMT | SIMT, PDL | SIMT kernel |
+|---|--:|--:|--:|--:|---|
+| q_side 6552 x 2304 | 13.60 (1179) | | 11.02 (1456) | 9.82 (1634) | l16_nb4, 1 warp |
+| k/v 1056 x 2304 | 4.30 (601) | 3.57 (724) | 3.99 (648) | 2.75 (939) | l16 (12 loads in flight), 8 warps |
+| o_proj 2304 x 3072 | 7.36 (1022) | | 5.92 (1270) | 5.50 (1367) | l32, 1 warp |
+| unembed 200058 x 2304 | 312 (1569) | | 288 (1701) | 288 (1699) | l16, 8 warps |
+| MoE NVFP4 up, 8 experts | 22.5 (1061) | 22.2 (1078) | 18.4 (1300) | 17.7 (1351) | 2 warps |
+| MoE NVFP4 down | 12.5 (953) | 12.2 (981) | 9.5 (1263) | 8.9 (1336) | 2 warps |
+| MoE MXFP8 up | 29.1 (1505) | | 29.2 (1502) | 28.8 (1520) | 2 warps |
+| MoE MXFP8 down | 14.9 (1469) | | 14.1 (1554) | 14.3 (1531) | 2 warps |
+
+Errors against the dequantized host reference are the tile kernels' (Q8_0
+1-2e-6 relative); against the tile kernels, `tests/inkling_simt_gemv.rs`:
+Q8_0 and expert down < 2e-6 relative (summation order), expert up (f16 out)
+1e-4 NVFP4 / 6e-4 MXFP8 of the max (one f16 rounding, `tanh` via `exp`).
+
+In the engine (nsys, PDL and branches off, kernel durations): q_side 13.3 ->
+11.2 us, o_proj 7.1 -> 7.2, k/v 3.9 -> 4.5, NVFP4 up 23.1 -> 20.9, down 12.8
+-> 10.5; kernel sum -0.25 ms/step. With PDL and branches on (the default)
+the step gains more than the kernel sums suggest: the Q8_0 weights are in
+flight before the wait, and the q/k/v branch kernels overlap differently.
+Note that with PDL a kernel's nsys duration includes its time waiting on
+its predecessor (down at 31 us = most of the up), so compare without PDL.
+
+Whole step, `inkling_bench -p 0 -n 128 -d 0,4096,32768 -r 3`, 4 interleaved
+off/all pairs (2 rounds; the second in one lock hold), t/s mean (range):
+
+| | tg128 | tg128 @ d4096 | tg128 @ d32768 |
+|---|--:|--:|--:|
+| off | 169.8 (164.6-177.6) | 164.2 (158.6-168.6) | 151.6 (144.4-156.6) |
+| `all` | 189.4 (182.6-195.5) | 181.1 (176.1-185.6) | 162.3 (159.4-164.1) |
+| gain | +11.6% | +10.3% | +7.1% |
+
+Single runs (round 1): `q8` alone 179.0 / 170.8 / 159.9, `moe` alone 182.7
+/ 174.9 / 159.4; the two together gain more than the sum.
+
+KL (`inkling_kld`, wt2_4k fp32 ref, int8 KV): decode off 1.468e-3 (top-1
+98.27%) -> all 1.385e-3 (98.36%); verify all 1.489e-3 (98.02%; off was
+1.536e-3). Numerically a wash, as expected for a summation-order change.
 
 ## Tile <-> SIMT interop (2026-11-27; prototype code carried in this change, `GROUT_INKLING_SIMT`)
 

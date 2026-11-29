@@ -3,6 +3,7 @@ mod cublas;
 mod flash_decode;
 mod loader;
 
+pub mod hf_cache;
 pub mod inkling;
 pub mod jit_prewarm;
 pub mod kernels;

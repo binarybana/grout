@@ -94,18 +94,27 @@ const NGRAM_BREAKEVEN: f64 = 9.0;
 const NGRAM_EMA: f64 = 0.25;
 const NGRAM_MAX_MATCH: usize = super::ngram::MAX_MATCH;
 
-/// Fallback to plain decoding where DSpark rounds don't pay (free-form
-/// text, especially sampled: ~1.7 tokens per round at T = 1 against a round
-/// costing ~2.3 plain steps). An EMA (weight `FALLBACK_EMA`) of tokens per
-/// DSpark round and of the wall time of rounds and of plain steps decides,
-/// every `PROBE_ROUNDS` rounds, whether to decode `plain_run` tokens plainly
-/// (`PLAIN_MIN`, doubling up to `PLAIN_MAX` while probes keep losing). An
-/// n-gram match of `PLAIN_COPY_BREAK` tokens ends a plain run early. `GROUT_INKLING_SPEC_FALLBACK`:
-/// `1` also for greedy (off by default there: greedy output stays the
-/// verify path's), `0` never.
-const FALLBACK_EMA: f64 = 0.25;
-const PROBE_ROUNDS: usize = 4;
-const PLAIN_MIN: usize = 32;
+/// Fallback to plain decoding where DSpark rounds don't pay (a round costs
+/// ~2.3 plain steps: 15-16 vs 6.4-7.4 ms on an RTX 5090, 2K-60K context).
+/// An EMA (weight `FALLBACK_EMA`) of tokens per DSpark round and of the wall
+/// time of rounds and of plain steps decides, every `PROBE_ROUNDS` rounds,
+/// whether to decode `plain_run` tokens plainly (`PLAIN_MIN`, doubling up to
+/// `PLAIN_MAX` while probes keep losing). An n-gram match of
+/// `PLAIN_COPY_BREAK` tokens ends a plain run early.
+/// `GROUT_INKLING_SPEC_FALLBACK`: `1` also for greedy (off by default there:
+/// greedy output stays the verify path's), `0` never.
+///
+/// At T = 1 with Gumbel-coupled drafts, prose accepts ~2.6 tokens per round
+/// and code ~3-5, both above break-even, but per-round counts are noisy
+/// (1..8): the old 4-round probes at weight 0.25 with 32-token runs fell
+/// back on 20-80% of tokens and cost 5-12% against never falling back
+/// (2026-11-29, grout-server, 18 seeded requests). These settings match
+/// never falling back on those traces and keep most of the gain where
+/// rounds really lose (~1.7 tokens per round: ~145 t/s against 115 always
+/// speculating, 152 plain); see `SpecStats` for per-request accounting.
+const FALLBACK_EMA: f64 = 0.15;
+const PROBE_ROUNDS: usize = 6;
+const PLAIN_MIN: usize = 16;
 const PLAIN_MAX: usize = 128;
 /// A plain run ends early at an n-gram match this long (copied text).
 const PLAIN_COPY_BREAK: usize = 8;
@@ -177,6 +186,8 @@ pub struct Dspark {
 pub struct SpecGraphs {
     warm: [[bool; 2]; 4],
     graphs: [[[Option<RawGraph>; 2]; 2]; 4],
+    /// First-use eager runs and graph captures so far, and their wall time.
+    cold: (usize, f64),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -727,13 +738,22 @@ impl InklingEngine {
     fn run_phase(&mut self, phase: Phase, rows: usize) -> Result<()> {
         let (p, r) = (phase as usize, rows_idx(rows));
         if !self.use_cuda_graphs || !self.spec_graphs.warm[p][r] {
+            let cold = self.use_cuda_graphs.then(Instant::now);
             self.spec_graphs.warm[p][r] = true;
-            return self.eager(|ctx| self.phase_body(ctx, phase, rows));
+            self.eager(|ctx| self.phase_body(ctx, phase, rows))?;
+            if let Some(t) = cold {
+                self.spec_graphs.cold.0 += 1;
+                self.spec_graphs.cold.1 += t.elapsed().as_secs_f64();
+            }
+            return Ok(());
         }
         if self.spec_graphs.graphs[p][r][self.parity].is_none() {
+            let t = Instant::now();
             let graph = RawGraph::capture(&self.stream, |ctx| self.phase_body(ctx, phase, rows))
                 .with_context(|| format!("{phase:?} graph capture failed"))?;
             self.spec_graphs.graphs[p][r][self.parity] = Some(graph);
+            self.spec_graphs.cold.0 += 1;
+            self.spec_graphs.cold.1 += t.elapsed().as_secs_f64();
         }
         // Enqueue only: the round's readback synchronizes, so the phases run
         // back to back on the GPU.
@@ -948,6 +968,8 @@ impl InklingEngine {
         let mut frnn_row = (fed - 1) % self.t_max;
         let (mut rounds, mut accepted) = (0usize, 0usize);
         let (mut ng_rounds, mut ng_accepted) = (0usize, 0usize);
+        let mut st = super::engine::SpecStats::default();
+        let cold0 = self.spec_graphs.cold;
         // Tokens per recent `VERIFY_ROWS` n-gram round (optimistic start).
         let mut ng_ema = VERIFY_ROWS as f64;
         // (verify pos, commit n, verify rows)
@@ -984,14 +1006,17 @@ impl InklingEngine {
                     self.pos = vp;
                     self.commit(n)?;
                 }
+                let t_tail = Instant::now();
                 while !done(&out, stopped) {
                     if self.pos >= self.max_seq {
                         bail!("reached max_seq {} during generation", self.max_seq);
                     }
                     let next = self.decode_step(*out.last().unwrap())?;
                     out.push(next);
+                    st.tail_tokens += 1;
                     stopped |= !on_token(next);
                 }
+                st.tail_secs += t_tail.elapsed().as_secs_f64();
                 break;
             }
             // Long n-gram copies are worth a round whatever DSpark does.
@@ -1033,6 +1058,9 @@ impl InklingEngine {
                         eprintln!("mtp-plain {p} {steps} {:.3}", t_plain.elapsed().as_secs_f64() * 1e3);
                     }
                     plain_tokens += steps;
+                    st.plain_runs += 1;
+                    st.plain_tokens += steps;
+                    st.plain_secs += t_plain.elapsed().as_secs_f64();
                     plain_run = (plain_run * 2).min(PLAIN_MAX);
                     // The anchor's predecessor was fed by the last step.
                     frnn_row = 0;
@@ -1120,6 +1148,7 @@ impl InklingEngine {
                 ema_round = Some(ema_round.map_or(dt, |e| e + FALLBACK_EMA * (dt - e)));
                 probe += 1;
             }
+            let before = out.len();
             for &tok in drafts[1..=k].iter().chain(std::iter::once(&target[k])) {
                 if done(&out, stopped) {
                     break;
@@ -1129,6 +1158,14 @@ impl InklingEngine {
                     self.ngram.push(tok);
                 }
                 stopped |= !on_token(tok);
+            }
+            let (emitted, dt) = (out.len() - before, round_t0.elapsed().as_secs_f64());
+            if forced > 0 {
+                (st.ngram_rounds, st.ngram_tokens, st.ngram_secs) =
+                    (st.ngram_rounds + 1, st.ngram_tokens + emitted, st.ngram_secs + dt);
+            } else {
+                (st.dspark_rounds, st.dspark_tokens, st.dspark_secs) =
+                    (st.dspark_rounds + 1, st.dspark_tokens + emitted, st.dspark_secs + dt);
             }
             anchor = target[k];
             pending = Some((p, k + 1, rows));
@@ -1146,6 +1183,8 @@ impl InklingEngine {
         }
         debug_assert_eq!(self.history.len(), self.pos);
         let decode_elapsed = t1.elapsed();
+        st.cold_phases = self.spec_graphs.cold.0 - cold0.0;
+        st.cold_secs = self.spec_graphs.cold.1 - cold0.1;
         if trace && plain_tokens > 0 {
             eprintln!("mtp-fallback {plain_tokens} plain tokens");
         }
@@ -1175,6 +1214,7 @@ impl InklingEngine {
             spec_accepted: accepted,
             spec_ngram_rounds: ng_rounds,
             spec_ngram_accepted: ng_accepted,
+            spec: st,
         })
     }
 }

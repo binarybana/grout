@@ -14,10 +14,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 CUDA_RUST=${CUDA_RUST:-$HOME/src/cuda-rust}
 oxide=$CUDA_RUST/cuda-oxide
 export CUDA_OXIDE_BACKEND=${CUDA_OXIDE_BACKEND:-$oxide/crates/rustc-codegen-cuda/target/x86_64-unknown-linux-gnu/debug/librustc_codegen_cuda.so}
+cargo_oxide=${CARGO_OXIDE:-$oxide/target/debug/cargo-oxide}
 out=$here/../target/simt
 mkdir -p "$out"
 cd "$here/grout_simtlib"
-CARGO_TARGET_DIR=$out/cargo "$oxide/target/debug/cargo-oxide" tilelib --arch sm_120 \
+CARGO_TARGET_DIR=$out/cargo "$cargo_oxide" tilelib --arch sm_120 \
     -o "$out/grout_simtlib.tilelib" "$@"
 # cargo oxide writes its intermediates next to the crate; keep them in target/.
 for f in grout_simtlib.ltoir grout_simtlib.iface.tilebc grout_simtlib.impl.tilebc \
@@ -29,7 +30,7 @@ echo "built $out/grout_simtlib.tilelib"
 
 # Whole SIMT kernels (cuda-oxide #[kernel]s) as PTX: target/simt/grout_simtk.ptx.
 cd "$here/grout_simtk"
-CARGO_TARGET_DIR=$out/cargo-k "$oxide/target/debug/cargo-oxide" build --arch sm_120
+CARGO_TARGET_DIR=$out/cargo-k "$cargo_oxide" build --arch sm_120
 for f in grout_simtk.ptx grout_simtk.ll grout_simtk.linked.ll grout_simtk.linked.opt.ll; do
     if [ -e "$f" ]; then mv -f "$f" "$out/"; fi
 done
