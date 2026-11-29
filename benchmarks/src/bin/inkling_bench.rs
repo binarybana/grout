@@ -317,6 +317,8 @@ fn spec_tasks() -> Result<Vec<(&'static str, String)>> {
 
 fn spec_main(args: &Args, engine: &mut InklingEngine) -> Result<()> {
     engine.load_mtp()?;
+    let hello = engine.encode(&engine.render_prompt("Hello"))?;
+    engine.warm_spec_graphs(&hello)?;
     anyhow::ensure!(!(args.forced && args.temp > 0.0), "--forced is greedy only");
     let sampling = |rep: usize| {
         (args.temp > 0.0).then(|| grout::inkling::engine::SamplingParams {

@@ -13,6 +13,7 @@ pub mod config;
 pub mod dspark;
 pub mod dspark_kernels;
 pub mod engine;
+pub mod draft_policy;
 pub mod kernels;
 pub mod ngram;
 mod upload;

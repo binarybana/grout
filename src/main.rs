@@ -126,7 +126,11 @@ fn run_inkling(args: &Args) -> Result<()> {
             eprintln!("note: --mtp applies to greedy and plain temperature sampling; ignored with top-k / top-p / min-p");
         }
     } else {
-        engine.load_mtp_mode(mtp)?;
+        if engine.load_mtp_mode(mtp)? {
+            // JIT, graphs and the round costs the draft policy starts from.
+            let ids = engine.encode(&engine.render_prompt("Hello"))?;
+            engine.warm_spec_graphs(&ids)?;
+        }
     }
     println!("Loaded Inkling-2-Mini from {}", engine.model_dir().display());
     println!("Prompt: {}", args.prompt);

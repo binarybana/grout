@@ -180,6 +180,7 @@ Inkling-only environment variables:
 | `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` | `32`, `16` | Key splits of decode attention for global / sliding layers (powers of two <= 64) |
 | `GROUT_INKLING_ATTN_MIN_TILES` | `1` | Minimum 64-key tiles per split |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
+| `GROUT_INKLING_SPEC_K` | unset | `0`..`7`: verify that many drafts every round instead of the draft policy (`7` = whole block, `0` = plain steps) |
 
 ### Speculative decoding (DSpark, on by default)
 
@@ -217,16 +218,21 @@ process each; acceptance depends on the text):
 
 A verify round costs ~19 ms of GPU time against ~7 ms for a decode step,
 mostly because 8 tokens route to ~51 distinct experts per layer (8 for one
-token), so speculation only pays off above ~2.3-2.8 accepted tokens per round;
-below that the loop falls back to plain decode steps for a while (at T > 0).
+token), so speculation only pays off above ~2.3-2.8 accepted tokens per round.
+Each round therefore picks how many drafts to verify (0-7, 0 being a plain
+decode step) for the most expected tokens per millisecond, from running
+per-position acceptance and round costs it measures online, seeded by
+timing every size at startup (`src/inkling/draft_policy.rs`).
+`GROUT_INKLING_SPEC_K=<0..7>` fixes the count instead.
 
 It is on by default (`--no-mtp` disables it, `--mtp` makes a missing head an
 error). Without `mtp.safetensors`, or when its draft context K/V (12 KiB per
 token) would not fit next to the KV caches at a long `--max-seq-len`, the
 engine logs `speculative decoding off: ...` and decodes plainly. On
-`grout-server` at its T=1 default (2026-11-29, 1.8K-59K-token prompts, 512
-tokens out) decode is 26% faster on average (geomean 157 -> 199 t/s; greedy
-157 -> 224), from 0.92x on low-acceptance prose to 1.9x on code. Prefill is
+`grout-server` at its T=1 default (2026-11-29, 18 seeded summarize / explain
+requests on 2.5K-59K-token prompts, 512 tokens out) decode runs at 208 vs 152
+t/s (geomean; 1.06x-2.1x per request); on free-form prose, where few drafts
+are accepted, it stays within 3% of plain decoding. Prefill is
 ~2.6% slower (the draft context is written for every prompt token).
 
 ### Validating against transformers

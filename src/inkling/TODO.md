@@ -31,10 +31,11 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   the 11-27 build (148.5 -> 143.4 t/s at T=0, single prompt; the greedy
   trajectory changed). Check on a wider prompt set before acting.
 
-- MTP default leftovers: T=1 prose at ~1.5 tok/round runs 5-8% under
-  plain decode (fallback `Phase::Step` ~10% slower than `decode_step`);
-  greedy has no fallback (prose 0.99x at 58K); prefill with the draft head
-  2.6% slower. See "MTP on by default" under History.
+- Speculation leftovers: prefill with the draft head is 2.6% slower (draft
+  context K/V per prompt token); a 2-row verify round still costs ~1.8
+  plain steps (11.6 vs 6.4 ms), so 1-2 draft windows never pay. Draft
+  confidences (the Markov head's top-1 probability per draft, Basalt's
+  "stated chance") would let the window be picked after drafting.
 
 Features and capacity:
 - The >500K-token session (int8 KV should fit to ~600K). Plan and commands
@@ -618,6 +619,95 @@ divergence there are expected with any rounding change.
 
 
 # History
+
+## Variable draft length per round (done 2026-11-29)
+
+`draft_policy.rs` replaces the binary speculate / fall-back rule (after
+Basalt's `spec/draft_policy.hpp`; our own code). Each round verifies `k`
+of the 7 drafts (`k + 1` rows), `k = 0` being a plain step, or a 16-row
+n-gram copy:
+- Pick: `k` maximizing `E(k) / cost(k)`, `E(k) = 1 + a_1 + a_1 a_2 + ...`
+  with `a_j` the running chance draft `j` is accepted given the earlier
+  ones were (decayed counts per position, prior 0.6). An n-gram copy round
+  is taken while its EMA tokens / measured 16-row cost beat the best
+  window.
+- Costs are measured: `cost(k) = scale * base[k]`, the scale following
+  every round (EMA 0.1), each base its own rounds (EMA 0.02 once seeded),
+  so sizes not taken lately move with depth and kernel changes.
+  `warm_spec_graphs` seeds them by timing each size at startup (server,
+  CLI, `inkling_bench --spec`).
+- Plain steps observe no acceptance, so they come in runs (16, doubling to
+  256 while probes lose), each followed by a 3-round whole-block probe on
+  acceptance counts cut to 2 rounds' worth; a plain run starts only when it
+  beats the best window by 3% (`PLAIN_MARGIN`). Every 8th speculative
+  round verifies 2 more drafts (exploration); every 64th does one plain
+  step when plain is within 15% of winning, so an overestimated plain cost
+  gets re-measured. A long n-gram match ends a plain run.
+- Calibration pitfall: timing the plain step with a commit in front of it
+  (7.0 vs 5.7 ms) made plain look slower than it is, and a size the policy
+  never picks is never re-measured: free prose ran at 160 vs 175 t/s. That keeps the fallback's run / probe structure but decides it
+  from the same rates as the window; without it (the first version: probes
+  of 3 drafts, plain whenever its rate won) requests stuck in plain decode
+  (code 2606 s1: 77% plain, 164 vs 247 t/s).
+- Applies to greedy too (the old fallback was T > 0 only).
+  `GROUT_INKLING_SPEC_K=0..7` fixes `k` (7 = the old always-on rounds) for
+  benchmarks; `GROUT_INKLING_SPEC_FALLBACK` is gone.
+- Verify graphs for 2..=8 and 16 rows, both parities (18 + 4 commit / draft
+  / step graphs), are captured at warmup: +1 JIT kernel, 0.2 s with a warm
+  JIT cache. Commits always write 8 (or 16) draft-context rows, so there
+  are two Commit graphs.
+- `Phase::Step` was ~10% slower than `decode_step` because spec graphs were
+  captured without the decode graph's concurrent branches; they now are
+  (`InklingEngine::capture_graph`): fixed-`k = 0` decode at 2K / 16K
+  167.5 / 162.5 t/s vs plain 168.8 / 163.4.
+
+Round cost per drafts verified (server, T=1, ms per round incl. commit,
+draft, verify, readback; plain = ms per token of `--no-mtp`):
+
+| k (rows) | 2.6K | 16K | 58K |
+| --- | --: | --: | --: |
+| plain | 6.0 | 6.2 | 6.9 |
+| 1 (2) | 11.6 | 11.9 | 12.8 |
+| 2 (3) | 12.4 | 13.0 | 13.6 |
+| 3 (4) | 13.6 | 14.4 | 14.8 |
+| 5 (6) | 14.4 | 14.7 | 15.6 |
+| 7 (8) | 16.0 | 15.7 | 16.0 |
+| n-gram (16) | ~20 | ~20.5 | ~22 |
+
+A/B on the stats change's 18 seeded requests (6 prompts at 2.5K-59K x
+seeds 1-3, T=1, 512 tokens; two server runs per arm, decode t/s geomean):
+
+| arm | geomean | min / max vs plain |
+| --- | --: | --- |
+| plain (`--no-mtp`, 3 runs) | 151.8 | |
+| retuned fallback (`unmsrpvu --mtp`) | 195.7 | 0.92 / 1.97 |
+| always-on (k = 7) | 205.1 | 1.05 / 2.17 |
+| policy, first version (plain whenever it wins, 3-draft probes; 1 run) | 193.8 | 0.94 / 2.07 |
+| policy, 4-round probes, runs to 128 | 217.1 / 209.4 (two builds) | 1.09 / 2.08, 1.06 / 1.95 |
+| policy as merged (3-round probes, runs to 256) | 208.1 | 1.06 / 2.12 |
+
+Run-to-run spread of one arm is up to 20% on a request (timing-dependent
+picks) and ~4% on the geomean, so the last three rows are one result. The
+merged constants keep free prose closest to plain (below).
+
+Low acceptance (`inkling_bench --spec --tasks free,rename -n 1000 -r 4`,
+seeds 0-4, t/s; free prose is ~1.7-2 tok/round):
+
+| task | plain | policy | always-on (k=7) |
+| --- | --: | --: | --: |
+| free T=1 | 175.3 | 170.8 (0.97x) | 124.3 |
+| free greedy | 174.7 | 170.8 (0.98x) | 129.1 |
+| rename T=1 | 170.1 | 313 +- 128 | 353 +- 53 |
+| rename greedy | 170.0 | 406.8 | 411.4 |
+
+(4-round probes with runs to 128: free 168.0 / 164.0, 0.96x / 0.95x.)
+
+Gates (final build): tests inkling_kernels, inkling_rejection,
+inkling_mtp (now also 2..7-row verify + commit vs decode), inkling_sessions,
+inkling_prefix_cache all pass; draft_policy unit tests; pi at server
+defaults inventory 5/5 (3.0-4.8 s), ledger 5/5 (6.6-8.5 s).
+The remaining 2-3% on free prose is the probes (3 rounds of 13.6 ms for
+~1.8 tokens each after every plain run).
 
 ## MTP on by default (done 2026-11-29)
 
