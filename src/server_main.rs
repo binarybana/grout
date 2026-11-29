@@ -15,7 +15,8 @@ use tokenizers::Tokenizer;
 #[derive(Parser, Debug)]
 #[command(author, version, about = "OpenAI-compatible server for Inkling-2-Mini on cutile-rs")]
 struct Args {
-    /// Checkpoint directory (thinkingmachines/Inkling-2-Mini).
+    /// Checkpoint directory, or the repo id thinkingmachines/Inkling-2-Mini
+    /// if it is in the Hugging Face cache (see `grout-download`).
     #[arg(long)]
     model: PathBuf,
 
@@ -94,7 +95,8 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    args.model = grout::hf_cache::resolve_model_arg(&args.model)?;
     let template = ChatTemplate::from_model_dir(&args.model)?;
     let tok_path = args.model.join("tokenizer.json");
     let tokenizer = Arc::new(

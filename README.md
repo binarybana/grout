@@ -83,11 +83,28 @@ multi-token-prediction head for speculative decoding; the vision tower is
 not used.
 
 Download the checkpoint (about 20 GB, plus 0.6 GB for `mtp.safetensors`,
-which only `--mtp` needs):
+which only `--mtp` needs) with the bundled downloader:
 
 ```bash
-uvx --from 'huggingface_hub[hf_xet]' hf download thinkingmachines/Inkling-2-Mini \
-  --local-dir ../hf_models/inkling_2_mini
+cargo run --release --bin grout-download -- --local-dir ../hf_models/inkling_2_mini
+# add `--exclude mtp.safetensors` to skip the MTP head; `--dry-run` lists what it would fetch
+```
+
+`grout-download [REPO]` (default `thinkingmachines/Inkling-2-Mini`) fetches the
+files grout reads (`*.json`, `*.jinja`, `*.safetensors`, `*.txt`; change with
+`--include`/`--exclude`) over plain HTTPS. It resumes interrupted downloads,
+checks each large file's sha256 while it streams, and skips files that are
+already present. `--local-dir` gives the same layout as `hf download
+--local-dir` (the two tools recognise each other's files); without it, files
+go into the shared Hugging Face cache (`~/.cache/huggingface/hub`, or
+`$HF_HUB_CACHE`/`$HF_HOME`), and `--model thinkingmachines/Inkling-2-Mini`
+then finds them there with no network access. It reads `HF_TOKEN` (or the
+token `hf auth login` saved) for gated or private repos, and `HF_ENDPOINT`.
+
+The Python CLI works too:
+
+```bash
+uvx hf download thinkingmachines/Inkling-2-Mini --local-dir ../hf_models/inkling_2_mini
 ```
 
 Run it:

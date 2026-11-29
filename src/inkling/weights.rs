@@ -1108,8 +1108,8 @@ pub fn load_mtp(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> 
     let path = model_dir.join("mtp.safetensors");
     let file = std::fs::File::open(&path).with_context(|| {
         format!(
-            "failed to open {} (download it with `hf download thinkingmachines/Inkling-2-Mini \
-             mtp.safetensors --local-dir {}`)",
+            "failed to open {} (download it with `grout-download --include mtp.safetensors \
+             --local-dir {}`)",
             path.display(),
             model_dir.display()
         )
