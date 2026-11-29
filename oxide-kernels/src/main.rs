@@ -11,10 +11,28 @@ use cuda_device::grid::dependency;
 use cuda_host::cuda_module;
 
 mod gemv;
+mod verify;
 
 #[cuda_module]
 mod kernels {
     use super::*;
+
+    /// Verify's conv history (the tile `conv_history`): row `t`'s conv
+    /// input `xs[0]` to history row `3 + t`, and from row 0 the three state
+    /// rows before the chunk (`xs[lag] = old[3 - lag]` there) to rows 0..3.
+    /// `hist` points at the conv's first history row (`[rows, c_dim]`).
+    macro_rules! hist_rows {
+        ($hist:expr, $xs:expr, $t:expr, $c:expr, $c_dim:expr) => {{
+            unsafe { *$hist.add((3 + $t) * $c_dim + $c) = $xs[0] };
+            if $t == 0 {
+                unsafe {
+                    *$hist.add($c) = $xs[3];
+                    *$hist.add($c_dim + $c) = $xs[2];
+                    *$hist.add(2 * $c_dim + $c) = $xs[1];
+                }
+            }
+        }};
+    }
 
     #[inline(always)]
     fn key(x: f32) -> u32 {
@@ -339,6 +357,7 @@ mod kernels {
         inv_div: f32,
         do_norm: u32,
         eps: f32,
+        hist: *mut f32,
     ) {
         static mut RED: SharedArray<f32, { 18 * 24 }> = SharedArray::UNINIT;
         static mut COEF: SharedArray<f32, 9> = SharedArray::UNINIT;
@@ -428,6 +447,9 @@ mod kernels {
             if boundary {
                 unsafe { *st.add((bslot as usize * tm + t) * HID + c) = hres[j] };
             }
+            if !hist.is_null() {
+                hist_rows!(hist, xs[j], t, c, HID);
+            }
         }
         let mut y = [0.0f32; 3];
         depth_mix!(x, r, qv, block_mask, RED, COEF, y, tid);
@@ -463,6 +485,7 @@ mod kernels {
         resid_slot: u32,
         out_slot: u32,
         inv_div: f32,
+        hist: *mut f32,
     ) {
         let t = thread::blockIdx_x() as usize;
         let c = thread::blockIdx_y() as usize * 256 + thread::threadIdx_x() as usize;
@@ -501,6 +524,9 @@ mod kernels {
         }
         let y = (acc + xs[0]) * inv_div + res;
         unsafe { *st.add((out_slot as usize * tm + t) * HID + c) = y };
+        if !hist.is_null() {
+            hist_rows!(hist, xs, t, c, HID);
+        }
         let tl = t_len as usize;
         if t + 3 >= tl {
             unsafe { *new.add((t + 3 - tl) * HID + c) = xs[0] };
@@ -599,6 +625,8 @@ mod kernels {
         rel_thr: f32,
         alpha: f32,
         inv_n_floor: f32,
+        k_hist: *mut f32,
+        v_hist: *mut f32,
     ) {
         let tid = thread::threadIdx_x() as usize;
         let w = tid / 32;
@@ -696,9 +724,13 @@ mod kernels {
                     *(cache.add(base + 2) as *mut u32) = hi;
                 }
             }
+            let hist = if w == 0 { k_hist } else { v_hist };
             #[unroll]
             for u in 0..4usize {
                 let c = c0 + u;
+                if !hist.is_null() {
+                    hist_rows!(hist, xs[u], t, c, 1024);
+                }
                 if t + 3 >= tl {
                     unsafe { *new.add((t + 3 - tl) * 1024 + c) = xs[u][0] };
                 }

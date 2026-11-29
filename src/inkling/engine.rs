@@ -48,7 +48,7 @@ use super::kernels::{
     moe_down_fp4, moe_down_mx8, moe_down_mxfp8, moe_down_nvfp4, moe_pack_fp4, moe_pack_mx8,
     moe_plan, moe_quant_fp4, moe_quant_mx8, moe_up_fp4, moe_up_mx8, moe_up_mxfp8, moe_up_nvfp4,
     moe_dedup_pos, moe_down_nvfp4_dedup, moe_up_nvfp4_dedup,
-    msg_gate_apply, msg_gate_apply_rows, msg_gate_down_rows, msg_gate_prep, q8_dequant, q_post,
+    msg_gate_apply, msg_gate_apply_rows, msg_gate_apply_rows_n, msg_gate_down_rows, msg_gate_prep, q8_dequant, q_post,
     rel_table, rms_norm_f16out, route_topk, select_reduce, kv_dequant,
 };
 use super::weights::{
@@ -444,6 +444,20 @@ pub(super) struct Branches {
 fn mix_norm_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("GROUT_INKLING_MIX_NORM").is_ok_and(|v| v == "1"))
+}
+
+/// Whether a `t`-token chunk runs the per-row (decode-style) kernels rather
+/// than the `TOKEN_BLOCK`-tiled prefill ones: chunks shorter than a block,
+/// and 16-row chunks (the n-gram verify) with `GROUT_INKLING_SIMT_VERIFY=rows16`.
+fn row_path(t: usize) -> bool {
+    t < TOKEN_BLOCK || (t == VERIFY_ROWS && super::simt_verify::verify_mode().rows16)
+}
+
+/// Rank rows per CTA of `msg_gate_down_rows` for 2-4 rows with
+/// `GROUT_INKLING_SIMT_VERIFY=gate` (`GROUT_INKLING_GATE_RB`, default 1).
+fn gate_rb_small() -> usize {
+    static RB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *RB.get_or_init(|| std::env::var("GROUT_INKLING_GATE_RB").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
 }
 
 fn branches_on() -> bool {
@@ -1779,6 +1793,19 @@ impl InklingEngine {
             .map_err(kerr("gemv_q8"))?;
             return Ok(());
         }
+        if verify && n <= VERIFY_ROWS && super::simt_verify::verify_mode().q8 {
+            use super::simt_verify::{Q8Verify, gemm_q8_mma, gemm_q8_rows, q8_verify_choice};
+            let (o, xp, wq, ws) = (dptr(out), dptr(x), dptr(&*w.q), dptr(&*w.s));
+            match q8_verify_choice(m, k, n) {
+                Q8Verify::Mma(kern) => {
+                    return unsafe { gemm_q8_mma(ctx, kern, o, xp, wq, ws, m, k, n, x_row0, out_row0, pdl_on()) };
+                }
+                Q8Verify::Fma(kern, warps) => {
+                    return unsafe { gemm_q8_rows(ctx, kern, o, xp, wq, ws, m, k, n, x_row0, out_row0, warps, pdl_on()) };
+                }
+                Q8Verify::Tile => {}
+            }
+        }
         // 16-row tiles only for verify: prefill chunks stay on one path
         // (cuBLAS past 8 rows), so a resumed prompt's tail rounds like a
         // fresh prefill's.
@@ -1939,18 +1966,18 @@ impl InklingEngine {
         out_slot0: usize,
         t: usize,
     ) -> Result<()> {
-        if t < TOKEN_BLOCK && super::simt::fuse().mix {
+        if row_path(t) && super::simt::fuse().mix {
             return unsafe {
                 super::simt::mix_norm(
                     ctx, self.simt_slots(), queries, 0, nq, block_mask, partial, out_slot0, None, 0.0, t, pdl_on(),
                 )
             };
         }
-        if t < TOKEN_BLOCK {
+        if row_path(t) {
             return self.depth_attn_rows(ctx, queries, 0, nq, block_mask, partial, out_slot0, t, None);
         }
         // Decode spreads the output over CTAs; long chunks have parallelism.
-        let (och, out_chunks, ctas) = if t < TOKEN_BLOCK {
+        let (och, out_chunks, ctas) = if row_path(t) {
             (CHUNK, 1, NCH as usize)
         } else {
             (DEPTH_CH, chunks(DEPTH_CH) as usize, 1)
@@ -2032,7 +2059,7 @@ impl InklingEngine {
         out_block: usize,
         t: usize,
     ) -> Result<()> {
-        let (och, ctas) = if t < TOKEN_BLOCK {
+        let (och, ctas) = if row_path(t) {
             (CHUNK, NCH as usize)
         } else {
             (ROW_CH, 1)
@@ -2119,6 +2146,18 @@ impl InklingEngine {
         }
     }
 
+    /// The first row of verify's conv history `conv` in `hist` (`[convs *
+    /// HIST_ROWS, channels]` f32) for a fused SIMT kernel to write (0 = it
+    /// does not: outside verify, or without `GROUT_INKLING_SIMT_VERIFY=hist`,
+    /// when `conv_history` runs instead).
+    fn hist_ptr(&self, verify: bool, hist: &Tensor<f32>, conv: usize, channels: usize) -> u64 {
+        if verify && super::simt_verify::verify_mode().hist {
+            dptr(hist) + (conv * HIST_ROWS * channels * 4) as u64
+        } else {
+            0
+        }
+    }
+
     /// `Inkling2LoopMessageGate(h, message)` into `out_slot`.
     fn message_gate(
         &self,
@@ -2134,7 +2173,7 @@ impl InklingEngine {
         if t <= super::simt::MSG_GATE_MAX_ROWS && super::simt::fuse().gate {
             return self.message_gate_simt(ctx, gate, h_slot, m_slot, out_slot, t, g64, None);
         }
-        if t >= TOKEN_BLOCK {
+        if !row_path(t) {
             unsafe {
                 msg_gate_prep(
                     &*self.b.gcat,
@@ -2165,7 +2204,11 @@ impl InklingEngine {
             // chunks; verify rows take 4 rank rows per CTA, so each CTA reads
             // its token's activations once for 4 outputs (8 rows: 11.7 ->
             // 8.0 us a call, about 0.36 ms of a 14.4 ms verify).
-            let rb = if t == 1 { 1usize } else { 4 };
+            let rb = match t {
+                1 => 1usize,
+                2..=4 if super::simt_verify::verify_mode().gate => gate_rb_small(),
+                _ => 4,
+            };
             let kc = 1024usize;
             unsafe {
                 pdl!(msg_gate_down_rows(
@@ -2185,7 +2228,7 @@ impl InklingEngine {
             }
             .map_err(kerr("msg_gate_down_rows"))?;
         }
-        if t >= TOKEN_BLOCK {
+        if !row_path(t) {
             unsafe {
                 msg_gate_apply(
                     &*self.b.st3,
@@ -2201,6 +2244,27 @@ impl InklingEngine {
                 .execute(ctx)
             }
             .map_err(kerr("msg_gate_apply"))?;
+        } else if t > 1 && super::simt_verify::verify_mode().gate {
+            // Verify: 4 tokens per CTA, so each CTA's gate weights load once
+            // for all of them.
+            const CW: usize = 32;
+            const RT: usize = 4;
+            unsafe {
+                pdl!(msg_gate_apply_rows_n(
+                    &*self.b.st,
+                    g64,
+                    &*gate.forget,
+                    &*gate.gain,
+                    self.slot_row0(h_slot),
+                    self.slot_row0(m_slot),
+                    self.slot_row0(out_slot),
+                    t as i32,
+                )
+                .generics(vec![CW.to_string(), RT.to_string()])
+                ).grid((t.div_ceil(RT) as u32, (HIDDEN / CW) as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("msg_gate_apply_rows_n"))?;
         } else {
             const CW: usize = 32;
             unsafe {
@@ -2282,8 +2346,9 @@ impl InklingEngine {
         let ci = cfg.cache_index(l, pass);
         let par = self.parity;
 
-        // Graph branches (decode graph capture only): side-stream contexts.
-        let side = if t == 1 && !verify {
+        // Graph branches (decode graph capture, and verify graphs with
+        // `GROUT_INKLING_SIMT_VERIFY=branch`): side-stream contexts.
+        let side = if (t == 1 && !verify) || (verify && super::simt_verify::verify_mode().branch) {
             self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
             None
@@ -2309,7 +2374,7 @@ impl InklingEngine {
         let mut normed = false;
         if let Some(queries) = &lw.attn_queries {
             let nq = if sliding { 1 } else { 3 };
-            if !messages && t < TOKEN_BLOCK && super::simt::fuse().mix {
+            if !messages && row_path(t) && super::simt::fuse().mix {
                 let n = |q: usize| &*lw.input_norms[if sliding { 0 } else { q.min(lw.input_norms.len() - 1) }];
                 unsafe {
                     super::simt::mix_norm(
@@ -2328,7 +2393,7 @@ impl InklingEngine {
                     )?;
                 }
                 normed = true;
-            } else if !messages && t < TOKEN_BLOCK && mix_norm_on() {
+            } else if !messages && row_path(t) && mix_norm_on() {
                 for q in 0..nq {
                     let w = &lw.input_norms[if sliding { 0 } else { q }];
                     self.depth_attn_rows(ctx, queries, q, 1, block_mask, h_slot, SLOT_BAR, t, Some((w, q)))?;
@@ -2501,7 +2566,7 @@ impl InklingEngine {
         };
         // GROUT_INKLING_FUSE=prep: q post + relative bias + both k/v convs
         // in one SIMT launch after the three projections.
-        let fuse_prep = t < TOKEN_BLOCK && super::simt::fuse().prep;
+        let fuse_prep = row_path(t) && super::simt::fuse().prep;
         let prep = |c: &ExecutionContext| -> Result<()> {
             let kv = |is_key: bool| {
                 let (src, state, wl, cache, codes, scales) = if is_key {
@@ -2517,6 +2582,7 @@ impl InklingEngine {
                     cache: &**cache,
                     codes: &**codes,
                     scales: &**scales,
+                    hist: self.hist_ptr(verify, &self.b.hist_kv, ci * 2 + (!is_key) as usize, KV_DIM),
                 }
             };
             unsafe {
@@ -2548,7 +2614,8 @@ impl InklingEngine {
                 )?;
             }
             for (state, src, which) in [(&cs.k, ks, 0usize), (&cs.v, vs, 1)] {
-                let hist = verify.then(|| (&*self.b.hist_kv, ci * 2 + which));
+                let folded = self.hist_ptr(verify, &self.b.hist_kv, 0, KV_DIM) != 0;
+                let hist = (verify && !folded).then(|| (&*self.b.hist_kv, ci * 2 + which));
                 self.conv_history(c, &state[par], src, 0, KV_DIM, t, hist)?;
             }
             Ok(())
@@ -2730,7 +2797,7 @@ impl InklingEngine {
         self.dense(ctx, &a.o_proj, &self.b.attn16, 0, t, &self.b.st, SLOT_TMP * self.t_max, verify)?;
 
         // --- post-attention conv; boundary layers stash their input as a block
-        let fuse_post = t < TOKEN_BLOCK && super::simt::fuse().post;
+        let fuse_post = row_path(t) && super::simt::fuse().post;
         let mut mask = block_mask;
         let mut m_slot = SLOT_BAR;
         if fuse_post {
@@ -2741,6 +2808,7 @@ impl InklingEngine {
             if let Some(b) = bslot {
                 mask |= 1 << b;
             }
+            let hist = self.hist_ptr(verify, &self.b.hist_hid, ci * 2, HIDDEN);
             unsafe {
                 super::simt::post_attn(
                     ctx,
@@ -2758,6 +2826,7 @@ impl InklingEngine {
                     SLOT_BAR,
                     1.0 / ((CONV_K + 1) as f32).sqrt(),
                     tc.rms_norm_eps,
+                    hist,
                     t,
                     pdl_on(),
                 )?;
@@ -2769,7 +2838,7 @@ impl InklingEngine {
                 self.slot_row0(SLOT_TMP),
                 HIDDEN,
                 t,
-                verify.then(|| (&*self.b.hist_hid, ci * 2)),
+                (verify && hist == 0).then(|| (&*self.b.hist_hid, ci * 2)),
             )?;
             if messages {
                 let gates = lw
@@ -2815,8 +2884,8 @@ impl InklingEngine {
             }
 
             // --- MLP input: depth attention (+ message gate) -> norm
-            let mlp_simt = !messages && t < TOKEN_BLOCK && super::simt::fuse().mix;
-            let mlp_fused = mlp_simt || (!messages && t < TOKEN_BLOCK && mix_norm_on());
+            let mlp_simt = !messages && row_path(t) && super::simt::fuse().mix;
+            let mlp_fused = mlp_simt || (!messages && row_path(t) && mix_norm_on());
             if mlp_simt {
                 unsafe {
                     super::simt::mix_norm(
@@ -2853,7 +2922,7 @@ impl InklingEngine {
         }
 
         // --- router + experts
-        if t < TOKEN_BLOCK && super::simt::fuse().route {
+        if (row_path(t) && super::simt::fuse().route) || (verify && super::simt_verify::verify_mode().route) {
             unsafe {
                 super::simt::router(
                     ctx,
@@ -2937,7 +3006,8 @@ impl InklingEngine {
             self.experts(ctx, &lw.experts, n_assign)?;
             &self.b.order2
         };
-        if t < TOKEN_BLOCK && super::simt::fuse().finish {
+        if row_path(t) && super::simt::fuse().finish {
+            let hist = self.hist_ptr(verify, &self.b.hist_hid, ci * 2 + 1, HIDDEN);
             unsafe {
                 super::simt::moe_finish(
                     ctx,
@@ -2952,6 +3022,7 @@ impl InklingEngine {
                     SLOT_RESID,
                     out_slot,
                     1.0 / ((CONV_K + 1) as f32).sqrt(),
+                    hist,
                     t,
                     pdl_on(),
                 )?;
@@ -2963,7 +3034,7 @@ impl InklingEngine {
                 self.slot_row0(SLOT_TMP),
                 HIDDEN,
                 t,
-                verify.then(|| (&*self.b.hist_hid, ci * 2 + 1)),
+                (verify && hist == 0).then(|| (&*self.b.hist_hid, ci * 2 + 1)),
             )?;
         } else {
             unsafe {
@@ -3168,70 +3239,99 @@ impl InklingEngine {
     /// once per block (`moe_up_nvfp4_dedup`); returns false (nothing run)
     /// for MXFP8 experts, which take the per-assignment GEMVs.
     fn experts_dedup(&self, ctx: &ExecutionContext, ex: &ExpertWeights, t: usize) -> Result<bool> {
-        let ExpertWeights::Nvfp4 { w13, s13, g13, w2, s2, g2 } = ex else {
-            return Ok(false);
-        };
         ensure!(t <= VERIFY_ROWS, "dedup MoE for {t} tokens");
         let tc = &self.cfg.text;
         let n_assign = t * TOP_K;
         let nt = if t <= MTP_BLOCK { MTP_BLOCK } else { VERIFY_ROWS };
         let na = GEMV_MOE_TOKENS * TOP_K;
-        let (br, bk) = (self.moe_tiles.dedup_br, self.moe_tiles.dedup_bk);
-        let up_rows = 2 * INTERMEDIATE / br;
-        unsafe {
-            pdl!(moe_up_nvfp4_dedup(
-                &*self.b.moe.h,
-                &*self.b.xin,
-                &*self.b.topk_idx_flat,
-                &**w13,
-                &**s13,
-                &**g13,
-                n_assign as i32,
-                up_rows as i32,
-                (HIDDEN / bk) as i32,
-                tc.mlp_gate_softcap,
-                tc.mlp_up_softcap,
-            )
-            .generics(vec![
-                br.to_string(),
-                (br / 2).to_string(),
-                bk.to_string(),
-                (bk / 2).to_string(),
-                (bk / 16).to_string(),
-                nt.to_string(),
-                na.to_string(),
-                self.moe_tiles.latency.to_string(),
-            ])
-            ).grid((n_assign as u32, up_rows as u32, 1))
-            .execute(ctx)
+        let ExpertWeights::Nvfp4 { w13, s13, g13, w2, s2, g2 } = ex else {
+            return Ok(false);
+        };
+        if super::simt_verify::verify_mode().moe && t <= super::simt_verify::DEDUP_SIMT_MAX_ROWS {
+            // SIMT dedup GEMVs: each distinct expert read once, per token
+            // the decode GEMV's arithmetic.
+            use super::simt_gemv::ExpertPtrs;
+            let up = ExpertPtrs::Nvfp4 { w: dptr(&**w13), s: dptr(&**s13), g: dptr(&**g13) };
+            let down = ExpertPtrs::Nvfp4 { w: dptr(&**w2), s: dptr(&**s2), g: dptr(&**g2) };
+            let (idx, act) = (dptr(&*self.b.topk_idx_flat), dptr(&*self.b.moe.h));
+            unsafe {
+                super::simt_verify::moe_dedup_up(
+                    ctx,
+                    up,
+                    act,
+                    dptr(&*self.b.xin),
+                    idx,
+                    n_assign,
+                    TOP_K,
+                    nt,
+                    HIDDEN,
+                    INTERMEDIATE,
+                    tc.mlp_gate_softcap,
+                    tc.mlp_up_softcap,
+                    pdl_on(),
+                )?;
+                super::simt_verify::moe_dedup_down(
+                    ctx, down, dptr(&*self.b.expert_out), act, idx, n_assign, TOP_K, nt, HIDDEN, INTERMEDIATE, pdl_on(),
+                )?;
+            }
+        } else {
+            let (br, bk) = (self.moe_tiles.dedup_br, self.moe_tiles.dedup_bk);
+            let up_rows = 2 * INTERMEDIATE / br;
+            unsafe {
+                pdl!(moe_up_nvfp4_dedup(
+                    &*self.b.moe.h,
+                    &*self.b.xin,
+                    &*self.b.topk_idx_flat,
+                    &**w13,
+                    &**s13,
+                    &**g13,
+                    n_assign as i32,
+                    up_rows as i32,
+                    (HIDDEN / bk) as i32,
+                    tc.mlp_gate_softcap,
+                    tc.mlp_up_softcap,
+                )
+                .generics(vec![
+                    br.to_string(),
+                    (br / 2).to_string(),
+                    bk.to_string(),
+                    (bk / 2).to_string(),
+                    (bk / 16).to_string(),
+                    nt.to_string(),
+                    na.to_string(),
+                    self.moe_tiles.latency.to_string(),
+                ])
+                ).grid((n_assign as u32, up_rows as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("moe_up_nvfp4_dedup"))?;
+            let down_rows = HIDDEN / br;
+            unsafe {
+                pdl!(moe_down_nvfp4_dedup(
+                    &*self.b.expert_out,
+                    &*self.b.moe.h,
+                    &*self.b.topk_idx_flat,
+                    &**w2,
+                    &**s2,
+                    &**g2,
+                    n_assign as i32,
+                    down_rows as i32,
+                    (INTERMEDIATE / bk) as i32,
+                )
+                .generics(vec![
+                    br.to_string(),
+                    bk.to_string(),
+                    (bk / 2).to_string(),
+                    (bk / 16).to_string(),
+                    nt.to_string(),
+                    na.to_string(),
+                    self.moe_tiles.latency.to_string(),
+                ])
+                ).grid((n_assign as u32, down_rows as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("moe_down_nvfp4_dedup"))?;
         }
-        .map_err(kerr("moe_up_nvfp4_dedup"))?;
-        let down_rows = HIDDEN / br;
-        unsafe {
-            pdl!(moe_down_nvfp4_dedup(
-                &*self.b.expert_out,
-                &*self.b.moe.h,
-                &*self.b.topk_idx_flat,
-                &**w2,
-                &**s2,
-                &**g2,
-                n_assign as i32,
-                down_rows as i32,
-                (INTERMEDIATE / bk) as i32,
-            )
-            .generics(vec![
-                br.to_string(),
-                bk.to_string(),
-                (bk / 2).to_string(),
-                (bk / 16).to_string(),
-                nt.to_string(),
-                na.to_string(),
-                self.moe_tiles.latency.to_string(),
-            ])
-            ).grid((n_assign as u32, down_rows as u32, 1))
-            .execute(ctx)
-        }
-        .map_err(kerr("moe_down_nvfp4_dedup"))?;
         unsafe {
             pdl!(moe_dedup_pos(&*self.b.dedup_pos, &*self.b.topk_idx_flat, n_assign as i32, TOP_K as i32)
                 .generics(vec![nt.to_string(), na.to_string()])

@@ -219,6 +219,17 @@ enum Phase {
     Step = 3,
 }
 
+/// Markov steps a draft for a `rows`-row verify runs: `rows - 1` with
+/// `GROUT_INKLING_SIMT_VERIFY=draft` (later drafts would go unverified),
+/// else all `DRAFT_TOKENS` (one Draft graph per parity).
+fn draft_steps(rows: usize) -> usize {
+    if super::simt_verify::verify_mode().draft {
+        rows.saturating_sub(1).clamp(1, DRAFT_TOKENS)
+    } else {
+        DRAFT_TOKENS
+    }
+}
+
 /// `SpecGraphs` index of a block size.
 fn rows_idx(rows: usize) -> usize {
     debug_assert!((1..=VERIFY_ROWS).contains(&rows));
@@ -491,7 +502,10 @@ impl InklingEngine {
         }
         // Distinct tokens, so verify rows route to as many experts as text.
         let block: Vec<u32> = (0..VERIFY_ROWS).map(|i| ids[i % ids.len()]).collect();
-        let mut phases = vec![(Phase::Commit, MTP_BLOCK), (Phase::Commit, VERIFY_ROWS), (Phase::Draft, MTP_BLOCK), (Phase::Step, 1)];
+        let mut phases = vec![(Phase::Commit, MTP_BLOCK), (Phase::Commit, VERIFY_ROWS), (Phase::Step, 1)];
+        let mut steps: Vec<usize> = (2..=MTP_BLOCK).map(draft_steps).collect();
+        steps.dedup();
+        phases.extend(steps.into_iter().map(|s| (Phase::Draft, s)));
         phases.extend((2..=MTP_BLOCK).chain([VERIFY_ROWS]).map(|r| (Phase::Verify, r)));
         let upload = |e: &mut Self, rows: usize| -> Result<()> {
             e.spec_host[SPEC_STEP_POS] = p as i32;
@@ -539,7 +553,7 @@ impl InklingEngine {
                 } else {
                     self.run_phase(Phase::Commit, commit_rows(rows))?;
                     if rows <= MTP_BLOCK {
-                        self.run_phase(Phase::Draft, MTP_BLOCK)?;
+                        self.run_phase(Phase::Draft, draft_steps(rows))?;
                     }
                     self.run_phase(Phase::Verify, rows)?;
                     self.read_u32(&self.b.ids, rows)?;
@@ -555,6 +569,58 @@ impl InklingEngine {
         self.draft_policy.calibrate(&times);
         eprintln!("inkling: speculative round costs (drafts: expected tokens / ms) {}", self.draft_policy.table());
         self.reset()
+    }
+
+    /// Benchmark helper (`inkling_verify_bench`): wall times of `reps`
+    /// speculative rounds per size at the current position (after
+    /// `warm_spec_graphs` and a `feed`), as the loop runs them (upload,
+    /// commit, draft, verify, readback). `sizes` are verify row counts (1 =
+    /// a plain step). With `verify_only`, only the verify graph (or the
+    /// step) and a sync. Returns per size the sorted times in seconds. The
+    /// conv states are scratch afterwards (reset before generating).
+    #[doc(hidden)]
+    pub fn time_spec_rounds(&mut self, block: &[u32], sizes: &[usize], reps: usize, verify_only: bool) -> Result<Vec<Vec<f64>>> {
+        self.dsp()?;
+        let p = self.pos;
+        ensure!(
+            block.len() >= VERIFY_ROWS && p + VERIFY_ROWS + 1 <= self.max_seq,
+            "time_spec_rounds: short block or no room"
+        );
+        let parity = self.parity;
+        let mut out = Vec::new();
+        for &rows in sizes {
+            ensure!((1..=VERIFY_ROWS).contains(&rows), "rows {rows}");
+            let mut v = Vec::new();
+            for rep in 0..reps + 1 {
+                self.parity = rep % 2;
+                let t0 = Instant::now();
+                self.spec_host[SPEC_STEP_POS] = p as i32;
+                self.upload_spec([p as i32, 0, p as i32, 1], Some(&block[..rows]), Some(p))?;
+                self.note_kv_write(p + rows);
+                if rows == 1 {
+                    self.run_phase(Phase::Step, 1)?;
+                    self.read_u32(&self.b.next, 1)?;
+                } else if verify_only {
+                    self.run_phase(Phase::Verify, rows)?;
+                    self.sync()?;
+                } else {
+                    self.run_phase(Phase::Commit, commit_rows(rows))?;
+                    if rows <= MTP_BLOCK {
+                        self.run_phase(Phase::Draft, draft_steps(rows))?;
+                    }
+                    self.run_phase(Phase::Verify, rows)?;
+                    self.read_u32(&self.b.ids, rows)?;
+                    self.read_u32(&self.b.vids, rows)?;
+                }
+                if rep > 0 {
+                    v.push(t0.elapsed().as_secs_f64());
+                }
+            }
+            v.sort_by(f64::total_cmp);
+            out.push(v);
+        }
+        self.parity = parity;
+        Ok(out)
     }
 
     fn dsp(&self) -> Result<&Dspark> {
@@ -669,8 +735,10 @@ impl InklingEngine {
     }
 
     /// The draft forward and Markov sampling for the anchor in `b.ids[0]` at
-    /// `b.spec[SPEC_ANCHOR_POS]`; writes the drafts to `b.ids[1..8]`.
-    fn draft_body(&self, ctx: &ExecutionContext) -> Result<()> {
+    /// `b.spec[SPEC_ANCHOR_POS]`; writes the first `steps` drafts to
+    /// `b.ids[1..]` (the Markov head runs one step per draft).
+    fn draft_body(&self, ctx: &ExecutionContext, steps: usize) -> Result<()> {
+        let steps = steps.clamp(1, DRAFT_TOKENS);
         let d = self.dsp()?;
         let tc = &self.cfg.text;
         let (eps, inv_n, nch) = (d.eps, 1.0 / HIDDEN as f32, (HIDDEN / CH) as i32);
@@ -833,7 +901,7 @@ impl InklingEngine {
             dptr(&d.rctx),
         )?;
         let nb = vocab.div_ceil(LOGITS_BR);
-        for i in 0..DRAFT_TOKENS {
+        for i in 0..steps {
             unsafe {
                 markov_step(
                     &*d.state,
@@ -890,7 +958,7 @@ impl InklingEngine {
                 self.conv_commit(ctx)?;
                 self.write_ctx_body(ctx, rows, SPEC_CTX_POS)
             }
-            Phase::Draft => self.draft_body(ctx),
+            Phase::Draft => self.draft_body(ctx, rows),
             Phase::Verify => self.forward_body(
                 ctx,
                 rows,
@@ -1024,7 +1092,7 @@ impl InklingEngine {
         spec[SPEC_FRNN_ROW] = frnn_row as i32;
         spec[SPEC_ANCHOR_POS] = self.pos as i32;
         self.upload_spec(spec, Some(&[anchor]), Some(self.pos))?;
-        self.eager(|ctx| self.draft_body(ctx))?;
+        self.eager(|ctx| self.draft_body(ctx, DRAFT_TOKENS))?;
         Ok(self.read_u32(&self.b.ids, MTP_BLOCK)?[1..].to_vec())
     }
 
@@ -1306,7 +1374,7 @@ impl InklingEngine {
             }
             lap(1);
             if forced < DRAFT_TOKENS {
-                self.run_phase(Phase::Draft, MTP_BLOCK)?;
+                self.run_phase(Phase::Draft, draft_steps(rows))?;
             }
             lap(2);
             self.note_kv_write(p + rows);

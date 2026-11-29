@@ -10,6 +10,7 @@
 //! - `ngram`:   the prompt-lookup drafter that forces DSpark's leading drafts
 //! - `simt`:    tile <-> SIMT interop experiments (cuda-oxide tile library)
 //! - `simt_gemv`: whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV`)
+//! - `simt_verify`: whole-SIMT multi-row verify kernels (`GROUT_INKLING_SIMT_VERIFY`)
 
 pub mod config;
 pub mod dspark;
@@ -20,6 +21,7 @@ pub mod kernels;
 pub mod ngram;
 pub mod simt;
 pub mod simt_gemv;
+pub mod simt_verify;
 mod upload;
 pub mod weights;
 

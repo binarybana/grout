@@ -20,11 +20,11 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   together tg128 175 -> 231 t/s, d4096 167 -> 217). Next: fold `prepare` into the attention split (Basalt's
   `attn_fused_kernel`), find why the grid-barrier message gate loses, and
   fuse `moe_finish` into the next visit's `mix_norm`.
-- More graph branches: the three global-visit input norms (8 visits), and
-  the verify graph's k/v and gate chains.
-- Verify: `msg_gate_apply_rows` over all rows per CTA, fold `conv_history`
-  into the conv kernels, MXFP8 dedup MoE (~1.2 ms per round); `gemm_q8_rows`
-  0.79 -> 1.4 TB/s (~1 ms per round). Plan items 6-7.
+- More graph branches: the three global-visit input norms (8 visits).
+- Verify (done 2026-11-29, `GROUT_INKLING_SIMT_VERIFY`, see "Speculative
+  verify cost" under History): a 2-row round 9.8 -> 6.3 ms, 8 rows 12.3 ->
+  10.7, 16 rows 18.0 -> 14.6 at 2.6K. Left: NVFP4 MoE at 8-16 rows, the
+  draft's cuBLAS layers and base-logits unembedding (~0.65 ms).
 - Router as a cuTile GEMV fused with `route_topk` (~0.1 ms). Plan item 8.
 - Tile <-> SIMT interop (prototype in jj change `vppswuyr`, workspace
   `../grout-simt`, not merged): works with PDL and graph capture but gives no
@@ -1357,6 +1357,138 @@ Single runs (round 1): `q8` alone 179.0 / 170.8 / 159.9, `moe` alone 182.7
 KL (`inkling_kld`, wt2_4k fp32 ref, int8 KV): decode off 1.468e-3 (top-1
 98.27%) -> all 1.385e-3 (98.36%); verify all 1.489e-3 (98.02%; off was
 1.536e-3). Numerically a wash, as expected for a summation-order change.
+
+## Speculative verify cost (2026-11-29, `GROUT_INKLING_SIMT_VERIFY`)
+
+Goal: the fixed cost of a speculative round (draft + 2-16-row verify +
+commit), which decides whether short draft windows pay now that the plain
+step is ~4.5 ms. Measured with `examples/inkling_verify_bench.rs` (round
+cost per verify size as the loop runs it, captured graphs, the block = the
+text's next tokens; `MODE=verify` for the verify graph alone, `GAP=s` to
+split an nsys profile; `target/prof/seg.py` in the workspace splits the
+sqlite on idle gaps).
+
+Breakdown before (nsys, PDL and branches off, verify graph only, ctx 2.6K,
+FUSE + SIMT_GEMV on; ms per verify): plain step 5.23 kernels; 2 rows 8.52
+(+3.3), 8 rows 11.38, 16 rows 18.80.
+
+| class | step (1) | 2 rows | 8 rows | 16 rows | note |
+|---|--:|--:|--:|--:|---|
+| dense Q8_0 (q/k/v/o, 192 launches) | 1.28 (SIMT GEMV) | 2.26 | 2.29 | 2.55 | `gemm_q8_rows` pads to 8 / 16 rows, 0.8 TB/s |
+| NVFP4 MoE | 1.35 (SIMT) | 2.64 | 4.70 | 8.27 | tile dedup MMA; bytes grow with distinct experts |
+| MXFP8 MoE (4 layers) | 0.18 | 0.29 | 0.69 | 1.12 | per-assignment |
+| router | 0.25 (cuBLAS + top-k) | 0.62 | 0.21 | 0.53 | cuBLAS picks a 10.7 us kernel at 2-4 rows |
+| `conv_history` (192 launches) | - | 0.39 | 0.49 | 0.69 | |
+| message gate down + apply | 0.52 | 0.84 | 1.21 | 1.78 (prefill tiles) | 2-4 rows: 32 CTAs |
+| unembedding | 0.29 | 0.29 | 0.29 | 0.29 | 492 MB, at bandwidth |
+| 16 rows on the prefill-tiled glue | | | | ~2.5 | `t < TOKEN_BLOCK` excluded 16 |
+
+The draft (~1.1 ms) always ran all 7 Markov steps, even when the round
+verifies 1-3 drafts, and the verify graph had no concurrent branches.
+
+Built (each an entry of `GROUT_INKLING_SIMT_VERIFY`, default `all` when the
+cuda-oxide PTX is embedded, else `draft,gate`; kernels in
+`oxide-kernels/src/verify.rs`, host `simt_verify.rs`):
+- `q8`: `gemm_q8_mma_w{W}_n{NT}`, a tensor-core multi-row Q8_0 GEMM written
+  as a cuda-oxide kernel with `mma.sync.m16n8k16` (f16 x f16 -> f32): int8 ->
+  f16 exactly (`prmt` into `0x64XX`, minus 1152 as f16x2), the k index
+  permuted inside each MMA so a lane's 8 weight bytes and 8 activations are
+  contiguous, one Q8_0 block = two MMAs into a zero accumulator scaled by the
+  row's block scale (products exact; only the f32 summation order differs),
+  `W` warps splitting K (8; k/v has only 66 16-row tiles). Time is flat in
+  rows: k/v 8.1 -> 3.8 us, o_proj 11 -> 7.2-8.1, q_side 12.2-13.8 -> 10.8-11.5
+  (2-8 rows; 16 rows stay on the tile there). The unembedding stays on the
+  tile except at <= 4 rows, where an FMA multi-row kernel
+  (`gemm_q8_rows_l16_nb4_r4`, decode's lane layout: bit-identical per row to
+  the decode GEMV) reads it in 277-281 vs 300-310 us. The FMA kernels are
+  ALU/convert-bound past 2-4 rows (q_side 34 us at 16 rows): f16 activations
+  are converted per row per chunk.
+- `route`: the SIMT router (`router_k`) for verify rows: 5.1 us vs 10.7 +
+  2.2.
+- `hist`: `prepare_k`, `post_attn_k`, `moe_finish_k` write verify's conv
+  history (`hist_rows!`), so no `conv_history` launches (-192 per verify).
+- `draft`: one Draft graph per window, running only the `rows - 1` Markov
+  steps the round verifies (-0.6 ms at 1 draft).
+- `gate`: the message gate's down projection one rank row per CTA at 2-4
+  rows (`GROUT_INKLING_GATE_RB`, 6.7 -> ~3.5 us), and `msg_gate_apply_rows_n`
+  (4 rows per CTA, the gate weights read once per 4 rows).
+- `moe`: expert-deduplicated SIMT NVFP4 GEMVs (`moe_{up,down}_nvfp4_dedup_simt`,
+  decode's lane layout and arithmetic per token, same region layout as the
+  tile dedup kernels) for verifies of <= 5 rows (`DEDUP_SIMT_MAX_ROWS`): up +
+  down per layer 60 -> 40 us at 2 rows, 76 -> 65 at 4; 8 rows 107 -> 119 and
+  16 rows 188 -> 239 lose (an expert with more than 4 of the rows is
+  re-streamed per group of 4). A 16-token unrolled mask with 9 loads in
+  flight was 152 registers and 4x slower than the tile; groups of 4 with 3
+  loads in flight: 90-120 registers. MXFP8 stays per-assignment (SIMT dedup
+  within 5% of it at every size).
+- `rows16`: the 16-row n-gram verify on the per-row kernels and fused glue
+  (`row_path`) instead of the prefill tiles: 17.9 -> 16.0 ms per round.
+- `branch`: the decode graph's side-stream branches (k / v chains, message
+  gates) in the verify graphs: -0.35 to -0.6 ms per round.
+
+Per-size round cost (`inkling_verify_bench`, ms per round incl. upload,
+commit, draft, verify, readback; median of 30; r1 = a plain step):
+
+| rows (drafts) | 2.6K before | 2.6K after | 58K before | 58K after |
+|---|--:|--:|--:|--:|
+| 1 (plain) | 4.56 | 4.58 | 5.49 | 5.52 |
+| 2 (1) | 9.79 | 6.30 | 11.06 | 7.65 |
+| 3 (2) | 10.11 | 7.16 | 11.58 | 8.36 |
+| 4 (3) | 10.82 | 7.91 | 12.32 | 9.43 |
+| 6 (5) | 11.77 | 9.71 | 13.65 | 11.78 |
+| 8 (7) | 12.26 | 10.72 | 14.51 | 13.32 |
+| 16 (n-gram) | 17.96 | 14.63 | 21.78 | 18.44 |
+
+Steps at 2.6K, one switch added at a time (r2 / r4 / r8 / r16): before
+9.64 / 10.64 / 12.10 / 18.71; + q8 8.97 / 10.08 / 11.62 / 18.00; + route
+8.55 / 9.62 / 11.51 / 17.93; + hist 8.20 / 9.22 / 11.03 / 17.91; + draft
+7.58 / 8.81 / 11.03 / 17.92; + rows16 7.58 / 8.81 / 11.04 / 16.02; + gate
+(rb 1) 6.62 / 8.42 / 10.91 / 15.59; + moe 6.64 / 8.45 / 11.08 / 14.80 (the
+dedup threshold); + branch 6.28 / 7.88 / 10.55 / 14.16.
+
+After, the 2-row round (nsys, PDL off, ms): verify ~4.9 (dense 1.33, NVFP4
+1.77, message gate 0.92, attention 0.37, unembedding 0.30, router 0.25),
+draft ~1.1 (its own base-logits unembedding 0.30, the 3 f16 layers' cuBLAS
+GEMMs ~0.36, norms / attention ~0.25), commit 5 us. A 2-row round is now
+1.4x a plain step (was 2.1x).
+
+Numerics: `tests/inkling_simt_verify.rs` (MMA kernels within 3e-6 of the
+decode GEMV per row; FMA kernels and the dedup MoE bit-identical to the
+decode GEMVs), `tests/inkling_simt.rs` checks the folded history rows. KL
+against fp32 (wikitext 4K, verify mode = 8-row blocks): 1.528e-3 / top-1
+98.07% -> 1.522e-3 / 98.36%.
+
+The draft policy re-times every size at warmup, so it picks the cheaper
+windows by itself: `warm_spec_graphs`' table (ms per round, drafts 0..7, ng)
+before 4.4 / 9.7 / 10.2 / 10.7 / 11.4 / 11.7 / 12.0 / 12.3 / 17.9, after 4.4
+/ 6.2 / 7.0 / 7.7 / 8.5 / 9.3 / 9.8 / 10.4 / 14.0; it now verifies shorter
+windows (tokens per round drops, tokens per second rises).
+
+`inkling_bench --spec --forced --tasks json,free,rename -n 384 -r 2
+--warmup 1 --ngram off,l16`, before / after interleaved (2 passes each,
+t/s): rename off 276.4, 278.2 -> 370.0, 337.0; rename l16 272.1, 274.3 ->
+368.4, 338.2; json off 331.6, 333.3 -> 409.3, 387.0; json l16 322.0, 324.8
+-> 394.6, 394.1; free off 212.5, 218.3 -> 237.7, 235.3; free l16 213.7,
+219.5 -> 236.4, 237.0. So +17-34% on copy-heavy text, +9-11% on free prose.
+
+Server A/B (the 18 seeded requests of "MTP on by default": 6 prompts at
+2.5K-59K x seeds 1-3, T=1, 512 tokens; ABBA, two server runs per arm;
+decode t/s geomean): plain (`--no-mtp`) 196.2, MTP before 236.9 (0.95-1.71x
+plain per request), MTP after 297.3 (1.20-2.24x plain; +25.5% over before).
+Prose, which used to lose to plain decode at 16K, now wins: 16K prose
+198-213 -> 244-276 vs plain 206-210; 58K prose 172-191 -> 235-267 vs
+174-182.
+
+Gates (defaults, PTX embedded): `inkling_simt` (9), `inkling_simt_gemv`
+(2), `inkling_simt_verify` (2), `inkling_kernels` (10), `inkling_rejection`
+(2), `inkling_mtp` (3), `inkling_sessions` (4), `inkling_prefix_cache` (2)
+pass; pi at server defaults inventory 5/5 (3.1-4.1 s), ledger 5/5 (5.9-7.6
+s).
+
+Left: the NVFP4 MoE at 8-16 rows (tile dedup, near bandwidth for the
+distinct experts); the draft's 3 f16 layers on cuBLAS (~0.36 ms) and its
+second full unembedding pass for the base logits (0.30 ms); the message
+gate down projection at 8 rows (6.8 us x 96); the q_side MMA at 16 rows.
 
 ## Tile <-> SIMT interop (2026-11-27; prototype code carried in this change, `GROUT_INKLING_SIMT`)
 

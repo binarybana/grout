@@ -135,10 +135,16 @@ fn kernels() -> Result<&'static Kernels> {
 
 /// Loads the module (so a later first launch inside graph capture does not).
 pub fn preload() -> Result<()> {
-    kernels().map(|_| ())
+    kernels().map(|_| ())?;
+    super::simt_verify::preload()
 }
 
-unsafe fn launch(
+/// The loaded SIMT module (for the verify kernels, `simt_verify.rs`).
+pub(super) fn module() -> Result<&'static Arc<Module>> {
+    kernels().map(|k| &k._module)
+}
+
+pub(super) unsafe fn launch(
     ctx: &ExecutionContext,
     f: &Arc<Function>,
     grid: (u32, u32, u32),

@@ -249,6 +249,17 @@ mod fused {
             .fold(0.0, f32::max)
     }
 
+    /// Verify's conv history written by a fused kernel (`hist` `[19, c]`):
+    /// rows 0..3 the state before the chunk, then the chunk's `t` inputs.
+    fn check_hist(hist: &[f32], old: &[f32], src: &[f32], c: usize, t: usize, tag: &str) {
+        assert_eq!(&hist[..3 * c], &old[..3 * c], "{tag}: history state rows");
+        assert_eq!(&hist[3 * c..(3 + t) * c], &src[..t * c], "{tag}: history input rows");
+    }
+
+    fn p<T: cutile::DType>(t: &Tensor<T>) -> u64 {
+        t.device_pointer().cu_deviceptr()
+    }
+
     fn rows(v: &[f32], slot: usize, t: usize) -> Vec<f32> {
         v[slot * TM * H..(slot * TM + t) * H].to_vec()
     }
@@ -417,6 +428,7 @@ mod fused {
             if norm {
                 tile_norm(&ctx, &a, &w, out, 0, t)?;
             }
+            let hist = Arc::new(api::zeros::<f32>(&[19, H]).sync_on(&s)?);
             unsafe {
                 simt::post_attn(
                     &ctx,
@@ -434,6 +446,7 @@ mod fused {
                     out,
                     inv_div,
                     EPS,
+                    p(&hist),
                     t,
                     false,
                 )?;
@@ -441,6 +454,7 @@ mod fused {
             s.synchronize()?;
             let (sa, sb) = (a.st.clone().to_host_vec().sync_on(&s)?, b.st.clone().to_host_vec().sync_on(&s)?);
             let tag = format!("t={t} mask={mask:#x} boundary={boundary:?}");
+            check_hist(&hist.clone().to_host_vec().sync_on(&s)?, &old.clone().to_host_vec().sync_on(&s)?, &rows(&sb, src, t), H, t, &tag);
             let e = rel_err(&rows(&sb, resid, t), &rows(&sa, resid, t));
             assert!(e < 1e-6, "{tag}: conv rel err {e}");
             if let Some(bs) = boundary {
@@ -476,6 +490,7 @@ mod fused {
             let b = bufs(&s, 80)?;
             let new_a = Arc::new(api::zeros::<f32>(&[3, H]).sync_on(&s)?);
             let new_b = Arc::new(api::zeros::<f32>(&[3, H]).sync_on(&s)?);
+            let hist = Arc::new(api::zeros::<f32>(&[19, H]).sync_on(&s)?);
             unsafe {
                 moe_combine(a.st.clone(), eo.clone(), tw.clone(), pos.clone(), (tmp * TM) as i32, H as i32)
                     .grid((t as u32, NCH, 1))
@@ -496,10 +511,11 @@ mod fused {
                 .grid((t as u32, NCH, 1))
                 .execute(&ctx)
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                simt::moe_finish(&ctx, slots(&b), &eo, &tw, &pos, &wl, &old, &new_b, tmp, resid, out, inv_div, t, false)?;
+                simt::moe_finish(&ctx, slots(&b), &eo, &tw, &pos, &wl, &old, &new_b, tmp, resid, out, inv_div, p(&hist), t, false)?;
             }
             s.synchronize()?;
             let (sa, sb) = (a.st.clone().to_host_vec().sync_on(&s)?, b.st.clone().to_host_vec().sync_on(&s)?);
+            check_hist(&hist.clone().to_host_vec().sync_on(&s)?, &old.clone().to_host_vec().sync_on(&s)?, &rows(&sb, tmp, t), H, t, &format!("t={t}"));
             let e = rel_err(&rows(&sb, tmp, t), &rows(&sa, tmp, t));
             assert!(e < 1e-6, "t={t}: combine rel err {e}");
             let e = rel_err(&rows(&sb, out, t), &rows(&sa, out, t));
@@ -538,6 +554,8 @@ mod fused {
             let ld = if dynamic { KV + 32 } else { KV };
             // 30x the scale on the projections pushes the key norms past the clip.
             let qs = up(&s, lcg(100 + t as u32, t * QS_COLS, 3.0), &[t, QS_COLS])?;
+            let k_hist = Arc::new(api::zeros::<f32>(&[19, KV]).sync_on(&s)?);
+            let v_hist = Arc::new(api::zeros::<f32>(&[19, KV]).sync_on(&s)?);
             let ks = up(&s, lcg(101 + t as u32, t * ld, 3.0), &[t, ld])?;
             let vs = up(&s, lcg(102 + t as u32, t * ld, 3.0), &[t, ld])?;
             let pos = up(&s, vec![pos0], &[1])?;
@@ -608,8 +626,8 @@ mod fused {
                     .execute(&ctx)
                     .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 }
-                let kk = simt::PrepKv { src: &ks, wl: &k_wl, old: &k_old, new: &tb.kn, cache: &tb.kc, codes: &tb.k8, scales: &tb.ks8 };
-                let vv = simt::PrepKv { src: &vs, wl: &v_wl, old: &v_old, new: &tb.vn, cache: &tb.vc, codes: &tb.v8, scales: &tb.vs8 };
+                let kk = simt::PrepKv { src: &ks, wl: &k_wl, old: &k_old, new: &tb.kn, cache: &tb.kc, codes: &tb.k8, scales: &tb.ks8, hist: p(&k_hist) };
+                let vv = simt::PrepKv { src: &vs, wl: &v_wl, old: &v_old, new: &tb.vn, cache: &tb.vc, codes: &tb.v8, scales: &tb.vs8, hist: p(&v_hist) };
                 simt::prepare(
                     &ctx,
                     &qs,
@@ -646,6 +664,11 @@ mod fused {
             let n = t * 24 * 1024;
             let e = rel_err(&h32(&tb.rel)?[..n], &h32(&ta.rel)?[..n]);
             assert!(e < 1e-5, "{tag}: rel bias rel err {e}");
+            for (hist, old, src) in [(&k_hist, &k_old, &ks), (&v_hist, &v_old, &vs)] {
+                let sv = h32(src)?;
+                let src_rows: Vec<f32> = (0..t).flat_map(|r| sv[r * ld..r * ld + KV].to_vec()).collect();
+                check_hist(&h32(hist)?, &h32(old)?, &src_rows, KV, t, &tag);
+            }
             assert_eq!(h32(&tb.kn)?, h32(&ta.kn)?, "{tag}: key conv state");
             assert_eq!(h32(&tb.vn)?, h32(&ta.vn)?, "{tag}: value conv state");
             if q8 {

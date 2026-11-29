@@ -25,7 +25,7 @@ pub const FMT_NVFP4: u32 = 1;
 pub const FMT_MXFP8: u32 = 2;
 
 #[inline(always)]
-unsafe fn ldg_nc_v4(p: *const u8) -> [u32; 4] {
+pub(crate) unsafe fn ldg_nc_v4(p: *const u8) -> [u32; 4] {
     let (a, b, c, d): (u32, u32, u32, u32);
     unsafe {
         ptx_asm!(
@@ -42,7 +42,7 @@ unsafe fn ldg_nc_v4(p: *const u8) -> [u32; 4] {
 
 /// Activation load (coherent: written by the previous kernel).
 #[inline(always)]
-unsafe fn ldg_v4(p: *const u8) -> [u32; 4] {
+pub(crate) unsafe fn ldg_v4(p: *const u8) -> [u32; 4] {
     let (a, b, c, d): (u32, u32, u32, u32);
     unsafe {
         ptx_asm!(
@@ -58,7 +58,7 @@ unsafe fn ldg_v4(p: *const u8) -> [u32; 4] {
 }
 
 #[inline(always)]
-unsafe fn ldg_nc_u16(p: *const u8) -> u32 {
+pub(crate) unsafe fn ldg_nc_u16(p: *const u8) -> u32 {
     let v: u16;
     unsafe {
         ptx_asm!("ld.global.nc.u16 %0, [%1];", out("=h") v, in("l") p as u64);
@@ -67,7 +67,7 @@ unsafe fn ldg_nc_u16(p: *const u8) -> u32 {
 }
 
 #[inline(always)]
-unsafe fn ldg_nc_u8(p: *const u8) -> u32 {
+pub(crate) unsafe fn ldg_nc_u8(p: *const u8) -> u32 {
     let v: u16;
     unsafe {
         ptx_asm!("ld.global.nc.u8 %0, [%1];", out("=h") v, in("l") p as u64);
@@ -76,7 +76,7 @@ unsafe fn ldg_nc_u8(p: *const u8) -> u32 {
 }
 
 #[inline(always)]
-unsafe fn ldg_i32(p: *const i32) -> i32 {
+pub(crate) unsafe fn ldg_i32(p: *const i32) -> i32 {
     let v: u32;
     unsafe {
         ptx_asm!("ld.global.u32 %0, [%1];", out("=r") v, in("l") p as u64);
@@ -85,7 +85,7 @@ unsafe fn ldg_i32(p: *const i32) -> i32 {
 }
 
 #[inline(always)]
-unsafe fn ldg_f32(p: *const f32) -> f32 {
+pub(crate) unsafe fn ldg_f32(p: *const f32) -> f32 {
     let v: f32;
     unsafe {
         ptx_asm!("ld.global.f32 %0, [%1];", out("=f") v, in("l") p as u64);
@@ -94,27 +94,27 @@ unsafe fn ldg_f32(p: *const f32) -> f32 {
 }
 
 #[inline(always)]
-unsafe fn pdl_wait() {
+pub(crate) unsafe fn pdl_wait() {
     unsafe {
         ptx_asm!("griddepcontrol.wait;", clobber("memory"));
     }
 }
 
 #[inline(always)]
-unsafe fn pdl_launch() {
+pub(crate) unsafe fn pdl_launch() {
     unsafe {
         ptx_asm!("griddepcontrol.launch_dependents;", clobber("memory"));
     }
 }
 
 #[inline(always)]
-fn f16_to_f32(h: u32) -> f32 {
+pub(crate) fn f16_to_f32(h: u32) -> f32 {
     cvt_f32x2_f16x2(h).0
 }
 
 /// `sum_j w_j * x_j` over four int8 values of `w` and the f16 pairs `xa, xb`.
 #[inline(always)]
-fn dot_i8x4(w: u32, xa: u32, xb: u32, acc: f32) -> f32 {
+pub(crate) fn dot_i8x4(w: u32, xa: u32, xb: u32, acc: f32) -> f32 {
     let (x0, x1) = cvt_f32x2_f16x2(xa);
     let (x2, x3) = cvt_f32x2_f16x2(xb);
     let w0 = ((w << 24) as i32 >> 24) as f32;
@@ -129,7 +129,7 @@ fn dot_i8x4(w: u32, xa: u32, xb: u32, acc: f32) -> f32 {
 
 /// Four e4m3 values of `w` against f16 pairs `xa, xb`.
 #[inline(always)]
-fn dot_e4m3x4(w: u32, xa: u32, xb: u32, acc: f32) -> f32 {
+pub(crate) fn dot_e4m3x4(w: u32, xa: u32, xb: u32, acc: f32) -> f32 {
     let (w0, w1) = cvt_f32x2_f16x2(cvt_rn_f16x2_e4m3x2((w & 0xffff) as u16));
     let (w2, w3) = cvt_f32x2_f16x2(cvt_rn_f16x2_e4m3x2((w >> 16) as u16));
     let (x0, x1) = cvt_f32x2_f16x2(xa);
@@ -147,7 +147,7 @@ fn dot_e4m3x4(w: u32, xa: u32, xb: u32, acc: f32) -> f32 {
 /// exponent rebased from bias 1 to 15), two at a time: nibbles `k` and
 /// `k + 4` sit 16 bits apart, so one shift and mask places both halves.
 #[inline(always)]
-fn dot_e2m1x8(w: u32, x: [u32; 4], acc: f32) -> f32 {
+pub(crate) fn dot_e2m1x8(w: u32, x: [u32; 4], acc: f32) -> f32 {
     const M: u32 = 0x0e00_0e00;
     const S: u32 = 0x8000_8000;
     // (v0, v4), (v1, v5), (v2, v6), (v3, v7)
@@ -270,7 +270,7 @@ unsafe fn row_dot<const FMT: u32, const LPR: u32, const NB: usize, const PDL_IN:
 
 /// Sum over each aligned group of `LPR` lanes (all lanes get the sum).
 #[inline(always)]
-fn group_sum<const LPR: u32>(v: f32) -> f32 {
+pub(crate) fn group_sum<const LPR: u32>(v: f32) -> f32 {
     let mut v = v;
     let mut o = LPR / 2;
     while o > 0 {
@@ -391,7 +391,7 @@ q8_variant!(gemv_q8_l8_nb4, 8, 4);
 
 /// `tanh` via `exp`: `1 - 2 / (exp(2x) + 1)`, saturating for large `|x|`.
 #[inline(always)]
-fn tanh_f32(x: f32) -> f32 {
+pub(crate) fn tanh_f32(x: f32) -> f32 {
     let e = (2.0f32 * x).exp();
     1.0f32 - 2.0f32 / (e + 1.0f32)
 }

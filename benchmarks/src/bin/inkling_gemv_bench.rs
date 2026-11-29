@@ -54,6 +54,13 @@ struct Args {
     /// Skip the tile kernels.
     #[arg(long)]
     no_tile: bool,
+    /// Verify rows (> 1: the multi-row `gemm_q8_rows` tile kernel against
+    /// the multi-row SIMT kernels of `simt_verify`).
+    #[arg(long, default_value_t = 1)]
+    rows: usize,
+    /// `--rows`: skip the SIMT FMA multi-row kernels.
+    #[arg(long)]
+    no_fma: bool,
 }
 
 type T<E> = Arc<Tensor<E>>;
@@ -176,6 +183,9 @@ fn main() -> Result<()> {
     let s = Context::new(0).map_err(|e| anyhow!("{e:?}"))?.new_stream().map_err(|e| anyhow!("{e:?}"))?;
     if args.moe {
         return moe_bench(&s, &args, &configs, args.iters);
+    }
+    if args.rows > 1 {
+        return rows_bench(&s, &args, &shapes);
     }
     println!("| shape | M x K | kernel | us | GB/s | max rel err |");
     println!("| --- | --- | --- | --: | --: | --: |");
@@ -492,6 +502,103 @@ fn moe_bench(s: &Arc<Stream>, args: &Args, configs: &[(usize, usize, usize)], it
                 Ok(())
             })?;
             println!("| moe_down_nvfp4 | {br} x {bk} lat{lat} | {us:.2} | {:.0} |", dn_bytes / us / 1e3);
+        }
+    }
+    Ok(())
+}
+
+/// Multi-row (verify) Q8_0 projections: the tile `gemm_q8_rows` (8- or
+/// 16-row tiles, as the engine runs it) against the SIMT multi-row kernels.
+fn rows_bench(s: &Arc<Stream>, args: &Args, shapes: &[(String, usize, usize)]) -> Result<()> {
+    use grout::inkling::kernels::gemm_q8_rows;
+    use grout::inkling::simt_verify::{self, Q8Mma, Q8Rows};
+    let nr = args.rows;
+    println!("| shape | M x K | rows | kernel | us | GB/s | max rel err |");
+    println!("| --- | --- | --: | --- | --: | --: | --: |");
+    for (name, m, k) in shapes {
+        let (m, k) = (*m, *k);
+        let wf: Vec<f32> = lcg(1, m * k).into_iter().map(|v| v * 0.05).collect();
+        let xf: Vec<f16> = lcg(2, 16 * k).into_iter().map(f16::from_f32).collect();
+        let (qh, sh) = quantize_q8_0(&wf, k);
+        drop(wf);
+        let copies = (args.l2_flush_mb * (1 << 20)).div_ceil(m * k).max(1);
+        let mut qs = Vec::new();
+        let mut scs = Vec::new();
+        for _ in 0..copies {
+            qs.push(upload(s, qh.clone(), &[m, k])?);
+            scs.push(upload(s, sh.clone(), &[m, k / 32])?);
+        }
+        let x = upload(s, xf.clone(), &[16, k])?;
+        let out = zeros::<f32>(s, &[16, m])?;
+        let check_rows = if m > 50000 { 2048 } else { m };
+        let reference: Vec<f32> = (0..nr)
+            .flat_map(|j| {
+                let (qh, sh, xf) = (&qh, &sh, &xf);
+                (0..check_rows).map(move |r| {
+                    (0..k).map(|c| qh[r * k + c] as f32 * sh[r * k / 32 + c / 32].to_f32() * xf[j * k + c].to_f32()).sum()
+                })
+            })
+            .collect();
+        let rel = |got: &[f32]| -> f32 {
+            let scale = reference.iter().map(|v| v.abs()).fold(0.0, f32::max).max(1e-6);
+            let mut e = 0.0f32;
+            for j in 0..nr {
+                for r in 0..check_rows {
+                    e = e.max((got[j * m + r] - reference[j * check_rows + r]).abs());
+                }
+            }
+            e / scale
+        };
+        let q8_bytes = (m * k + m * k / 32 * 2) as f64;
+        if !args.no_tile {
+            let tile_nr = if nr <= 8 { 8 } else { 16 };
+            let gens = vec!["64".to_string(), "256".to_string(), "8".to_string(), tile_nr.to_string()];
+            let us = time_graph(s, args.iters, |ctx, i| {
+                unsafe {
+                    let l = gemm_q8_rows(&*out, &*x, &*qs[i % copies], &*scs[i % copies], 0i32, 0i32, (k / 256) as i32)
+                        .generics(gens.clone())
+                        .grid((m.div_ceil(64) as u32, 1, 1));
+                    let l = if args.pdl { l.programmatic_dependent_launch() } else { l };
+                    l.execute(ctx)
+                }
+                .map_err(|e| anyhow!("gemm_q8_rows: {e:?}"))?;
+                Ok(())
+            })?;
+            let got: Vec<f32> = download(s, &out, 16 * m)?;
+            println!("| {name} | {m} x {k} | {nr} | tile gemm_q8_rows nr{tile_nr} | {us:.2} | {:.0} | {:.1e} |", q8_bytes / us / 1e3, rel(&got));
+        }
+        for kern in Q8Mma::ALL {
+            if (k / 32) % kern.w as usize != 0 || 8 * (kern.nt as usize) < nr {
+                continue;
+            }
+            let us = time_graph(s, args.iters, |ctx, i| unsafe {
+                simt_verify::gemm_q8_mma(
+                    ctx, kern, dptr(&out), dptr(&x), dptr(&qs[i % copies]), dptr(&scs[i % copies]),
+                    m, k, nr, 0, 0, args.pdl,
+                )
+            })?;
+            let got: Vec<f32> = download(s, &out, 16 * m)?;
+            println!("| {name} | {m} x {k} | {nr} | mma {} | {us:.2} | {:.0} | {:.1e} |", kern.name(), q8_bytes / us / 1e3, rel(&got));
+        }
+        for kern in Q8Rows::ALL.into_iter().filter(|_| !args.no_fma) {
+            if k % (16 * kern.lpr as usize) != 0 || (kern.mr as usize) < nr {
+                continue;
+            }
+            for &warps in &args.simt_warps {
+                let us = time_graph(s, args.iters, |ctx, i| unsafe {
+                    simt_verify::gemm_q8_rows(
+                        ctx, kern, dptr(&out), dptr(&x), dptr(&qs[i % copies]), dptr(&scs[i % copies]),
+                        m, k, nr, 0, 0, warps, args.pdl,
+                    )
+                })?;
+                let got: Vec<f32> = download(s, &out, 16 * m)?;
+                println!(
+                    "| {name} | {m} x {k} | {nr} | simt {} w{warps} | {us:.2} | {:.0} | {:.1e} |",
+                    kern.name(),
+                    q8_bytes / us / 1e3,
+                    rel(&got)
+                );
+            }
         }
     }
     Ok(())

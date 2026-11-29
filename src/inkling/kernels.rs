@@ -607,6 +607,48 @@ pub mod inkling_kernels {
         op.store(y.reshape(const_shape![1, CW]), [out_row0 + t, c]);
     }
 
+    /// `msg_gate_apply_rows` for RT tokens per CTA (verify): the CTA's gate
+    /// weights load once for all of them instead of once per token.
+    /// Grid: (ceil(T / RT), H / CW).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn msg_gate_apply_rows_n<const CW: i32, const RT: i32>(
+        st: &Tensor<f32, { [-1, -1] }>,
+        g: &Tensor<f32, { [-1, -1] }>,
+        wf: &Tensor<f32, { [-1, -1] }>,
+        wg: &Tensor<f32, { [-1, -1] }>,
+        h_row0: i32,
+        m_row0: i32,
+        out_row0: i32,
+        t_len: i32,
+    ) {
+        let tok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { st.set_token(tok); g.set_token(tok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(tok)) };
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let c: i32 = pid.1;
+        let wft: Tile<f32, { [CW, 64] }> = wf.partition(const_shape![CW, 64]).load([c, 0i32]);
+        let wgt: Tile<f32, { [CW, 64] }> = wg.partition(const_shape![CW, 64]).load([c, 0i32]);
+        let gp = g.partition(const_shape![1, 64]);
+        let sp = st.partition(const_shape![1, CW]);
+        let mut op = unsafe { st.partition_full_mut(const_shape![1, CW]) };
+        for r in 0i32..RT {
+            let t: i32 = pid.0 * RT + r;
+            if t < t_len {
+                let gv: Tile<f32, { [1, 64] }> = gp.load([t, 0i32]);
+                let gb: Tile<f32, { [CW, 64] }> = gv.broadcast(const_shape![CW, 64]);
+                let f: Tile<f32, { [CW] }> = tanh(reduce_sum(wft * gb, 1i32));
+                let gn: Tile<f32, { [CW] }> = tanh(reduce_sum(wgt * gb, 1i32));
+                let h: Tile<f32, { [1, CW] }> = sp.load([h_row0 + t, c]);
+                let m: Tile<f32, { [1, CW] }> = sp.load([m_row0 + t, c]);
+                let h: Tile<f32, { [CW] }> = h.reshape(const_shape![CW]);
+                let m: Tile<f32, { [CW] }> = m.reshape(const_shape![CW]);
+                let one: Tile<f32, { [CW] }> = constant(1.0f32, const_shape![CW]);
+                let y: Tile<f32, { [CW] }> = (one - f) * h + gn * m;
+                op.store(y.reshape(const_shape![1, CW]), [out_row0 + t, c]);
+            }
+        }
+    }
+
     /// `Inkling2LoopQueryProjection` post-processing: per-head learned scale,
     /// L2 clip, and (global layers) `Inkling2LoopLogScale`. Grid: (T, heads).
     #[cutile::entry(print_ir = false)]

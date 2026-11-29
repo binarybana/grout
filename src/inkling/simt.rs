@@ -509,6 +509,7 @@ pub unsafe fn post_attn(
     out: usize,
     inv_div: f32,
     eps: f32,
+    hist: u64,
     t: usize,
     pdl: bool,
 ) -> Result<()> {
@@ -537,6 +538,7 @@ pub unsafe fn post_attn(
             inv_div,
             on,
             eps,
+            hist,
         ));
     })
 }
@@ -560,6 +562,7 @@ pub unsafe fn moe_finish(
     resid: usize,
     out: usize,
     inv_div: f32,
+    hist: u64,
     t: usize,
     pdl: bool,
 ) -> Result<()> {
@@ -579,6 +582,7 @@ pub unsafe fn moe_finish(
             resid as u32,
             out as u32,
             inv_div,
+            hist,
         ));
     })
 }
@@ -595,6 +599,8 @@ pub struct PrepKv<'a> {
     pub cache: &'a Tensor<cutile::core::f16>,
     pub codes: &'a Tensor<i8>,
     pub scales: &'a Tensor<cutile::core::f16>,
+    /// Verify's conv history rows of this conv (0: none).
+    pub hist: u64,
 }
 
 /// Scalars of `prepare`.
@@ -676,6 +682,8 @@ pub unsafe fn prepare(
             a.rel_thr,
             a.alpha,
             a.inv_n_floor,
+            k.hist,
+            v.hist,
         ));
     })
 }
