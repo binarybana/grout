@@ -22,6 +22,9 @@
 //! graphs) like any cuTile kernel:
 //! - `route_topk_warp`: the whole `route_topk` on one warp per token.
 //!   `GROUT_INKLING_SIMT=2` switches the engine to it.
+//! - The decode glue fusion (`GROUT_INKLING_FUSE`, see `fuse`): `mix_norm_k`,
+//!   `post_attn_k`, `moe_finish_k`, `prepare_k`, `msg_gate_k`, `router_k`,
+//!   PDL-launched (`griddepcontrol`), Basalt's per-visit grouping.
 #![allow(clippy::too_many_arguments)]
 
 use std::path::PathBuf;
@@ -207,6 +210,12 @@ pub fn ptx_path() -> Option<PathBuf> {
 struct SimtModule {
     _module: Arc<Module>,
     route_topk_warp: Arc<Function>,
+    mix_norm: Arc<Function>,
+    post_attn: Arc<Function>,
+    moe_finish: Arc<Function>,
+    prepare: Arc<Function>,
+    msg_gate: Arc<Function>,
+    router: Arc<Function>,
 }
 
 fn simt_module() -> Result<&'static SimtModule> {
@@ -218,8 +227,19 @@ fn simt_module() -> Result<&'static SimtModule> {
             })?;
             let ptx = std::fs::read_to_string(&p)?;
             let module = load_module_from_ptx(&ptx, 0).map_err(|e| anyhow!("{e:?}"))?;
-            let f = module.load_function("route_topk_warp").map_err(|e| anyhow!("{e:?}"))?;
-            Ok(SimtModule { _module: module, route_topk_warp: Arc::new(f) })
+            let f = |name: &str| -> Result<Arc<Function>> {
+                Ok(Arc::new(module.load_function(name).map_err(|e| anyhow!("{name}: {e:?}"))?))
+            };
+            Ok(SimtModule {
+                route_topk_warp: f("route_topk_warp")?,
+                mix_norm: f("mix_norm_k")?,
+                post_attn: f("post_attn_k")?,
+                moe_finish: f("moe_finish_k")?,
+                prepare: f("prepare_k")?,
+                msg_gate: f("msg_gate_k")?,
+                router: f("router_k")?,
+                _module: module,
+            })
         };
         load().map_err(|e| format!("{e:#}"))
     })
@@ -260,4 +280,422 @@ pub unsafe fn route_topk_warp(
         shared_mem_bytes: 0,
     });
     unsafe { b.execute(ctx) }.map_err(|e| anyhow!("route_topk_warp: {e:?}"))
+}
+
+/// `GROUT_INKLING_FUSE`: which fused whole-row SIMT kernels replace their
+/// cuTile chains in short chunks (t < 16): a comma list of `mix` (depth
+/// attention + input norm), `post` (post-attention conv + residual + MLP
+/// depth attention + norm), `finish` (MoE combine + post-MLP conv +
+/// residual), `prep` (q post + relative bias + k/v conv into the cache),
+/// `gate` (a loop message gate: down + up + blend + its norm, one launch with
+/// grid barriers), `route` (router GEMV + top-k in one PDL launch instead of
+/// cuBLAS + `route_topk`), or `all`. Default: none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fuse {
+    pub mix: bool,
+    pub post: bool,
+    pub finish: bool,
+    pub prep: bool,
+    pub gate: bool,
+    pub route: bool,
+}
+
+pub fn fuse() -> Fuse {
+    static F: OnceLock<Fuse> = OnceLock::new();
+    *F.get_or_init(|| {
+        let v = std::env::var("GROUT_INKLING_FUSE").unwrap_or_default();
+        let mut f = Fuse::default();
+        for w in v.split(',').map(str::trim) {
+            match w {
+                // `gate` (10% slower) and `route` (no gain) stay out of `all`;
+                // see src/inkling/TODO.md.
+                "all" | "1" => f = Fuse { mix: true, post: true, finish: true, prep: true, gate: false, route: false },
+                "mix" => f.mix = true,
+                "post" => f.post = true,
+                "finish" => f.finish = true,
+                "prep" => f.prep = true,
+                "gate" => f.gate = true,
+                "route" => f.route = true,
+                _ => {}
+            }
+        }
+        f
+    })
+}
+
+fn p<T: cutile::DType>(t: &Tensor<T>) -> u64 {
+    t.device_pointer().cu_deviceptr()
+}
+
+fn run(
+    f: &Arc<Function>,
+    name: &str,
+    ctx: &ExecutionContext,
+    grid: (u32, u32, u32),
+    block: u32,
+    pdl: bool,
+    push: impl FnOnce(&mut AsyncKernelLaunchBuilder),
+) -> Result<()> {
+    let mut b = AsyncKernelLaunchBuilder::new(f.clone());
+    push(&mut b);
+    b.set_launch_config(LaunchConfig { grid_dim: grid, block_dim: (block, 1, 1), shared_mem_bytes: 0 });
+    if pdl {
+        // SAFETY: the fused kernels wait (`griddepcontrol.wait`) before
+        // touching anything their predecessor writes.
+        unsafe { b.programmatic_dependent_launch() };
+    }
+    unsafe { b.execute(ctx) }.map_err(|e| anyhow!("{name}: {e:?}"))
+}
+
+/// Slot-buffer geometry for the fused kernels: `st` is `[slots * t_max, H]`
+/// f32, `xin` `[3 * t_max, H]` f16.
+#[derive(Clone, Copy)]
+pub struct Slots<'a> {
+    pub st: &'a Tensor<f32>,
+    pub xin: &'a Tensor<cutile::core::f16>,
+    pub t_max: usize,
+}
+
+/// `mix_norm_k`: `depth_attn` for queries `q0..q0 + nq` over the blocks in
+/// `block_mask` and slot `partial`, into slots `out_slot0 + q`; with
+/// `norms = Some(w)` (one weight per query) also the weighted RMS norm of
+/// each output into `xin` row block `q`. Grid (t, nq).
+///
+/// # Safety
+/// Tensors must outlive the kernel (or the graph it is captured in).
+pub unsafe fn mix_norm(
+    ctx: &ExecutionContext,
+    s: Slots,
+    queries: &Tensor<f32>,
+    q0: usize,
+    nq: usize,
+    block_mask: u32,
+    partial: usize,
+    out_slot0: usize,
+    norms: Option<[&Tensor<cutile::core::f16>; 3]>,
+    eps: f32,
+    t: usize,
+    pdl: bool,
+) -> Result<()> {
+    let m = simt_module()?;
+    let (w, on) = match norms {
+        Some(w) => ([p(w[0]), p(w[1]), p(w[2])], 1u32),
+        None => ([0u64; 3], 0u32),
+    };
+    debug_assert!(on == 0 || q0 + nq <= 3);
+    run(&m.mix_norm, "mix_norm_k", ctx, (t as u32, nq as u32, 1), 768, pdl, |b| {
+        b.push_args((
+            p(s.st),
+            p(queries),
+            p(s.xin),
+            w[0],
+            w[1],
+            w[2],
+            s.t_max as u32,
+            block_mask,
+            partial as u32,
+            out_slot0 as u32,
+            q0 as u32,
+            on,
+            eps,
+        ));
+    })
+}
+
+/// `post_attn_k`: post-attention conv of slot `src` (+ the residual slot
+/// `h_slot` unless `boundary` is a block slot, which then receives `h_slot`)
+/// into `resid`, then the MLP depth attention over `block_mask` (including
+/// the boundary block) with partial `resid` into `out`, normed into `xin`
+/// row block 0 when `norm` is set.
+///
+/// # Safety
+/// As `mix_norm`.
+pub unsafe fn post_attn(
+    ctx: &ExecutionContext,
+    s: Slots,
+    query: &Tensor<f32>,
+    norm: Option<&Tensor<cutile::core::f16>>,
+    taps: &Tensor<f32>,
+    old: &Tensor<f32>,
+    new: &Tensor<f32>,
+    block_mask: u32,
+    boundary: Option<usize>,
+    h_slot: usize,
+    src: usize,
+    resid: usize,
+    out: usize,
+    inv_div: f32,
+    eps: f32,
+    t: usize,
+    pdl: bool,
+) -> Result<()> {
+    let m = simt_module()?;
+    let (nw, on) = match norm {
+        Some(w) => (p(w), 1u32),
+        None => (0u64, 0u32),
+    };
+    run(&m.post_attn, "post_attn_k", ctx, (t as u32, 1, 1), 768, pdl, |b| {
+        b.push_args((
+            p(s.st),
+            p(query),
+            p(s.xin),
+            nw,
+            p(taps),
+            p(old),
+            p(new),
+            s.t_max as u32,
+            t as u32,
+            block_mask,
+            boundary.map_or(u32::MAX, |b| b as u32),
+            h_slot as u32,
+            src as u32,
+            resid as u32,
+            out as u32,
+            inv_div,
+            on,
+            eps,
+        ));
+    })
+}
+
+/// `moe_finish_k`: `moe_combine` of `expert_out` rows `pos[t, k]` weighted
+/// by `topk_w` into slot `tmp`, then the post-MLP conv + residual slot
+/// `resid` into slot `out`.
+///
+/// # Safety
+/// As `mix_norm`.
+pub unsafe fn moe_finish(
+    ctx: &ExecutionContext,
+    s: Slots,
+    expert_out: &Tensor<f32>,
+    topk_w: &Tensor<f32>,
+    pos: &Tensor<i32>,
+    taps: &Tensor<f32>,
+    old: &Tensor<f32>,
+    new: &Tensor<f32>,
+    tmp: usize,
+    resid: usize,
+    out: usize,
+    inv_div: f32,
+    t: usize,
+    pdl: bool,
+) -> Result<()> {
+    let m = simt_module()?;
+    run(&m.moe_finish, "moe_finish_k", ctx, (t as u32, (crate::inkling::config::HIDDEN / 256) as u32, 1), 256, pdl, |b| {
+        b.push_args((
+            p(s.st),
+            p(expert_out),
+            p(topk_w),
+            p(pos),
+            p(taps),
+            p(old),
+            p(new),
+            s.t_max as u32,
+            t as u32,
+            tmp as u32,
+            resid as u32,
+            out as u32,
+            inv_div,
+        ));
+    })
+}
+
+/// One head's key or value side for `prepare`: the projection output
+/// (`[t, ld]`, dynamic taps at column 1024), the lag-major conv weight, the
+/// conv states (this parity, the other), the f16 cache, and the int8 codes +
+/// scales.
+pub struct PrepKv<'a> {
+    pub src: &'a Tensor<f32>,
+    pub wl: &'a Tensor<f32>,
+    pub old: &'a Tensor<f32>,
+    pub new: &'a Tensor<f32>,
+    pub cache: &'a Tensor<cutile::core::f16>,
+    pub codes: &'a Tensor<i8>,
+    pub scales: &'a Tensor<cutile::core::f16>,
+}
+
+/// Scalars of `prepare`.
+pub struct PrepArgs {
+    pub dynamic: bool,
+    pub q8: bool,
+    pub ring: u32,
+    pub log_scale: bool,
+    pub inv_div: f32,
+    pub eps: f32,
+    pub qk_thr: f32,
+    pub rel_thr: f32,
+    pub alpha: f32,
+    pub inv_n_floor: f32,
+}
+
+/// `prepare_k`: `q_post` + `rel_table` + both `kv_conv_cache`s of `t` rows
+/// in one launch (grid (t, 8 KV heads)).
+///
+/// # Safety
+/// As `mix_norm`.
+pub unsafe fn prepare(
+    ctx: &ExecutionContext,
+    qs: &Tensor<f32>,
+    q_scale: &Tensor<cutile::core::f16>,
+    rel_scale: &Tensor<cutile::core::f16>,
+    rel_proj: &Tensor<cutile::core::f16>,
+    q16: &Tensor<cutile::core::f16>,
+    rel: &Tensor<f32>,
+    pos: &Tensor<i32>,
+    k: PrepKv,
+    v: PrepKv,
+    a: PrepArgs,
+    t: usize,
+    pdl: bool,
+) -> Result<()> {
+    let m = simt_module()?;
+    let qs_ld = qs.shape()[1] as u32;
+    let kv_ld = k.src.shape()[1] as u32;
+    let rows16 = k.cache.shape()[1] as u32;
+    let rows8 = k.codes.shape()[1] as u32;
+    run(&m.prepare, "prepare_k", ctx, (t as u32, 8, 1), 544, pdl, |b| {
+        b.push_args((
+            p(qs),
+            p(q_scale),
+            p(rel_scale),
+            p(rel_proj),
+            p(q16),
+            p(rel),
+            p(pos),
+            p(k.src),
+            p(v.src),
+            p(k.wl),
+            p(v.wl),
+            p(k.old),
+            p(k.new),
+            p(v.old),
+            p(v.new),
+            p(k.cache),
+            p(v.cache),
+            p(k.codes),
+            p(v.codes),
+            p(k.scales),
+            p(v.scales),
+        ));
+        b.push_args((
+            qs_ld,
+            kv_ld,
+            a.dynamic as u32,
+            a.q8 as u32,
+            rows16,
+            rows8,
+            a.ring,
+            t as u32,
+            a.log_scale as u32,
+            a.inv_div,
+            a.eps,
+            a.qk_thr,
+            a.rel_thr,
+            a.alpha,
+            a.inv_n_floor,
+        ));
+    })
+}
+
+/// Rows a `msg_gate_k` launch takes at most: its grid barriers need every
+/// CTA of a row resident, and 2 x 64 CTAs (288 threads, ~80 registers) fit
+/// one wave beside the other branches' gates.
+pub const MSG_GATE_MAX_ROWS: usize = 2;
+
+/// Per-stream scratch of `msg_gate_k` (one per graph branch that runs a
+/// gate): partial sums of squares `[t_max, 64]` and barrier words
+/// `[t_max, 4]` (zeroed once; each barrier leaves its count at zero).
+pub struct GateScratch {
+    pub part: Arc<Tensor<f32>>,
+    pub bar: Arc<Tensor<i32>>,
+}
+
+impl GateScratch {
+    pub fn new(stream: &Arc<cutile::cuda_core::Stream>, t_max: usize) -> Result<Self> {
+        use cutile::cuda_async::device_operation::DeviceOp;
+        let part = cutile::api::zeros::<f32>(&[t_max, 64]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
+        let bar = cutile::api::zeros::<i32>(&[t_max, 4]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
+        Ok(Self { part: Arc::new(part), bar: Arc::new(bar) })
+    }
+}
+
+/// `msg_gate_k`: message gate (`down` `[64, 2 * half]` f16, `forget` /
+/// `gain` `[H, 64]` f32) of slots `h_slot`, `m_slot` into `out_slot`, and
+/// with `norm = Some((w, blk))` its weighted RMS norm into `xin` row block
+/// `blk`. `g64` `[t_max, 64]` and `scr` must be private to the stream.
+///
+/// # Safety
+/// As `mix_norm`; at most one launch per `scr` in flight.
+pub unsafe fn msg_gate(
+    ctx: &ExecutionContext,
+    s: Slots,
+    down: &Tensor<cutile::core::f16>,
+    forget: &Tensor<f32>,
+    gain: &Tensor<f32>,
+    norm: Option<(&Tensor<cutile::core::f16>, usize)>,
+    g64: &Tensor<f32>,
+    scr: &GateScratch,
+    h_slot: usize,
+    m_slot: usize,
+    out_slot: usize,
+    eps: f32,
+    t: usize,
+    pdl: bool,
+) -> Result<()> {
+    let m = simt_module()?;
+    let (nw, blk, on) = match norm {
+        Some((w, b)) => (p(w), b as u32, 1u32),
+        None => (0u64, 0u32, 0u32),
+    };
+    let ld = down.shape()[1] as u32;
+    // 64 CTAs a row must be co-resident (grid barriers): one wave.
+    anyhow::ensure!(t <= MSG_GATE_MAX_ROWS, "msg_gate_k: {t} rows");
+    run(&m.msg_gate, "msg_gate_k", ctx, (64, t as u32, 1), 288, pdl, |b| {
+        b.push_args((
+            p(s.st),
+            p(s.xin),
+            p(down),
+            p(forget),
+            p(gain),
+            nw,
+            p(g64),
+            p(&scr.part),
+            p(&scr.bar),
+            s.t_max as u32,
+            h_slot as u32,
+            m_slot as u32,
+            out_slot as u32,
+            blk,
+            ld,
+            ld / 2,
+            on,
+            eps,
+        ));
+    })
+}
+
+/// `router_k`: `logits[t] = router . xin[t]` (f16 `[128, H]` weights, f16
+/// input rows `xin` `0..t`) and the top-8 routing of each row
+/// (`route_topk_warp`'s arithmetic). `cnt`: `[t_max]` zeroed counters,
+/// private to the stream.
+///
+/// # Safety
+/// As `mix_norm`.
+pub unsafe fn router(
+    ctx: &ExecutionContext,
+    idx_out: &Tensor<i32>,
+    w_out: &Tensor<f32>,
+    logits: &Tensor<f32>,
+    router: &Tensor<cutile::core::f16>,
+    bias: &Tensor<f32>,
+    xin: &Tensor<cutile::core::f16>,
+    cnt: &Tensor<i32>,
+    route_scale: f32,
+    t: usize,
+    pdl: bool,
+) -> Result<()> {
+    let m = simt_module()?;
+    run(&m.router, "router_k", ctx, (16, t as u32, 1), 256, pdl, |b| {
+        b.push_args((p(idx_out), p(w_out), p(logits), p(router), p(bias), p(xin), p(cnt), route_scale));
+    })
 }

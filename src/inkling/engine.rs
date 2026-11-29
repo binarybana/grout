@@ -661,6 +661,10 @@ pub(super) struct Buffers {
     /// Rank-64 scratch of message gates 1 and 2 when they run on branch
     /// streams beside gate 0 (which uses `g64`).
     g64_side: [DTensor<f32>; 2],
+    /// `msg_gate_k` scratch for `g64`, `g64_side[0]`, `g64_side[1]`.
+    gate_scr: [super::simt::GateScratch; 3],
+    /// `router_k` row counters (`GROUT_INKLING_FUSE=route`).
+    route_cnt: DTensor<i32>,
     /// f16 scratch for each dequantized Q8_0 weight shape `(rows, cols)`
     /// used by prefill GEMMs.
     wdq: Vec<(usize, usize, DTensor<f16>)>,
@@ -1096,6 +1100,12 @@ impl InklingEngine {
             gcat: zeros_f16(&[t_max, 2 * ROW_CH])?,
             g64: zeros_f32(&[t_max, super::config::GATE_RANK])?,
             g64_side: [zeros_f32(&[t_max, super::config::GATE_RANK])?, zeros_f32(&[t_max, super::config::GATE_RANK])?],
+            gate_scr: [
+                super::simt::GateScratch::new(&stream, t_max)?,
+                super::simt::GateScratch::new(&stream, t_max)?,
+                super::simt::GateScratch::new(&stream, t_max)?,
+            ],
+            route_cnt: zeros_i32(&[t_max])?,
             wdq: [
                 (Q_SIDE_ROWS, HIDDEN),
                 (KV_DIM, HIDDEN),
@@ -1587,6 +1597,10 @@ impl InklingEngine {
         (slot * self.t_max) as i32
     }
 
+    fn simt_slots(&self) -> super::simt::Slots<'_> {
+        super::simt::Slots { st: &self.b.st, xin: &self.b.xin, t_max: self.t_max }
+    }
+
     /// `out[n, m] = x[n, k] · w[m, k]^T`, f32 out. `x_row0` offsets into a
     /// row-major f16 input with `k` columns.
     pub(super) fn gemm(
@@ -1743,6 +1757,13 @@ impl InklingEngine {
         out_slot0: usize,
         t: usize,
     ) -> Result<()> {
+        if t < TOKEN_BLOCK && super::simt::fuse().mix {
+            return unsafe {
+                super::simt::mix_norm(
+                    ctx, self.simt_slots(), queries, 0, nq, block_mask, partial, out_slot0, None, 0.0, t, pdl_on(),
+                )
+            };
+        }
         if t < TOKEN_BLOCK {
             return self.depth_attn_rows(ctx, queries, 0, nq, block_mask, partial, out_slot0, t, None);
         }
@@ -1853,6 +1874,69 @@ impl InklingEngine {
         Ok(())
     }
 
+    /// `message_gate` then the input norm of `out_slot` into `xin` row block
+    /// `blk` (one SIMT launch with `GROUT_INKLING_FUSE=gate`).
+    #[allow(clippy::too_many_arguments)]
+    fn message_gate_normed(
+        &self,
+        ctx: &ExecutionContext,
+        gate: &MessageGate,
+        h_slot: usize,
+        m_slot: usize,
+        out_slot: usize,
+        t: usize,
+        g64: &Tensor<f32>,
+        w: &Tensor<f16>,
+        blk: usize,
+    ) -> Result<()> {
+        if t <= super::simt::MSG_GATE_MAX_ROWS && super::simt::fuse().gate {
+            return self.message_gate_simt(ctx, gate, h_slot, m_slot, out_slot, t, g64, Some((w, blk)));
+        }
+        self.message_gate(ctx, gate, h_slot, m_slot, out_slot, t, g64)?;
+        self.rms_norm(ctx, out_slot, w, blk, t)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn message_gate_simt(
+        &self,
+        ctx: &ExecutionContext,
+        gate: &MessageGate,
+        h_slot: usize,
+        m_slot: usize,
+        out_slot: usize,
+        t: usize,
+        g64: &Tensor<f32>,
+        norm: Option<(&Tensor<f16>, usize)>,
+    ) -> Result<()> {
+        // The scratch of the stream that owns `g64`.
+        let gp = dptr(g64);
+        let i = if gp == dptr(&self.b.g64_side[0]) {
+            1
+        } else if gp == dptr(&self.b.g64_side[1]) {
+            2
+        } else {
+            0
+        };
+        unsafe {
+            super::simt::msg_gate(
+                ctx,
+                self.simt_slots(),
+                &gate.down,
+                &gate.forget,
+                &gate.gain,
+                norm,
+                g64,
+                &self.b.gate_scr[i],
+                h_slot,
+                m_slot,
+                out_slot,
+                self.cfg.text.rms_norm_eps,
+                t,
+                pdl_on(),
+            )
+        }
+    }
+
     /// `Inkling2LoopMessageGate(h, message)` into `out_slot`.
     fn message_gate(
         &self,
@@ -1865,6 +1949,9 @@ impl InklingEngine {
         g64: &Tensor<f32>,
     ) -> Result<()> {
         let rank = super::config::GATE_RANK;
+        if t <= super::simt::MSG_GATE_MAX_ROWS && super::simt::fuse().gate {
+            return self.message_gate_simt(ctx, gate, h_slot, m_slot, out_slot, t, g64, None);
+        }
         if t >= TOKEN_BLOCK {
             unsafe {
                 msg_gate_prep(
@@ -2040,7 +2127,26 @@ impl InklingEngine {
         let mut normed = false;
         if let Some(queries) = &lw.attn_queries {
             let nq = if sliding { 1 } else { 3 };
-            if !messages && t < TOKEN_BLOCK && mix_norm_on() {
+            if !messages && t < TOKEN_BLOCK && super::simt::fuse().mix {
+                let n = |q: usize| &*lw.input_norms[if sliding { 0 } else { q.min(lw.input_norms.len() - 1) }];
+                unsafe {
+                    super::simt::mix_norm(
+                        ctx,
+                        self.simt_slots(),
+                        queries,
+                        0,
+                        nq,
+                        block_mask,
+                        h_slot,
+                        SLOT_BAR,
+                        Some([n(0), n(1), n(2)]),
+                        tc.rms_norm_eps,
+                        t,
+                        pdl_on(),
+                    )?;
+                }
+                normed = true;
+            } else if !messages && t < TOKEN_BLOCK && mix_norm_on() {
                 for q in 0..nq {
                     let w = &lw.input_norms[if sliding { 0 } else { q }];
                     self.depth_attn_rows(ctx, queries, q, 1, block_mask, h_slot, SLOT_BAR, t, Some((w, q)))?;
@@ -2076,12 +2182,10 @@ impl InklingEngine {
                 for i in 0..2 {
                     ev(br.side[i].wait_event(&br.fork))?;
                     let g = &self.b.g64_side[i];
-                    self.message_gate(&sc[i], &gates[i + 1], xs[i + 1], SLOT_MSG + i + 1, SLOT_GATED + i + 1, t, g)?;
-                    self.rms_norm(&sc[i], SLOT_GATED + i + 1, norm_w(i + 1), i + 1, t)?;
+                    self.message_gate_normed(&sc[i], &gates[i + 1], xs[i + 1], SLOT_MSG + i + 1, SLOT_GATED + i + 1, t, g, norm_w(i + 1), i + 1)?;
                     ev(br.join[i].record(&br.side[i]))?;
                 }
-                self.message_gate(ctx, &gates[0], xs[0], SLOT_MSG, SLOT_GATED, t, &self.b.g64)?;
-                self.rms_norm(ctx, SLOT_GATED, norm_w(0), 0, t)?;
+                self.message_gate_normed(ctx, &gates[0], xs[0], SLOT_MSG, SLOT_GATED, t, &self.b.g64, norm_w(0), 0)?;
                 for jn in &br.join {
                     ev(self.stream.wait_event(jn))?;
                 }
@@ -2213,6 +2317,60 @@ impl InklingEngine {
             let hist = verify.then(|| (&*self.b.hist_kv, ci * 2 + (1 - is_key as usize)));
             self.conv_history(c, &state[par], src, 0, KV_DIM, t, hist)
         };
+        // GROUT_INKLING_FUSE=prep: q post + relative bias + both k/v convs
+        // in one SIMT launch after the three projections.
+        let fuse_prep = t < TOKEN_BLOCK && super::simt::fuse().prep;
+        let prep = |c: &ExecutionContext| -> Result<()> {
+            let kv = |is_key: bool| {
+                let (src, state, wl, cache, codes, scales) = if is_key {
+                    (ks, &cs.k, &a.k_conv, kc, &k8.k, &k8.ks)
+                } else {
+                    (vs, &cs.v, &a.v_conv, vc, &k8.v, &k8.vs)
+                };
+                super::simt::PrepKv {
+                    src: &**src,
+                    wl: &**wl,
+                    old: &*state[par],
+                    new: &*state[1 - par],
+                    cache: &**cache,
+                    codes: &**codes,
+                    scales: &**scales,
+                }
+            };
+            unsafe {
+                super::simt::prepare(
+                    c,
+                    &self.b.qs,
+                    &a.q_scale,
+                    &a.rel_scale,
+                    &a.rel_proj,
+                    &self.b.q16,
+                    &self.b.rel,
+                    &self.b.pos,
+                    kv(true),
+                    kv(false),
+                    super::simt::PrepArgs {
+                        dynamic,
+                        q8: k8.on,
+                        ring: ring_rows as u32,
+                        log_scale: log_scale == 1,
+                        inv_div,
+                        eps: tc.rms_norm_eps,
+                        qk_thr: tc.qk_l2_clip_threshold,
+                        rel_thr: tc.rel_l2_clip_threshold,
+                        alpha: tc.log_scaling_alpha,
+                        inv_n_floor,
+                    },
+                    t,
+                    pdl_on(),
+                )?;
+            }
+            for (state, src, which) in [(&cs.k, ks, 0usize), (&cs.v, vs, 1)] {
+                let hist = verify.then(|| (&*self.b.hist_kv, ci * 2 + which));
+                self.conv_history(c, &state[par], src, 0, KV_DIM, t, hist)?;
+            }
+            Ok(())
+        };
         if let Some((sc, br)) = branch {
             // Graph branches: the key and value chains run on side streams
             // beside the query chain, joined before the attention.
@@ -2223,21 +2381,32 @@ impl InklingEngine {
             {
                 ev(br.side[i].wait_event(&br.fork))?;
                 self.dense(&sc[i], w, &self.b.xin, blk * self.t_max, t, out, 0, verify)?;
-                kv_conv(&sc[i], 1 - i as i32)?;
+                if !fuse_prep {
+                    kv_conv(&sc[i], 1 - i as i32)?;
+                }
                 ev(br.join[i].record(&br.side[i]))?;
             }
             self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
-            q_post_rel(ctx)?;
+            if !fuse_prep {
+                q_post_rel(ctx)?;
+            }
             for j in &br.join {
                 ev(self.stream.wait_event(j))?;
+            }
+            if fuse_prep {
+                prep(ctx)?;
             }
         } else {
             self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
             self.dense(ctx, &a.k_side, &self.b.xin, k_block * self.t_max, t, ks, 0, verify)?;
             self.dense(ctx, &a.v_side, &self.b.xin, v_block * self.t_max, t, vs, 0, verify)?;
-            q_post_rel(ctx)?;
-            kv_conv(ctx, 1)?;
-            kv_conv(ctx, 0)?;
+            if fuse_prep {
+                prep(ctx)?;
+            } else {
+                q_post_rel(ctx)?;
+                kv_conv(ctx, 1)?;
+                kv_conv(ctx, 0)?;
+            }
         }
 
         // --- attention (+ sinks, relative bias, output gate) and o_proj
@@ -2379,62 +2548,146 @@ impl InklingEngine {
         self.dense(ctx, &a.o_proj, &self.b.attn16, 0, t, &self.b.st, SLOT_TMP * self.t_max, verify)?;
 
         // --- post-attention conv; boundary layers stash their input as a block
-        let resid = if boundary { -1 } else { self.slot_row0(h_slot) };
-        unsafe {
-            pdl!(hidden_conv(
-                &*self.b.st,
-                &*self.b.st,
-                &*cs.attn[par],
-                &*lw.post_attn_conv,
-                self.slot_row0(SLOT_TMP),
-                resid,
-                self.slot_row0(SLOT_RESID),
-                1.0 / ((CONV_K + 1) as f32).sqrt(),
-                &*cs.attn[1 - par],
-                hint_free(t),
-            )
-            ).grid((t as u32, NCH as u32, 1))
-            .execute(ctx)
-        }
-        .map_err(kerr("hidden_conv"))?;
-        self.conv_history(
-            ctx,
-            &cs.attn[par],
-            &self.b.st,
-            self.slot_row0(SLOT_TMP),
-            HIDDEN,
-            t,
-            verify.then(|| (&*self.b.hist_hid, ci * 2)),
-        )?;
-
+        let fuse_post = t < TOKEN_BLOCK && super::simt::fuse().post;
         let mut mask = block_mask;
-        if boundary {
-            let slot = l / tc.n_layers_per_attn_res_block;
-            self.copy_slot(slot, h_slot, t)?;
-            mask |= 1 << slot;
-        }
-
-        // --- MLP input: depth attention (+ message gate) -> norm
-        let mlp_fused = !messages && t < TOKEN_BLOCK && mix_norm_on();
-        if mlp_fused {
-            self.depth_attn_rows(ctx, &lw.mlp_query, 0, 1, mask, SLOT_RESID, SLOT_BAR, t, Some((&lw.post_attn_norm, 0)))?;
-        } else {
-            self.depth_attn(ctx, &lw.mlp_query, 1, mask, SLOT_RESID, SLOT_BAR, t)?;
-        }
         let mut m_slot = SLOT_BAR;
-        if messages {
-            let gates = lw
-                .message_gates
-                .as_ref()
-                .context("loop layer without message gates")?;
-            self.message_gate(ctx, &gates[3], SLOT_BAR, SLOT_MSG + 3, SLOT_GATED + 3, t, &self.b.g64)?;
-            m_slot = SLOT_GATED + 3;
-        }
-        if !mlp_fused {
-            self.rms_norm(ctx, m_slot, &lw.post_attn_norm, 0, t)?;
+        if fuse_post {
+            // One whole-row SIMT kernel: conv + residual (or the boundary
+            // block copy), the MLP depth attention, and its norm when no
+            // message gate follows.
+            let bslot = boundary.then(|| l / tc.n_layers_per_attn_res_block);
+            if let Some(b) = bslot {
+                mask |= 1 << b;
+            }
+            unsafe {
+                super::simt::post_attn(
+                    ctx,
+                    self.simt_slots(),
+                    &lw.mlp_query,
+                    (!messages).then_some(&*lw.post_attn_norm),
+                    &lw.post_attn_conv,
+                    &cs.attn[par],
+                    &cs.attn[1 - par],
+                    mask,
+                    bslot,
+                    h_slot,
+                    SLOT_TMP,
+                    SLOT_RESID,
+                    SLOT_BAR,
+                    1.0 / ((CONV_K + 1) as f32).sqrt(),
+                    tc.rms_norm_eps,
+                    t,
+                    pdl_on(),
+                )?;
+            }
+            self.conv_history(
+                ctx,
+                &cs.attn[par],
+                &self.b.st,
+                self.slot_row0(SLOT_TMP),
+                HIDDEN,
+                t,
+                verify.then(|| (&*self.b.hist_hid, ci * 2)),
+            )?;
+            if messages {
+                let gates = lw
+                    .message_gates
+                    .as_ref()
+                    .context("loop layer without message gates")?;
+                m_slot = SLOT_GATED + 3;
+                self.message_gate_normed(ctx, &gates[3], SLOT_BAR, SLOT_MSG + 3, m_slot, t, &self.b.g64, &lw.post_attn_norm, 0)?;
+            }
+        } else {
+            let resid = if boundary { -1 } else { self.slot_row0(h_slot) };
+            unsafe {
+                pdl!(hidden_conv(
+                    &*self.b.st,
+                    &*self.b.st,
+                    &*cs.attn[par],
+                    &*lw.post_attn_conv,
+                    self.slot_row0(SLOT_TMP),
+                    resid,
+                    self.slot_row0(SLOT_RESID),
+                    1.0 / ((CONV_K + 1) as f32).sqrt(),
+                    &*cs.attn[1 - par],
+                    hint_free(t),
+                )
+                ).grid((t as u32, NCH as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("hidden_conv"))?;
+            self.conv_history(
+                ctx,
+                &cs.attn[par],
+                &self.b.st,
+                self.slot_row0(SLOT_TMP),
+                HIDDEN,
+                t,
+                verify.then(|| (&*self.b.hist_hid, ci * 2)),
+            )?;
+
+            if boundary {
+                let slot = l / tc.n_layers_per_attn_res_block;
+                self.copy_slot(slot, h_slot, t)?;
+                mask |= 1 << slot;
+            }
+
+            // --- MLP input: depth attention (+ message gate) -> norm
+            let mlp_simt = !messages && t < TOKEN_BLOCK && super::simt::fuse().mix;
+            let mlp_fused = mlp_simt || (!messages && t < TOKEN_BLOCK && mix_norm_on());
+            if mlp_simt {
+                unsafe {
+                    super::simt::mix_norm(
+                        ctx,
+                        self.simt_slots(),
+                        &lw.mlp_query,
+                        0,
+                        1,
+                        mask,
+                        SLOT_RESID,
+                        SLOT_BAR,
+                        Some([&*lw.post_attn_norm; 3]),
+                        tc.rms_norm_eps,
+                        t,
+                        pdl_on(),
+                    )?;
+                }
+            } else if mlp_fused {
+                self.depth_attn_rows(ctx, &lw.mlp_query, 0, 1, mask, SLOT_RESID, SLOT_BAR, t, Some((&lw.post_attn_norm, 0)))?;
+            } else {
+                self.depth_attn(ctx, &lw.mlp_query, 1, mask, SLOT_RESID, SLOT_BAR, t)?;
+            }
+            if messages {
+                let gates = lw
+                    .message_gates
+                    .as_ref()
+                    .context("loop layer without message gates")?;
+                self.message_gate(ctx, &gates[3], SLOT_BAR, SLOT_MSG + 3, SLOT_GATED + 3, t, &self.b.g64)?;
+                m_slot = SLOT_GATED + 3;
+            }
+            if !mlp_fused {
+                self.rms_norm(ctx, m_slot, &lw.post_attn_norm, 0, t)?;
+            }
         }
 
         // --- router + experts
+        if t < TOKEN_BLOCK && super::simt::fuse().route {
+            unsafe {
+                super::simt::router(
+                    ctx,
+                    &self.b.topk_idx,
+                    &self.b.topk_w,
+                    &self.b.router_logits,
+                    &lw.router,
+                    &lw.router_bias,
+                    &self.b.xin,
+                    &self.b.route_cnt,
+                    tc.route_scale,
+                    t,
+                    pdl_on(),
+                )?;
+            }
+        } else {
         self.gemm(
             ctx,
             &lw.router,
@@ -2486,6 +2739,7 @@ impl InklingEngine {
             }
             .map_err(kerr("route_topk"))?;
         }
+        }
         let n_assign = t * TOP_K;
         // Verify runs decode's per-assignment GEMVs, so verify logits track
         // decode's. (The block-scaled prefill kernels pad each expert's one or
@@ -2501,47 +2755,77 @@ impl InklingEngine {
             self.experts(ctx, &lw.experts, n_assign)?;
             &self.b.order2
         };
-        unsafe {
-            pdl!(moe_combine(
-                &*self.b.st,
-                &*self.b.expert_out,
-                &*self.b.topk_w,
-                &**pos,
+        if t < TOKEN_BLOCK && super::simt::fuse().finish {
+            unsafe {
+                super::simt::moe_finish(
+                    ctx,
+                    self.simt_slots(),
+                    &self.b.expert_out,
+                    &self.b.topk_w,
+                    pos,
+                    &lw.post_mlp_conv,
+                    &cs.mlp[par],
+                    &cs.mlp[1 - par],
+                    SLOT_TMP,
+                    SLOT_RESID,
+                    out_slot,
+                    1.0 / ((CONV_K + 1) as f32).sqrt(),
+                    t,
+                    pdl_on(),
+                )?;
+            }
+            self.conv_history(
+                ctx,
+                &cs.mlp[par],
+                &self.b.st,
                 self.slot_row0(SLOT_TMP),
-                HIDDEN as i32,
-            )
-            ).grid((t as u32, NCH as u32, 1))
-            .execute(ctx)
-        }
-        .map_err(kerr("moe_combine"))?;
+                HIDDEN,
+                t,
+                verify.then(|| (&*self.b.hist_hid, ci * 2 + 1)),
+            )?;
+        } else {
+            unsafe {
+                pdl!(moe_combine(
+                    &*self.b.st,
+                    &*self.b.expert_out,
+                    &*self.b.topk_w,
+                    &**pos,
+                    self.slot_row0(SLOT_TMP),
+                    HIDDEN as i32,
+                )
+                ).grid((t as u32, NCH as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("moe_combine"))?;
 
-        // --- post-MLP conv + residual
-        unsafe {
-            pdl!(hidden_conv(
-                &*self.b.st,
-                &*self.b.st,
-                &*cs.mlp[par],
-                &*lw.post_mlp_conv,
+            // --- post-MLP conv + residual
+            unsafe {
+                pdl!(hidden_conv(
+                    &*self.b.st,
+                    &*self.b.st,
+                    &*cs.mlp[par],
+                    &*lw.post_mlp_conv,
+                    self.slot_row0(SLOT_TMP),
+                    self.slot_row0(SLOT_RESID),
+                    self.slot_row0(out_slot),
+                    1.0 / ((CONV_K + 1) as f32).sqrt(),
+                    &*cs.mlp[1 - par],
+                    hint_free(t),
+                )
+                ).grid((t as u32, NCH as u32, 1))
+                .execute(ctx)
+            }
+            .map_err(kerr("hidden_conv"))?;
+            self.conv_history(
+                ctx,
+                &cs.mlp[par],
+                &self.b.st,
                 self.slot_row0(SLOT_TMP),
-                self.slot_row0(SLOT_RESID),
-                self.slot_row0(out_slot),
-                1.0 / ((CONV_K + 1) as f32).sqrt(),
-                &*cs.mlp[1 - par],
-                hint_free(t),
-            )
-            ).grid((t as u32, NCH as u32, 1))
-            .execute(ctx)
+                HIDDEN,
+                t,
+                verify.then(|| (&*self.b.hist_hid, ci * 2 + 1)),
+            )?;
         }
-        .map_err(kerr("hidden_conv"))?;
-        self.conv_history(
-            ctx,
-            &cs.mlp[par],
-            &self.b.st,
-            self.slot_row0(SLOT_TMP),
-            HIDDEN,
-            t,
-            verify.then(|| (&*self.b.hist_hid, ci * 2 + 1)),
-        )?;
         Ok(mask)
     }
 

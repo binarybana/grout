@@ -12,8 +12,12 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   per step (+8%). Plan item 2.
 - `gemv_q8` tiling (q_side < 1 wave, k/v launches at 0.66 TB/s), ~0.3 ms.
   Plan item 3.
-- Fewer reductions after the PDL wait in `depth_attn_rows`, then the norm
-  fusion (mix_norm) where no message gate follows. Plan item 4.
+- Basalt-style glue fusion as whole cuda-oxide kernels (`GROUT_INKLING_FUSE=all`,
+  2026-11-29, below): +11-14% decode, default off because it needs
+  `simt/build.sh`'s PTX. Next: make it the default when the PTX is present
+  (or ship the PTX), fold `prepare` into the attention split (Basalt's
+  `attn_fused_kernel`), find why the grid-barrier message gate loses, and
+  fuse `moe_finish` into the next visit's `mix_norm`.
 - More graph branches: the three global-visit input norms (8 visits), and
   the verify graph's k/v and gate chains.
 - Verify: `msg_gate_apply_rows` over all rows per CTA, fold `conv_history`
@@ -333,12 +337,97 @@ branch); rework `depth_attn_rows` as above.
 | 6 | Verify: `msg_gate_apply_rows` over all rows per CTA; fold `conv_history` into `kv_conv_cache` / `hidden_conv`; MXFP8 dedup | b/a | ~1.2 ms per round | small-medium |
 | 7 | Verify `gemm_q8_rows` 0.79 -> 1.4 TB/s | c | ~1 ms per round | medium |
 | 8 | Router: replace cuBLAS with a cuTile GEMV that PDLs; fuse with `route_topk` (last-CTA-done) | a | ~0.1-0.15 ms | small |
-| 9 | Basalt-style glue: `prepare` (k/v conv + q_post + rel), `post_attn` (o conv + MLP mix + norm), `moe_finish` (combine + conv) | a | ~1.5 us x ~10 launches x 48 = ~0.7 ms before PDL, maybe half after | large; per-kernel numerics checks |
+| 9 | Basalt-style glue: `prepare` (k/v conv + q_post + rel), `post_attn` (o conv + MLP mix + norm), `moe_finish` (combine + conv) | a | measured 0.84 ms, +13-15% with mix_norm (done as cuda-oxide kernels, `GROUT_INKLING_FUSE=all`, off by default) | done |
 
 Items 2-4 are where the remaining gap to Basalt (~3.8 ms/step) mostly is:
 glue ~2.8 ms -> ~1 ms needs fewer, faster kernels under PDL, and streaming
 3.95 -> ~2.7 ms needs better tiles. Fusion for its own sake (b) is small at
 t = 1.
+
+### Basalt-style fusion as whole cuda-oxide kernels (2026-11-29, `GROUT_INKLING_FUSE`)
+
+Audit of Basalt's decode visit (`src/models/inkling2/kernels/{glue.cu,prep.cuh,
+attn.cu,experts.cu}`, `session.cpp` `run_layer`) against grout:
+
+| Basalt kernel | grout kernels it replaces | tried in tile before | why tile could not match it |
+|---|---|---|---|
+| `mix_norm` (depth attention over the blocks + RMS norm + q8_1 rounding; 768-thread CTA per row, blocks and weights loaded before the PDL wait; an extra CTA prefetches the visit's KV into L2) | `depth_attn(_rows)` + 1 or 3 `rms_norm_f16out` | `depth_attn_rows` pre-wait split: 0; tile mix_norm: -4.4% | the norm needs the whole mixed row: one tile CTA walks 9 chunks serially, and chunk CTAs each recompute the row; no CTA-wide shared-memory reduction / broadcast in cuTile 0.5 |
+| `ctrl_down` / `ctrl_up` / `ctrl_blend` (loop controllers, 3 streams per launch) | per gate `msg_gate_down_rows` + `msg_gate_apply_rows` + `rms_norm_f16out` (12 launches a loop visit, 3 branches) | one-pass down (done), graph branches (done) | blend + norm needs the row again (same as above); Basalt batches the 3 streams per launch |
+| one fused q/k/v MMVQ launch | 3 `gemv_q8` (branched) | - | GEMV agent's area |
+| `prepare` (k/v conv + clip/norm + cache write + q post + relative states, one CTA per row x KV head, 4 warps), or folded into `attn_fused_kernel` (cluster of 8 split CTAs) | `q_post` + `rel_table` + 2 `kv_conv_cache` | not tried | needs per-warp roles in one CTA (keys, values, queries); tile has one program for the whole CTA |
+| attention split + combine | `attention_split_grouped` + `attention_merge_grouped` | PDL on the split: -5-22% | - (not attempted here) |
+| `post_attn` (o conv + residual + MLP depth attention + norm into the experts' rows) | `hidden_conv` + boundary `copy_slot` + `depth_attn` + `rms_norm_f16out` | not tried | as `mix_norm`, plus the conv output must stay in registers for the mix |
+| `router_logits` + `router_select_plan` (top-k + expert plan) | cuBLAS GEMV (no PDL) + `route_topk` | one-step rank top-k (done) | - |
+| experts, with `moe_finish` (combine + conv + residual) run by the down kernel's last-ticket CTAs | `moe_combine` + `hidden_conv` | not tried | folding into the down kernel is the GEMV agent's; standalone it is elementwise and fine in tile, the win is one launch |
+
+Built (`simt/grout_simtk`, launched from `src/inkling/simt.rs` with PDL on the
+engine's stream, captured in the decode graph; `GROUT_INKLING_FUSE=` a comma list):
+
+- `mix`: `mix_norm_k`, one 768-thread CTA per (row, query), 3 channels a thread
+  in registers; blocks, query and norm weights before `griddepcontrol.wait`,
+  the partial state after; the 18 sums in one pass of warp shuffles + one
+  shared-memory step, softmax on one warp, then the norm (a second block sum).
+  Also replaces every short-chunk `depth_attn` (message attention, loop-visit
+  inputs) without the norm.
+- `post`: `post_attn_k`, the conv rows of the o_proj output after the wait (the
+  ring rows and the residual before), the boundary block copy done in-kernel (no
+  memcpy node), the MLP mix of the conv output still in registers, the norm.
+- `finish`: `moe_finish_k`, (T, 9) x 256: combine + conv + residual, the combined
+  row also stored to `SLOT_TMP` for the verify conv history.
+- `prep`: `prepare_k`, (T, 8 KV heads) x 544 threads: warp 0 keys, warp 1
+  values (static / dynamic conv, clip / RMS, f16 or exact int8 rounding, conv
+  state), warps 2-4 the three query heads, warps 5-16 their 1024-entry relative
+  bias rows (16 x 1024 f16 profile bank preloaded as packed pairs before the
+  wait). Runs after the k/v GEMV branches join.
+- `gate`: `msg_gate_k`, one launch per message gate: 64 CTAs per row, rank r of
+  the down projection, grid barrier, 36 channels of up + blend, grid barrier,
+  their norm (all weights in registers before the wait). Correct, but **10%
+  slower** (nsys: 23 us a call vs ~13 us for the three kernels; GEMVs on the
+  other branches also slowed 12.6 -> 14.7 us). Likely the three concurrent
+  gates' 192 spinning CTAs and the barrier latency; not in `all`. Grid order
+  is (64, T) so a row's CTAs are co-resident; limited to T <= 2.
+- `route`: `router_k`, router GEMV (warp per expert, weights in registers before
+  the wait) + last-CTA top-8 on one warp, replacing cuBLAS + `route_topk`:
+  neutral (190.5 vs 190.6 tok/s); not in `all`.
+
+`all` = `mix,post,finish,prep`. Per visit: 21 -> 14 launches (sliding, no
+messages); decode graph 1285 -> 990 kernels.
+
+Numerics: `tests/inkling_simt.rs` `fused::*` compare each kernel with its
+tile chain on synthetic data (f32 outputs to 1-2e-6 of the row scale; f16 GEMM
+inputs and caches to 1 f16 ulp; int8 KV codes within 1 at <= 0.1% of entries;
+conv states bit-equal). Not bit-identical: different sum orders, `ex2.approx`,
+`rsqrt.approx`, f32 FMA for the relative bias instead of the split f16 mma.
+Greedy text diverges from the tile path ~100-130 tokens in (as with any
+rounding change). KL against fp32 (wikitext 4K, int8 KV): decode 1.468e-3 /
+98.27% -> 1.454e-3 / 98.34%, verify 1.536e-3 / 97.92% -> 1.518e-3 / 98.02%.
+`inkling_kernels`, `inkling_mtp`, `inkling_sessions`, `inkling_simt` pass with
+`GROUT_INKLING_FUSE=all` and without.
+
+A/B (`inkling_bench -p 0 -n 128 -d 0,4096,32768 -r 3`, interleaved in one GPU
+hold, 2 rounds each; the GPU is shared, so rounds drift ~3-5%):
+
+| run | variant | tg128 | @ d4096 | @ d32768 |
+|---|---|--:|--:|--:|
+| A | off | 176.9 / 169.7 | 168.4 / 164.4 | 154.2 / 154.1 |
+| A | mix,post,finish | 199.2 / 199.1 | 186.1 / 186.5 | 173.2 / 169.1 |
+| A | + prep | 197.4 / 201.9 | 188.0 / 191.5 | 167.4 / 176.5 |
+| B | off | 168.1 / 170.7 | 160.8 / 163.5 | 148.5 / 151.4 |
+| B | mix,post,finish,prep | 190.2 / 193.4 | 186.3 / 195.0 | 173.3 / 175.0 |
+| B | + gate | 175.4 / 174.8 | 168.6 / 172.9 | 155.9 / 158.9 |
+| C | off | 170.2 / 164.3 | 163.9 / 157.9 | 151.8 / 146.7 |
+| C | mix,post,finish,prep | 191.5 / 190.6 | 182.6 / 180.3 | 167.2 / 172.1 |
+| C | + route | 191.3 / 190.5 | 181.5 / 180.1 | 167.1 / 167.7 |
+
+`all` vs off, mean of runs B and C: tg128 168.3 -> 191.4 (+13.7%), d4096 161.5
+-> 186.1 (+15.2%), d32768 149.6 -> 171.9 (+14.9%); run A alone +12-13%. nsys
+at d4096 (PDL on): step span 6.06 -> 5.22 ms. Prep alone is within noise
+(+0-2%): it shortens the q chain by one kernel but runs after the k/v join.
+
+Remaining gap to Basalt (264 tok/s, ~3.8 ms): weight streaming (~3.9 ms at
+~1 TB/s, the GEMV agent), the attention split + merge (~0.6 ms, Basalt fuses
+prepare into it), the loop controllers (~1 ms of `msg_gate_*` + norms on 24
+visits), and the router (cuBLAS, ~3.3 us + top-k 2.4 us per visit).
 
 ## Ideas
 
@@ -1119,3 +1208,9 @@ Conclusions:
   measured gain, a second toolchain (pinned rustc 1.99.1 + rustc-dev,
   RUSTC_BOOTSTRAP) and out-of-cargo artifacts. Revisit when NVIDIA's CCCL
   Coop (sort / scan / top-k) tile libraries ship.
+
+Update (2026-11-29): the "SIMT does not help latency-bound glue" conclusion
+above held for one kernel replaced by one kernel. Replacing *chains* with
+whole-row SIMT kernels (one CTA per row, shared-memory block reductions,
+weights before the PDL wait) is +13-15% decode; see "Basalt-style fusion as
+whole cuda-oxide kernels".
