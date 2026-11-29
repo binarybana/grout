@@ -148,6 +148,7 @@ fn run_inkling(args: &Args) -> Result<()> {
             out.spec_accepted,
             out.spec_rounds * grout::inkling::dspark::DRAFT_TOKENS,
         );
+        println!("{}", out.spec.summary(out.decode_elapsed.as_secs_f64()));
     }
     Ok(())
 }

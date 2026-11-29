@@ -327,7 +327,7 @@ fn log_request(stats: &Stats, finish_reason: &str) {
     let prefilled = stats.prompt_tokens - stats.cached_tokens;
     let pp = prefilled as f64 / stats.prompt_elapsed.as_secs_f64().max(1e-9);
     let tg = stats.completion_tokens.saturating_sub(1) as f64 / stats.decode_elapsed.as_secs_f64().max(1e-9);
-    let mtp = stats.mean_accepted.map(|m| format!(", mtp {m:.2} tok/round")).unwrap_or_default();
+    let mtp = stats.spec.map(|s| format!(", {}", s.summary(stats.decode_elapsed.as_secs_f64()))).unwrap_or_default();
     eprintln!(
         "grout-server: prompt {} tok ({} cached, {prefilled} prefilled at {pp:.0} t/s), \
          {} generated at {tg:.1} t/s{mtp}, finish={finish_reason}",
