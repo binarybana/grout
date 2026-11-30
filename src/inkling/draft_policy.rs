@@ -79,14 +79,15 @@ pub const PLAIN_REFRESH_NEAR: f64 = 0.85;
 /// n-gram round) at the context depths of `FIXED_DEPTHS`, interpolated
 /// linearly in depth (clamped at the ends). Medians of
 /// `inkling_verify_bench` (README text, int8 KV, captured graphs; RTX 5090,
-/// 2026-11-29). Only ratios matter to the picks (a rate is compared with
-/// other rates at the same depth), and they barely move with depth.
+/// 2026-11-30, after the expert-guess / message-gate decode work). Only
+/// ratios matter to the picks (a rate is compared with other rates at the
+/// same depth), and they barely move with depth.
 pub const FIXED_DEPTHS: [f64; 4] = [2600.0, 16000.0, 58000.0, 140000.0];
 pub const FIXED_MS: [[f64; SIZES]; 4] = [
-    [4.79, 6.70, 7.44, 8.33, 9.27, 10.18, 10.70, 11.17, 15.03],
-    [5.05, 7.33, 8.18, 8.93, 9.70, 11.08, 11.40, 11.98, 17.61],
-    [5.87, 8.32, 9.26, 10.26, 11.07, 12.93, 13.42, 13.83, 19.33],
-    [7.19, 9.81, 10.64, 11.61, 12.41, 14.73, 15.49, 16.02, 22.81],
+    [3.97, 6.00, 6.64, 7.47, 8.44, 9.22, 9.72, 10.27, 13.72],
+    [4.19, 6.61, 7.26, 8.04, 8.98, 10.59, 11.18, 11.86, 16.43],
+    [4.91, 7.33, 8.27, 9.09, 9.94, 11.56, 12.04, 12.75, 18.52],
+    [6.06, 8.75, 9.35, 10.15, 11.05, 12.90, 13.44, 14.43, 20.86],
 ];
 
 #[derive(Debug, Clone)]

@@ -342,6 +342,8 @@ fn sliding_ring_rows(window: usize, t_max: usize) -> usize {
 /// Chunks of at least this many tokens use the expert-grouped tensor-core
 /// MoE kernels; smaller ones (decode) use the per-assignment GEMVs.
 const GROUPED_MOE_MIN_TOKENS: usize = 8;
+/// Visit slots of the expert guess (`GROUT_INKLING_GUESS`); 48 visits now.
+const GUESS_VISITS: usize = 64;
 /// Most tokens the per-assignment GEMV path sees: decode chunks below
 /// `GROUPED_MOE_MIN_TOKENS` and speculative verify blocks. Sizes its buffers.
 const GEMV_MOE_TOKENS: usize = VERIFY_ROWS;
@@ -467,6 +469,11 @@ pub(super) struct Branches {
     side: [Arc<Stream>; 2],
     fork: cutile::cuda_core::Event,
     join: [cutile::cuda_core::Event; 2],
+    /// The expert-guess prefetch stream (`GROUT_INKLING_GUESS`): forked
+    /// after each visit's projections, joined once at the end of the step.
+    pf: Arc<Stream>,
+    pf_fork: cutile::cuda_core::Event,
+    pf_join: cutile::cuda_core::Event,
 }
 
 /// `GROUT_INKLING_MIX_NORM=1` runs the input norms inside the short-chunk
@@ -490,6 +497,11 @@ fn row_path(t: usize) -> bool {
 fn gate_rb_small() -> usize {
     static RB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *RB.get_or_init(|| std::env::var("GROUT_INKLING_GATE_RB").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
+fn gate_chain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_INKLING_GATE_CHAIN").map_or(true, |v| v != "0"))
 }
 
 fn branches_on() -> bool {
@@ -711,6 +723,13 @@ pub(super) struct Buffers {
     gate_scr: [super::simt::GateScratch; 3],
     /// `router_k` row counters (`GROUT_INKLING_FUSE=route`).
     route_cnt: DTensor<i32>,
+    /// `GROUT_INKLING_GUESS`: each decode visit's guessed experts (`[visit,
+    /// 8]`, written by the visit before's `router2_k`), and that guess's
+    /// scratch weights / logits / counter.
+    guess_idx: DTensor<i32>,
+    guess_w: DTensor<f32>,
+    guess_logits: DTensor<f32>,
+    guess_cnt: DTensor<i32>,
     /// f16 scratch for each dequantized Q8_0 weight shape `(rows, cols)`
     /// used by prefill GEMMs.
     wdq: Vec<(usize, usize, DTensor<f16>)>,
@@ -974,6 +993,10 @@ pub struct InklingEngine {
     /// being captured (kept outside the capture so their leases are
     /// released with the streams idle).
     side_ctx: std::sync::Mutex<Option<[ExecutionContext; 2]>>,
+    /// The prefetch stream's context during capture, and whether a prefetch
+    /// was forked onto it since the last join.
+    pf_ctx: std::sync::Mutex<Option<ExecutionContext>>,
+    pf_pending: std::sync::atomic::AtomicBool,
     attn_splits: AttnSplits,
     /// Layer visits whose input `h` is tapped for the draft (the fourth tap
     /// is the final-norm output).
@@ -1059,7 +1082,7 @@ impl InklingEngine {
         let branches = if branches_on() {
             let ns = || device.new_stream().map_err(|e| anyhow!("stream creation failed: {e:?}"));
             let ne = || device.new_event().map_err(|e| anyhow!("event creation failed: {e:?}"));
-            Some(Branches { side: [ns()?, ns()?], fork: ne()?, join: [ne()?, ne()?] })
+            Some(Branches { side: [ns()?, ns()?], fork: ne()?, join: [ne()?, ne()?], pf: ns()?, pf_fork: ne()?, pf_join: ne()? })
         } else {
             None
         };
@@ -1252,6 +1275,10 @@ impl InklingEngine {
                 super::simt::GateScratch::new(&stream, t_max)?,
             ],
             route_cnt: zeros_i32(&[t_max])?,
+            guess_idx: zeros_i32(&[GUESS_VISITS * VERIFY_ROWS * TOP_K])?,
+            guess_w: zeros_f32(&[VERIFY_ROWS * TOP_K])?,
+            guess_logits: zeros_f32(&[VERIFY_ROWS * NUM_EXPERTS])?,
+            guess_cnt: zeros_i32(&[VERIFY_ROWS])?,
             wdq: [
                 (Q_SIDE_ROWS, HIDDEN),
                 (KV_DIM, HIDDEN),
@@ -1447,6 +1474,8 @@ impl InklingEngine {
             moe_tiles: MoeTiles::from_env()?,
             branches,
             side_ctx: std::sync::Mutex::new(None),
+            pf_ctx: std::sync::Mutex::new(None),
+            pf_pending: std::sync::atomic::AtomicBool::new(false),
             attn_splits,
             tap_visits,
             dspark: None,
@@ -2137,8 +2166,53 @@ impl InklingEngine {
         if t <= super::simt::MSG_GATE_MAX_ROWS && super::simt::fuse().gate {
             return self.message_gate_simt(ctx, gate, h_slot, m_slot, out_slot, t, g64, Some((w, blk)));
         }
+        if row_path(t) && super::simt::gate2_on() {
+            return self.message_gate_simt2(ctx, gate, h_slot, m_slot, out_slot, t, g64, Some((w, blk)));
+        }
         self.message_gate(ctx, gate, h_slot, m_slot, out_slot, t, g64)?;
         self.rms_norm(ctx, out_slot, w, blk, t)
+    }
+
+    /// The message gate as `gate_down_k` + `gate_apply_k` (+ its norm into
+    /// `xin` block `norm.1`), `GROUT_INKLING_GATE2`.
+    #[allow(clippy::too_many_arguments)]
+    fn message_gate_simt2(
+        &self,
+        ctx: &ExecutionContext,
+        gate: &MessageGate,
+        h_slot: usize,
+        m_slot: usize,
+        out_slot: usize,
+        t: usize,
+        g64: &Tensor<f32>,
+        norm: Option<(&Tensor<f16>, usize)>,
+    ) -> Result<()> {
+        let gp = dptr(g64);
+        let i = if gp == dptr(&self.b.g64_side[0]) {
+            1
+        } else if gp == dptr(&self.b.g64_side[1]) {
+            2
+        } else {
+            0
+        };
+        unsafe {
+            super::simt::msg_gate2(
+                ctx,
+                self.simt_slots(),
+                &gate.down,
+                &gate.forget,
+                &gate.gain,
+                norm,
+                g64,
+                &self.b.gate_scr[i],
+                h_slot,
+                m_slot,
+                out_slot,
+                self.cfg.text.rms_norm_eps,
+                t,
+                pdl_on(),
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2208,6 +2282,9 @@ impl InklingEngine {
         let rank = super::config::GATE_RANK;
         if t <= super::simt::MSG_GATE_MAX_ROWS && super::simt::fuse().gate {
             return self.message_gate_simt(ctx, gate, h_slot, m_slot, out_slot, t, g64, None);
+        }
+        if row_path(t) && super::simt::gate2_on() {
+            return self.message_gate_simt2(ctx, gate, h_slot, m_slot, out_slot, t, g64, None);
         }
         if !row_path(t) {
             unsafe {
@@ -2382,6 +2459,10 @@ impl InklingEngine {
         let messages = pass > 0 && cfg.is_loop_layer(l);
         let ci = cfg.cache_index(l, pass);
         let par = self.parity;
+        let guess = super::simt::guess_mode() != super::simt::Guess::Off
+            && super::simt::ptx().is_some()
+            && ((t == 1 && !verify) || (verify && t <= super::simt::guess_verify_rows()));
+        let (vi, next_l) = self.visit_index(l, pass);
 
         // Graph branches (decode graph capture, and verify graphs with
         // `GROUT_INKLING_SIMT_VERIFY=branch`): side-stream contexts.
@@ -2409,6 +2490,10 @@ impl InklingEngine {
         // mix_norm: with no message gate in between, the input norms run
         // inside the depth attention (one launch per query).
         let mut normed = false;
+        // Loop visits with branches and `GROUT_INKLING_GATE_CHAIN` (default
+        // on): gates 1 and 2 stay forked, so the k and v projections follow
+        // them on their side streams (PDL-chained) instead of a join + fork.
+        let mut sides_forked = false;
         if let Some(queries) = &lw.attn_queries {
             let nq = if sliding { 1 } else { 3 };
             if !messages && row_path(t) && super::simt::fuse().mix {
@@ -2470,15 +2555,23 @@ impl InklingEngine {
                     ev(br.join[i].record(&br.side[i]))?;
                 }
                 self.message_gate_normed(ctx, &gates[0], xs[0], SLOT_MSG, SLOT_GATED, t, &self.b.g64, norm_w(0), 0)?;
-                for jn in &br.join {
-                    ev(self.stream.wait_event(jn))?;
+                if gate_chain() {
+                    sides_forked = true;
+                } else {
+                    for jn in &br.join {
+                        ev(self.stream.wait_event(jn))?;
+                    }
                 }
                 normed = true;
             } else {
                 msg_attn(ctx)?;
+                // Each gate with its input norm, as the branched path does
+                // (the same kernels, so eager and captured steps keep the
+                // same bits with the two-launch SIMT gate).
                 for (i, x) in [xq, xk, xv].into_iter().enumerate() {
-                    self.message_gate(ctx, &gates[i], x, SLOT_MSG + i, SLOT_GATED + i, t, &self.b.g64)?;
+                    self.message_gate_normed(ctx, &gates[i], x, SLOT_MSG + i, SLOT_GATED + i, t, &self.b.g64, norm_w(i), i)?;
                 }
+                normed = true;
             }
             (xq, xk, xv) = (SLOT_GATED, SLOT_GATED + 1, SLOT_GATED + 2);
         }
@@ -2714,12 +2807,16 @@ impl InklingEngine {
         if let Some((sc, br)) = branch {
             // Graph branches: the key and value chains run on side streams
             // beside the query chain, joined before the attention.
-            ev(br.fork.record(&self.stream))?;
+            if !sides_forked {
+                ev(br.fork.record(&self.stream))?;
+            }
             for (i, (w, blk, out)) in [(&a.k_side, k_block, ks), (&a.v_side, v_block, vs)]
                 .into_iter()
                 .enumerate()
             {
-                ev(br.side[i].wait_event(&br.fork))?;
+                if !sides_forked {
+                    ev(br.side[i].wait_event(&br.fork))?;
+                }
                 self.dense(&sc[i], w, &self.b.xin, blk * self.t_max, t, out, 0, verify)?;
                 if !fuse_prep {
                     kv_conv(&sc[i], 1 - i as i32)?;
@@ -2727,6 +2824,9 @@ impl InklingEngine {
                 ev(br.join[i].record(&br.side[i]))?;
             }
             self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
+            if guess && super::simt::guess_at() == 0 {
+                self.prefetch_guess(ctx, &lw.experts, vi, t)?;
+            }
             if !fuse_prep {
                 q_post_rel(ctx)?;
             }
@@ -2740,6 +2840,9 @@ impl InklingEngine {
             self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
             self.dense(ctx, &a.k_side, &self.b.xin, k_block * self.t_max, t, ks, 0, verify)?;
             self.dense(ctx, &a.v_side, &self.b.xin, v_block * self.t_max, t, vs, 0, verify)?;
+            if guess && super::simt::guess_at() == 0 {
+                self.prefetch_guess(ctx, &lw.experts, vi, t)?;
+            }
             if fuse_prep {
                 prep(ctx)?;
             } else {
@@ -2915,7 +3018,13 @@ impl InklingEngine {
             }
             .map_err(kerr("attention_merge_grouped"))?;
         }
+        if guess && super::simt::guess_at() == 1 {
+            self.prefetch_guess(ctx, &lw.experts, vi, t)?;
+        }
         self.dense(ctx, &a.o_proj, &self.b.attn16, 0, t, &self.b.st, SLOT_TMP * self.t_max, verify)?;
+        if guess && super::simt::guess_at() == 2 {
+            self.prefetch_guess(ctx, &lw.experts, vi, t)?;
+        }
 
         // --- post-attention conv; boundary layers stash their input as a block
         let fuse_post = row_path(t) && super::simt::fuse().post;
@@ -3043,7 +3152,30 @@ impl InklingEngine {
         }
 
         // --- router + experts
-        if (row_path(t) && super::simt::fuse().route) || (verify && super::simt_verify::verify_mode().route) {
+        if let (true, Some(nl)) = (guess && vi + 1 < GUESS_VISITS, next_l) {
+            let nw = &self.w.layers[nl];
+            unsafe {
+                super::simt::router2(
+                    ctx,
+                    &self.b.topk_idx,
+                    &self.b.topk_w,
+                    &self.b.router_logits,
+                    &lw.router,
+                    &lw.router_bias,
+                    &self.b.route_cnt,
+                    dptr(&*self.b.guess_idx) + ((vi + 1) * VERIFY_ROWS * TOP_K * 4) as u64,
+                    &self.b.guess_w,
+                    &self.b.guess_logits,
+                    &nw.router,
+                    &nw.router_bias,
+                    &self.b.guess_cnt,
+                    &self.b.xin,
+                    tc.route_scale,
+                    t,
+                    pdl_on(),
+                )?;
+            }
+        } else if (row_path(t) && super::simt::fuse().route) || (verify && super::simt_verify::verify_mode().route) {
             unsafe {
                 super::simt::router(
                     ctx,
@@ -3113,6 +3245,17 @@ impl InklingEngine {
         }
         }
         let n_assign = t * TOP_K;
+        // The routed experts' down weights into L2 on the prefetch stream:
+        // they stream while the gate/up GEMV reads the guessed experts from
+        // L2 (`GROUT_INKLING_PF_DOWN`). Decode only: on 2-4 verify rows (the
+        // dedup GEMVs) it cost 0.1 ms a round.
+        if guess && t == 1 && super::simt::pf_down() {
+            if let ExpertWeights::Nvfp4 { w2, s2, .. } = &lw.experts {
+                let (h, i) = (HIDDEN as u64, INTERMEDIATE as u64);
+                let ranges = [(dptr(&**w2), h * i / 2), (dptr(&**s2), h * i / 16), (0, 0), (0, 0)];
+                self.prefetch_ranges(dptr(&*self.b.topk_idx), TOP_K, TOP_K, ranges)?;
+            }
+        }
         // Verify runs decode's per-assignment GEMVs, so verify logits track
         // decode's. (The block-scaled prefill kernels pad each expert's one or
         // two verify assignments to a full tile: ~25 vs ~19 ms per speculative
@@ -3635,6 +3778,90 @@ impl InklingEngine {
     /// `upload_inputs`: every op is enqueued on `ctx`'s stream with no host
     /// synchronization or allocation, so with `t == 1` it can be captured as
     /// a CUDA graph. Leaves the last token's raw logits in `b.logits`.
+    /// Index of visit `(l, pass)` in the forward order and the layer of the
+    /// visit after it (none for the last).
+    fn visit_index(&self, l: usize, pass: usize) -> (usize, Option<usize>) {
+        let tc = &self.cfg.text;
+        let lc = &tc.loop_config;
+        let core = lc.core_end - lc.core_start;
+        let vi = if l < lc.core_start {
+            l
+        } else if l < lc.core_end {
+            lc.core_start + pass * core + (l - lc.core_start)
+        } else {
+            lc.core_start + lc.num_passes * core + (l - lc.core_end)
+        };
+        let n = lc.core_start + lc.num_passes * core + (tc.num_hidden_layers - lc.core_end);
+        let next = vi + 1;
+        let nl = if next >= n {
+            None
+        } else if next < lc.core_start {
+            Some(next)
+        } else if next < lc.core_start + lc.num_passes * core {
+            Some(lc.core_start + (next - lc.core_start) % core)
+        } else {
+            Some(lc.core_end + (next - lc.core_start - lc.num_passes * core))
+        };
+        (vi, nl)
+    }
+
+    /// `GROUT_INKLING_GUESS`: L2 prefetch of visit `vi`'s guessed experts
+    /// (NVFP4 layers; decode only).
+    fn prefetch_guess(&self, _ctx: &ExecutionContext, ex: &ExpertWeights, vi: usize, t: usize) -> Result<()> {
+        let g = super::simt::guess_mode();
+        if g == super::simt::Guess::Router || vi == 0 || vi >= GUESS_VISITS {
+            return Ok(());
+        }
+        let up_rows = 2 * INTERMEDIATE as u64;
+        let h = HIDDEN as u64;
+        let i = INTERMEDIATE as u64;
+        let down = g == super::simt::Guess::All;
+        let ranges = match ex {
+            ExpertWeights::Nvfp4 { w13, s13, w2, s2, .. } => [
+                (dptr(&**w13), up_rows * h / 2),
+                (dptr(&**s13), up_rows * h / 16),
+                (dptr(&**w2), if down { h * i / 2 } else { 0 }),
+                (dptr(&**s2), if down { h * i / 16 } else { 0 }),
+            ],
+            // MXFP8 (4 layers): prefetching their gate/up weights too (6 MB
+            // an expert) measured +0.2% (noise), so they are left out.
+            ExpertWeights::Mxfp8 { .. } => return Ok(()),
+        };
+        let gidx = dptr(&*self.b.guess_idx) + (vi * VERIFY_ROWS * TOP_K * 4) as u64;
+        // Verify rows: each row's best `n / t` guesses (Basalt's window
+        // guess), `n` = `GROUT_INKLING_GUESS_N` (default 8) experts in all.
+        let kpr = if t == 1 { TOP_K } else { (super::simt::guess_n() / t).clamp(1, TOP_K) };
+        self.prefetch_ranges(gidx, t * kpr, kpr, ranges)
+    }
+
+    /// Launches `expert_prefetch_k` on the prefetch stream, forked off the
+    /// main stream here (graph capture only; a no-op otherwise).
+    fn prefetch_ranges(&self, gidx: u64, n: usize, kpr: usize, ranges: [(u64, u64); 4]) -> Result<()> {
+        // On the prefetch stream (graph capture only): the bulk prefetches
+        // hold their CTAs until the data lands, so on the main stream the
+        // kernel would stall the chain.
+        let pf = self.pf_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (Some(pf), Some(br)) = (pf, self.branches.as_ref()) else {
+            return Ok(());
+        };
+        let ev = |e: Result<(), cutile::cuda_core::DriverError>| e.map_err(|e| anyhow!("prefetch event failed: {e:?}"));
+        ev(br.pf_fork.record(&self.stream))?;
+        ev(br.pf.wait_event(&br.pf_fork))?;
+        self.pf_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        unsafe { super::simt::expert_prefetch(&pf, gidx, n, kpr, ranges, false) }
+    }
+
+    /// Joins the prefetch stream back into the main one (before the end of a
+    /// captured step).
+    fn join_prefetch(&self) -> Result<()> {
+        if !self.pf_pending.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let br = self.branches.as_ref().context("prefetch without branches")?;
+        br.pf_join.record(&br.pf).map_err(|e| anyhow!("prefetch join failed: {e:?}"))?;
+        self.stream.wait_event(&br.pf_join).map_err(|e| anyhow!("prefetch join failed: {e:?}"))
+    }
+
     pub(super) fn forward_body(
         &self,
         ctx: &ExecutionContext,
@@ -3722,6 +3949,7 @@ impl InklingEngine {
             h = out;
         }
 
+        self.join_prefetch()?;
         // final_input depth attention -> norm -> unembed (last token, or every
         // token in verify mode)
         self.depth_attn(ctx, &self.w.final_query, 1, mask, h, SLOT_BAR, t)?;
@@ -3950,8 +4178,14 @@ impl InklingEngine {
         if let Some(br) = &self.branches {
             let sc = [ExecutionContext::new(br.side[0].clone()), ExecutionContext::new(br.side[1].clone())];
             *self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(sc);
+            *self.pf_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ExecutionContext::new(br.pf.clone()));
         }
         let graph = RawGraph::capture(&self.stream, record);
+        let pf = self.pf_ctx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let (Some(pf), Some(br)) = (pf, &self.branches) {
+            br.pf.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
+            drop(pf);
+        }
         // The branch streams are idle (capture only records): dropping their
         // contexts releases the capture-time leases.
         let sc = self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()).take();

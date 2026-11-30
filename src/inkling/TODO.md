@@ -8,6 +8,12 @@ History.
 ## Open work
 
 Speed (details in the plan table under "Decode and verify breakdown"):
+- Depth-independent decode / verify costs (2026-11-30, section of that name
+  below): expert guess + L2 prefetch, routed down-weight prefetch, two-row
+  NVFP4 GEMVs, two-launch SIMT message gates, down weights before the PDL
+  wait. tg128 230 -> 266 t/s (d4096 219 -> 252, d32768 198 -> 225), verify
+  rounds -2.5 to -5% (plain step in the spec loop -13%). Left: post_attn (~5 us a visit), router into
+  post_attn, verify's dedup MoE and draft.
 - Whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV`, 2026-11-29, see
   "Whole-SIMT decode GEMVs" below): +7-12% decode, KL unchanged. On by
   default since build.rs builds and embeds the cuda-oxide PTX
@@ -459,6 +465,142 @@ Remaining gap to Basalt (264 tok/s, ~3.8 ms): weight streaming (~3.9 ms at
 ~1 TB/s, the GEMV agent), the attention split + merge (~0.6 ms, Basalt fuses
 prepare into it), the loop controllers (~1 ms of `msg_gate_*` + norms on 24
 visits), and the router (cuBLAS, ~3.3 us + top-k 2.4 us per visit).
+
+## Depth-independent decode / verify costs (2026-11-30, `grout-coredecode`)
+
+Goal: the per-step cost every decode step and every verify round pays at any
+depth. Start: tg128 231 t/s (4.32 ms step span, nsys), Basalt 264.
+
+Breakdown first (nsys, default env, per-visit attribution of the step span
+by kernel end times, `target/prof/visits.py` in the workspace): a plain
+visit was ~72.5 us (mix_norm 3, q/k/v GEMVs ~13 at ~1.7 TB/s, prepare 2,
+attention split + merge 6, o_proj 5.7, post_attn 4.5, router (cuBLAS) 3.3,
+`route_topk` 2.2, NVFP4 up 20.5 (24 MB, 1.18 TB/s), down 11.4 (12 MB,
+1.05 TB/s), moe_finish 1.2); a loop visit (24 of 48, message gates) ~92 us:
+the attention-input gate chains (down 3.7 + apply 2.4 + norm 1.8 us) plus a
+join and a re-fork before the projections, and gate 3 before the router.
+So: the experts' "wait -> ids -> weights" latency and the gate chains were
+the two big depth-independent costs.
+
+What went in (each a switch; all default on with the cuda-oxide PTX):
+
+- **Expert guess + L2 prefetch** (`GROUT_INKLING_GUESS=up`, Basalt's
+  guess): `router2_k` runs this visit's router (= `router_k`: GEMV + top-8
+  by the last CTA) and, in 16 more CTAs, the *next* visit's router on this
+  visit's MLP input; its top 8 go to `guess_idx[visit]`. At the next visit,
+  after the attention (`GROUT_INKLING_GUESS_AT=attn`), a third graph stream
+  (`Branches::pf`, joined once at the end of the step) runs
+  `expert_prefetch_k`: `cp.async.bulk.prefetch.L2` of the guessed experts'
+  gate/up weights + scales (24 MB) in 32 KiB pieces. The gate/up GEMV then
+  reads mostly from L2: its attributed time 20.5 -> ~9.6 us.
+  Measured (tg128 d0 / d4096 / d32768): cuBLAS router 235 / 223 / 202 ->
+  guess forked after q/k/v 238 / 222 / 200 (it slows the attention's KV
+  reads), after attention **245 / 232 / 209**, after o_proj 242 / 229 /
+  207. On the main stream instead of its own stream the prefetch kernel
+  stalls the chain (its CTAs live until the bulk copies land): -4%. Also
+  prefetching the down weights (`GUESS=all`): -1%; prefetching the MXFP8
+  layers' experts: +0.2% (noise, left out). Verify rows (`router2_k` over
+  the rows, each row's best `8 / rows`, `GROUT_INKLING_GUESS_VERIFY=4`,
+  `GROUT_INKLING_GUESS_N`): r2 6.06 -> 5.98 ms, r4 7.52 -> 7.45, r8 and
+  16 experts in all no gain.
+- **`router_k` instead of cuBLAS + `route_topk`** (comes with the guess):
+  +0.8% alone (it was neutral on 11-29, before the guess).
+- **Down GEMV weights before the PDL wait** (`moe_down_*_simt`): the expert
+  ids are two launches back (router, then up), so the ids and the first
+  (only) weight batch load before `griddepcontrol.wait`; bit-identical.
+  +1.1% decode. The verify SIMT dedup down kernel does its dedup and an L2
+  prefetch of its rows before the wait the same way.
+- **Two rows per lane group in the NVFP4 expert GEMVs**
+  (`moe_up2_nvfp4_simt`, `moe_down2_nvfp4_simt`, `GROUT_INKLING_MOE_R2`):
+  NVFP4 reads 64 activation bytes per 16 weight bytes, so one row per lane
+  group was load-issue bound (MXFP8, with 2x the weight bytes, streamed
+  faster). The (gate, up) pair shares each activation load (no SwiGLU
+  shuffle); bit-identical. Microbench (L2-defeating) up 17.4 -> 16.5 us;
+  decode +1.7% (247.8 -> 251.8). The same for the verify dedup kernels
+  was 168 registers and lost (r2 6.07 -> 6.25 ms): not kept.
+- **Message gate as two SIMT launches** (`gate_down_k`, `gate_apply_k`;
+  `GROUT_INKLING_GATE2`): `msg_gate_k`'s phases without the grid barriers;
+  the input norm is done by the row's last CTA (counter + a fixed-order sum
+  of the 64 CTAs' partial sums of squares), so a chain is 2 launches
+  instead of 3 (down, apply, `rms_norm_f16out`). Weights in registers
+  before the PDL wait, precise `tanh` (not `tanh.approx`). +2.5% decode
+  (246.2 -> 252.3), verify r2 6.20 -> 6.06, r16 14.00 -> 13.68.
+- **Gate chains feed the projections directly** (`GROUT_INKLING_GATE_CHAIN`):
+  on loop visits the k / v GEMVs follow gates 1 / 2 on their side streams
+  (PDL edges) instead of a join and a re-fork: +0.4% (noise level).
+- **Down weights of the routed experts into L2** (`GROUT_INKLING_PF_DOWN`):
+  right after routing, `expert_prefetch_k` on the prefetch stream with the
+  real ids (`topk_idx`); DRAM is free while the gate/up GEMV reads the
+  guessed experts from L2. 261.4 / 247.6 / 221.7 -> 266.9 / 252.6 / 225.4
+  (+2.1%). Decode only: on 2-4 verify rows it cost ~0.1 ms a round (r2
+  5.99 -> 6.08).
+- **Eager loop visits norm each gate as the branched graph does**: with the
+  two-launch gate, eager steps (no branches: the first decode step, prefill
+  chunks) ran the gates unnormed + `rms_norm_f16out`, a different
+  arithmetic than the captured steps, which broke
+  `session_append_and_rollback_match_replay` (eager first step vs replayed
+  graph steps, bit for bit). Fixed: both run `message_gate_normed`.
+
+Result, interleaved in one GPU hold (`inkling_bench -p 0 -n 128 -r 3`, 2
+rounds, untouched build `base` vs this change, run-to-run noise ~0.5%):
+
+| | tg128 | @ d4096 | @ d32768 |
+|---|--:|--:|--:|
+| base | 229.6 | 219.0 | 198.3 |
+| this change | 266.3 (+16.0%) | 252.0 (+15.1%) | 225.3 (+13.6%) |
+
+(Before the routed down prefetch, against another base run: 231.3 / 219.6
+/ 198.5 -> 261.3 / 247.5 / 221.6.) nsys step span 4.32 -> 3.79 ms before
+the down prefetch (990 -> 890 kernels/step); Basalt's 264 t/s is ~3.79 ms.
+`inkling_bench --spec --ngram off` (3 tasks, 256 tokens, 2 reps, same
+text): rename 382 -> 389, json 336 -> 341, free 253 -> 259 t/s.
+
+Verify rounds (`inkling_verify_bench`, 2.6K, ms, medians, interleaved):
+
+| rows | 1 | 2 | 3 | 4 | 6 | 8 | 16 |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| base | 4.57 | 6.28 | 6.99 | 7.87 | 9.53 | 10.55 | 14.17 |
+| this change (final) | 3.98 | 6.00 | 6.65 | 7.48 | 9.24 | 10.29 | 13.74 |
+
+(2 interleaved pairs, medians of 30 rounds, pairs within 0.03 ms.) Steps on
+the way: before the verify guess and the routed down prefetch 4.05 / 6.06 /
+6.67 / 7.52 / 9.21 / 10.25 / 13.68; the verify guess (<= 4 rows) -0.07 ms
+at r2-r4. `FIXED_MS` (`draft_policy.rs`) re-baked from this build at 2.6K /
+16K / 58K / 140K.
+
+KL against fp32 (wikitext 4K, int8 KV; old = `GROUT_INKLING_GUESS=0
+GROUT_INKLING_GATE2=0`, same binary; the rest is bit-identical): decode
+1.281e-3 / 1.488e-3 (0-1K / 1K-4K) -> 1.264e-3 / 1.428e-3 (final build),
+top-1 97.95 -> 98.15%; verify 1.420e-3 / 1.556e-3 -> 1.418e-3 /
+1.491e-3. Unchanged within noise.
+
+Tests (final build, defaults): `inkling_simt` 9 (the message-gate case
+covers the two-launch gate at 1, 2, 5, 8 rows), `inkling_simt_gemv` 2
+(covers the two-row NVFP4 kernels), `inkling_simt_verify` 2,
+`inkling_kernels` 13, `inkling_rejection` 2, `inkling_mtp` 5 (sampling
+13/18 identical runs), `inkling_sessions` 5, `inkling_prefix_cache` 2 pass.
+`inkling_reference` not run (no reference dump on disk; the KL harness
+covers it).
+
+Tried and dropped (numbers above): q/k/v weight prefetch at the start of a
+visit (`PF_QKV`, -7% / -17% at d0 / d4096: it competes with the gate chains
+and evicts the guess), o_proj weight prefetch after q/k/v (-6%), the
+depth-mix sums of the block states before the PDL wait in
+`mix_norm_k` / `post_attn_k` (-0.7%, as `depth_attn_rows` on 11-27), the
+expert guess on the main stream, the 2-row dedup verify kernels.
+
+Left (largest first):
+- post_attn_k ~4.5-6 us after o_proj (one 768-thread CTA; Basalt's design).
+- `router2_k` ~4.5 us: fold the router into post_attn (redundant row CTAs).
+- Verify: the dedup NVFP4 MoE (r2 ~1.8 ms a round, DRAM-bound on ~14
+  distinct experts), the draft (~1.1 ms: base logits 0.3, f16 layers ~0.4,
+  Markov steps 60 us each over the 102 MB folded head). Q8_0 draft layers
+  (SIMT MMA GEMM, `target/prof/patches/draft_q8.patch` in the workspace)
+  cut a round by 0.14 ms but acceptance fell (tokens/round rename 3.19 ->
+  2.95, free 2.75 -> 2.42, same text): net slower, not kept.
+- A frequency-restricted draft vocabulary would cut the base logits and
+  Markov passes, but the tokenizer's ids are not frequency ordered (" the"
+  is 149876): it needs a measured frequency table.
 
 ## Ideas
 

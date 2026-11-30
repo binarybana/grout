@@ -14,7 +14,7 @@
 
 use crate::gemv::{f16_to_f32, group_sum, ldg_nc_u16, ldg_nc_v4, ldg_v4, pdl_launch, pdl_wait};
 use cuda_device::convert::cvt_f32x2_f16x2;
-use cuda_device::{device, kernel, thread};
+use cuda_device::{device, kernel, ptx_asm, thread};
 
 /// The four int8 values of `w` as f32 (byte 0 first).
 #[inline(always)]
@@ -592,13 +592,17 @@ unsafe fn moe_down_dedup_body<const FMT: u32, const LPR: u32, const NB: usize>(
     rows_per_expert: u32,
     k: u32,
 ) {
-    unsafe {
-        pdl_wait();
-        pdl_launch();
-    }
+    // The expert ids come from the router two launches back (the up GEMV
+    // between), so they are complete when this kernel starts under PDL:
+    // the dedup and an L2 prefetch of the CTA's weight rows run before
+    // `griddepcontrol.wait`.
     let a = thread::blockIdx_x();
     let (e, mut mask) = unsafe { dedup_tokens(idx, a, n_assign, top_k) };
     if mask == 0 {
+        unsafe {
+            pdl_wait();
+            pdl_launch();
+        }
         return;
     }
     let tid = thread::threadIdx_x();
@@ -607,11 +611,20 @@ unsafe fn moe_down_dedup_body<const FMT: u32, const LPR: u32, const NB: usize>(
     let lr = thread::blockIdx_y() * rows_per_cta + tid / LPR;
     let row = (e * rows_per_expert + lr) as usize;
     let ku = k as usize;
-    let (wrow, srow) = if FMT == FMT_NVFP4 {
-        unsafe { (w.add(row * (ku / 2)), s.add(row * (ku / 16))) }
+    let (wrow, srow, wbytes) = if FMT == FMT_NVFP4 {
+        unsafe { (w.add(row * (ku / 2)), s.add(row * (ku / 16)), ku / 2) }
     } else {
-        unsafe { (w.add(row * ku), s.add(row * (ku / 32))) }
+        unsafe { (w.add(row * ku), s.add(row * (ku / 32)), ku) }
     };
+    let mut off = ((lane % LPR) * 128) as usize;
+    while off < wbytes {
+        unsafe { prefetch_l2(wrow.add(off)) };
+        off += LPR as usize * 128;
+    }
+    unsafe {
+        pdl_wait();
+        pdl_launch();
+    }
     let vpc = if FMT == FMT_NVFP4 { 32 } else { 16 };
     let n_it = k / (vpc * LPR);
     let xb = unsafe { (act as *const u8).add((a * nt) as usize * ku * 2) };
@@ -632,6 +645,14 @@ unsafe fn moe_down_dedup_body<const FMT: u32, const LPR: u32, const NB: usize>(
                 }
             }
         }
+    }
+}
+
+/// `prefetch.global.L2` of the line holding `p`.
+#[inline(always)]
+unsafe fn prefetch_l2(p: *const u8) {
+    unsafe {
+        ptx_asm!("prefetch.global.L2 [%0];", in("l") p as u64, clobber("memory"));
     }
 }
 
