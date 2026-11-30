@@ -234,3 +234,53 @@ fn session_speculative_turns_append() -> Result<()> {
     );
     Ok(())
 }
+
+/// The draft head's sliding layers keep rings too (`window + t_max + 16`
+/// rows, 1600 here) and the prefill writes only their last `window`
+/// positions. A speculative session past the wrap (append, then a rollback
+/// to the first prompt's snapshot) must draft exactly as with full draft
+/// caches: with a fixed draft length the rounds are deterministic, so the
+/// tokens and the accepted drafts must match.
+#[test]
+#[ignore = "needs a GPU, the Inkling-2-Mini checkpoint and mtp.safetensors"]
+fn session_draft_rings_match_full_draft_caches() -> Result<()> {
+    let run = |ring: bool| -> Result<Vec<(Vec<u32>, usize, usize, usize)>> {
+        // SAFETY: run with --test-threads 1; both variables are read per load / generation.
+        unsafe {
+            if ring {
+                std::env::remove_var("GROUT_INKLING_KV_RING");
+            } else {
+                std::env::set_var("GROUT_INKLING_KV_RING", "0");
+            }
+            std::env::set_var("GROUT_INKLING_SPEC_K", "7");
+        }
+        let mut engine = InklingEngine::load(&model(), 8192, 512)?;
+        engine.load_mtp()?;
+        unsafe { std::env::remove_var("GROUT_INKLING_KV_RING") };
+        let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/inkling/dspark.rs"))?;
+        let ids = engine.encode(&text)?;
+        let turn1 = ids[..3000].to_vec();
+        // Appends to turn 1's prompt + reply.
+        let mut out = Vec::new();
+        let o1 = engine.generate_ids(&turn1, 96)?;
+        let turn2: Vec<u32> = turn1.iter().chain(&o1.token_ids).chain(&ids[3000..3300]).copied().collect();
+        let o2 = engine.generate_ids(&turn2, 96)?;
+        // Diverges inside turn 2's reply: rolls back to turn 2's snapshot.
+        let turn3: Vec<u32> = turn2.iter().chain(&ids[4000..4100]).copied().collect();
+        let o3 = engine.generate_ids(&turn3, 96)?;
+        for o in [o1, o2, o3] {
+            out.push((o.token_ids, o.spec_rounds, o.spec_accepted, o.cached_tokens));
+        }
+        unsafe { std::env::remove_var("GROUT_INKLING_SPEC_K") };
+        Ok(out)
+    };
+    let full = run(false)?;
+    let ring = run(true)?;
+    for (i, (a, b)) in full.iter().zip(&ring).enumerate() {
+        assert!(a.1 > 0, "turn {i}: no speculative rounds");
+        assert_eq!(a, b, "turn {i}: (tokens, rounds, accepted, cached) differ");
+        eprintln!("turn {i}: {} tokens, {} rounds, {} drafts accepted, {} cached", a.0.len(), a.1, a.2, a.3);
+    }
+    assert!(ring[1].3 > 3000 && ring[2].3 > 3000, "later turns did not reuse the session");
+    Ok(())
+}

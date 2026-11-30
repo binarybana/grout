@@ -281,14 +281,16 @@ timing every size at startup (`src/inkling/draft_policy.rs`).
 `GROUT_INKLING_SPEC_K=<0..7>` fixes the count instead.
 
 It is on by default (`--no-mtp` disables it, `--mtp` makes a missing head an
-error). Without `mtp.safetensors`, or when its draft context K/V (12 KiB per
-token) would not fit next to the KV caches at a long `--max-seq-len`, the
-engine logs `speculative decoding off: ...` and decodes plainly. On
+error). Without `mtp.safetensors`, or when the head (~0.9 GiB plus 4.5 KiB per
+token of context: the global draft layer's K/V and RoPE tables; the two
+sliding-window draft layers keep fixed rings) would not fit next to the KV
+caches at a long `--max-seq-len`, the engine logs `speculative decoding off: ...` and decodes plainly. On
 `grout-server` at its T=1 default (2026-11-29, 18 seeded summarize / explain
 requests on 2.5K-59K-token prompts, 512 tokens out) decode runs at 208 vs 152
 t/s (geomean; 1.06x-2.1x per request); on free-form prose, where few drafts
 are accepted, it stays within 3% of plain decoding. Prefill is
-~2.6% slower (the draft context is written for every prompt token).
+~1.5% slower (the draft context is written for every prompt token; its
+sliding-window layers only for the last 1024).
 
 ### Validating against transformers
 
@@ -353,9 +355,10 @@ thanks to the sliding-window rings).
   (no top-k / top-p / min-p) decode speculatively with the DSpark drafter, sampled
   ones by exact rejection sampling (same distribution as plain sampling), falling
   back to plain decode steps where rounds don't pay; `--no-mtp` disables it. The
-  draft head is skipped, with a log line, when `mtp.safetensors` is missing or its
-  context K/V (12 KiB per token) doesn't fit next to a long `--max-seq-len` (on a
-  32 GB card with ~4 GB of desktop use, the limit is around 150K).
+  draft head is skipped, with a log line, when `mtp.safetensors` is missing or it
+  doesn't fit next to a long `--max-seq-len` (4.5 KiB per token; on a 32 GB card
+  with ~3.5 GB of desktop use the limit is around 230K, ~310K with
+  `--prefill-chunk 2048`).
 - Prefix caching: requests run one at a time on the engine's session reuse
   (`generate_ids` keeps its caches; see src/inkling/TODO.md). A prompt that extends the
   previous prompt plus reply (an agent loop) prefills only the new tokens. One that

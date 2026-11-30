@@ -47,11 +47,16 @@ Features and capacity:
 - The >500K-token session (int8 KV should fit to ~600K). Plan and commands
   under History, "KV cache space". MTP turns itself off there (see "MTP on
   by default" under History).
-- DSpark draft KV at long context: f16 `[8, max_seq, 128]` x 3 layers (12
-  KiB/token) caps default-on MTP at ~150K on a 32 GB card next to the
-  desktop. Rings for its sliding layers 0 and 2 plus int8 for layer 1 (~2
-  KiB/token) would keep it on to ~400K. Also: chunk the LM-head fold in
-  `load_mtp` (1.1 GiB transient f16 unembedding + f32 result).
+- MTP at long context: the draft's sliding layers have rings now (History,
+  "DSpark draft KV rings"); default-on MTP reaches ~230K (~310K with
+  `--prefill-chunk 2048`) on a 32 GB card next to 3.5 GB of desktop use.
+  ~400K is not reachable from the draft side: at 393216 the target alone
+  leaves 0.98 GiB free, less than the head's fixed ~0.9 GiB plus the 1.5 GiB
+  `MTP_RESERVE`. Int8 for the global draft layer would add only ~25K.
+  What would: a smaller target footprint (prefill activations scale with
+  the chunk: ~1.5 GiB from 4096 -> 2048; the 16.5 KiB/token int8 global KV),
+  or a smaller reserve. Also: chunk the LM-head fold in `load_mtp` (1.1 GiB
+  transient f16 unembedding + f32 result).
 - Device-side top-p / min-p (those requests still decode on the host path,
   ~21% slower, without speculation).
 - Batched decode across sessions (agentic plan item 6), shared-prefix
@@ -800,6 +805,63 @@ defaults inventory 5/5 (3.0-4.8 s), ledger 5/5 (6.6-8.5 s).
 The remaining 2-3% on free prose is the probes (3 rounds of 13.6 ms for
 ~1.8 tokens each after every plain run).
 
+## DSpark draft KV rings (done 2026-11-29)
+
+The draft head has 3 layers (`mtp_config`): 0 and 2 sliding (window 1024,
+`local_layer_ids`), 1 global. The draft context K/V was f16
+`[8, max_seq, 128]` for all three (12 KiB/token + 0.5 KiB of RoPE tables).
+Now the sliding layers keep rings like the target's: position `p` at row
+`p % ring`, `ring = window + t_max + VERIFY_ROWS` rounded to 64-row key
+tiles (5184 at `t_max` 4096, 40 MiB for both layers; `draft_ring_rows`).
+`head_norm_rope` stores at `p % ring`, `draft_attn_split` reads cache tile
+`jt % ring_tiles` with logical-position masks; the global layer passes
+`NO_RING`. `GROUT_INKLING_KV_RING=0` turns these rings off too.
+- Sizing: the draft at anchor `p` reads keys `p - 1024 .. p + 8` (it writes
+  its block's own 8 first); one launch writes at most a `t_max` prefill
+  chunk or a 16-row commit (stale rows past the accepted ones land far
+  behind the window), so `window + 16` would do. The extra `t_max` keeps
+  prefix snapshots alive as long as the target's rings do:
+  `note_kv_write` also asks `draft_ring_keeps` (resume at `pos` needs
+  `pos - 1024 ..`, the draft / commit write up to 16 rows past `end`), and
+  with this size the target's rule is always the stricter one.
+- Prefill writes only the sliding layers' last `window` positions of each
+  `feed` (`write_draft_context(.., feed_end)`): drafting resumes at the
+  feed's end (the next token, or a snapshot there; snapshots are only taken
+  at feed ends), so earlier rows are never read, with or without rings.
+  The row offset reaches `mix_rmsnorm` / `head_norm_rope` as f32
+  (`hint_free`): as an i32 its divisibility hint keyed new JIT variants, and
+  the first 2.5K / 16K prompts of a server A/B stalled (2054 vs 8991 t/s
+  prefill).
+- Bytes: 12.5 -> 4.5 KiB/token (global layer K/V + RoPE tables), plus the
+  fixed rings; `mtp_device_bytes` estimates 1.93 GiB at 229376 vs 1.91
+  measured. Cutoff of `Auto` with 3.5 GB of desktop GPU use: ~172K ->
+  ~231K at the default chunk (229376 loads it with 3.54 GiB free; 237568
+  skips it: "needs 1.97 GiB ... 3.35 GiB free"); with `--prefill-chunk 2048`
+  294912 loads it (4.00 -> 1.87 GiB free), cutoff ~313K.
+- Tests: `inkling_mtp::draft_ring_matches_full_draft_caches` (3000-token
+  prompt at `t_max` 512, ring 1600: 48 low-level draft / verify / commit
+  rounds, drafts, draft hidden rows and base logits bit-identical to full
+  draft caches; a deliberately wrong ring index fails it in round 0) and
+  `inkling_sessions::session_draft_rings_match_full_draft_caches` (fixed
+  `GROUT_INKLING_SPEC_K=7`, three turns past the wrap with append and a
+  rollback to a snapshot: tokens, rounds and accepted drafts identical).
+- Server, `--max-seq-len 147456 --mtp`, 136825-token needle prompt, greedy,
+  two runs per arm interleaved: old head (lokvnmvx) prefill 6046 / 6031 t/s,
+  rings 6349 / 6336, `--no-mtp` 6442 / 6427. The head's prefill cost drops
+  from 6.2% to 1.4% (it was "2.6% slower" on the 2-59K A/B prompts).
+  Decode identical: 215 tokens, 41 DSpark rounds at 2.56 tok/round, same
+  text, 177.5 vs 176.5-178.1 t/s (`--no-mtp` 152).
+- Long context, `--max-seq-len 229376` (MTP off there before), 213797-token
+  needle prompt: MTP 176.1 t/s (2.32 tok/fwd, DSpark 3.20 tok/round, 22%
+  plain) vs `--no-mtp` 129.0 t/s; prefill 5345 vs 5347 t/s; both answer
+  all three needle questions (TANGERINE-4471, Odalys Fenwick, Juniper).
+- Server A/B at the defaults (65536, MTP auto), old head (lokvnmvx) vs
+  rings, ABBA, 18 seeded T=1 requests (2.5-59K-token code / prose, 512
+  out): decode geomean 230.2 vs 233.1 t/s, prefill geomean 8475 vs 8640
+  t/s; the head takes 1.23 instead of 1.69 GiB.
+- Not done: int8 for the global draft layer (4 -> ~2 KiB/token, ~+25K of
+  cutoff); see Open work for what limits MTP at long context.
+
 ## MTP on by default (done 2026-11-29)
 
 `grout-server` and `grout` load the DSpark head by default (`MtpMode`,
@@ -810,7 +872,8 @@ and the config's `mtp_config` exist and it fits, else logs one
 itself fails). The CLI skips it silently for top-k / top-p / min-p.
 - Fit: `mtp_device_bytes` estimates what the head keeps (file size + folded
   head + RoPE tables + 12 KiB/token draft KV + staging; 2.66 GiB estimated vs
-  2.66 measured at 147456) and `Auto` requires `cuMemGetInfo` free memory
+  2.66 measured at 147456; 4.5 KiB/token since the draft rings, 1.93 vs 1.91
+  measured at 229376) and `Auto` requires `cuMemGetInfo` free memory
   after the target's load to cover it plus 1.5 GiB (`MTP_RESERVE`, which also
   covers the fold's 1.1 GiB transient). With ~3.7 GB of desktop GPU use:
   131072 and 147456 load it (139K-token prompt + 256 tokens served, 2.0 GB
@@ -1077,8 +1140,8 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
 - Offload old KV pages to host memory, or use sparse / top-k page selection
   for the global layers, if quantization alone isn't enough.
 - Smaller footprint elsewhere at long context: the prefill chunk (~2 GB of
-  activations at 4096; also sizes the rings), the DSpark draft KV (its
-  sliding layers 0 and 2 could use rings too, and layer 1 is 4 KiB/token).
+  activations at 4096; also sizes the rings), the DSpark draft KV (rings
+  done; the global layer 1 is 4 KiB/token f16, int8 would make it ~2).
 - Decode cost at 1M: global attention reads all of that KV every token
   (113 tok/s at 128K with int8). Re-tune the split counts for long contexts.
 

@@ -1621,14 +1621,16 @@ impl InklingEngine {
     /// sliding ring holds the last `ring` positions, so resuming at a
     /// snapshot `pos` needs positions `pos - window + 1..pos` intact: once
     /// anything at or past `pos + ring - window + 1` is written, the
-    /// snapshot can no longer be resumed and is dropped.
+    /// snapshot can no longer be resumed and is dropped. The draft head's
+    /// rings follow the same rule (`draft_ring_keeps`).
     pub(super) fn note_kv_write(&mut self, end: usize) {
-        let Some(ring) = self.sliding_ring else { return };
         let window = self.cfg.text.sliding_window_size;
-        let keep = |s: &ConvSnapshot| end <= s.pos + ring - window + 1;
+        let ring = self.sliding_ring;
         let mut i = 0;
         while i < self.snapshots.len() {
-            if keep(&self.snapshots[i]) {
+            let pos = self.snapshots[i].pos;
+            let keep = ring.is_none_or(|r| end <= pos + r - window + 1) && self.draft_ring_keeps(pos, end);
+            if keep {
                 i += 1;
             } else {
                 let s = self.snapshots.remove(i);
@@ -3896,10 +3898,11 @@ impl InklingEngine {
         ensure!(!tokens.is_empty(), "prefill needs at least one token");
         if self.dspark.is_some() {
             // The draft's context K/V is written from each chunk's taps.
+            let end = self.pos + tokens.len();
             for chunk in tokens.chunks(self.t_max) {
                 let pos0 = self.pos;
                 self.forward_chunk(chunk, None)?;
-                self.write_draft_context(pos0, chunk.len())?;
+                self.write_draft_context(pos0, chunk.len(), end)?;
             }
             return Ok(());
         }
@@ -4012,11 +4015,12 @@ impl InklingEngine {
             let gpu = (|| -> Result<()> {
                 let take = || empty_rx.recv().map_err(|_| anyhow!("logits worker exited"));
                 let (mut buf, mut batch_pos, mut filled) = (take()?, self.pos, 0usize);
+                let end = self.pos + tokens.len();
                 for chunk in tokens.chunks(self.t_max) {
                     let pos0 = self.pos;
                     self.forward_chunk(chunk, None)?;
                     if self.dspark.is_some() {
-                        self.write_draft_context(pos0, chunk.len())?;
+                        self.write_draft_context(pos0, chunk.len(), end)?;
                     }
                     // `forward_chunk` normalized only the last row; the final
                     // depth attention output of every row is still in

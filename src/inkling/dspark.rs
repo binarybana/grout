@@ -62,7 +62,7 @@ use super::dspark_kernels::{
     markov_logits_argmax, markov_step, mix_rmsnorm, silu_mul,
 };
 use super::engine::{
-    ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph, dptr, kerr,
+    ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph, dptr, hint_free, kerr,
 };
 use super::kernels::{embed_norm, q8_dequant};
 use super::weights::{self, DTensor, MtpWeights};
@@ -150,6 +150,20 @@ const ATTN_SPLITS: usize = 16;
 const Q_ROWS: usize = 16;
 const LOGITS_BR: usize = 64;
 
+/// `ring` / `ring_tiles` of a draft cache that never wraps.
+const NO_RING: i32 = 1 << 30;
+
+/// Rows of a sliding draft layer's KV ring. The draft at anchor `p` reads
+/// keys `p - window .. p + 8`; one launch writes at most `t_max` context
+/// rows (a prefill chunk) or a 16-row commit. Sized like the target's rings
+/// (`window + t_max`) plus a verify block, so a prefix snapshot survives at
+/// least as long as the target's rings allow (`draft_ring_keeps`), rounded
+/// up to whole key tiles (`draft_attn_split` reads `ATTN_BN`-row tiles,
+/// which must not straddle the wrap).
+fn draft_ring_rows(window: usize, t_max: usize) -> usize {
+    (window + t_max + VERIFY_ROWS).next_multiple_of(ATTN_BN)
+}
+
 /// The loaded draft head and its device state.
 pub struct Dspark {
     w: MtpWeights,
@@ -164,8 +178,12 @@ pub struct Dspark {
     /// neox RoPE tables `[max_seq, HEAD_DIM / 2]`.
     cos: DTensor<f32>,
     sin: DTensor<f32>,
-    /// Per draft layer `[NUM_KV_HEADS, max_seq, HEAD_DIM]` K and V.
+    /// Per draft layer `[NUM_KV_HEADS, rows, HEAD_DIM]` K and V: position
+    /// `p` at row `p % ring[l]`. Sliding layers keep a ring of
+    /// `draft_ring_rows`; the global layer keeps every position.
     cache: Vec<(DTensor<f16>, DTensor<f16>)>,
+    /// Per draft layer: cache rows (`max_seq` for a full cache).
+    ring: [usize; MTP_LAYERS],
     // Block activations.
     x: DTensor<f32>,
     dx: DTensor<f32>,
@@ -356,11 +374,12 @@ impl InklingEngine {
         };
         let (cos, sin) = (upload(cos)?, upload(sin)?);
 
+        let ring = self.draft_cache_rows()?;
         let mut cache = Vec::with_capacity(MTP_LAYERS);
-        for _ in 0..MTP_LAYERS {
+        for &rows in &ring {
             cache.push((
-                zeros_f16(&[NUM_KV_HEADS, max_seq, HEAD_DIM])?,
-                zeros_f16(&[NUM_KV_HEADS, max_seq, HEAD_DIM])?,
+                zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
             ));
         }
         let nb = vocab.div_ceil(LOGITS_BR);
@@ -374,6 +393,7 @@ impl InklingEngine {
             cos,
             sin,
             cache,
+            ring,
             x: zeros_f32(&[MTP_BLOCK, HIDDEN])?,
             dx: zeros_f32(&[MTP_BLOCK, HIDDEN])?,
             y16: zeros_f16(&[MTP_BLOCK, HIDDEN])?,
@@ -411,10 +431,40 @@ impl InklingEngine {
         Ok(())
     }
 
+    /// Cache rows of each draft layer: a ring of `draft_ring_rows` for the
+    /// sliding layers (unless `GROUT_INKLING_KV_RING=0`, or the ring would
+    /// not be shorter than `max_seq`), `max_seq` for the global one.
+    fn draft_cache_rows(&self) -> Result<[usize; MTP_LAYERS]> {
+        let m = self.cfg.validate_mtp()?;
+        let ring_enabled = std::env::var("GROUT_INKLING_KV_RING").as_deref() != Ok("0");
+        let ring = draft_ring_rows(m.sliding_window_size, self.t_max);
+        let mut rows = [self.max_seq; MTP_LAYERS];
+        for &l in &m.local_layer_ids {
+            if ring_enabled && ring < self.max_seq {
+                rows[l] = ring;
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Whether a prefix snapshot at `pos` still has its draft context once
+    /// the KV writes reach (excluding) `end` (see `note_kv_write`): drafting
+    /// from `pos` reads keys `pos - window ..` of the sliding layers, and the
+    /// draft and commit phases write up to `VERIFY_ROWS` rows past `end`.
+    /// Always true without the draft or its rings.
+    pub(super) fn draft_ring_keeps(&self, pos: usize, end: usize) -> bool {
+        let Some(d) = &self.dspark else { return true };
+        d.window
+            .iter()
+            .zip(&d.ring)
+            .all(|(&w, &r)| w == 0 || r >= self.max_seq || end + VERIFY_ROWS <= pos + r - w)
+    }
+
     /// Device memory the draft head keeps once loaded, and the transient
     /// extra `load_mtp` needs for the LM-head fold (f16 unembedding + f32
     /// result): weights (about the file size), folded head, RoPE tables, the
-    /// f16 context K/V of all 3 draft layers (12 KiB per token) and staging.
+    /// f16 context K/V (4 KiB per token for the global draft layer plus the
+    /// two sliding layers' fixed rings, `draft_cache_rows`) and staging.
     pub fn mtp_device_bytes(&self) -> Result<(u64, u64)> {
         let file = std::fs::metadata(self.model_dir().join("mtp.safetensors"))?.len();
         let vocab = self.cfg.text.unpadded_vocab_size as u64;
@@ -422,7 +472,7 @@ impl InklingEngine {
         let (h, rank, kvd) = (HIDDEN as u64, MTP_RANK as u64, KV_DIM as u64);
         let folded = vocab * rank * 2 + vocab * 4 + MTP_BLOCK as u64 * vocab * 4;
         let rope = max_seq * HEAD_DIM as u64 * 4;
-        let ctx_kv = MTP_LAYERS as u64 * 2 * max_seq * kvd * 2;
+        let ctx_kv: u64 = self.draft_cache_rows()?.iter().map(|&r| 2 * r as u64 * kvd * 2).sum();
         let staging = t_max * (h * 2 + 2 * kvd * 4)
             + (Q_ROWS.max(self.t_max) * (NUM_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM * 2) as u64;
         let scratch = vocab * h * 2 + vocab * rank * 4;
@@ -432,7 +482,7 @@ impl InklingEngine {
     /// Loads the draft head per `mode`. `Auto` skips it, with a log line,
     /// when `mtp.safetensors` or the config's `mtp_config` is missing, when
     /// it would leave less than `MTP_RESERVE` of device memory free (long
-    /// `max_seq`: the draft context K/V is 12 KiB per token), or when the
+    /// `max_seq`: the global draft layer's K/V is 4 KiB per token), or when the
     /// load fails. Returns whether it is loaded.
     pub fn load_mtp_mode(&mut self, mode: MtpMode) -> Result<bool> {
         if mode == MtpMode::Off {
@@ -464,7 +514,7 @@ impl InklingEngine {
         if free < keep + MTP_RESERVE.max(scratch) {
             return skip(format!(
                 "the draft head needs {:.2} GiB at --max-seq-len {} and {:.2} GiB of device memory is free \
-                 (keeping {:.2} GiB spare); a shorter --max-seq-len enables it",
+                 (keeping {:.2} GiB spare); a shorter --max-seq-len (or --prefill-chunk) enables it",
                 gib(keep),
                 self.max_seq,
                 gib(free),
@@ -660,6 +710,7 @@ impl InklingEngine {
         r: usize,
         w: &Tensor<f16>,
         row_idx: i32,
+        src_row0: usize,
         src_step: i32,
         out_chunk0: usize,
         rows: usize,
@@ -677,7 +728,7 @@ impl InklingEngine {
                 a[3],
                 &*self.b.spec,
                 row_idx,
-                0i32,
+                hint_free(src_row0),
                 src_step,
                 0i32,
                 out_chunk0 as i32,
@@ -694,12 +745,19 @@ impl InklingEngine {
     }
 
     /// Draft context K/V for taps rows `0..rows` at positions
-    /// `b.spec[SPEC_CTX_POS] ..`, in every draft layer.
-    fn write_ctx_body(&self, ctx: &ExecutionContext, rows: usize, pos_slot: usize) -> Result<()> {
+    /// `b.spec[pos_slot] ..`, in every draft layer; the sliding layers skip
+    /// rows before `sliding_from` (prefill: rows no later draft reads).
+    fn write_ctx_body(&self, ctx: &ExecutionContext, rows: usize, pos_slot: usize, sliding_from: usize) -> Result<()> {
         let d = self.dsp()?;
         for (l, lw) in d.w.layers.iter().enumerate() {
-            self.mix(ctx, &d.ctx16, l, &lw.dflare_norm, -1, 1, 0, rows)?;
-            self.gemm(ctx, &lw.wkv_ctx, 2 * KV_DIM, HIDDEN, &d.ctx16, 0, rows, dptr(&d.ctxkv))?;
+            let t0 = if d.window[l] > 0 { sliding_from.min(rows) } else { 0 };
+            let n = rows - t0;
+            if n == 0 {
+                continue;
+            }
+            self.mix(ctx, &d.ctx16, l, &lw.dflare_norm, -1, t0, 1, 0, n)?;
+            self.gemm(ctx, &lw.wkv_ctx, 2 * KV_DIM, HIDDEN, &d.ctx16, 0, n, dptr(&d.ctxkv))?;
+            let ring = if d.ring[l] < self.max_seq { d.ring[l] as i32 } else { NO_RING };
             unsafe {
                 head_norm_rope(
                     &*d.q16,
@@ -712,10 +770,12 @@ impl InklingEngine {
                     &*d.sin,
                     &*self.b.spec,
                     pos_slot as i32,
+                    hint_free(t0),
+                    ring,
                     0i32,
                     d.eps,
                 )
-                .grid((rows as u32, (2 * NUM_KV_HEADS) as u32, 1))
+                .grid((n as u32, (2 * NUM_KV_HEADS) as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("head_norm_rope"))?;
@@ -724,14 +784,19 @@ impl InklingEngine {
     }
 
     /// Writes the draft context for the last `rows` tokens forwarded (taps
-    /// rows `0..rows`), which start at position `pos0`. Eager.
-    pub(super) fn write_draft_context(&mut self, pos0: usize, rows: usize) -> Result<()> {
+    /// rows `0..rows`), which start at position `pos0`, as a prefill that
+    /// ends at `feed_end`. The sliding layers write only positions from
+    /// `feed_end - window` on: drafting resumes at `feed_end` (the next
+    /// token or a snapshot there) and never reads further back. Eager.
+    pub(super) fn write_draft_context(&mut self, pos0: usize, rows: usize, feed_end: usize) -> Result<()> {
         ensure!(rows <= self.t_max, "context rows {rows} > t_max");
+        let window = self.dsp()?.window.iter().copied().max().unwrap_or(0);
+        let sliding_from = feed_end.saturating_sub(window).saturating_sub(pos0);
         let mut spec = [0i32; 4];
         spec.copy_from_slice(&self.spec_host[..4]);
         spec[SPEC_CTX_POS] = pos0 as i32;
         self.upload_spec(spec, None, None)?;
-        self.eager(|ctx| self.write_ctx_body(ctx, rows, SPEC_CTX_POS))
+        self.eager(|ctx| self.write_ctx_body(ctx, rows, SPEC_CTX_POS, sliding_from))
     }
 
     /// The draft forward and Markov sampling for the anchor in `b.ids[0]` at
@@ -753,6 +818,7 @@ impl InklingEngine {
             MTP_LAYERS,
             &d.w.markov_norm,
             SPEC_FRNN_ROW as i32,
+            0,
             0,
             HIDDEN / CH,
             MTP_BLOCK,
@@ -808,6 +874,11 @@ impl InklingEngine {
             add_norm(&lw.input_norm, &d.y16, l > 0, 0)?;
             self.gemm(ctx, &lw.wqkv, QKV_COLS, HIDDEN, &d.y16, 0, MTP_BLOCK, dptr(&d.qkv))?;
             let (kc, vc) = (&d.cache[l].0, &d.cache[l].1);
+            let (ring, ring_tiles) = if d.ring[l] < self.max_seq {
+                (d.ring[l] as i32, (d.ring[l] / ATTN_BN) as i32)
+            } else {
+                (NO_RING, NO_RING)
+            };
             unsafe {
                 head_norm_rope(
                     &*d.q16,
@@ -820,6 +891,8 @@ impl InklingEngine {
                     &*d.sin,
                     &*self.b.spec,
                     SPEC_ANCHOR_POS as i32,
+                    0f32,
+                    ring,
                     NUM_HEADS as i32,
                     eps,
                 )
@@ -838,6 +911,7 @@ impl InklingEngine {
                     &*self.b.spec,
                     SPEC_ANCHOR_POS as i32,
                     d.window[l] as i32,
+                    ring_tiles,
                     (NUM_HEADS / NUM_KV_HEADS) as i32,
                     scale,
                 )
@@ -956,7 +1030,7 @@ impl InklingEngine {
         match phase {
             Phase::Commit => {
                 self.conv_commit(ctx)?;
-                self.write_ctx_body(ctx, rows, SPEC_CTX_POS)
+                self.write_ctx_body(ctx, rows, SPEC_CTX_POS, 0)
             }
             Phase::Draft => self.draft_body(ctx, rows),
             Phase::Verify => self.forward_body(
@@ -978,7 +1052,7 @@ impl InklingEngine {
                     },
                     None,
                 )?;
-                self.write_ctx_body(ctx, 1, SPEC_STEP_POS)
+                self.write_ctx_body(ctx, 1, SPEC_STEP_POS, 0)
             }
         }
     }
@@ -1071,7 +1145,7 @@ impl InklingEngine {
         self.eager(|ctx| {
             self.conv_commit(ctx)?;
             if self.dspark.is_some() {
-                self.write_ctx_body(ctx, n, SPEC_CTX_POS)?;
+                self.write_ctx_body(ctx, n, SPEC_CTX_POS, 0)?;
             }
             Ok(())
         })?;
