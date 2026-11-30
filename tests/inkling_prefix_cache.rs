@@ -111,6 +111,9 @@ fn run(mtp: bool) -> Result<()> {
     let mut e = InklingEngine::load(&model_dir(), 8192, 4096)?;
     if mtp {
         e.load_mtp()?;
+        // Fixed draft-policy costs: the same rounds (and so the same rounding)
+        // every run, so the bounds below see one reproducible case.
+        e.set_deterministic(true);
     }
     let tag = if mtp { "mtp" } else { "plain" };
     let p1 = e.encode(&e.render_prompt("Write a short poem about the sea, then explain its meter."))?;
