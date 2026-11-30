@@ -121,7 +121,9 @@ struct Blk {
 }
 
 #[inline(always)]
-unsafe fn load_blk(k8: *const u8, ks: *const u8, v8: *const u8, vs: *const u8, key0: usize, g: usize, c: usize) -> Blk {
+unsafe fn load_blk(k8: *const u8, ks: *const u8, v8: *const u8, vs: *const u8, key0: usize, g: usize, c: usize, half: bool) -> Blk {
+    // `half` (timing study): only the first 64 bytes of each K / V row.
+    let h2 = if half { 0 } else { 64 };
     let kb = unsafe { k8.add(key0 * 128) };
     let vb = unsafe { v8.add(key0 * 128) };
     let ksb = unsafe { ks.add(key0 * 4) };
@@ -129,19 +131,19 @@ unsafe fn load_blk(k8: *const u8, ks: *const u8, v8: *const u8, vs: *const u8, k
     let k = [
         [
             unsafe { ldg_nc_v4(kb.add(g * 128 + 16 * c)) },
-            unsafe { ldg_nc_v4(kb.add(g * 128 + 64 + 16 * c)) },
+            unsafe { ldg_nc_v4(kb.add(g * 128 + h2 + 16 * c)) },
         ],
         [
             unsafe { ldg_nc_v4(kb.add((8 + g) * 128 + 16 * c)) },
-            unsafe { ldg_nc_v4(kb.add((8 + g) * 128 + 64 + 16 * c)) },
+            unsafe { ldg_nc_v4(kb.add((8 + g) * 128 + h2 + 16 * c)) },
         ],
     ];
     let k0 = 2 * c;
     let v = [
-        [unsafe { ldg_nc_v2(vb.add(k0 * 128 + 8 * g)) }, unsafe { ldg_nc_v2(vb.add(k0 * 128 + 64 + 8 * g)) }],
-        [unsafe { ldg_nc_v2(vb.add((k0 + 1) * 128 + 8 * g)) }, unsafe { ldg_nc_v2(vb.add((k0 + 1) * 128 + 64 + 8 * g)) }],
-        [unsafe { ldg_nc_v2(vb.add((k0 + 8) * 128 + 8 * g)) }, unsafe { ldg_nc_v2(vb.add((k0 + 8) * 128 + 64 + 8 * g)) }],
-        [unsafe { ldg_nc_v2(vb.add((k0 + 9) * 128 + 8 * g)) }, unsafe { ldg_nc_v2(vb.add((k0 + 9) * 128 + 64 + 8 * g)) }],
+        [unsafe { ldg_nc_v2(vb.add(k0 * 128 + 8 * g)) }, unsafe { ldg_nc_v2(vb.add(k0 * 128 + h2 + 8 * g)) }],
+        [unsafe { ldg_nc_v2(vb.add((k0 + 1) * 128 + 8 * g)) }, unsafe { ldg_nc_v2(vb.add((k0 + 1) * 128 + h2 + 8 * g)) }],
+        [unsafe { ldg_nc_v2(vb.add((k0 + 8) * 128 + 8 * g)) }, unsafe { ldg_nc_v2(vb.add((k0 + 8) * 128 + h2 + 8 * g)) }],
+        [unsafe { ldg_nc_v2(vb.add((k0 + 9) * 128 + 8 * g)) }, unsafe { ldg_nc_v2(vb.add((k0 + 9) * 128 + h2 + 8 * g)) }],
     ];
     let ks = [unsafe { ldg_nc_v2(ksb.add(8 * c)) }, unsafe { ldg_nc_v2(ksb.add(32 + 8 * c)) }];
     let vs = [unsafe { ldg_nc_v2(vsb.add(8 * c)) }, unsafe { ldg_nc_v2(vsb.add(32 + 8 * c)) }];
@@ -172,6 +174,8 @@ unsafe fn attn_i8_body(
     list: *const u32,
     cnt: *const u32,
     list_cap: u32,
+    hi_mode: u32,
+    hi_local: u32,
 ) {
     let tid = thread::threadIdx_x() as usize;
     let wi = tid / 32;
@@ -217,12 +221,17 @@ unsafe fn attn_i8_body(
     let mut cur = Blk { k: [[[0; 4]; 2]; 2], v: [[[0; 2]; 2]; 4], ks: [[0; 2]; 2], vs: [[0; 2]; 2] };
     let first = if nblk > 0 { tile_at(jt0) * 64 + 16 * wi } else { 0 };
     let early = !sparse && nblk > 0 && (first + 16) as i32 <= pos0;
+    // Precision emulation: key tiles before `hi_thr` keep only the high
+    // nibble of their K (`hi_mode & 1`) / V (`& 2`) codes (`16 (c >> 4) + 8`);
+    // `& 4`: they load only half of each row (timing only, wrong values).
+    let hi_thr = if hi_mode != 0 && tile_end > hi_local as usize { tile_end - hi_local as usize } else { 0 };
+    let half_at = |key: usize| -> bool { hi_mode & 4 != 0 && key / 64 < hi_thr };
     if early {
-        cur = unsafe { load_blk(k8h, ksh, v8h, vsh, first, g, c) };
+        cur = unsafe { load_blk(k8h, ksh, v8h, vsh, first, g, c, half_at(first)) };
     }
     unsafe { pdl_wait() };
     if nblk > 0 && !early {
-        cur = unsafe { load_blk(k8h, ksh, v8h, vsh, first, g, c) };
+        cur = unsafe { load_blk(k8h, ksh, v8h, vsh, first, g, c, half_at(first)) };
     }
 
     // Rows g and g + 8 of this row tile.
@@ -258,7 +267,6 @@ unsafe fn attn_i8_body(
     }
     let sl = scale * LOG2E;
 
-
     let mut m = [NEG; 2];
     let mut l = [0.0f32; 2];
     let mut o = [[0.0f32; 4]; 16];
@@ -267,7 +275,34 @@ unsafe fn attn_i8_body(
         let key0 = tile_at(jt0 + i) * 64 + 16 * wi;
         // Prefetch the next block (the last one again at the end).
         let ni = if i + 1 < nblk { i + 1 } else { i };
-        let nxt = unsafe { load_blk(k8h, ksh, v8h, vsh, tile_at(jt0 + ni) * 64 + 16 * wi, g, c) };
+        let nkey = tile_at(jt0 + ni) * 64 + 16 * wi;
+        let nxt = unsafe { load_blk(k8h, ksh, v8h, vsh, nkey, g, c, half_at(nkey)) };
+        if key0 / 64 < hi_thr {
+            if hi_mode & 1 != 0 {
+                #[unroll]
+                for a in 0..2usize {
+                    #[unroll]
+                    for b in 0..2usize {
+                        #[unroll]
+                        for e in 0..4usize {
+                            cur.k[a][b][e] = (cur.k[a][b][e] & 0xF0F0_F0F0) | 0x0808_0808;
+                        }
+                    }
+                }
+            }
+            if hi_mode & 2 != 0 {
+                #[unroll]
+                for a in 0..4usize {
+                    #[unroll]
+                    for b in 0..2usize {
+                        #[unroll]
+                        for e in 0..2usize {
+                            cur.v[a][b][e] = (cur.v[a][b][e] & 0xF0F0_F0F0) | 0x0808_0808;
+                        }
+                    }
+                }
+            }
+        }
 
         // S = Q K^T, one accumulator per scale group.
         let mut s = [[0.0f32; 4]; 2];
@@ -544,13 +579,15 @@ pub unsafe fn attn_decode_i8(
     list: *const u32,
     cnt: *const u32,
     list_cap: u32,
+    hi_mode: u32,
+    hi_local: u32,
 ) {
     static mut RED: cuda_device::SharedArray<f32, RED_LEN> = cuda_device::SharedArray::UNINIT;
     let red = unsafe { cuda_device::SharedArray::as_raw_mut_ptr(&raw mut RED) };
     unsafe {
         attn_i8_body(
             red, part_acc, part_m, part_l, bmp, q, k8, ks, v8, vs, rows_cap, rel, pos, t_len, group, num_heads, rel_extent,
-            min_tiles, scale, list, cnt, list_cap,
+            min_tiles, scale, list, cnt, list_cap, hi_mode, hi_local,
         )
     }
 }
@@ -1019,6 +1056,7 @@ pub unsafe fn sparse_select(
     t_len: u32,
     local: u32,
     budget: u32,
+    budget_frac: u32,
 ) {
     static mut KEYS: cuda_device::SharedArray<u32, SEL_MAX_BLOCKS> = cuda_device::SharedArray::UNINIT;
     static mut HIST: cuda_device::SharedArray<u32, 260> = cuda_device::SharedArray::UNINIT;
@@ -1033,7 +1071,9 @@ pub unsafe fn sparse_select(
     let local = local as usize;
     let n_far0 = if tile_end > local { tile_end - local } else { 0 };
     let n_far = if n_far0 < SEL_MAX_BLOCKS { n_far0 } else { SEL_MAX_BLOCKS };
-    let budget = budget as usize;
+    // At least `budget_frac / 1024` of the far blocks.
+    let bf = n_far * budget_frac as usize / 1024;
+    let budget = if bf > budget as usize { bf } else { budget as usize };
     let out = unsafe { list.add(kvh * list_cap as usize) };
     if n_far <= budget {
         // Dense: every tile.

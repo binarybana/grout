@@ -149,9 +149,28 @@ pub unsafe fn attn_decode_i8(ctx: &ExecutionContext, a: &AttnI8, pdl: bool) -> R
                 a.list,
                 a.cnt,
                 a.list_cap as u32,
+                hi_emu().0,
+                hi_emu().1,
             ));
         })
     }
+}
+
+/// Precision emulation (`GROUT_INKLING_HI_EMU=<mode>,<local tiles>`; study
+/// only): `attn_decode_i8` reads key tiles older than the last `local` with
+/// only the high nibble of the K (mode bit 0) / V (bit 1) codes.
+pub fn hi_emu() -> (u32, u32) {
+    static E: OnceLock<(u32, u32)> = OnceLock::new();
+    *E.get_or_init(|| {
+        let v = std::env::var("GROUT_INKLING_HI_EMU").unwrap_or_default();
+        let mut it = v.split(',').map(|w| w.trim().parse::<u32>().unwrap_or(0));
+        let mode = it.next().unwrap_or(0);
+        let local = it.next().unwrap_or(32);
+        if mode != 0 {
+            eprintln!("inkling: precision emulation mode {mode}, last {local} tiles exact");
+        }
+        (mode, local)
+    })
 }
 
 /// [`attn_decode_i8`] for f16 caches (`a.k8` / `a.v8` f16 K / V).
@@ -189,6 +208,9 @@ pub unsafe fn attn_decode_f16(ctx: &ExecutionContext, a: &AttnI8, pdl: bool) -> 
 pub struct SparseCfg {
     pub budget: usize,
     pub local: usize,
+    /// At least this fraction of the far blocks, in 1/1024 units
+    /// (`GROUT_INKLING_SPARSE=<n>%` or `<budget>,<local>,<percent>`).
+    pub frac: u32,
 }
 
 /// Far blocks `sparse_select` can rank (the summaries' block capacity is
@@ -200,13 +222,18 @@ pub fn sparse_cfg() -> Option<SparseCfg> {
     static C: OnceLock<Option<SparseCfg>> = OnceLock::new();
     *C.get_or_init(|| {
         let v = std::env::var("GROUT_INKLING_SPARSE").ok()?;
-        let mut it = v.split(',').map(|w| w.trim().parse::<usize>());
-        let budget = it.next()?.ok()?;
-        let local = it.next().and_then(|r| r.ok()).unwrap_or(32);
-        if budget == 0 || super::simt::ptx().is_none() {
+        let mut words = v.split(',').map(str::trim);
+        let first = words.next()?;
+        let pct = |w: &str| -> Option<u32> { w.trim_end_matches('%').parse::<f64>().ok().map(|p| (p * 10.24).round() as u32) };
+        let (budget, mut frac) = if first.ends_with('%') { (0, pct(first)?) } else { (first.parse::<usize>().ok()?, 0) };
+        let local = words.next().and_then(|r| r.parse::<usize>().ok()).unwrap_or(32);
+        if let Some(p) = words.next() {
+            frac = pct(p)?;
+        }
+        if (budget == 0 && frac == 0) || super::simt::ptx().is_none() {
             return None;
         }
-        Some(SparseCfg { budget, local: local.max(1) })
+        Some(SparseCfg { budget, local: local.max(1), frac: frac.min(1024) })
     })
 }
 
@@ -285,6 +312,7 @@ pub unsafe fn sparse_plan(
                 t_len as u32,
                 cfg.local as u32,
                 cfg.budget as u32,
+                cfg.frac,
             ));
         })
     }

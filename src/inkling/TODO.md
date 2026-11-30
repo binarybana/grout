@@ -1258,7 +1258,131 @@ from 126976, 4096 steps): dense base 3.359e-3 / 98.63%, dense new
 Not recommended as is; kept behind the toggle for further work (better
 selection than the channel max / min bound with GQA max, e.g. per-head
 selection, larger blocks budget, or a learned / landmark score).
+Round 2 (next section) found the reason: the global layers' attention is
+too diffuse for any block selection to meet the KL bar with a speedup.
 
+
+
+## Accurate sparse / approximate global attention at 128K-300K (2026-11-30 round 2, `grout-longdecode`, agent G)
+
+Goal: >20% faster decode / verify at 200-300K with KL within ~25% of dense
+and top-1 within ~0.3 points (128K wikitext and Rust code). **Result: not
+reachable on this model; nothing shipped as a default.** The global
+layers' attention is too diffuse for block selection, and even the best
+precision-reduction scheme tops out below the speed bar at the KL bar.
+
+Tooling (kept):
+- `examples/inkling_attn_dump.rs` + `InklingEngine::attn_dump_begin` /
+  `attn_dump_take` / `global_cache`: feeds a reference's tokens, then
+  records the last 64 rows' queries (as the attention kernel sees them),
+  sink logits and relative bias for all 8 global visits, plus the 8 int8
+  caches, as `.npy` (128K: 2.2 GB; keep it under `target/`).
+- `scripts/sparse_attn_analysis.py` (selectors vs dense: missed mass and
+  relative output error per budget; adaptive block counts),
+  `scripts/sparse_attn_heads.py` (per visit / KV head),
+  `scripts/sparse_attn_precision.py` (high-nibble precision for low-weight
+  tiles), `scripts/sparse_attn_reuse.py` (exact-tile set from the previous
+  step).
+- Calibration: across Quest budgets and the precision emulation, grout's
+  KL increase over dense is ~1x the square of the mean relative output
+  error of the global attention (err 4.8e-2 -> +2.0e-3, Quest err 1.0e-1 ->
+  +1.15e-2, 1.7e-1 -> +3.0e-2; the 67% runs below suggest up to ~2x). The
+  KL bar (+25% of 1.6e-3 on wikitext) is therefore err <~ 1.5-2e-2, and
+  top-1 is the tighter limit (Quest 67%: -0.76 points at +0.84e-3 KL).
+
+What the dumps show (128K wikitext / Rust, 196K wikitext; 64 decode rows):
+- Far attention (older than the last 32 tiles) holds 44% (wikitext) / 48%
+  (Rust) of each head's mass on average (p90 81-85%); sinks ~1.5%.
+- Heads split into sharp ones (effective keys 3-500, |q| ~ 25-29) and
+  diffuse ones (5K-83K effective keys over 129K, |q| ~ 5-15, score std
+  0.8-2.5: near-uniform averaging over the whole context). Every KV head of
+  layers 5 and 23 has a diffuse query head; layers 11/17 are sharper but
+  still mixed. GQA means one diffuse head forces the KV head to be read.
+- Oracle (exact block masses, union over the 3 query heads) blocks needed
+  so the missed far mass is < 1e-2: 59% of far blocks at 128K wikitext,
+  62% Rust, 55% at 196K; < 1e-3: 80% / 85% / 77%. Per KV head the best
+  case is 10% (eps 1e-2) / 30% (1e-3).
+- Output error by selector (mean over visits / rows, local 32 tiles):
+
+  | ctx, corpus | selector | 25% of far blocks | 50% | 67-76% |
+  |---|---|--:|--:|--:|
+  | 128K wt | Quest (GQA max) | 6.7e-2 | | |
+  | 128K wt | oracle | 3.3e-2 | | |
+  | 128K Rust | Quest | 1.67e-1 (12%) | 4.4e-2 | 1.4e-2 (76%) |
+  | 128K Rust | oracle | 7.4e-2 (12%) | 1.3e-2 | 3.1e-3 (76%) |
+  | 196K wt | Quest | 4.1e-2 (34%) | | 1.2e-2 (67%) |
+  | 196K wt | oracle | 1.9e-2 (34%) | | 4.2e-3 (67%) |
+
+  Per-head selection variants (sum of per-head exp bounds instead of GQA
+  max, centroid scores) were within 10% of Quest. Block-mean V for the
+  dropped blocks (with exact masses) did not help (3.21e-2 vs 3.27e-2 at
+  512): within a block the weights correlate with V.
+  So a selector must keep roughly 2/3 of the blocks to meet the bar: at
+  most ~1/3 of the attention bytes saved.
+- Precision instead of selection: tiles whose weight is low read only the
+  high nibble of the int8 codes (`16 (c >> 4) + 8`, i.e. int4), tiles with
+  a weight above tau (relative to the full softmax sum) the full codes.
+  Two-pass (approximate scores first): tau 1e-3 -> 3-5% of tiles exact,
+  err 1.1-2.0e-2 (128K, row-dependent; 1.6e-2 at 196K), ~56% of the bytes;
+  tau 1e-4 -> 16-22% exact, err 4-7e-3, ~68% of the bytes. Using the
+  previous step's exact set (one pass) costs ~1.5x the error. Without
+  exact tiles (all far tiles at 4 bits) err 4.8e-2.
+
+KL and speed (inkling_kld decode from 126976, 4096 steps, chunk 2048;
+`inkling_verify_bench` chunk 2048, 20 rounds, medians in ms; this build's
+dense numbers, which moved a little with the round-2 integration: 128K
+wikitext 1.604e-3 / 97.83% (round 1: 1.518e-3 / 98.05%), Rust 3.433e-3 /
+98.32% (round 1: 3.593e-3 / 98.73%)). Bar: wikitext <= 2.0e-3 / >= 97.53%,
+Rust <= 4.3e-3 / >= 98.02%:
+
+| setting | wt KL / top-1 | Rust KL / top-1 | r1 131K | r1 200K | r1 280K | r2 280K |
+|---|--:|--:|--:|--:|--:|--:|
+| dense | 1.604e-3 / 97.83% | 3.433e-3 / 98.32% | 5.32 | 6.05 | 6.85 | 10.24 |
+| Quest 67% of far blocks (`GROUT_INKLING_SPARSE=67%`) | 2.441e-3 / 97.07% | 4.631e-3 / 98.12% | 5.04 | 5.61 | 6.20 | 9.58 |
+| Quest 50% | 3.483e-3 / 97.10% | | 4.81 | 5.23 | 5.70 | 9.08 |
+| far tiles high nibble K+V (`GROUT_INKLING_HI_EMU=3`) | 3.537e-3 / 96.88% | 6.939e-3 / 98.15% | | | | |
+| ... K only (`=1`) | 2.994e-3 / 97.27% | | | | | |
+| ... V only (`=2`) | 2.392e-3 / 97.39% | | | | | |
+| half of each far row read (`=4`, timing bound for any 4-bit far scheme) | (wrong values) | | 4.77 | 5.19 | 5.60 | 8.98 |
+
+(dense r1 is the mean of two runs, 0.03-0.05 ms apart.) Quest at 67% is
++10% plain t/s at 280K (+8% at 200K, +6% drafted r2) for +52% / +35% KL;
+at 50% +20% / +16% / +13% for 2.2x the dense KL. The `=4` row is
+the ceiling of every precision scheme that reads 4 bits for far tiles
+(+22% plain t/s at 280K, +17% at 200K, +12% at 131K, +14% for drafted r2
+rounds at 280K) and its accuracy is far off the bar; the accurate two-pass
+variant would read ~56-68% of the bytes plus a selection pass, i.e. at
+most ~+13-17% at 280K, and needs the int8 cache stored as nibble planes
+(every int8 reader changes: `kv_conv_cache`, the prefill segment dequant,
+the tile fallback). Not pursued.
+
+Draft side (lossless, tried and removed): limiting the DSpark draft's
+global layer to the last 8192 keys (only acceptance can change). Teacher-
+forced on the Rust corpus at 32K (`generate_ids` with a spec reference),
+tok/round 3.88 -> 3.58 and decode 297.6 -> 291.8 t/s; at 64K / 129K this
+corpus ran mostly plain steps (18 drafted rounds per 1024 tokens either
+way), so no gain could be shown and the toggle was dropped.
+
+Changes kept (all off by default; the dense default path is unchanged,
+ABBA below): the dump hook and example, `GROUT_INKLING_SPARSE=<pct>%`
+(fractional budgets, `sparse_select`'s new `budget_frac`), and the
+study-only `GROUT_INKLING_HI_EMU` emulation in `attn_decode_i8` (two extra
+kernel arguments, one compare per 16-key block when off).
+Default path ABBA (`inkling_verify_bench` chunk 2048, base-r2 / this
+build / base-r2 / this build, ms): 2.6K r1 3.97 / 3.96 / 3.96 / 3.95; 131K
+r1 5.31 / 5.31 / 5.33 / 5.31, r4 9.70 / 9.69 / 9.67 / 9.64; 280K r1 6.88 /
+6.87 / 6.87 / 6.87, r2 10.23 / 10.22 / 10.18 / 10.18 (no change). Tests:
+`inkling_kernels` (18, incl. `simt_attn_i8` / `_draft` / `_sparse`) pass.
+
+Leads, ranked (none reaches the >20% / KL bar on its own):
+1. Nibble-planar int8 caches + two-pass importance-adaptive precision
+   (above): ~+13-17% plain at 280K at err ~1-2e-2 (KL bar borderline);
+   invasive.
+2. Draft-side approximation (int8 draft global KV, a window): lossless for
+   the output, but the 8K window lost acceptance at 32K and the deeper
+   test was inconclusive (above).
+3. Selection reuse across steps / verify-row unions: moot while a selector
+   must keep ~2/3 of the blocks.
 
 
 ## Engine and server for agent loops (2026-11-30, `grout-engine` workspace)
@@ -1934,7 +2058,8 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
 - Decode cost at 1M: global attention reads all of that KV every token
   (170 tok/s at 131K, 134 at 280K with int8 and the cuda-oxide kernel,
   2026-11-30); block-sparse attention exists behind `GROUT_INKLING_SPARSE`
-  but costs too much accuracy so far.
+  but costs too much accuracy (the global attention is diffuse: ~2/3 of
+  the blocks are needed at the KL bar; see the round-2 section).
 
 ## Server startup (done 2026-11-26: 33-35 s -> 7.3-8.5 s to listening)
 

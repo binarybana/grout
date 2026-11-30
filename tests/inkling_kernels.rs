@@ -570,7 +570,7 @@ fn simt_attn_sparse_matches_host() -> Result<()> {
         c.iter().enumerate().map(|(i, &q)| q as f32 * sc[i / 64].to_f32()).collect()
     };
     let k8 = up_kv8(&s, &k, &v, max_seq)?;
-    let cfg = SparseCfg { budget: 16, local: 8 };
+    let cfg = SparseCfg { budget: 16, local: 8, frac: 0 };
     for (t_len, pos0) in [(1usize, 8000usize), (5, 8100), (1, 700)] {
         let q = round16(&lcg(31 + t_len as u32, t_len * NH * HD, 0.6));
         let rel = lcg(4, t_len * NH * REL, 2.0);

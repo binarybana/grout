@@ -230,6 +230,20 @@ struct Kv8 {
     sum: Option<DTensor<f16>>,
 }
 
+/// One global-layer visit's attention inputs (`InklingEngine::attn_dump_take`).
+pub struct AttnDump {
+    /// Cache index.
+    pub ci: usize,
+    /// First query position.
+    pub pos: usize,
+    /// Queries `[t, num_heads, 128]` f16 bits (all scaling but `1/sqrt(128)`).
+    pub q: Vec<u16>,
+    /// Sink logits `[t, num_heads]` (natural-log units).
+    pub sink: Vec<f32>,
+    /// Relative bias `[t, num_heads, rel_extent]`.
+    pub rel: Vec<f32>,
+}
+
 /// Block-sparse decode scratch shared by the global layers (see
 /// `simt_attn::SparseCfg`): block scores, the selected tile lists and their
 /// lengths per KV head.
@@ -1033,6 +1047,9 @@ pub struct InklingEngine {
     /// placeholder set for the f16 caches.
     kv8: Vec<Kv8>,
     sparse: Option<SparseBufs>,
+    /// Attention analysis (`attn_dump_begin`): the queries, sink logits and
+    /// relative bias of every global-layer visit of eager forward calls.
+    attn_dump: std::sync::Mutex<Option<Vec<AttnDump>>>,
     /// Prefill attention over an int8 cache: f16 scratch for one segment of
     /// keys and the online-softmax state carried between segments.
     kv_seg: KvSegments,
@@ -1457,8 +1474,10 @@ impl InklingEngine {
             Some(cfg) => {
                 let list_cap = nblk_cap.max(cfg.budget + cfg.local + 1);
                 eprintln!(
-                    "inkling: block-sparse global attention: top {} far blocks of 64 keys + the last {} blocks (lossy)",
-                    cfg.budget, cfg.local
+                    "inkling: block-sparse global attention: top max({}, {:.1}%) far blocks of 64 keys + the last {} blocks (lossy)",
+                    cfg.budget,
+                    cfg.frac as f64 / 10.24,
+                    cfg.local
                 );
                 Some(SparseBufs {
                     cfg,
@@ -1582,6 +1601,7 @@ impl InklingEngine {
             kv,
             kv8,
             sparse,
+            attn_dump: std::sync::Mutex::new(None),
             kv_seg,
             conv,
             parity: 0,
@@ -3111,6 +3131,9 @@ impl InklingEngine {
         };
         let group = (NUM_HEADS / NUM_KV_HEADS) as i32;
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        if !sliding && !verify && k8.on {
+            self.attn_dump_visit(ci, t)?;
+        }
         // Block-sparse decode: refresh the key summaries of the blocks this
         // call wrote (prefill chunks too).
         if let (false, Some(sum), Some(sp)) = (sliding, &k8.sum, &self.sparse) {
@@ -4854,6 +4877,64 @@ impl InklingEngine {
             // A worker error explains a GPU-side "worker exited".
             host.and(gpu)
         })
+    }
+
+    /// Starts recording the attention inputs of every global-layer visit of
+    /// the following eager forward calls ([`Self::feed`] with chunks of 16+
+    /// tokens). For attention analysis only (host syncs per layer).
+    pub fn attn_dump_begin(&mut self) {
+        *self.attn_dump.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// Stops recording and returns what [`Self::attn_dump_begin`] recorded.
+    pub fn attn_dump_take(&mut self) -> Vec<AttnDump> {
+        self.attn_dump.lock().unwrap().take().unwrap_or_default()
+    }
+
+    fn attn_dump_visit(&self, ci: usize, t: usize) -> Result<()> {
+        let mut g = self.attn_dump.lock().unwrap();
+        let Some(list) = g.as_mut() else { return Ok(()) };
+        self.sync()?;
+        let mut q = vec![0u16; t * NUM_HEADS * HEAD_DIM];
+        let mut qs = vec![0f32; t * Q_SIDE_ROWS];
+        let mut rel = vec![0f32; t * NUM_HEADS * REL_EXTENT];
+        unsafe {
+            memcpy_dtoh_async(q.as_mut_ptr() as *mut f16, dptr(&self.b.q16), q.len(), &self.stream)
+                .map_err(|e| anyhow!("dump D2H: {e:?}"))?;
+            memcpy_dtoh_async(qs.as_mut_ptr(), dptr(&self.b.qs), qs.len(), &self.stream)
+                .map_err(|e| anyhow!("dump D2H: {e:?}"))?;
+            memcpy_dtoh_async(rel.as_mut_ptr(), dptr(&self.b.rel), rel.len(), &self.stream)
+                .map_err(|e| anyhow!("dump D2H: {e:?}"))?;
+        }
+        self.sync()?;
+        let sink = (0..t).flat_map(|r| (0..NUM_HEADS).map(move |h| (r, h))).map(|(r, h)| qs[r * Q_SIDE_ROWS + QS_SINK + h]).collect();
+        list.push(AttnDump { ci, pos: self.pos, q, sink, rel });
+        Ok(())
+    }
+
+    /// The int8 global cache `ci`'s rows `[0, rows)`: K codes, K scales, V
+    /// codes, V scales (`[kv_heads, rows, 128]` / `[kv_heads, rows, 2]`).
+    pub fn global_cache(&self, ci: usize, rows: usize) -> Result<(Vec<i8>, Vec<u16>, Vec<i8>, Vec<u16>)> {
+        let k8 = &self.kv8[ci];
+        ensure!(k8.on, "cache {ci} is not an int8 global cache");
+        let cap = k8.k.shape()[1] as usize;
+        ensure!(rows <= cap);
+        let mut out = (vec![0i8; NUM_KV_HEADS * rows * HEAD_DIM], vec![0u16; NUM_KV_HEADS * rows * 2], vec![0i8; NUM_KV_HEADS * rows * HEAD_DIM], vec![0u16; NUM_KV_HEADS * rows * 2]);
+        self.sync()?;
+        for h in 0..NUM_KV_HEADS {
+            unsafe {
+                memcpy_dtoh_async(out.0[h * rows * HEAD_DIM..].as_mut_ptr(), dptr(&*k8.k) + (h * cap * HEAD_DIM) as u64, rows * HEAD_DIM, &self.stream)
+                    .map_err(|e| anyhow!("dump D2H: {e:?}"))?;
+                memcpy_dtoh_async(out.2[h * rows * HEAD_DIM..].as_mut_ptr(), dptr(&*k8.v) + (h * cap * HEAD_DIM) as u64, rows * HEAD_DIM, &self.stream)
+                    .map_err(|e| anyhow!("dump D2H: {e:?}"))?;
+                memcpy_dtoh_async(out.1[h * rows * 2..].as_mut_ptr() as *mut f16, dptr(&*k8.ks) + (h * cap * 4) as u64, rows * 2, &self.stream)
+                    .map_err(|e| anyhow!("dump D2H: {e:?}"))?;
+                memcpy_dtoh_async(out.3[h * rows * 2..].as_mut_ptr() as *mut f16, dptr(&*k8.vs) + (h * cap * 4) as u64, rows * 2, &self.stream)
+                    .map_err(|e| anyhow!("dump D2H: {e:?}"))?;
+            }
+        }
+        self.sync()?;
+        Ok(out)
     }
 
     /// One decode step; returns the token's logits.
