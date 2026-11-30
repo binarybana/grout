@@ -782,6 +782,19 @@ impl InklingEngine {
         Ok(out)
     }
 
+    /// Deterministic speculative decoding (`--deterministic`, also
+    /// `GROUT_INKLING_DETERMINISTIC=1` at load): the draft policy prices
+    /// rounds from a static cost table instead of measured times, so
+    /// one request and seed decode the same tokens in every run (see
+    /// `draft_policy.rs`). Plain decoding is deterministic either way.
+    pub fn set_deterministic(&mut self, on: bool) {
+        self.draft_policy.set_deterministic(on);
+    }
+
+    pub fn deterministic(&self) -> bool {
+        self.draft_policy.deterministic()
+    }
+
     fn dsp(&self) -> Result<&Dspark> {
         self.dspark.as_ref().context("DSpark draft not loaded")
     }
@@ -1433,6 +1446,7 @@ impl InklingEngine {
                 st.tail_secs += t_tail.elapsed().as_secs_f64();
                 break;
             }
+            self.draft_policy.at_depth(p);
             let (k_spec, spec_rate) = self.draft_policy.best_spec();
             let best_rate = spec_rate.max(self.draft_policy.plain_rate());
             // Long n-gram copies take a 16-row round while recent ones commit
@@ -1470,6 +1484,7 @@ impl InklingEngine {
                 }
                 0
             } else if since_plain >= PLAIN_REFRESH
+                && !self.draft_policy.deterministic()
                 && self.draft_policy.plain_rate() > spec_rate * PLAIN_REFRESH_NEAR
             {
                 since_plain = 0;

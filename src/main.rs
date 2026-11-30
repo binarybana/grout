@@ -83,6 +83,14 @@ struct Args {
     /// Inkling only: plain decoding, without the DSpark draft head.
     #[arg(long, overrides_with = "mtp")]
     no_mtp: bool,
+
+    /// Inkling only: reproducible speculative decoding. The draft policy
+    /// prices rounds from a fixed cost table instead of measured times, so
+    /// the output depends only on the prompt, sampling settings, seed and
+    /// --max-seq-len / --prefill-chunk; unseeded sampling uses seed 0. Also
+    /// `GROUT_INKLING_DETERMINISTIC=1`.
+    #[arg(long)]
+    deterministic: bool,
 }
 
 fn model_type(model_dir: &Path) -> Result<String> {
@@ -110,13 +118,16 @@ fn run_inkling(args: &Args) -> Result<()> {
     let mut engine = InklingEngine::load(&args.model, max_seq, args.prefill_chunk)?;
     engine.set_chat_template_enabled(!args.raw_prompt);
     engine.set_reasoning_effort(parse_reasoning_effort(&args.reasoning_effort)?)?;
+    if args.deterministic {
+        engine.set_deterministic(true);
+    }
     if args.sample {
         engine.set_sampling(Some(SamplingParams {
             temperature: args.temperature,
             top_k: args.top_k,
             top_p: args.top_p,
             min_p: args.min_p,
-            seed: args.seed,
+            seed: args.seed.or(engine.deterministic().then_some(0)),
         }));
     }
     if args.device_argmax || args.profile {

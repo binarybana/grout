@@ -48,6 +48,8 @@ pub struct WorkerConfig {
     /// Whether to load the DSpark draft head.
     pub mtp: MtpMode,
     pub prefix_cache: bool,
+    /// Reproducible speculative decoding (`--deterministic`).
+    pub deterministic: bool,
     /// Walk the prefill-length ladder at startup (see `load`).
     pub prefill_warmup: bool,
 }
@@ -83,6 +85,12 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     // waits for it so it finds them in cuTile's cache.
     let mut engine = InklingEngine::load_with_kv(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, cfg.kv_dtype)?;
     let mtp = engine.load_mtp_mode(cfg.mtp)?;
+    if cfg.deterministic {
+        engine.set_deterministic(true);
+    }
+    if engine.deterministic() {
+        eprintln!("grout-server: deterministic mode (fixed draft-policy costs; unseeded requests use seed 0)");
+    }
     eprintln!("grout-server: speculative decoding (DSpark) {}", if mtp { "on" } else { "off" });
     // The first generation of each path pays JIT compilation and CUDA-graph
     // capture; do it now rather than in the first request.
@@ -199,7 +207,9 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
         let _ = events.send(Event::Error(format!("{e:#}")));
         return;
     }
-    engine.set_sampling(job.sampling);
+    // Deterministic mode: an unseeded request is seed 0, not OS entropy.
+    let deterministic = engine.deterministic();
+    engine.set_sampling(job.sampling.map(|sp| SamplingParams { seed: sp.seed.or(deterministic.then_some(0)), ..sp }));
     let mut on_token = |t: u32| {
         // A closed channel means the client disconnected: stop generating.
         events.send(Event::Token(t)).is_ok() && !special.is_stop(t)

@@ -68,16 +68,23 @@ Features and capacity:
   ~1 s of tokenizer + CUDA init before the load.
 
 Bugs and test hygiene:
-- `--mtp` decoding is not bit-reproducible run to run: `draft_policy` picks
-  each round's window from measured round times, so verify row counts (and
-  the rounding of committed tokens' KV / conv state) vary, and greedy output
-  can differ at near-ties (seen in `tests/inkling_prefix_cache.rs`: 1 of 4
-  runs). Fixed `GROUT_INKLING_SPEC_K` is bit-identical; plain decode and
-  prefill are bit-identical. Kernels themselves are deterministic.
+- `--mtp` decoding is not bit-reproducible run to run by default:
+  `draft_policy` picks each round's window from measured round times, so
+  verify row counts (and the rounding of committed tokens' KV / conv state)
+  vary, and output can differ at near-ties (seen in
+  `tests/inkling_prefix_cache.rs`: 1 of 4 runs). `--deterministic` /
+  `GROUT_INKLING_DETERMINISTIC=1` fixes that (History, "Deterministic
+  mode"); so does a fixed `GROUT_INKLING_SPEC_K`. Plain decode and prefill
+  are bit-identical. Kernels themselves are deterministic.
+- `FIXED_MS` (`draft_policy.rs`) is an RTX 5090 measurement of the current
+  kernels: re-bake it (`inkling_verify_bench <model> 2600,16000,58000,140000
+  30 1,2,3,4,5,6,7,8,16`) when verify / decode costs move. Stale shape costs
+  speed in deterministic mode only, never correctness.
 - Model-loading tests need `-- --ignored --test-threads 1`.
 - `speculative_sampling_reproduces_plain_sampling` (`tests/inkling_mtp.rs`)
   runs with f16 KV: with int8, verify and plain decode break near-ties
-  differently (10/18 vs 12/18 identical runs).
+  differently (10/18 vs 12/18 identical runs). It no longer counts
+  identical runs (History, "Deterministic mode").
 
 # Performance notes
 
@@ -750,6 +757,45 @@ divergence there are expected with any rounding change.
 
 
 # History
+
+## Deterministic mode (2026-11-29)
+
+`--deterministic` (server and CLI; `GROUT_INKLING_DETERMINISTIC=1`) makes
+MTP output a function of (model, prompt, sampling params, seed, max_seq /
+prefill chunk), plus the cached prefix a request resumes from.
+- What was timing-dependent: only `DraftPolicy`'s costs, i.e. the warmup
+  `calibrate`, every round's `observe_cost`, and the plain refresh step
+  every 64 rounds (which exists to re-measure). Probes, plain runs,
+  exploration and the n-gram EMA are functions of acceptance and tokens once
+  costs are fixed. Cross-request state: `new_request` kept 30% of the
+  acceptance counts, so a repeat in the same server could pick differently.
+- Replacement: `FIXED_MS`, round costs per size at 2.6K / 16K / 58K / 140K
+  context (`inkling_verify_bench`, medians of 30), interpolated in depth
+  (`at_depth(p)` each round); calibrate / observe_cost are no-ops, no
+  refresh steps, acceptance reset per request. Unseeded sampling uses seed 0.
+  The picks use cost ratios only, and the ratios barely move with depth
+  (r8/r1 2.33 at 2.6K, 2.23 at 140K), so the frozen table loses nothing.
+- Evidence (`target/det` scripts in the workspace): 4 requests (2.6K code
+  greedy and T=1 seed 7, 1.8K prose greedy and T=1 unseeded; 384 tokens) x
+  5 repeats x 6 fresh servers, 2 of them with a GPU burner running (decode
+  ~2x slower): one sha per request. Adaptive control (3 servers): 2-5
+  distinct outputs per request per server, greedy included.
+- Speed (18 seeded requests, 2.5K-59K prompts, 512 tokens, 2 servers per
+  arm ABBA, decode t/s geomean): adaptive 265.7, deterministic 270.4,
+  `--no-mtp` 195.9; det/plain 1.08-1.74 per request (adaptive 1.00-1.82).
+  Deterministic t/s also repeats within ~3% between servers.
+- `tests/inkling_mtp.rs` now runs speculative generations deterministic and
+  checks each first divergence from plain decoding instead of counting
+  identical runs (`first_divergence`): replay plain decode to the
+  divergence, recompute both tokens' scores (logits, or the Gumbel-max
+  score with a host copy of the device noise, `hash(seed, fed pos, id)`),
+  require the plain token to be the host's pick, the speculative one in the
+  top 3, and the gap < 1 logit (the prefix-cache test's decode-vs-prefill
+  bound). 96 sampled runs (`GROUT_TEST_SEEDS=16`): 59 identical, 37
+  divergences, all rank 2-3, gap median 0.03, max 0.62. Injected bugs fail:
+  accepting the first draft unchecked (greedy 2.39 logits, sampled rank 4 /
+  1.64), verify noise keyed at pos + 1 (1.20 on the third run). The old
+  >= 12/18 count would have failed this 96-run sweep (59/96 < 2/3).
 
 ## Prefix-cache test flake (fixed 2026-11-29)
 

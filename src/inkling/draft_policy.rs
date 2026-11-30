@@ -21,7 +21,20 @@
 //! nothing, so they come in runs (16, doubling to 128 while probes keep
 //! losing), each followed by a probe of `PROBE_ROUNDS` whole-block rounds
 //! that decides between speculation and another run. The policy only chooses what to verify: the committed
-//! tokens are the same whichever it picks (see `dspark.rs`, Sampling).
+//! tokens are the same whichever it picks (see `dspark.rs`, Sampling), up
+//! to the verify path's rounding: verify batches of other sizes, and verify
+//! versus decode, round differently, so a near-tie can break either way.
+//!
+//! # Deterministic mode
+//! Measured costs make the picks, and so the output at those near-ties,
+//! depend on timing. `--deterministic` (`GROUT_INKLING_DETERMINISTIC=1`,
+//! [`DraftPolicy::set_deterministic`]) prices rounds from [`FIXED_MS`], a
+//! static table of round costs by context depth (measured once, below), and
+//! never reads a clock: no warmup calibration, no measured rounds, no plain
+//! refresh steps, and each request starts from the prior acceptance. Every
+//! decision is then a function of the depth and the acceptance counts, which
+//! follow the committed tokens, so the output is a function of the request
+//! (and the cached prefix it resumes from) and its seed.
 
 /// Drafts per DSpark block.
 pub const MAX_K: usize = super::dspark::DRAFT_TOKENS;
@@ -62,6 +75,20 @@ pub const PLAIN_MARGIN: f64 = 1.03;
 pub const PLAIN_REFRESH: usize = 64;
 pub const PLAIN_REFRESH_NEAR: f64 = 0.85;
 
+/// Deterministic mode's round costs (ms; plain step, 1..=7 drafts, 16-row
+/// n-gram round) at the context depths of `FIXED_DEPTHS`, interpolated
+/// linearly in depth (clamped at the ends). Medians of
+/// `inkling_verify_bench` (README text, int8 KV, captured graphs; RTX 5090,
+/// 2026-11-29). Only ratios matter to the picks (a rate is compared with
+/// other rates at the same depth), and they barely move with depth.
+pub const FIXED_DEPTHS: [f64; 4] = [2600.0, 16000.0, 58000.0, 140000.0];
+pub const FIXED_MS: [[f64; SIZES]; 4] = [
+    [4.79, 6.70, 7.44, 8.33, 9.27, 10.18, 10.70, 11.17, 15.03],
+    [5.05, 7.33, 8.18, 8.93, 9.70, 11.08, 11.40, 11.98, 17.61],
+    [5.87, 8.32, 9.26, 10.26, 11.07, 12.93, 13.42, 13.83, 19.33],
+    [7.19, 9.81, 10.64, 11.61, 12.41, 14.73, 15.49, 16.02, 22.81],
+];
+
 #[derive(Debug, Clone)]
 pub struct DraftPolicy {
     /// Seconds per unit of base (about one plain step).
@@ -72,6 +99,8 @@ pub struct DraftPolicy {
     /// Decayed accepted / tested counts per draft position (index 1..=MAX_K).
     ok: [f64; MAX_K + 1],
     tested: [f64; MAX_K + 1],
+    /// Deterministic mode: costs from `FIXED_MS`, nothing timed.
+    deterministic: bool,
 }
 
 impl Default for DraftPolicy {
@@ -90,6 +119,7 @@ impl Default for DraftPolicy {
             base_n: [0.0; SIZES],
             ok: [0.0; MAX_K + 1],
             tested: [0.0; MAX_K + 1],
+            deterministic: std::env::var("GROUT_INKLING_DETERMINISTIC").is_ok_and(|v| v == "1"),
         }
     }
 }
@@ -98,6 +128,9 @@ impl DraftPolicy {
     /// Seeds the costs from warmup timings (seconds per round, by size;
     /// `None` = not timed). `times[0]`, the plain step, sets the scale.
     pub fn calibrate(&mut self, times: &[Option<f64>; SIZES]) {
+        if self.deterministic {
+            return;
+        }
         let Some(t0) = times[0].filter(|&t| t > 0.0) else { return };
         self.scale = t0;
         for (i, t) in times.iter().enumerate() {
@@ -114,8 +147,41 @@ impl DraftPolicy {
         self.scale * self.base[i]
     }
 
-    /// A round of size `i` took `secs`.
+    /// Deterministic mode (see the module docs): costs from `FIXED_MS`
+    /// only, from the next round on.
+    pub fn set_deterministic(&mut self, on: bool) {
+        self.deterministic = on;
+        if on {
+            self.at_depth(FIXED_DEPTHS[0] as usize);
+        }
+    }
+
+    pub fn deterministic(&self) -> bool {
+        self.deterministic
+    }
+
+    /// Before a round at context depth `pos`: in deterministic mode, the
+    /// costs there (`FIXED_MS`); otherwise nothing (measured costs follow
+    /// depth by themselves).
+    pub fn at_depth(&mut self, pos: usize) {
+        if !self.deterministic {
+            return;
+        }
+        let d = (pos as f64).clamp(FIXED_DEPTHS[0], FIXED_DEPTHS[FIXED_DEPTHS.len() - 1]);
+        let i = FIXED_DEPTHS.windows(2).position(|w| d <= w[1]).unwrap_or(FIXED_DEPTHS.len() - 2);
+        let f = (d - FIXED_DEPTHS[i]) / (FIXED_DEPTHS[i + 1] - FIXED_DEPTHS[i]);
+        let ms = |s: usize| FIXED_MS[i][s] + f * (FIXED_MS[i + 1][s] - FIXED_MS[i][s]);
+        self.scale = ms(0) * 1e-3;
+        for (s, b) in self.base.iter_mut().enumerate() {
+            *b = ms(s) / ms(0);
+        }
+    }
+
+    /// A round of size `i` took `secs` (ignored in deterministic mode).
     pub fn observe_cost(&mut self, i: usize, secs: f64) {
+        if self.deterministic {
+            return;
+        }
         let expect = self.cost(i);
         let secs = secs.clamp(expect / CLAMP, expect * CLAMP);
         self.scale += SCALE_EMA * (secs / self.base[i] - self.scale);
@@ -132,11 +198,14 @@ impl DraftPolicy {
         }
     }
 
-    /// A new request: keep the costs, mostly forget the text's acceptance.
+    /// A new request: keep the costs, mostly forget the text's acceptance
+    /// (all of it in deterministic mode, so a request's picks don't depend
+    /// on earlier requests).
     pub fn new_request(&mut self) {
+        let keep = if self.deterministic { 0.0 } else { 0.3 };
         for j in 1..=MAX_K {
-            self.ok[j] *= 0.3;
-            self.tested[j] *= 0.3;
+            self.ok[j] *= keep;
+            self.tested[j] *= keep;
         }
     }
 
@@ -238,6 +307,36 @@ mod tests {
         }
         let k = p.best().0;
         assert!((1..=2).contains(&k), "k {k}: {}", p.table());
+    }
+
+    #[test]
+    fn deterministic_costs_ignore_timings() {
+        let mut p = calibrated();
+        p.set_deterministic(true);
+        p.at_depth(30000);
+        let before = p.table();
+        p.calibrate(&[Some(1.0); SIZES]);
+        for i in 0..SIZES {
+            p.observe_cost(i, 0.5);
+        }
+        assert_eq!(p.table(), before);
+        // Interpolated between the 16K and 58K rows, clamped past the ends.
+        let ms0 = p.cost(0) * 1e3;
+        assert!(ms0 > FIXED_MS[1][0] && ms0 < FIXED_MS[2][0], "{ms0}");
+        p.at_depth(10);
+        assert!((p.cost(NGRAM) * 1e3 - FIXED_MS[0][NGRAM]).abs() < 1e-9);
+        p.at_depth(1 << 22);
+        assert!((p.cost(MAX_K) * 1e3 - FIXED_MS[3][MAX_K]).abs() < 1e-9);
+        // The whole block on copies, plain on prose, as with measured costs.
+        for _ in 0..30 {
+            p.observe_accept(MAX_K, MAX_K);
+        }
+        assert_eq!(p.best().0, MAX_K);
+        p.new_request();
+        for _ in 0..30 {
+            p.observe_accept(MAX_K, 0);
+        }
+        assert_eq!(p.best().0, 0, "{}", p.table());
     }
 
     #[test]

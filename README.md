@@ -164,6 +164,7 @@ Inkling-only flags:
 | `--max-seq-len <N>` | `65536` | KV-cache capacity: 8 full-length global caches plus 40 sliding-window rings of window + prefill chunk rows (8 heads x 128 dims, f16; ~2.4 GiB at 64K) |
 | `--temperature`, `--top-k`, `--top-p` | `1.0`, `0`, `1.0` | Sampling parameters (with `--sample`) |
 | `--mtp` / `--no-mtp` | auto | Speculative decoding with the DSpark draft head (see below), greedy or plain-temperature `--sample` (not with top-k / top-p / min-p). Default: on when `mtp.safetensors` exists and fits in device memory; `--mtp` requires it, `--no-mtp` turns it off |
+| `--deterministic` | `false` | Reproducible output (also on `grout-server`): the draft policy prices rounds from a fixed cost table instead of measured round times, so output depends only on prompt, sampling settings, seed and `--max-seq-len` / `--prefill-chunk`; unseeded sampling uses seed 0 (see below). Also `GROUT_INKLING_DETERMINISTIC=1` |
 
 The model fits a 32 GB GPU because the experts stay in their checkpoint
 formats (NVFP4 for layers 0-19, MXFP8 for 20-23) and are dequantized inside
@@ -236,6 +237,7 @@ Inkling-only environment variables:
 | `GROUT_INKLING_ATTN_MIN_TILES` | `1` | Minimum 64-key tiles per split |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
 | `GROUT_INKLING_SPEC_K` | unset | `0`..`7`: verify that many drafts every round instead of the draft policy (`7` = whole block, `0` = plain steps) |
+| `GROUT_INKLING_DETERMINISTIC` | unset | `1`: as `--deterministic` (for tests and benches) |
 
 ### Speculative decoding (DSpark, on by default)
 
@@ -279,6 +281,23 @@ decode step) for the most expected tokens per millisecond, from running
 per-position acceptance and round costs it measures online, seeded by
 timing every size at startup (`src/inkling/draft_policy.rs`).
 `GROUT_INKLING_SPEC_K=<0..7>` fixes the count instead.
+
+Because those costs are wall times, the picks, and so the verify batch
+sizes, differ run to run, and verify and decode round logits differently:
+with the same seed, two runs agree until a near-tie breaks the other way
+(greedy and sampled alike). `--deterministic` (`GROUT_INKLING_DETERMINISTIC=1`)
+makes the output reproducible: the policy prices rounds from a static
+per-depth cost table (`FIXED_MS` in `draft_policy.rs`, measured with
+`examples/inkling_verify_bench.rs`; re-bake it after kernel changes) and
+reads no clock, and each request starts from the prior acceptance. Every
+pick then follows from the context depth and the tokens committed so far.
+Same prompt, settings and seed give byte-identical output across server
+restarts, repeats and a busy GPU, at the adaptive policy's speed (see
+src/inkling/TODO.md). On `grout-server`, a request that reuses cached
+tokens (`cached_tokens` > 0) also depends on how they were computed (in
+other prefill chunks, or decoded as an earlier reply), so it is a function
+of the request sequence; with `--no-prefix-cache` each request stands alone
+(an exact repeat of the previous prompt re-prefills it either way).
 
 It is on by default (`--no-mtp` disables it, `--mtp` makes a missing head an
 error). Without `mtp.safetensors`, or when the head (~0.9 GiB plus 4.5 KiB per
@@ -354,7 +373,9 @@ thanks to the sliding-window rings).
   checkpoint's generation_config) and so on. Greedy and plain-temperature requests
   (no top-k / top-p / min-p) decode speculatively with the DSpark drafter, sampled
   ones by exact rejection sampling (same distribution as plain sampling), falling
-  back to plain decode steps where rounds don't pay; `--no-mtp` disables it. The
+  back to plain decode steps where rounds don't pay; `--no-mtp` disables it,
+  `--deterministic` makes it reproducible (fixed costs, unseeded requests get
+  seed 0). The
   draft head is skipped, with a log line, when `mtp.safetensors` is missing or it
   doesn't fit next to a long `--max-seq-len` (4.5 KiB per token, keeping 768 MiB
   of device memory spare, `GROUT_INKLING_MTP_RESERVE_MIB`; on a 32 GB card with

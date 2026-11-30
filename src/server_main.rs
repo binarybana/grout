@@ -66,6 +66,15 @@ struct Args {
     #[arg(long, overrides_with = "mtp")]
     no_mtp: bool,
 
+    /// Reproducible output: the speculative draft policy prices rounds from
+    /// a fixed cost table instead of measured round times, so a request's
+    /// output depends only on its prompt, sampling settings and seed (plus
+    /// --max-seq-len, --prefill-chunk, and the prefix it resumes from, see
+    /// --no-prefix-cache). Requests without a seed use seed 0. Also
+    /// `GROUT_INKLING_DETERMINISTIC=1`.
+    #[arg(long, default_value_t = false)]
+    deterministic: bool,
+
     /// Default sampling temperature when a request sets none (0 is greedy).
     /// The checkpoint's generation_config.json uses 1.0.
     #[arg(long, default_value_t = 1.0)]
@@ -134,6 +143,7 @@ async fn main() -> Result<()> {
             kv_dtype: KvDtype::resolve(args.kv_dtype)?,
             mtp: MtpMode::from_flags(args.mtp, args.no_mtp),
             prefix_cache: !args.no_prefix_cache,
+            deterministic: args.deterministic,
             prefill_warmup: !args.skip_prefill_warmup,
         },
         special.clone(),
