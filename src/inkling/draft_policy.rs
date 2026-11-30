@@ -78,17 +78,65 @@ pub const PLAIN_REFRESH_NEAR: f64 = 0.85;
 /// Deterministic mode's round costs (ms; plain step, 1..=7 drafts, 16-row
 /// n-gram round) at the context depths of `FIXED_DEPTHS`, interpolated
 /// linearly in depth (clamped at the ends). Medians of
-/// `inkling_verify_bench` (README text, int8 KV, captured graphs; RTX 5090,
-/// 2026-11-30, PLACEHOLDER: re-bake after merging the int8 decode attention and
-/// the expert-guess / message-gate work). Only ratios matter to the picks (a rate
-/// is compared with other rates at the same depth), and they barely move with depth.
+/// `inkling_verify_bench` (README text, int8 KV, captured graphs, CHUNK=2048;
+/// RTX 5090, 2026-11-30 round 2: draft-confidence windows, so every DSpark
+/// round drafts the whole block; int8 draft global cache). Only ratios matter
+/// to the picks (a rate is compared with other rates at the same depth), and
+/// they barely move with depth.
 pub const FIXED_DEPTHS: [f64; 4] = [2600.0, 16000.0, 58000.0, 140000.0];
 pub const FIXED_MS: [[f64; SIZES]; 4] = [
-    [3.97, 6.00, 6.64, 7.47, 8.44, 9.22, 9.72, 10.27, 13.72],
-    [4.19, 6.61, 7.26, 8.04, 8.98, 10.59, 11.18, 11.86, 16.43],
-    [4.91, 7.33, 8.27, 9.09, 9.94, 11.56, 12.04, 12.75, 18.52],
-    [6.06, 8.75, 9.35, 10.15, 11.05, 12.90, 13.44, 14.43, 20.86],
+    [3.96, 6.46, 7.03, 7.78, 8.63, 9.32, 9.75, 10.16, 13.57],
+    [4.14, 6.81, 7.54, 8.15, 8.74, 9.78, 10.29, 10.60, 14.51],
+    [4.57, 7.24, 7.99, 8.73, 9.76, 11.25, 11.73, 12.41, 16.63],
+    [5.43, 8.31, 9.07, 9.72, 10.73, 12.26, 12.56, 13.19, 17.49],
 ];
+
+/// Draft-confidence windows: the draft head's own confidence in each draft
+/// (`markov_conf`), binned, with acceptance counts per bin.
+pub const CONF_BINS: usize = 16;
+/// Acceptance counts per confidence bin decay by this per observation.
+const CONF_DECAY: f64 = 0.995;
+const CONF_PRIOR_W: f64 = 2.0;
+
+/// Which draft confidence picks the window after drafting
+/// (`GROUT_INKLING_CONF_WINDOW`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfWindow {
+    /// The window is picked before drafting from per-position acceptance.
+    Off,
+    /// The draft's probability under the draft head (`q`).
+    Prob,
+    /// The draft's score margin over the runner-up.
+    Margin,
+}
+
+impl ConfWindow {
+    pub fn from_env() -> Self {
+        match std::env::var("GROUT_INKLING_CONF_WINDOW").as_deref() {
+            Ok("0") | Ok("off") => ConfWindow::Off,
+            Ok("margin") => ConfWindow::Margin,
+            Ok("q") | Ok("prob") => ConfWindow::Prob,
+            _ => ConfWindow::Margin,
+        }
+    }
+
+    /// Bin of a draft's confidence (`q` in [0, 1], or a margin >= 0).
+    pub fn bin(self, q: f32, margin: f32) -> usize {
+        let x = match self {
+            ConfWindow::Margin => (1.0 + margin.max(0.0)).log2() * 4.0,
+            _ => q.clamp(0.0, 1.0) * CONF_BINS as f32,
+        };
+        if x.is_finite() { (x as usize).min(CONF_BINS - 1) } else { CONF_BINS - 1 }
+    }
+
+    /// Prior acceptance of a bin (before it has counts).
+    fn prior(self, b: usize) -> f64 {
+        match self {
+            ConfWindow::Prob => (b as f64 + 0.5) / CONF_BINS as f64,
+            _ => ACC_PRIOR,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DraftPolicy {
@@ -102,6 +150,13 @@ pub struct DraftPolicy {
     tested: [f64; MAX_K + 1],
     /// Deterministic mode: costs from `FIXED_MS`, nothing timed.
     deterministic: bool,
+    /// Draft-confidence windows and their per-bin acceptance counts.
+    pub conf: ConfWindow,
+    conf_ok: [f64; CONF_BINS],
+    conf_tested: [f64; CONF_BINS],
+    /// EMA of the expected tokens per second of the windows picked from
+    /// confidences (what speculating earns, for the plain-step decisions).
+    conf_rate: Option<f64>,
 }
 
 impl Default for DraftPolicy {
@@ -121,6 +176,10 @@ impl Default for DraftPolicy {
             ok: [0.0; MAX_K + 1],
             tested: [0.0; MAX_K + 1],
             deterministic: std::env::var("GROUT_INKLING_DETERMINISTIC").is_ok_and(|v| v == "1"),
+            conf: ConfWindow::from_env(),
+            conf_ok: [0.0; CONF_BINS],
+            conf_tested: [0.0; CONF_BINS],
+            conf_rate: None,
         }
     }
 }
@@ -208,6 +267,11 @@ impl DraftPolicy {
             self.ok[j] *= keep;
             self.tested[j] *= keep;
         }
+        if self.deterministic {
+            self.conf_ok = [0.0; CONF_BINS];
+            self.conf_tested = [0.0; CONF_BINS];
+            self.conf_rate = None;
+        }
     }
 
     /// Chance that draft `j` (1-based) is accepted given the earlier ones were.
@@ -236,6 +300,53 @@ impl DraftPolicy {
         (1..=MAX_K)
             .map(|k| (k, self.expected(k) / self.cost(k)))
             .fold((1, f64::NEG_INFINITY), |a, b| if b.1 > a.1 { b } else { a })
+    }
+
+    /// Chance a draft in confidence bin `b` is accepted (the earlier ones
+    /// accepted).
+    pub fn accept_conf(&self, b: usize) -> f64 {
+        (self.conf_ok[b] + CONF_PRIOR_W * self.conf.prior(b)) / (self.conf_tested[b] + CONF_PRIOR_W)
+    }
+
+    /// After drafting: the window of `1..=bins.len()` drafts with the most
+    /// expected tokens per second, from the drafts' confidence bins.
+    pub fn best_conf(&self, bins: &[usize]) -> (usize, f64) {
+        let (mut e, mut run) = (1.0, 1.0);
+        let mut best = (1, f64::NEG_INFINITY);
+        for (j, &b) in bins.iter().enumerate().take(MAX_K) {
+            run *= self.accept_conf(b);
+            e += run;
+            let rate = e / self.cost(j + 1);
+            if rate > best.1 {
+                best = (j + 1, rate);
+            }
+        }
+        best
+    }
+
+    /// The rate `best_conf` promised for a round's pick (feeds
+    /// `spec_rate`).
+    pub fn note_conf_rate(&mut self, rate: f64) {
+        self.conf_rate = Some(self.conf_rate.map_or(rate, |r| r + 0.1 * (rate - r)));
+    }
+
+    /// Tokens per second speculating earns, for the plain-step decisions:
+    /// the best window from per-position acceptance, or, with confidence
+    /// windows, the recent picks' expected rate when that is higher.
+    pub fn spec_rate(&self) -> f64 {
+        let r = self.best_spec().1;
+        match self.conf_rate {
+            Some(c) if self.conf != ConfWindow::Off => r.max(c),
+            _ => r,
+        }
+    }
+
+    /// A round verified the drafts of `bins` and accepted the first `m`.
+    pub fn observe_conf(&mut self, bins: &[usize], m: usize) {
+        for (j, &b) in bins.iter().enumerate().take(m + 1) {
+            self.conf_ok[b] = self.conf_ok[b] * CONF_DECAY + f64::from(j < m);
+            self.conf_tested[b] = self.conf_tested[b] * CONF_DECAY + 1.0;
+        }
     }
 
     /// Tokens per second of plain steps.
@@ -338,6 +449,29 @@ mod tests {
             p.observe_accept(MAX_K, 0);
         }
         assert_eq!(p.best().0, 0, "{}", p.table());
+    }
+
+    #[test]
+    fn confidence_windows_follow_the_bins() {
+        let mut p = calibrated();
+        p.conf = ConfWindow::Margin;
+        let (hi, lo) = (ConfWindow::Margin.bin(0.0, 20.0), ConfWindow::Margin.bin(0.0, 0.1));
+        assert!(hi > lo);
+        for _ in 0..200 {
+            p.observe_conf(&[hi; MAX_K], MAX_K);
+            p.observe_conf(&[lo, lo], 0);
+        }
+        // Confident drafts: the whole block; a doubtful first draft: one.
+        assert_eq!(p.best_conf(&[hi; MAX_K]).0, MAX_K);
+        assert_eq!(p.best_conf(&[lo; MAX_K]).0, 1);
+        // Confident until the third draft: stop before it.
+        let mut bins = [hi; MAX_K];
+        bins[2..].fill(lo);
+        assert_eq!(p.best_conf(&bins).0, 2);
+        // The picks' rate feeds the plain decision.
+        let r = p.best_conf(&[hi; MAX_K]).1;
+        p.note_conf_rate(r);
+        assert!(p.spec_rate() >= r * 0.999);
     }
 
     #[test]

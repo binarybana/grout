@@ -56,10 +56,10 @@ pub fn attn_mode() -> AttnMode {
     })
 }
 
-fn kernels() -> Result<&'static [Arc<Function>; 5]> {
-    static K: OnceLock<std::result::Result<[Arc<Function>; 5], String>> = OnceLock::new();
+fn kernels() -> Result<&'static [Arc<Function>; 6]> {
+    static K: OnceLock<std::result::Result<[Arc<Function>; 6], String>> = OnceLock::new();
     K.get_or_init(|| {
-        let load = || -> Result<[Arc<Function>; 5]> {
+        let load = || -> Result<[Arc<Function>; 6]> {
             let module = super::simt_gemv::module()?;
             let f = |n: &str| -> Result<Arc<Function>> {
                 Ok(Arc::new(module.load_function(n).map_err(|e| anyhow!("{n}: {e:?}"))?))
@@ -70,6 +70,7 @@ fn kernels() -> Result<&'static [Arc<Function>; 5]> {
                 f("ksum_update")?,
                 f("sparse_score")?,
                 f("sparse_select")?,
+                f("attn_decode_i8_mt")?,
             ])
         };
         load().map_err(|e| format!("{e:#}"))
@@ -149,9 +150,70 @@ pub unsafe fn attn_decode_i8(ctx: &ExecutionContext, a: &AttnI8, pdl: bool) -> R
                 a.list,
                 a.cnt,
                 a.list_cap as u32,
+                hi_emu().0,
+                hi_emu().1,
             ));
         })
     }
+}
+
+/// Row tiles per CTA of [`attn_decode_i8_mt`] (`GROUT_INKLING_ATTN_MT`:
+/// `0` / `1` off, default 2) and its split count
+/// (`GROUT_INKLING_ATTN_MT_SPLITS`, a power of two, default 16).
+pub fn mt_cfg() -> (usize, usize) {
+    static C: OnceLock<(usize, usize)> = OnceLock::new();
+    *C.get_or_init(|| {
+        let get = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(d);
+        let mtc = if super::simt::ptx().is_none() { 1 } else { get("GROUT_INKLING_ATTN_MT", 2).clamp(1, 2) };
+        let splits = get("GROUT_INKLING_ATTN_MT_SPLITS", 16);
+        (mtc, if splits.is_power_of_two() && splits <= 64 { splits } else { 16 })
+    })
+}
+
+/// [`attn_decode_i8`] with `mtc` row tiles per CTA (each key block read
+/// once per CTA), and the DSpark draft mode when `a.kend_off > 0`. No
+/// block-sparse lists.
+///
+/// # Safety
+/// As [`attn_decode_i8`].
+pub unsafe fn attn_decode_i8_mt(ctx: &ExecutionContext, a: &AttnI8, mtc: usize, pdl: bool) -> Result<()> {
+    let f = &kernels()?[5];
+    let mts = (a.t_len * a.group).div_ceil(16);
+    let grid = (mts.div_ceil(mtc) as u32, a.splits as u32, a.kv_heads as u32);
+    unsafe {
+        super::simt_gemv::launch(ctx, f, grid, THREADS * mtc as u32, pdl, |b| {
+            b.push_args((a.part_acc, a.part_m, a.part_l, a.bmp as u32, a.q, a.k8, a.ks, a.v8, a.vs, a.rows_cap as u32));
+            b.push_args((
+                a.rel,
+                a.pos,
+                a.t_len as u32,
+                a.group as u32,
+                a.num_heads as u32,
+                a.rel_extent as u32,
+                a.min_tiles as u32,
+                a.scale,
+                a.kend_off as u32,
+                mtc as u32,
+            ));
+        })
+    }
+}
+
+/// Precision emulation (`GROUT_INKLING_HI_EMU=<mode>,<local tiles>`; study
+/// only): `attn_decode_i8` reads key tiles older than the last `local` with
+/// only the high nibble of the K (mode bit 0) / V (bit 1) codes.
+pub fn hi_emu() -> (u32, u32) {
+    static E: OnceLock<(u32, u32)> = OnceLock::new();
+    *E.get_or_init(|| {
+        let v = std::env::var("GROUT_INKLING_HI_EMU").unwrap_or_default();
+        let mut it = v.split(',').map(|w| w.trim().parse::<u32>().unwrap_or(0));
+        let mode = it.next().unwrap_or(0);
+        let local = it.next().unwrap_or(32);
+        if mode != 0 {
+            eprintln!("inkling: precision emulation mode {mode}, last {local} tiles exact");
+        }
+        (mode, local)
+    })
 }
 
 /// [`attn_decode_i8`] for f16 caches (`a.k8` / `a.v8` f16 K / V).
@@ -189,6 +251,9 @@ pub unsafe fn attn_decode_f16(ctx: &ExecutionContext, a: &AttnI8, pdl: bool) -> 
 pub struct SparseCfg {
     pub budget: usize,
     pub local: usize,
+    /// At least this fraction of the far blocks, in 1/1024 units
+    /// (`GROUT_INKLING_SPARSE=<n>%` or `<budget>,<local>,<percent>`).
+    pub frac: u32,
 }
 
 /// Far blocks `sparse_select` can rank (the summaries' block capacity is
@@ -200,13 +265,18 @@ pub fn sparse_cfg() -> Option<SparseCfg> {
     static C: OnceLock<Option<SparseCfg>> = OnceLock::new();
     *C.get_or_init(|| {
         let v = std::env::var("GROUT_INKLING_SPARSE").ok()?;
-        let mut it = v.split(',').map(|w| w.trim().parse::<usize>());
-        let budget = it.next()?.ok()?;
-        let local = it.next().and_then(|r| r.ok()).unwrap_or(32);
-        if budget == 0 || super::simt::ptx().is_none() {
+        let mut words = v.split(',').map(str::trim);
+        let first = words.next()?;
+        let pct = |w: &str| -> Option<u32> { w.trim_end_matches('%').parse::<f64>().ok().map(|p| (p * 10.24).round() as u32) };
+        let (budget, mut frac) = if first.ends_with('%') { (0, pct(first)?) } else { (first.parse::<usize>().ok()?, 0) };
+        let local = words.next().and_then(|r| r.parse::<usize>().ok()).unwrap_or(32);
+        if let Some(p) = words.next() {
+            frac = pct(p)?;
+        }
+        if (budget == 0 && frac == 0) || super::simt::ptx().is_none() {
             return None;
         }
-        Some(SparseCfg { budget, local: local.max(1) })
+        Some(SparseCfg { budget, local: local.max(1), frac: frac.min(1024) })
     })
 }
 
@@ -285,6 +355,7 @@ pub unsafe fn sparse_plan(
                 t_len as u32,
                 cfg.local as u32,
                 cfg.budget as u32,
+                cfg.frac,
             ));
         })
     }

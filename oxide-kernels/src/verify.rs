@@ -381,7 +381,7 @@ use cuda_device::warp;
 /// Tokens routed to expert `idx[a]` (bit `q` = token `q`), or 0 when `a` is
 /// not the expert's first assignment. Every lane gets the same answer.
 #[inline(always)]
-unsafe fn dedup_tokens(idx: *const i32, a: u32, n_assign: u32, top_k: u32) -> (u32, u32) {
+pub(crate) unsafe fn dedup_tokens(idx: *const i32, a: u32, n_assign: u32, top_k: u32) -> (u32, u32) {
     let lane = thread::threadIdx_x() % 32;
     let e = unsafe { ldg_i32(idx.add(a as usize)) } as u32;
     let mut first = 0u32;
