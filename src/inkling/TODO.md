@@ -25,6 +25,11 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   verify cost" under History): a 2-row round 9.8 -> 6.3 ms, 8 rows 12.3 ->
   10.7, 16 rows 18.0 -> 14.6 at 2.6K. Left: NVFP4 MoE at 8-16 rows, the
   draft's cuBLAS layers and base-logits unembedding (~0.65 ms).
+- Prefill dense GEMMs (2026-11-29, "Prefill dense GEMMs" below): cuBLAS is
+  already at the f32-accumulate tensor peak and the dequant pass is 0.7%, so
+  a fused W8A16 kernel has nothing to win (cuTile's ran 0.66x). f16
+  accumulation (merged q/k/v launch) is +2-4% prefill but +5-15% mean KL, so
+  it was not integrated; the kernels live in `inkling_dense_bench` only.
 - Router as a cuTile GEMV fused with `route_topk` (~0.1 ms). Plan item 8.
 - Tile <-> SIMT interop (prototype in jj change `vppswuyr`, workspace
   `../grout-simt`, not merged): works with PDL and graph capture but gives no
@@ -593,13 +598,122 @@ Still open, with estimates (per 4096 chunk at d0, ~295 ms):
   PRO 5000); ours is ~165 on the 5090, so maybe 1.2x on 140 ms at 57K.
 - **Chunk 2048** is ~4% slower than 4096 (was ~10%): +7 ms MoE GEMMs (64-row
   expert tiles padded, 25% vs 12.5% waste), +5 ms cuBLAS tile choice, +3 ms
-  attention, per 4096 tokens.
+  attention, per 4096 tokens. The "cuBLAS" part is +2.1 ms of `q8_dequant`
+  (once per chunk, so twice per 4096 tokens) and o_proj on a slower cuBLAS
+  kernel (185 vs 215 TFLOP/s, +1.6 ms); see "Prefill dense GEMMs".
+- **Dense GEMMs: fused W8A16 / merged q/k/v** (2026-11-29): no f32-exact win
+  available (cuBLAS is at the f32-accumulate peak); f16 accumulation is
+  not integrated (kernels kept in `inkling_dense_bench`), see "Prefill dense GEMMs".
 - **Activation memory at 4096 (~2.6 GiB):** slots 900 MiB (25 f32 slots;
   slots 4-6 unused by this model), rel 384, expert_out 360, MXFP8 planes 278,
   FP4 planes 152, taps 144, qs 102, moe_h 90. Aliasing the MoE buffers with
   the attention-phase ones (rel, qs, ks/vs, q16, attn16, kv_seg: ~650 MiB) as
   Basalt does, and FP4 with MXFP8 planes (never live in the same layer,
   ~150 MiB), would save ~0.8 GiB.
+
+## Prefill dense GEMMs (2026-11-29, `grout-dense` workspace)
+
+Goal was a fused W8A16 GEMM (Q8_0 tiles dequantized in registers feeding f16
+tensor-core MMA) plus one merged q/k/v launch. Measured first (nsys, PDL=0,
+`-p 16384` at chunk 4096 / 2048, per chunk of 48 layer visits):
+
+| per chunk | 4096 | 2048 |
+| --- | --: | --: |
+| `q8_dequant` (all dense weights) | 2.1 ms | 2.1 ms |
+| cuBLAS q_side 6552x2304 | 28.5 ms (594 us, 208 TFLOP/s) | 14.4 (300 us, 206) |
+| cuBLAS o_proj 2304x3072 | 13.0 (270 us, 215) | 7.5 (157 us, 185, `Kernel2`) |
+| cuBLAS k/v 1024x2304 (80) | 8.1 (101 us, 191) | 4.1 (51 us, 190) |
+| cuBLAS k/v 1056x2304 (16) | 1.8 (113 us, 182, `Kernel2`) | 0.8 (51 us, 200) |
+
+cuBLAS (nvjet `hss` 144x192 / 256x112 / 128x208) already runs at the RTX
+5090's f16-input, f32-accumulate tensor rate (~210 TFLOP/s; GeForce parts
+accumulate in f32 at half the f16-accumulate rate). The dequant pass is 0.7%
+of a chunk. So an f32-exact kernel can save at most the dequant plus some k/v
+wave quantization: ~3 ms a 4096 chunk (1%), ~5 ms per 4096 tokens at 2048.
+
+Standalone (`inkling_dense_bench`, L2-warm weights, TFLOP/s; rows 512 / 2048 /
+4096; spread between runs ~5%):
+
+| kernel | q_side | k/v 1056 | o_proj | q+k+v 1056 |
+| --- | --- | --- | --- | --- |
+| cuBLAS f16 (f32 acc) | 210 / 209 / 205 | 121 / 187 / 172 | 160 / 187 / 209 | 188 / 208 / 202 (3 calls) |
+| dequant + cuBLAS | 175 / 193 / 196 | 112 / 166 / 170 | 128 / 169 / 196 | |
+| fused W8A16 cuTile (best 64x128x64) | - / - / 142 | | | |
+| f16 tile GEMM, f32 acc (128x128x32) | 119 / 194 / 196 | 42 / 157 / 153 | 88 / 173 / 172 | |
+| hacc 128x128x64 lat4 | 178 / 275 / 271 | 58 / 222 / 230 | 138 / 248 / 245 | 241 / 261 / 258 (merged) |
+| hacc 64x128x64 lat4 | 206 / 230 / 231 | 117 / 193 / 193 | 223-236 / 203 / 222 | 197 / - / - (merged) |
+
+- The fused W8A16 kernel (`gemm_w8a16`, bench only) is bit-identical to
+  dequant + cuBLAS but 0.5-0.66x its speed: tileiras puts the int8 -> f16
+  conversion and scaling between the loads and the MMA. Even the plain f16
+  tile GEMM with f32 accumulation tops out at ~200, below cuBLAS. A whole
+  cuda-oxide kernel (mma.sync, ldmatrix, cp.async pipeline) would have to
+  match cuBLAS at the hardware peak to gain the ~1%; not attempted.
+- 128x256 / 256x128 tiles collapse (28-88 TFLOP/s); BK = 128 is slower than 64.
+- `unchecked_accesses = true` on the merged kernel cost 17% (the bounds
+  facts feed tileiras); it indexes the query weight with `pid.1 + q0` (q0 =
+  0 at run time) so the checker does not demand the whole grid axis fit `wq`.
+- Merged q/k/v (`gemm_f16_hacc_qkv`: weight tiles split into q, k, v
+  segments, each with its own input row block and output) beats three
+  launches at 512 rows (241 vs 117-161 TFLOP/s: the k/v launches are 1-2
+  waves) and ties them at 2048-4096. One concatenated weight tensor instead
+  of three was no better. Graph branches (decode/verify) are unchanged.
+
+**f16 accumulation (measured, not integrated: kernels and the engine switch
+were dropped to avoid dead code; `inkling_dense_bench` keeps the kernels and
+jj change trynwpux has the engine integration).** `gemm_f16_hacc`
+MMAs each 64-wide K step into a zeroed f16 tile and adds it to an f32
+accumulator: the f16-accumulate rate (~270 TFLOP/s, 1.3x cuBLAS; all-f16
+accumulation ~300). Rounding is RNE, unbiased, rms ~3.3e-4 of the output rms
+(about one extra f16 rounding of each output; promoting every 32 instead:
+2.5e-4 at 245 TFLOP/s). The trial applied it to q/k/v (merged) and o_proj,
+not the unembedding; per-projection KL attribution is below.
+
+KL (prefill, fp32 reference; mean / median):
+
+| | 4K wt2 | 16K wt2 c4096 | 16K wt2 c2048 | 16K code c4096 | 16K code c2048 |
+| --- | --- | --- | --- | --- | --- |
+| cuBLAS | 1.476e-3 / 6.14e-4 | 2.305e-3 / 7.19e-4 | 2.362e-3 / 7.31e-4 | 4.946e-3 / 3.52e-5 | 4.961e-3 / 3.48e-5 |
+| hacc | 1.696e-3 / 6.63e-4 | 2.527e-3 / 7.22e-4 | 2.337e-3 / 7.08e-4 | 5.183e-3 / 3.72e-5 | 5.313e-3 / 3.53e-5 |
+
+Noise control: cuBLAS at chunk 2048 scores 1.571e-3 on the 4K set (vs
+1.476e-3 at 4096), so single 4K numbers move by ~0.1e-3 from rounding order
+alone. Attribution on 4K: hacc on q only 1.566e-3, k/v only 1.512e-3, o_proj
+only 1.505e-3. Means rise 5-15% (3 of the 4 16K cells, all of 4K), medians
+barely move: the same order as the int8 activations that were rejected, so
+hacc is not the default.
+
+Whole prefill, interleaved A/B (`inkling_bench -p 512,4096 -n 0 -d
+0,16384,57344 -r 3`, 3 rounds, t/s mean [min-max]):
+
+| chunk | test | cuBLAS | hacc (merged q/k/v) | delta |
+| --: | --- | --- | --- | --: |
+| 4096 | pp4096 | 14166 [14040-14240] | 14638 [14433-14816] | +3.3% |
+| 4096 | pp4096 @ d16384 | 12364 [12293-12466] | 12526 [12356-12613] | +1.3% |
+| 4096 | pp4096 @ d57344 | 9257 [9082-9479] | 9410 [9372-9445] | +1.7% |
+| 4096 | pp512 | 9476 [9418-9516] | 9507 [9386-9624] | +0.3% |
+| 4096 | pp512 @ d16384 | 7690 [7461-7806] | 7818 [7733-7890] | +1.7% |
+| 4096 | pp512 @ d57344 | 5783 [5716-5903] | 5848 [5783-5903] | +1.1% |
+| 2048 | pp4096 | 13457 [13192-13595] | 13960 [13814-14051] | +3.7% |
+| 2048 | pp4096 @ d16384 | 11652 [11427-11773] | 12022 [11857-12112] | +3.2% |
+| 2048 | pp4096 @ d57344 | 8853 [8677-8945] | 9053 [8901-9131] | +2.3% |
+| 2048 | pp512 | 9395 [9203-9526] | 9518 [9451-9577] | +1.3% |
+| 2048 | pp512 @ d16384 | 7716 [7535-7821] | 7752 [7560-7868] | +0.5% |
+| 2048 | pp512 @ d57344 | 5745 [5528-5854] | 5810 [5741-5868] | +1.1% |
+
+Run-to-run spread on this desktop is 1-3% (one run of each pair moved 5%), so
+only the pp4096 rows are clearly above noise: hacc buys ~2-4% of prefill,
+~9 ms of the ~50 ms of dense GEMMs a 4096 chunk. An earlier round with
+separate (unmerged) hacc launches was 4-7% *slower* at pp512 (k/v and o_proj
+at 512 rows on 128-row tiles: 1-2 waves); merged q/k/v plus 64-row tiles for
+single launches at <= 512 rows fix that (the table above predates the
+64-row rule; with it, pp512 ABAB 9386 / 9232 -> 9645 / 9286, noise +-3%). 128K prefill (`-p 131072`, chunk 4096, ABAB): cuBLAS 9159 / 9075 t/s, hacc
+9276 / 9202 (+1.3%; global attention dominates at depth).
+
+Gates (default path: cuBLAS, bit-identical to before): inkling_kernels 14/14
+(new `dense_hacc_matches_host_and_merged_matches_single`), inkling_mtp 5/5
+(speculative_sampling 15/18; with hacc also 5/5 at 13/18), inkling_sessions
+5/5, inkling_prefix_cache 2/2.
 
 ## Agentic workloads (plan, 2026-11-26; status 2026-11-29: 1, 2, 3 done, 4 partly)
 
