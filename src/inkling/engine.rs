@@ -327,6 +327,26 @@ struct ConvSnapshot {
     parity: usize,
     kv: DTensor<f32>,
     hid: DTensor<f32>,
+    /// The sliding rings' rows this snapshot needs, saved to the host
+    /// before they were overwritten (`note_kv_write`); `None` while they
+    /// are still in the rings.
+    backup: Option<RingBackup>,
+}
+
+/// Sliding-window ring rows for positions `lo..pos` of a snapshot at `pos`,
+/// for every ring in `InklingEngine::ring_buffers` order (per ring: K then V,
+/// each `[NUM_KV_HEADS, pos - lo, HEAD_DIM]` f16), in pinned host memory.
+struct RingBackup {
+    lo: usize,
+    host: PinnedHostBuffer<u8>,
+}
+
+/// Snapshots whose ring rows may be backed up at once (`RingBackup`, ~165
+/// MiB of pinned host memory each). `GROUT_INKLING_SNAPSHOT_BACKUPS`
+/// overrides; 0 restores the old behavior (a snapshot is dropped once
+/// generation runs about `t_max` tokens past it).
+fn max_ring_backups() -> usize {
+    std::env::var("GROUT_INKLING_SNAPSHOT_BACKUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
 }
 
 /// Rows of a sliding-window KV ring. A chunk of `t` tokens writes all its
@@ -1008,6 +1028,8 @@ pub struct InklingEngine {
     /// Conv-state snapshots in increasing `pos` order, and spare buffers.
     snapshots: Vec<ConvSnapshot>,
     spare_snapshots: Vec<(DTensor<f32>, DTensor<f32>)>,
+    /// Spare `RingBackup` host buffers.
+    spare_backups: Vec<PinnedHostBuffer<u8>>,
     /// Writes the JIT prewarm manifest when the engine is dropped.
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
@@ -1462,6 +1484,7 @@ impl InklingEngine {
             speculative: true,
             snapshots: Vec::new(),
             spare_snapshots: Vec::new(),
+            spare_backups: Vec::new(),
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         let identity_order: Vec<i32> = (0..(GEMV_MOE_TOKENS * TOP_K) as i32).collect();
@@ -1578,8 +1601,8 @@ impl InklingEngine {
         self.parity = 0;
         self.history.clear();
         self.pending_verify.clear();
-        for s in self.snapshots.drain(..) {
-            self.spare_snapshots.push((s.kv, s.hid));
+        for s in std::mem::take(&mut self.snapshots) {
+            self.recycle(s);
         }
         self.sync()
     }
@@ -1611,11 +1634,11 @@ impl InklingEngine {
     pub(super) fn take_snapshot(&mut self) -> Result<()> {
         if self.snapshots.last().is_some_and(|s| s.pos == self.pos) {
             let s = self.snapshots.pop().expect("checked");
-            self.spare_snapshots.push((s.kv, s.hid));
+            self.recycle(s);
         }
         if self.snapshots.len() >= MAX_SNAPSHOTS {
             let s = self.snapshots.remove(0);
-            self.spare_snapshots.push((s.kv, s.hid));
+            self.recycle(s);
         }
         let (kv, hid) = match self.spare_snapshots.pop() {
             Some(pair) => pair,
@@ -1638,14 +1661,117 @@ impl InklingEngine {
                     .map_err(|e| anyhow!("snapshot copy failed: {e:?}"))?;
             }
         }
-        self.snapshots.push(ConvSnapshot { pos: self.pos, parity: self.parity, kv, hid });
+        self.snapshots.push(ConvSnapshot { pos: self.pos, parity: self.parity, kv, hid, backup: None });
         Ok(())
+    }
+
+    /// Returns a dropped snapshot's buffers to the spare pools.
+    fn recycle(&mut self, s: ConvSnapshot) {
+        self.spare_snapshots.push((s.kv, s.hid));
+        if let Some(b) = s.backup {
+            self.spare_backups.push(b.host);
+        }
+    }
+
+    /// Every sliding-window KV ring: device base of the `[NUM_KV_HEADS,
+    /// ring, HEAD_DIM]` f16 K / V buffers, ring rows, and how many positions
+    /// before a snapshot a resume needs (the window).
+    fn ring_buffers(&self) -> Vec<(u64, u64, usize, usize)> {
+        let mut out = Vec::new();
+        if let Some(ring) = self.sliding_ring {
+            let window = self.cfg.text.sliding_window_size;
+            for (ci, (k, v)) in self.kv.iter().enumerate() {
+                if !self.kv8[ci].on && k.shape()[1] as usize == ring {
+                    out.push((dptr(k), dptr(v), ring, window));
+                }
+            }
+        }
+        out.extend(self.draft_ring_buffers());
+        out
+    }
+
+    /// Copies ring rows of positions `lo..pos` between the rings and `host`
+    /// (`to_host`: rings -> host), on the stream. Positions map to ring row
+    /// `p % ring`; a wrapped range is two 2D copies per buffer.
+    fn copy_ring_rows(&self, lo: usize, pos: usize, host: *mut u8, to_host: bool) -> Result<()> {
+        let row = HEAD_DIM * 2;
+        let n = pos - lo;
+        let mut off = 0usize;
+        for (k, v, ring, _) in self.ring_buffers() {
+            for base in [k, v] {
+                let mut p = lo;
+                while p < pos {
+                    let r0 = p % ring;
+                    let len = (ring - r0).min(pos - p);
+                    let (dev_pitch, host_pitch) = (ring * row, n * row);
+                    let mut c: cu_sys::CUDA_MEMCPY2D = unsafe { std::mem::zeroed() };
+                    let (dev_x, host_x) = (r0 * row, (p - lo) * row);
+                    let host_ptr = unsafe { host.add(off) };
+                    if to_host {
+                        c.srcMemoryType = cu_sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
+                        c.srcDevice = base;
+                        c.srcXInBytes = dev_x;
+                        c.srcPitch = dev_pitch;
+                        c.dstMemoryType = cu_sys::CUmemorytype_enum_CU_MEMORYTYPE_HOST;
+                        c.dstHost = host_ptr as *mut _;
+                        c.dstXInBytes = host_x;
+                        c.dstPitch = host_pitch;
+                    } else {
+                        c.srcMemoryType = cu_sys::CUmemorytype_enum_CU_MEMORYTYPE_HOST;
+                        c.srcHost = host_ptr as *const _;
+                        c.srcXInBytes = host_x;
+                        c.srcPitch = host_pitch;
+                        c.dstMemoryType = cu_sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
+                        c.dstDevice = base;
+                        c.dstXInBytes = dev_x;
+                        c.dstPitch = dev_pitch;
+                    }
+                    c.WidthInBytes = len * row;
+                    c.Height = NUM_KV_HEADS;
+                    unsafe { cu_sys::cuMemcpy2DAsync_v2(&c, self.stream.cu_stream() as _) }
+                        .result()
+                        .map_err(|e| anyhow!("ring backup copy failed: {e:?}"))?;
+                    p += len;
+                }
+                off += NUM_KV_HEADS * n * row;
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves the ring rows snapshot `i` needs to the host, so it survives
+    /// the rings wrapping past it. Keeps at most `max_ring_backups()`
+    /// backed-up snapshots, dropping the oldest. False when backups are off.
+    fn backup_snapshot(&mut self, i: usize) -> Result<bool> {
+        let max = max_ring_backups();
+        if max == 0 {
+            return Ok(false);
+        }
+        let pos = self.snapshots[i].pos;
+        let need = self.ring_buffers().iter().map(|r| r.3).max().unwrap_or(0);
+        let lo = pos.saturating_sub(need);
+        let bytes = self.ring_buffers().len() * 2 * NUM_KV_HEADS * (pos - lo) * HEAD_DIM * 2;
+        let backed = self.snapshots.iter().filter(|s| s.backup.is_some()).count();
+        if backed >= max {
+            let j = self.snapshots.iter().position(|s| s.backup.is_some()).expect("counted");
+            let s = self.snapshots.remove(j);
+            self.recycle(s);
+            return self.backup_snapshot(if j < i { i - 1 } else { i });
+        }
+        let mut host = match self.spare_backups.iter().position(|b| b.as_slice().len() >= bytes) {
+            Some(k) => self.spare_backups.swap_remove(k),
+            None => PinnedHostBuffer::zeroed(self.stream.context(), bytes.max(1))
+                .map_err(|e| anyhow!("pinned ring backup alloc ({bytes} bytes) failed: {e:?}"))?,
+        };
+        self.copy_ring_rows(lo, pos, host.as_mut_slice().as_mut_ptr(), true)?;
+        self.snapshots[i].backup = Some(RingBackup { lo, host });
+        Ok(true)
     }
 
     fn drop_snapshots_after(&mut self, pos: usize) {
         while self.snapshots.last().is_some_and(|s| s.pos > pos) {
             let s = self.snapshots.pop().expect("checked");
-            self.spare_snapshots.push((s.kv, s.hid));
+            self.recycle(s);
         }
     }
 
@@ -1655,18 +1781,36 @@ impl InklingEngine {
     /// anything at or past `pos + ring - window + 1` is written, the
     /// snapshot can no longer be resumed and is dropped. The draft head's
     /// rings follow the same rule (`draft_ring_keeps`).
+    ///
+    /// Before dropping one, its ring rows are saved to the host
+    /// (`backup_snapshot`) so agent clients that abort, retry or rewrite the
+    /// last reply after a long generation still resume near the end.
     pub(super) fn note_kv_write(&mut self, end: usize) {
         let window = self.cfg.text.sliding_window_size;
         let ring = self.sliding_ring;
         let mut i = 0;
         while i < self.snapshots.len() {
             let pos = self.snapshots[i].pos;
-            let keep = ring.is_none_or(|r| end <= pos + r - window + 1) && self.draft_ring_keeps(pos, end);
+            let keep = self.snapshots[i].backup.is_some()
+                || (ring.is_none_or(|r| end <= pos + r - window + 1) && self.draft_ring_keeps(pos, end));
             if keep {
                 i += 1;
-            } else {
-                let s = self.snapshots.remove(i);
-                self.spare_snapshots.push((s.kv, s.hid));
+                continue;
+            }
+            let n = self.snapshots.len();
+            match self.backup_snapshot(i) {
+                // `backup_snapshot` may have dropped an older one.
+                Ok(true) => i = i + 1 - (n - self.snapshots.len()),
+                res => {
+                    if let Err(e) = res {
+                        eprintln!("inkling: snapshot ring backup failed, dropping it: {e:#}");
+                    }
+                    // `i` may have shifted if an older backup was dropped.
+                    let k = self.snapshots.iter().position(|s| s.pos == pos).expect("not dropped yet");
+                    let s = self.snapshots.remove(k);
+                    self.recycle(s);
+                    i = k;
+                }
             }
         }
     }
@@ -1698,6 +1842,11 @@ impl InklingEngine {
                 memcpy_dtod_async::<u8>(dptr(dst) + off, dptr(src), bytes, &self.stream)
                     .map_err(|e| anyhow!("snapshot restore failed: {e:?}"))?;
             }
+        }
+        if let Some(b) = &snap.backup {
+            // The rings wrapped past this snapshot: put its window back.
+            let host = b.host.as_slice().as_ptr() as *mut u8;
+            self.copy_ring_rows(b.lo, pos, host, false)?;
         }
         self.pos = pos;
         self.parity = parity;
@@ -3609,7 +3758,7 @@ impl InklingEngine {
     /// # Safety
     /// `tokens` and `*pos` must stay alive and unchanged until the stream
     /// has executed the copies.
-    unsafe fn enqueue_inputs(&self, tokens: &[u32], pos: *const i32) -> Result<()> {
+    pub(super) unsafe fn enqueue_inputs(&self, tokens: &[u32], pos: *const i32) -> Result<()> {
         let t = tokens.len();
         ensure!(
             t > 0 && t <= self.t_max,
@@ -4017,13 +4166,17 @@ impl InklingEngine {
         ensure!(!tokens.is_empty(), "prefill needs at least one token");
         if self.dspark.is_some() {
             // The draft's context K/V is written from each chunk's taps.
-            let end = self.pos + tokens.len();
-            for chunk in tokens.chunks(self.t_max) {
-                let pos0 = self.pos;
-                self.forward_chunk(chunk, None)?;
-                self.write_draft_context(pos0, chunk.len(), end)?;
+            if std::env::var("GROUT_INKLING_FEED_SYNC").is_ok_and(|v| v == "1") {
+                // The old path: a host sync after every chunk and draft write.
+                let end = self.pos + tokens.len();
+                for chunk in tokens.chunks(self.t_max) {
+                    let pos0 = self.pos;
+                    self.forward_chunk(chunk, None)?;
+                    self.write_draft_context(pos0, chunk.len(), end)?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            return self.feed_with_draft_context(tokens);
         }
         // Every chunk is enqueued without waiting on the host (the expert
         // plan is built on the device), so the GPU runs the chunks back to

@@ -174,12 +174,21 @@ fn session_append_and_rollback_match_replay() -> Result<()> {
     Ok(())
 }
 
-/// A snapshot is dropped once the sliding rings have moved past it: with
-/// `t_max = 512` the ring is 1536 rows, so more than 513 positions written
-/// after a snapshot overwrite keys it would need.
+/// Without ring backups (`GROUT_INKLING_SNAPSHOT_BACKUPS=0`) a snapshot is
+/// dropped once the sliding rings have moved past it: with `t_max = 512`
+/// the ring is 1536 rows, so more than 513 positions written after a
+/// snapshot overwrite keys it would need.
 #[test]
 #[ignore = "needs a GPU and the Inkling-2-Mini checkpoint"]
 fn session_drops_snapshots_the_ring_has_overwritten() -> Result<()> {
+    // SAFETY: run with --test-threads 1; read when a snapshot would drop.
+    unsafe { std::env::set_var("GROUT_INKLING_SNAPSHOT_BACKUPS", "0") };
+    let res = drops_snapshots();
+    unsafe { std::env::remove_var("GROUT_INKLING_SNAPSHOT_BACKUPS") };
+    res
+}
+
+fn drops_snapshots() -> Result<()> {
     let mut engine = InklingEngine::load(&model(), 8192, 512)?;
     let vocab = engine.config().text.unpadded_vocab_size;
     let ids1 = random_tokens(21, 2000, vocab);
@@ -195,6 +204,40 @@ fn session_drops_snapshots_the_ring_has_overwritten() -> Result<()> {
     let ids4: Vec<u32> = ids3.iter().chain(&random_tokens(24, 50, vocab)).copied().collect();
     let out4 = engine.generate_ids(&ids4, 4)?;
     assert_eq!(out4.cached_tokens, ids3.len());
+    Ok(())
+}
+
+/// With ring backups (the default), a snapshot the rings have moved past is
+/// saved to the host first and restored on resume: a prompt that diverges
+/// right after a long generation (an aborted reply, a retry) resumes there,
+/// and its logits match a replay of the same chunks bit for bit. Also
+/// checks that only the newest two snapshots keep backups.
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint"]
+fn session_ring_backup_resumes_past_the_wrap() -> Result<()> {
+    let mut engine = InklingEngine::load(&model(), 8192, 512)?;
+    let vocab = engine.config().text.unpadded_vocab_size;
+    let ids1 = random_tokens(31, 2000, vocab);
+    let out1 = engine.generate_ids(&ids1, 700)?;
+    assert_eq!(out1.cached_tokens, 0);
+    // Diverge right after the prompt, 700 positions past the wrap.
+    let extra2 = random_tokens(32, 50, vocab);
+    let ids2: Vec<u32> = ids1.iter().chain(&extra2).copied().collect();
+    let n = 600;
+    let out2 = engine.generate_ids(&ids2, n)?;
+    assert_eq!(out2.cached_tokens, ids1.len(), "did not resume from the backed-up snapshot");
+    let logits2 = engine.logits()?;
+    // A retry of turn 2 after its long reply: turn 2's snapshot is at its
+    // last token, so it resumes at turn 1's (backed up, restored a second
+    // time) and feeds the same chunks: the same tokens and logits.
+    let out2b = engine.generate_ids(&ids2, n)?;
+    assert_eq!(out2b.cached_tokens, ids1.len());
+    assert_eq!(out2b.token_ids, out2.token_ids, "retry");
+    assert_eq!(same_bits(&engine.logits()?, &logits2), 0, "retry logits");
+    let o2 = &out2.token_ids;
+    let r2 = replay(&mut engine, &[Seg::Feed(&ids1), Seg::Feed(&extra2), Seg::Steps(&o2[..n - 1])])?;
+    assert_eq!(same_bits(&r2, &logits2), 0, "resumed turn differs from its replay");
+    eprintln!("resumed past the wrap: {} cached, logits match the replay", out2.cached_tokens);
     Ok(())
 }
 
@@ -268,7 +311,17 @@ fn session_draft_rings_match_full_draft_caches() -> Result<()> {
         // Diverges inside turn 2's reply: rolls back to turn 2's snapshot.
         let turn3: Vec<u32> = turn2.iter().chain(&ids[4000..4100]).copied().collect();
         let o3 = engine.generate_ids(&turn3, 96)?;
-        for o in [o1, o2, o3] {
+        // A reply long enough for every ring to wrap past turn 4's
+        // snapshot, then a prompt that diverges right after it (an aborted
+        // reply): with rings, the target and draft rings come back from
+        // the snapshot's host backup.
+        let turn4: Vec<u32> = turn3.iter().chain(&ids[5000..5100]).copied().collect();
+        let o4 = engine.generate_ids(&turn4, 800)?;
+        let turn5: Vec<u32> = turn4.iter().chain(&ids[6000..6100]).copied().collect();
+        let o5 = engine.generate_ids(&turn5, 96)?;
+        anyhow::ensure!(o4.token_ids.len() > 600, "turn 4 stopped early ({} tokens)", o4.token_ids.len());
+        anyhow::ensure!(o5.cached_tokens == turn4.len(), "turn 5 cached {} of turn 4's {}", o5.cached_tokens, turn4.len());
+        for o in [o1, o2, o3, o4, o5] {
             out.push((o.token_ids, o.spec_rounds, o.spec_accepted, o.cached_tokens));
         }
         unsafe { std::env::remove_var("GROUT_INKLING_SPEC_K") };
@@ -282,5 +335,46 @@ fn session_draft_rings_match_full_draft_caches() -> Result<()> {
         eprintln!("turn {i}: {} tokens, {} rounds, {} drafts accepted, {} cached", a.0.len(), a.1, a.2, a.3);
     }
     assert!(ring[1].3 > 3000 && ring[2].3 > 3000, "later turns did not reuse the session");
+    Ok(())
+}
+
+/// `feed` with the draft loaded enqueues every chunk and its draft-context
+/// write without host syncs; it must match the per-chunk synced path
+/// (`GROUT_INKLING_FEED_SYNC=1`) exactly: prompt logits, and a fixed-length
+/// speculative generation (tokens, rounds, accepted drafts) that reads the
+/// draft context.
+#[test]
+#[ignore = "needs a GPU, the Inkling-2-Mini checkpoint and mtp.safetensors"]
+fn feed_with_draft_context_matches_synced_feed() -> Result<()> {
+    let mut engine = InklingEngine::load(&model(), 8192, 512)?;
+    engine.load_mtp()?;
+    let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/inkling/dspark.rs"))?;
+    let ids = engine.encode(&text)?[..3000].to_vec();
+    // SAFETY: run with --test-threads 1; read per feed / generation.
+    unsafe { std::env::set_var("GROUT_INKLING_SPEC_K", "7") };
+    let mut run = |sync: bool| -> Result<(Vec<f32>, Vec<u32>, usize, usize)> {
+        unsafe {
+            if sync {
+                std::env::set_var("GROUT_INKLING_FEED_SYNC", "1");
+            } else {
+                std::env::remove_var("GROUT_INKLING_FEED_SYNC");
+            }
+        }
+        engine.reset()?;
+        let logits = engine.prefill(&ids)?;
+        engine.reset()?;
+        let o = engine.generate_ids(&ids, 128)?;
+        Ok((logits, o.token_ids, o.spec_rounds, o.spec_accepted))
+    };
+    let synced = run(true)?;
+    let fast = run(false)?;
+    unsafe {
+        std::env::remove_var("GROUT_INKLING_FEED_SYNC");
+        std::env::remove_var("GROUT_INKLING_SPEC_K");
+    }
+    assert_eq!(same_bits(&synced.0, &fast.0), 0, "prompt logits differ");
+    assert!(synced.2 > 0, "no speculative rounds");
+    assert_eq!((&synced.1, synced.2, synced.3), (&fast.1, fast.2, fast.3), "generation differs");
+    eprintln!("{} tokens, {} rounds, {} accepted: identical", fast.1.len(), fast.2, fast.3);
     Ok(())
 }

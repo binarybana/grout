@@ -63,9 +63,15 @@ Features and capacity:
   estimate of the target's footprint ahead of `load_with_kv`); not done.
   Int8 for the global draft layer would add ~25K.
 - Device-side top-p / min-p (those requests still decode on the host path,
-  ~21% slower, without speculation).
+  ~21% slower, without speculation). Dropped for now (2026-11-30): the
+  user's pi sends plain temperature 1.
 - Batched decode across sessions (agentic plan item 6), shared-prefix
-  snapshots, free retries (snapshot at `len - 1`).
+  snapshots, free retries (snapshot at `len - 1`; since the ring backups
+  of 2026-11-30 a retry resumes at the previous turn's snapshot and
+  re-prefills only the last turn, see "Engine and server for agent loops").
+- Agent-loop replay benchmark: `scripts/agent_replay.sh` (History,
+  "Engine and server for agent loops"). Decode is ~72% of an agent
+  session's wall at T=1 and kernel-bound; TTFT ~26%, almost all GPU prefill.
 - Forced tokens / jump-forward and stop strings (agentic plan item 5).
 - Long-context decode: re-tune global attention split counts (~113 t/s at
   128K).
@@ -871,6 +877,121 @@ divergence there are expected with any rounding change.
 
 
 # History
+
+## Engine and server for agent loops (2026-11-30, `grout-engine` workspace)
+
+Replay benchmark: `scripts/agent_replay.py` drives grout-server's OpenAI API
+like pi's openai-completions provider (streaming + include_usage, pi's
+system prompt and read/bash/edit/write tool declarations, assistant messages
+sent back with `reasoning_content` and JSON-string tool arguments, every
+tool call answered). Tool results are 200-20000 tokens (log-uniform) of repo
+files, grep output, diffs, cargo JSON diagnostics and test logs, from a
+fixed jj revision and a fixed seed, so the context grows the same way each
+run until `--target` (default 200K); only the model's replies vary. Also
+`--scenario chat`, `--retry-every N` (same request twice),
+`--abort-every N` (ask for a long verbatim copy, drop the connection after
+`--abort-after` deltas, steer with a user message; pi drops aborted
+assistant messages). Per turn: prompt / cached / new tokens, prefix-cache
+misses, TTFT, decode t/s, the server's SpecStats line; JSON report.
+`scripts/agent_replay.sh OUTDIR [NAME:ARGS...]` starts the server as run.sh
+does (300K, chunk 2048), runs scenarios, stops it, with startup and
+scenario timeouts; run it under one `gpu-run`. The server logs host time per
+request (`grout-server: host: parse / render / encode / queue / output
+parse`) and, when a prompt leaves the cached history early, the tokens on
+both sides (`prompt leaves the cached history at token ...`).
+
+Where the time goes (baseline, T=1, template default effort, 33 turns to
+205K, RTX 5090 with other agents' idle processes): wall 116 s = TTFT 30.6 s
+(26%) + decode 83.7 s (72%); 185K tokens prefilled at 6.1K t/s, 20.2K
+generated at 241 t/s. Greedy loops on repeated tool calls (82-token turns),
+so it is 70% TTFT. Chat (8 turns to 20K): 92% decode, TTFT 30-60 ms.
+- Speculation pays at every depth: DSpark rounds 8.5 ms (10K) -> 12.1 ms
+  (200K) for 2.2-2.7 tokens at T=1, plain steps 4.8 -> 7.7 ms (~1.4x at
+  200K). MTP is on at 300K (1.1 GiB free after warmup). Round host
+  overhead is small: measured ms/round matches `FIXED_MS` GPU times.
+- Prefix cache: 0 misses in 70 normal turns (pi-style reasoning round trip
+  is exact); one natural miss in ~130 turns (a 2828-token reply re-rendered
+  differently from its first token). Retries and aborts were the problem:
+  a snapshot was dropped once ~t_max (2048) tokens were written past it, so
+  an abort or a retry after a long reply re-prefilled everything (76K
+  tokens / 7.6 s in the replay; ~40 s at 200K).
+- Host per request: JSON parse 0.3-1 ms, template render 0.3-6 ms, output
+  parse + detokenize 0.5-3 ms per reply, queue 0.1 ms; tokenizer encode of
+  the whole prompt 9 ms at 5K, 40 ms at 52K, 65-70 ms at 130K, 90-155 ms at
+  190-205K (2.1 s per 200K session, ~7% of TTFT, more than the GPU prefill
+  of a short tool result).
+- First long prompt after every start paid 0.63 s of cuTile frontend
+  (`attention_prefill` / `_far` 64x64 specializations never recorded: the
+  server records the JIT manifest only after warmup, and is stopped by a
+  signal, so record-on-drop never runs). Turn-0 TTFT 1.24 s -> 0.40 s.
+
+Changes (all on by default, lossless):
+- Segment-cached prompt encoding (`src/server/encoder.rs`): the tokenizer
+  splits at special tokens and encodes the pieces independently, so only
+  segments not in the previous prompt are encoded (new ones in parallel).
+  Tests: incremental == full encode (growing conversation, edits, look-alike
+  specials, unicode) and the transformers reference ids for every template
+  case. Encode 90-155 ms -> 0.4-27 ms at 200K (27 ms = a new ~20K-token tool
+  result); 2.1 -> 0.3 s per session. `GROUT_SERVER_SEGMENT_ENCODE=0` off.
+- Prefill t/s seen by the client (prefilled / TTFT, includes host time),
+  agent-t1 ABBA: baseline 6273 / 6472, new 6576 / 6694 (+4.1%; A-A spread
+  3%). Decode unchanged within T=1 run variance (251/249 vs 244/248).
+- Snapshot ring backups (engine.rs `backup_snapshot`): before the sliding
+  rings (target and draft) overwrite rows a prefix snapshot needs, those
+  rows (`window` positions, ~165 MiB) are copied to pinned host memory
+  (2D copies on the stream, ~7 ms once per snapshot) and restored on
+  resume. The newest 2 backed-up snapshots are kept
+  (`GROUT_INKLING_SNAPSHOT_BACKUPS`, 0 = old behavior); ~330 MiB pinned host
+  memory. Tests (`inkling_sessions`): resume past the wrap and a retry
+  match a replay bit for bit; draft-ring sessions with a long reply then an
+  abort match full draft caches exactly. Replay: retry TTFT 7.8 s -> 3.1 s
+  (resumes at the previous turn's snapshot, 76K -> 26K re-prefilled);
+  aborts after long replies (>2048 tokens) 0.97-1.15 s full re-prefills at
+  12-14K -> 0.07-0.11 s; the natural 2828-token miss resumed at the prompt
+  end instead of re-prefilling 58K.
+- JIT manifest recorded after any request that compiled kernels.
+- Overlapped MTP feed (`feed_with_draft_context`): with the draft loaded,
+  `feed` synced after every chunk and every draft-context write; now all
+  are enqueued back to back like the plain feed. Bit-identical (test);
+  +0.6% prefill t/s (7880/7899 -> 7929/7936, appends >= 2048 tokens), i.e.
+  host enqueue was already mostly hidden. `GROUT_INKLING_FEED_SYNC=1` old.
+- CUDA init race: the JIT prewarm thread and `InklingEngine::load` both
+  called `Context::new(0)` (primary context retain) at once and deadlocked
+  server startup now and then; the prewarm now retains it on the caller's
+  thread before spawning. `agent_replay.sh` gives up after 150 s.
+- `finish_reason` is `length` for a reply cut off inside a tool call.
+
+Short appends are host-launch-bound (`GROUT_PROMPT_TIMING=1` prints
+resume / feed / snapshot times and the feed's host enqueue time): a
+21-token tool result at 15K context spends 26.8 ms enqueueing launches and
+38 ms in all (16 tokens at position 0: 7.6 of 20 ms); 300-1300-token
+appends at 27-30K: 38-75 ms enqueue of 66-131 ms. Long chunks enqueue at
+GPU speed (the launch queue fills). The int8 global caches' segmented
+prefill attention adds launches per 4K-key segment, so this grows with
+depth (462 tokens at 189K took 160 ms). Prefill-path work, for whoever
+owns it: fewer launches per segment, or graphs for short chunks.
+
+pi end to end (pi 0.x, `PI_CODING_AGENT_DIR` recipe, T=1 server default,
+thinking medium): read two files, edit one, bash `wc -l`: correct results,
+every turn appended to the cache (the second `pi -p` session starts over:
+no snapshot at the end of the shared system prompt + tools, 1.7K tokens).
+
+Not done / leads (each < 3% of an agent session here):
+- Snapshot at the end of the shared prefix (system prompt + tool
+  declarations) so new sessions / sub-agents start warm (1.7K tokens for
+  pi; more with big AGENTS.md files).
+- Free exact retries: snapshot at `len - 1` (one extra t=1 forward per
+  request, ~8 ms at 200K) would make a retry ~free instead of re-feeding
+  the last turn.
+- Backups could be taken eagerly on a side stream right after the
+  snapshot (hides the ~7 ms copy); not measurable here.
+- Round host syncs (`upload_spec` sync + two pageable D2H readbacks): GPU
+  idle ~50-100 us per 9-12 ms round.
+- Jump-forward of tool-call scaffolding: DSpark already drafts it at high
+  acceptance; ~2-3 rounds per turn.
+- Gumbel-coupled drafting vs Leviathan rejection at T=1: the Gumbel-max
+  coupling's match probability is within a few % of 1 - TV on small worked
+  examples, so not pursued.
 
 ## Deterministic mode (2026-11-29)
 
