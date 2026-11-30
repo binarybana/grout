@@ -187,6 +187,32 @@ fn dedup_case(s: &Arc<Stream>, n_tok: usize, all5: bool) -> Result<()> {
             // Down from the dedup activations, which equal the reference's.
             assert_eq!(&od[row * H..(row + 1) * H], &or[a * H..(a + 1) * H], "fmt {fmt} t{n_tok}: down of assignment {a}");
         }
+        if fmt == 0 && grout::inkling::simt::ptx().is_some() {
+            // Tensor-core dedup GEMMs: exact products, f32 sums in another
+            // order. Up within an f16 ulp or so; down on the SIMT dedup
+            // activations within f32 rounding.
+            let act_m = Arc::new(api::zeros::<f16>(&[na * nt, I]).sync_on(s)?);
+            let out_m = Arc::new(api::zeros::<f32>(&[na * nt, H]).sync_on(s)?);
+            let ctx = ExecutionContext::new(s.clone());
+            unsafe {
+                simt_verify::moe_mma_up(&ctx, exu, dptr(&act_m), dptr(&x), dptr(&idx), na, TOPK, nt, H, I, 4.0, 25.0, false)?;
+                simt_verify::moe_mma_down(&ctx, exd, dptr(&out_m), dptr(&act_d), dptr(&idx), na, TOPK, nt, H, I, false)?;
+            }
+            sync(s)?;
+            drop(ctx);
+            let (am, om) = (act16(&act_m)?, out_m.to_host_vec().sync_on(s)?);
+            for a in 0..na {
+                let row = first(ids[a]) * nt + a / TOPK;
+                let (gu, ru) = (&am[row * I..(row + 1) * I], &ar[a * I..(a + 1) * I]);
+                let peak = ru.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let err = gu.iter().zip(ru).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                assert!(err <= 2e-3 * peak + 1e-6, "mma t{n_tok}: up of assignment {a}: err {err} peak {peak}");
+                let (gd, rd) = (&om[row * H..(row + 1) * H], &or[a * H..(a + 1) * H]);
+                let peak = rd.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let err = gd.iter().zip(rd).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+                assert!(err <= 1e-5 * peak + 1e-7, "mma t{n_tok}: down of assignment {a}: err {err} peak {peak}");
+            }
+        }
     }
     Ok(())
 }
@@ -194,7 +220,7 @@ fn dedup_case(s: &Arc<Stream>, n_tok: usize, all5: bool) -> Result<()> {
 #[test]
 fn verify_dedup_moe_matches_per_assignment() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
-    for (n_tok, all5) in [(2usize, false), (4, false), (5, true), (16, true)] {
+    for (n_tok, all5) in [(2usize, false), (4, false), (5, true), (8, true), (16, true)] {
         dedup_case(&s, n_tok, all5)?;
     }
     Ok(())

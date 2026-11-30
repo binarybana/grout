@@ -244,6 +244,13 @@ Inkling-only environment variables:
 | `GROUT_INKLING_ATTN_MIN_TILES` | `1` | Minimum 64-key tiles per split |
 | `GROUT_INKLING_SIMT_ATTN` | `i8` with embedded PTX, else off | cuda-oxide decode / verify attention: `i8` (int8 global caches), opt-in `f16` (sliding rings, f16 global) and `draft` (DSpark block attention), `all`, or `0` (tile kernels) |
 | `GROUT_INKLING_SPARSE` | unset (off) | `<budget>[,<local>]`: lossy block-sparse global attention for decode / verify: the `budget` 64-key blocks with the highest score bound plus the last `local` (default 32) blocks |
+| `GROUT_INKLING_ATTN_MT` | `2` with embedded PTX | Verify blocks of 6-10 rows (two 16-row tiles of the GQA group) on the int8 global caches: one `attn_decode_i8_mt` CTA per key range serves both tiles (each key block read from DRAM once); `1` keeps one CTA per tile |
+| `GROUT_INKLING_ATTN_MT_SPLITS` | `16` | Key splits of `attn_decode_i8_mt` for verify (power of two <= 64) |
+| `GROUT_INKLING_DRAFT_KV8` | on with embedded PTX | The DSpark draft's global layer keeps an int8 KV cache (target's format, ~2.1 KiB/token instead of 4 KiB) read by `attn_decode_i8_mt` in draft mode; `0` keeps f16 (tile `draft_attn_split`). Changes drafts only, never the output |
+| `GROUT_INKLING_MARKOV_Q8` | on | The DSpark Markov head's folded LM head as int8 with a scale per row (51 MB, stays in L2 across a draft's Markov steps) instead of f16 (102 MB, re-read from DRAM every step); `0` keeps f16. Drafts only (same acceptance, rounds -0.1 ms) |
+| `GROUT_INKLING_MOE_MMA` | unset (off) | Opt-in: verify blocks of at least this many rows run the NVFP4 experts on the tensor-core dedup kernels (`moe_*_nvfp4_dedup_mma_*`: 16 weight rows x 8 tokens per `mma.sync`, each distinct expert read once). Slower than the SIMT / tile dedup kernels at every size as written (r4 +0.5 ms) |
+| `GROUT_INKLING_CONF_WINDOW` | `margin` | Draft-confidence windows: draft the whole block, then verify the window with the most expected tokens per second, each draft's acceptance estimated from its confidence bin (`margin`: score margin over the runner-up; `q`: the draft head's probability; `off`: window picked before drafting from per-position acceptance) |
+| `GROUT_MTP_CONF` | unset | `trace`: one `mtp-conf` stderr line per DSpark round (drafts' probabilities and margins, accepted count) |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
 | `GROUT_INKLING_SPEC_K` | unset | `0`..`7`: verify that many drafts every round instead of the draft policy (`7` = whole block, `0` = plain steps) |
 | `GROUT_INKLING_DETERMINISTIC` | unset | `1`: as `--deterministic` (for tests and benches) |

@@ -11,7 +11,9 @@ use cuda_device::grid::dependency;
 use cuda_host::cuda_module;
 
 mod attn;
+mod attn_mt;
 mod gemv;
+mod moe_mma;
 mod verify;
 
 #[cuda_module]

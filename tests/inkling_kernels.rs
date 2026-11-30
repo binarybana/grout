@@ -302,11 +302,11 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
 /// (`attn_decode_i8`, then the tile merge) against the host attention on the
 /// exactly dequantized cache: far blocks (no masks), the relative-bias /
 /// causal blocks near the queries, verify row tiles (t * 3 rows up to 48),
-/// empty splits and `min_tiles`.
+/// empty splits and `min_tiles`; also the two-tile `attn_decode_i8_mt`.
 #[test]
 fn simt_attn_i8_matches_host() -> Result<()> {
     use cutile::cuda_async::device_operation::ExecutionContext;
-    use grout::inkling::simt_attn::{AttnI8, attn_decode_f16, attn_decode_i8};
+    use grout::inkling::simt_attn::{AttnI8, attn_decode_f16, attn_decode_i8, attn_decode_i8_mt};
     let Some(s) = gpu() else { return Ok(()) };
     if grout::inkling::simt::ptx().is_none() {
         eprintln!("skipping: no cuda-oxide PTX");
@@ -326,8 +326,9 @@ fn simt_attn_i8_matches_host() -> Result<()> {
     let (k16, v16) = (round16(&k), round16(&v));
     let (kd16, vd16) = (up(&s, f16v(&k16), &[NKV, max_seq, HD])?, up(&s, f16v(&v16), &[NKV, max_seq, HD])?);
     let ring = 1088usize;
-    // kind 0: int8 global, 1: f16 global, 2: f16 sliding window on a ring.
-    for kind in 0..3usize {
+    // kind 0: int8 global, 1: f16 global, 2: f16 sliding window on a ring,
+    // 3: int8 global with two row tiles per CTA (`attn_decode_i8_mt`).
+    for kind in 0..4usize {
     for (t_len, pos0, splits, min_tiles) in [
         (1usize, 4000usize, 32usize, 1usize),
         (1, 2, 64, 1),
@@ -363,7 +364,7 @@ fn simt_attn_i8_matches_host() -> Result<()> {
             None
         };
         let (kp, vp, rows_cap, ring_rows) = match (kind, &ringd) {
-            (0, _) => (k8.0.device_pointer().cu_deviceptr(), k8.2.device_pointer().cu_deviceptr(), max_seq, usize::MAX),
+            (0 | 3, _) => (k8.0.device_pointer().cu_deviceptr(), k8.2.device_pointer().cu_deviceptr(), max_seq, usize::MAX),
             (1, _) => (kd16.device_pointer().cu_deviceptr(), vd16.device_pointer().cu_deviceptr(), max_seq, usize::MAX),
             (_, Some((kr, vr))) => (kr.device_pointer().cu_deviceptr(), vr.device_pointer().cu_deviceptr(), ring, ring),
             _ => unreachable!(),
@@ -399,6 +400,8 @@ fn simt_attn_i8_matches_host() -> Result<()> {
         let ctx = ExecutionContext::new(s.clone());
         if kind == 0 {
             unsafe { attn_decode_i8(&ctx, &a, false)? };
+        } else if kind == 3 {
+            unsafe { attn_decode_i8_mt(&ctx, &a, 2, false)? };
         } else {
             unsafe { attn_decode_f16(&ctx, &a, false)? };
         }
@@ -423,7 +426,7 @@ fn simt_attn_i8_matches_host() -> Result<()> {
         let mut want = Vec::new();
         for t in 0..t_len {
             for h in 0..NH {
-                let (kr, vr) = if kind == 0 { (&kx, &vx) } else { (&k16, &v16) };
+                let (kr, vr) = if kind == 0 || kind == 3 { (&kx, &vx) } else { (&k16, &v16) };
                 want.extend(host_attention(&q, kr, vr, &rel, &qs, max_seq, t, h, pos0, window));
             }
         }
@@ -541,6 +544,115 @@ fn simt_attn_draft_matches_tile() -> Result<()> {
         let peak = outs[0].iter().fold(0f32, |a, x| a.max(x.abs()));
         assert!(outs[1].iter().all(|x| x.is_finite()), "p={p} window={window}: non-finite output");
         assert!(err < 4e-3 * peak + 2e-5, "p={p} window={window} ring={ring}: max abs err {err} (peak {peak})");
+    }
+    Ok(())
+}
+
+/// `attn_decode_i8_mt` in draft mode (the DSpark global layer's int8 cache,
+/// 8 block rows = two 16-row tiles in one CTA) against the tile
+/// `draft_attn_split` on the exactly dequantized cache, rows 0..8.
+#[test]
+fn simt_attn_draft_i8_matches_tile() -> Result<()> {
+    use cutile::cuda_async::device_operation::ExecutionContext;
+    use grout::inkling::dspark_kernels::{draft_attn_merge, draft_attn_split};
+    use grout::inkling::simt_attn::{AttnI8, attn_decode_i8_mt};
+    let Some(s) = gpu() else { return Ok(()) };
+    if grout::inkling::simt::ptx().is_none() {
+        eprintln!("skipping: no cuda-oxide PTX");
+        return Ok(());
+    }
+    let (qr, splits) = (16usize, 16usize);
+    let max_seq = 4160usize;
+    let k = lcg(12, NKV * max_seq * HD, 1.5);
+    let v = lcg(13, NKV * max_seq * HD, 1.0);
+    let exact = |c: &[f32]| -> Vec<f32> {
+        let (codes, scales, _) = q8_kv(c);
+        codes.iter().enumerate().map(|(i, &q)| q as f32 * scales[i / 64].to_f32()).collect()
+    };
+    let (kx, vx) = (exact(&k), exact(&v));
+    let k8 = up_kv8(&s, &k, &v, max_seq)?;
+    let (kd, vd) = (up(&s, f16v(&round16(&kx)), &[NKV, max_seq, HD])?, up(&s, f16v(&round16(&vx)), &[NKV, max_seq, HD])?);
+    // The engine's `q16` rows hold every head slot `head_norm_rope` writes
+    // (query, then key and value heads): a row stride of NH + 2 NKV heads.
+    let qh = NH + 2 * NKV;
+    let mut q = round16(&lcg(11, qr * qh * HD, 1.5));
+    q[8 * qh * HD..].iter_mut().for_each(|x| *x = 0.0);
+    let qd = up(&s, f16v(&q), &[qr, qh, HD])?;
+    for p in [3000usize, 5, 4100, 63, 64] {
+        let spec = up(&s, vec![0i32, 0, p as i32, 0], &[4])?;
+        let mut outs = Vec::new();
+        for simt in [false, true] {
+            let acc = Arc::new(api::zeros::<f32>(&[NH * splits, qr, HD]).sync_on(&s)?);
+            let m = Arc::new(api::zeros::<f32>(&[NH * qr, splits]).sync_on(&s)?);
+            let l = Arc::new(api::zeros::<f32>(&[NH * qr, splits]).sync_on(&s)?);
+            let out = Arc::new(api::zeros::<f16>(&[qr, NH * HD]).sync_on(&s)?);
+            if simt {
+                let a = AttnI8 {
+                    part_acc: acc.device_pointer().cu_deviceptr(),
+                    part_m: m.device_pointer().cu_deviceptr(),
+                    part_l: l.device_pointer().cu_deviceptr(),
+                    bmp: 0,
+                    q: qd.device_pointer().cu_deviceptr(),
+                    k8: k8.0.device_pointer().cu_deviceptr(),
+                    ks: k8.1.device_pointer().cu_deviceptr(),
+                    v8: k8.2.device_pointer().cu_deviceptr(),
+                    vs: k8.3.device_pointer().cu_deviceptr(),
+                    rows_cap: max_seq,
+                    ring_rows: usize::MAX,
+                    window: 0,
+                    rel: 0,
+                    pos: spec.device_pointer().cu_deviceptr() + 8,
+                    t_len: 8,
+                    group: NH / NKV,
+                    num_heads: qh,
+                    kv_heads: NKV,
+                    rel_extent: 0,
+                    min_tiles: 1,
+                    scale: 1.0 / (HD as f32).sqrt(),
+                    splits,
+                    kend_off: 8,
+                    list: 0,
+                    cnt: 0,
+                    list_cap: 0,
+                };
+                let ctx = ExecutionContext::new(s.clone());
+                unsafe { attn_decode_i8_mt(&ctx, &a, 2, false)? };
+                s.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                drop(ctx);
+            } else {
+                unsafe {
+                    draft_attn_split(
+                        acc.clone(),
+                        m.clone(),
+                        l.clone(),
+                        qd.clone(),
+                        kd.clone(),
+                        vd.clone(),
+                        spec.clone(),
+                        2,
+                        0,
+                        NO_RING,
+                        (NH / NKV) as i32,
+                        1.0 / (HD as f32).sqrt(),
+                    )
+                    .generics(vec!["64".to_string(), splits.to_string()])
+                    .grid((NH as u32, splits as u32, 1))
+                    .sync_on(&s)?;
+                }
+            }
+            unsafe {
+                draft_attn_merge(out.clone(), acc, m, l)
+                    .generics(vec![splits.to_string()])
+                    .grid((NH as u32, 1, 1))
+                    .sync_on(&s)?;
+            }
+            let o: Vec<f32> = out.to_host_vec().sync_on(&s)?.iter().map(|x| x.to_f32()).collect();
+            outs.push(o[..8 * NH * HD].to_vec());
+        }
+        let err = max_abs_diff(&outs[0], &outs[1]);
+        let peak = outs[0].iter().fold(0f32, |a, x| a.max(x.abs()));
+        assert!(outs[1].iter().all(|x| x.is_finite()), "p={p}: non-finite output");
+        assert!(err < 4e-3 * peak + 2e-5, "p={p}: max abs err {err} (peak {peak})");
     }
     Ok(())
 }

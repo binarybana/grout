@@ -34,14 +34,14 @@ use cuda_device::convert::{cvt_f16x2_f32, cvt_f32x2_f16x2};
 use cuda_device::float::ex2_approx_f32;
 use cuda_device::{device, kernel, launch_bounds, ptx_asm, thread, warp};
 
-const LOG2E: f32 = 1.442_695_f32;
-const LN2: f32 = 0.693_147_2_f32;
-const NEG: f32 = -1.0e30_f32;
-const WARPS: usize = 4;
+pub(crate) const LOG2E: f32 = 1.442_695_f32;
+pub(crate) const LN2: f32 = 0.693_147_2_f32;
+pub(crate) const NEG: f32 = -1.0e30_f32;
+pub(crate) const WARPS: usize = 4;
 /// Shared memory: per warp 16 rows x 128 channels of accumulator, then
 /// (m, l) per warp and row.
-const RED_ACC: usize = WARPS * 16 * 128;
-const RED_LEN: usize = RED_ACC + WARPS * 16 * 2;
+pub(crate) const RED_ACC: usize = WARPS * 16 * 128;
+pub(crate) const RED_LEN: usize = RED_ACC + WARPS * 16 * 2;
 
 #[inline(always)]
 unsafe fn ldg_nc_v4(p: *const u8) -> [u32; 4] {
@@ -74,7 +74,7 @@ unsafe fn ldg_nc_v2(p: *const u8) -> [u32; 2] {
 }
 
 #[inline(always)]
-unsafe fn ldg_f32_rel(p: *const f32) -> f32 {
+pub(crate) unsafe fn ldg_f32_rel(p: *const f32) -> f32 {
     let v: f32;
     unsafe {
         ptx_asm!("ld.global.f32 %0, [%1];", out("=f") v, in("l") p as u64);
@@ -83,7 +83,7 @@ unsafe fn ldg_f32_rel(p: *const f32) -> f32 {
 }
 
 #[inline(always)]
-fn prmt(a: u32, b: u32, sel: u32) -> u32 {
+pub(crate) fn prmt(a: u32, b: u32, sel: u32) -> u32 {
     let r: u32;
     unsafe {
         ptx_asm!("prmt.b32 %0, %1, %2, %3;", out("=r") r, in("r") a, in("r") b, in("r") sel);
@@ -94,7 +94,7 @@ fn prmt(a: u32, b: u32, sel: u32) -> u32 {
 /// Two int8 values (bytes picked by `sel` from `wx = w ^ 0x80808080`) as an
 /// exact f16x2: `0x64XX` is `1024 + XX`, minus 1152.
 #[inline(always)]
-fn i8x2_f16x2(wx: u32, sel: u32) -> u32 {
+pub(crate) fn i8x2_f16x2(wx: u32, sel: u32) -> u32 {
     let r = prmt(wx, 0x6464_6464, sel);
     let d: u32;
     unsafe {
@@ -104,7 +104,7 @@ fn i8x2_f16x2(wx: u32, sel: u32) -> u32 {
 }
 
 #[inline(always)]
-fn fmax(a: f32, b: f32) -> f32 {
+pub(crate) fn fmax(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 

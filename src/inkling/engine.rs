@@ -3316,8 +3316,21 @@ impl InklingEngine {
                 started = true;
             }
         } else {
+            // Two 16-row tiles (6..=10 verify rows) of an int8 global cache:
+            // one CTA per key block reads it for both (`attn_decode_i8_mt`;
+            // three tiles, 16 rows, measured slower: 256-thread CTAs at 236
+            // registers run one per SM).
+            let (mtc, mt_splits) = super::simt_attn::mt_cfg();
+            let use_mt = !sliding
+                && k8.on
+                && mtc > 1
+                && (t * group as usize).div_ceil(16) == mtc
+                && self.sparse.is_none()
+                && super::simt_attn::attn_mode().i8;
             let splits = if sliding {
                 self.attn_splits.sliding
+            } else if use_mt {
+                mt_splits
             } else {
                 self.attn_splits.global
             };
@@ -3385,7 +3398,9 @@ impl InklingEngine {
                     splits,
                     kend_off: 0,
                 };
-                if simt_i8 {
+                if use_mt {
+                    unsafe { super::simt_attn::attn_decode_i8_mt(ctx, &a, mtc, pdl_on()) }?;
+                } else if simt_i8 {
                     unsafe { super::simt_attn::attn_decode_i8(ctx, &a, pdl_on()) }?;
                 } else {
                     unsafe { super::simt_attn::attn_decode_f16(ctx, &a, pdl_on()) }?;
@@ -3935,7 +3950,33 @@ impl InklingEngine {
         let ExpertWeights::Nvfp4 { w13, s13, g13, w2, s2, g2 } = ex else {
             return Ok(false);
         };
-        if super::simt_verify::verify_mode().moe && t <= super::simt_verify::DEDUP_SIMT_MAX_ROWS {
+        if t >= super::simt_verify::moe_mma_min_rows() {
+            // Tensor-core dedup GEMMs (16 weight rows x 8 tokens per MMA).
+            use super::simt_gemv::ExpertPtrs;
+            let up = ExpertPtrs::Nvfp4 { w: dptr(&**w13), s: dptr(&**s13), g: dptr(&**g13) };
+            let down = ExpertPtrs::Nvfp4 { w: dptr(&**w2), s: dptr(&**s2), g: dptr(&**g2) };
+            let (idx, act) = (dptr(&*self.b.topk_idx_flat), dptr(&*self.b.moe.h));
+            unsafe {
+                super::simt_verify::moe_mma_up(
+                    ctx,
+                    up,
+                    act,
+                    dptr(&*self.b.xin),
+                    idx,
+                    n_assign,
+                    TOP_K,
+                    nt,
+                    HIDDEN,
+                    INTERMEDIATE,
+                    tc.mlp_gate_softcap,
+                    tc.mlp_up_softcap,
+                    pdl_on(),
+                )?;
+                super::simt_verify::moe_mma_down(
+                    ctx, down, dptr(&*self.b.expert_out), act, idx, n_assign, TOP_K, nt, HIDDEN, INTERMEDIATE, pdl_on(),
+                )?;
+            }
+        } else if super::simt_verify::verify_mode().moe && t <= super::simt_verify::DEDUP_SIMT_MAX_ROWS {
             // SIMT dedup GEMVs: each distinct expert read once, per token
             // the decode GEMV's arithmetic.
             use super::simt_gemv::ExpertPtrs;

@@ -162,6 +162,9 @@ struct Kernels {
     mma: Vec<Arc<Function>>,
     /// Dedup expert kernels: NVFP4 up, down, MXFP8 up, down.
     dedup: [Arc<Function>; 4],
+    /// Tensor-core NVFP4 dedup kernels: up, down for one / two 8-token
+    /// n-tiles.
+    mma_moe: [[Arc<Function>; 2]; 2],
 }
 
 fn kernels() -> Result<&'static Kernels> {
@@ -180,6 +183,10 @@ fn kernels() -> Result<&'static Kernels> {
                     f("moe_down_nvfp4_dedup_simt")?,
                     f("moe_up_mxfp8_dedup_simt")?,
                     f("moe_down_mxfp8_dedup_simt")?,
+                ],
+                mma_moe: [
+                    [f("moe_up_nvfp4_dedup_mma_n1")?, f("moe_down_nvfp4_dedup_mma_n1")?],
+                    [f("moe_up_nvfp4_dedup_mma_n2")?, f("moe_down_nvfp4_dedup_mma_n2")?],
                 ],
             })
         };
@@ -369,6 +376,93 @@ pub unsafe fn moe_dedup_down(
     let (na, tk, ntu) = (n_assign as u32, top_k as u32, nt as u32);
     unsafe {
         launch(ctx, &ks.dedup[i], (na, (hidden / rpc) as u32, 1), wd * 32, pdl, |b| {
+            b.push_args((out, act, idx, w, s, g, na, tk, ntu, hidden as u32, inter as u32));
+        })
+    }
+}
+
+/// Verify rows from which the NVFP4 MoE runs the tensor-core dedup kernels
+/// ([`moe_mma_up`] / [`moe_mma_down`]; opt-in `GROUT_INKLING_MOE_MMA=<rows>`,
+/// unset / `0` off). Below it the SIMT dedup kernels (up to
+/// [`DEDUP_SIMT_MAX_ROWS`]) or the tile ones. They lose at every size as
+/// written (round cost at 10K, ms, SIMT / tile -> MMA: r2 6.55 -> 6.91, r4
+/// 7.80 -> 8.29, r8 10.70 -> 12.05, r16 14.89 -> 16.37): one 16-row tile per
+/// CTA of 4 (up) / 2 (down) warps is too little work per CTA; see
+/// src/inkling/TODO.md.
+pub fn moe_mma_min_rows() -> usize {
+    static M: OnceLock<usize> = OnceLock::new();
+    *M.get_or_init(|| {
+        if super::simt::ptx().is_none() {
+            return usize::MAX;
+        }
+        match std::env::var("GROUT_INKLING_MOE_MMA").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) | None => usize::MAX,
+            Some(r) => r,
+        }
+    })
+}
+
+/// The NVFP4 gate/up GEMM of every distinct expert of a verify block on the
+/// tensor cores (`moe_up_nvfp4_dedup_mma_*`): same regions and arithmetic
+/// contract as [`moe_dedup_up`] up to the summation order. `hidden` must be
+/// 2304, `inter` 1152 (the kernels' K splits are compiled in).
+///
+/// # Safety
+/// As [`moe_dedup_up`].
+pub unsafe fn moe_mma_up(
+    ctx: &ExecutionContext,
+    ex: super::simt_gemv::ExpertPtrs,
+    act: u64,
+    x: u64,
+    idx: u64,
+    n_assign: usize,
+    top_k: usize,
+    nt: usize,
+    hidden: usize,
+    inter: usize,
+    gate_cap: f32,
+    up_cap: f32,
+    pdl: bool,
+) -> Result<()> {
+    use super::simt_gemv::{ExpertPtrs, launch};
+    let ks = kernels()?;
+    let ExpertPtrs::Nvfp4 { w, s, g } = ex else { anyhow::bail!("moe_mma_up: NVFP4 experts only") };
+    ensure!(hidden == 2304 && inter == 1152 && n_assign / top_k <= 16 && nt <= 16, "moe_mma_up shape");
+    let ni = usize::from(n_assign / top_k > 8);
+    let up_rows = 2 * inter;
+    let (na, tk, ntu) = (n_assign as u32, top_k as u32, nt as u32);
+    unsafe {
+        launch(ctx, &ks.mma_moe[ni][0], (na, (up_rows / 16) as u32, 1), 4 * 32, pdl, |b| {
+            b.push_args((act, x, idx, w, s, g, na, tk, ntu, up_rows as u32, hidden as u32, gate_cap, up_cap));
+        })
+    }
+}
+
+/// The down GEMM of [`moe_mma_up`]'s regions (as [`moe_dedup_down`]).
+///
+/// # Safety
+/// As [`moe_dedup_up`].
+pub unsafe fn moe_mma_down(
+    ctx: &ExecutionContext,
+    ex: super::simt_gemv::ExpertPtrs,
+    out: u64,
+    act: u64,
+    idx: u64,
+    n_assign: usize,
+    top_k: usize,
+    nt: usize,
+    hidden: usize,
+    inter: usize,
+    pdl: bool,
+) -> Result<()> {
+    use super::simt_gemv::{ExpertPtrs, launch};
+    let ks = kernels()?;
+    let ExpertPtrs::Nvfp4 { w, s, g } = ex else { anyhow::bail!("moe_mma_down: NVFP4 experts only") };
+    ensure!(hidden == 2304 && inter == 1152 && n_assign / top_k <= 16 && nt <= 16, "moe_mma_down shape");
+    let ni = usize::from(n_assign / top_k > 8);
+    let (na, tk, ntu) = (n_assign as u32, top_k as u32, nt as u32);
+    unsafe {
+        launch(ctx, &ks.mma_moe[ni][1], (na, (hidden / 16) as u32, 1), 2 * 32, pdl, |b| {
             b.push_args((out, act, idx, w, s, g, na, tk, ntu, hidden as u32, inter as u32));
         })
     }

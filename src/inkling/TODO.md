@@ -54,10 +54,14 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   trajectory changed). Check on a wider prompt set before acting.
 
 - Speculation leftovers: prefill with the draft head is 2.6% slower (draft
-  context K/V per prompt token); a 2-row verify round still costs ~1.8
-  plain steps (11.6 vs 6.4 ms), so 1-2 draft windows never pay. Draft
-  confidences (the Markov head's top-1 probability per draft, Basalt's
-  "stated chance") would let the window be picked after drafting.
+  context K/V per prompt token). Draft confidences now pick the window
+  after drafting (2026-11-30 round 2, "Speculative round cost and yield"
+  below); left there: the first Markov step's DRAM read of the (now int8,
+  51 MB) head and the base logits' 490 MB unembedding pass, a verify NVFP4 MoE
+  near 1.3 TB/s (the tensor-core dedup attempt lost), the two-tile
+  attention kernel at one CTA per SM, and the round's host gap (device-side
+  acceptance + commit would let round N+1's commit and draft be enqueued
+  behind verify N).
 
 Features and capacity:
 - The >500K-token session (int8 KV should fit to ~600K). Plan and commands
@@ -481,6 +485,171 @@ Remaining gap to Basalt (264 tok/s, ~3.8 ms): weight streaming (~3.9 ms at
 ~1 TB/s, the GEMV agent), the attention split + merge (~0.6 ms, Basalt fuses
 prepare into it), the loop controllers (~1 ms of `msg_gate_*` + norms on 24
 visits), and the router (cuBLAS, ~3.3 us + top-k 2.4 us per visit).
+
+## Speculative round cost and yield (2026-11-30 round 2, `grout-coredecode`)
+
+Goal: agent-session decode t/s = tokens per round / round cost. Baseline
+(kxmsnqnm, `scripts/agent_replay.sh` agent-t1, T=1, to 201K): decode 246
+t/s, 10053 DSpark rounds at 2.49 tokens / 10.3 ms, 83% of them at 100-200K
+context, windows mostly 2-3 drafts (k1-7 84/1604/5578/1677/774/219/117),
+plain steps 5.5 ms. A 4-row round at 150K (nsys, 9.76 ms): NVFP4 dedup MoE
+2.69 ms, global attention 1.58 (one 16-row tile: same as a plain step),
+dense Q8_0 MMA 1.26, draft attention 0.67 (f16 global layer, tile kernel
+at ~0.9 TB/s), unembeddings 0.30 + 0.30 (verify + draft base logits),
+draft cuBLAS 0.36, MXFP8 0.47, gates / norms / glue the rest.
+
+What went in (each a switch, defaults on):
+
+- **Draft-confidence windows** (`GROUT_INKLING_CONF_WINDOW`, default
+  `margin`): `markov_logits_argmax` also writes per-block confidence
+  partials (runner-up score, max / sum-exp of the tempered capped logits,
+  `z` at the block's pick) and `markov_conf` reduces them per Markov step
+  to the draft's probability `q` and its score margin over the runner-up
+  (Gumbel scores at T > 0, logits when greedy). Each DSpark round drafts
+  the whole block, reads the 16 floats (one extra sync: measured 0.01 ms,
+  the verify graph launch is cheap), and verifies the window maximizing
+  `E(k) / cost(k)`, `E` from per-bin acceptance (16 bins of
+  `4 log2(1 + margin)`, decayed counts, shared by all positions; probes
+  observe them too, no exploration rounds). Plain-step decisions use
+  `max(per-position rate, EMA of the picks' expected rates)`.
+  Data (`GROUT_MTP_CONF=trace`, k = 7 forced, agent + chat replay, 5099
+  rounds): acceptance AUC 0.81 (q) / 0.83 (margin); acceptance by margin
+  decile 0.26 ... 0.99. Offline simulation with the 50K round costs: best
+  fixed window 281 t/s, margin windows 302 (+7.5%, incl. the extra Markov
+  steps), 2D q x margin 309 before step costs, position x margin no better,
+  oracle 353. `target/f2/tools/conf.py` in the workspace.
+- **Int8 draft global cache** (`GROUT_INKLING_DRAFT_KV8`): the draft's
+  global layer stores K / V like the target's int8 caches (`head_norm_rope`
+  quantizes with `kv_conv_cache`'s exact rounding: f16 scale per 64
+  channels), 2.1 instead of 4 KiB per token (MTP fits ~0.6 GB more at
+  300K), and its block attention is `attn_decode_i8_mt` in draft mode.
+  Round cost (`inkling_verify_bench`, ms, ABAB, pairs within 0.03):
+  150K r2/r3/r4/r8 9.02/9.72/10.27/13.56 -> 8.63/9.33/9.88/13.15 (-0.39),
+  250K 10.34/11.20/11.92/15.48 -> 9.68/10.55/11.26/14.83 (-0.66); 10K
+  unchanged.
+- **Two-tile verify attention** (`GROUT_INKLING_ATTN_MT`,
+  `oxide-kernels/src/attn_mt.rs`): `attn_decode_i8` with two 16-row tiles
+  per CTA (eight warps; each group of four takes the same key blocks through
+  L1-allocating loads), so verify blocks of 6-10 rows (> 16 rows of the GQA
+  group) stream the int8 cache once per CTA instead of once per tile; 16
+  splits. r6 / r8 at 250K 14.46 / 15.53 -> 14.00 / 15.18, at 150K 11.94 /
+  13.23 -> 11.82 / 13.17. 16 rows (three tiles) lost (19.52 -> 20.28: the
+  256-thread CTAs at 236 registers run one per SM), so only two-tile
+  blocks use it; splits 32 lost to 16. The DSpark draft's 8-row block (24
+  rows) is the same shape.
+- The opt-in f16 SIMT draft attention (`GROUT_INKLING_SIMT_ATTN=draft`)
+  ran 16 query rows (three tiles, 8 of them padding): now 8, -0.14 / -0.19
+  ms per round at 150K / 250K vs the tile kernel (it was +0.23 / +0.41).
+  It also read the queries with a row stride of 24 heads while the draft's
+  `q16` rows hold 40 head slots (queries, keys, values of
+  `head_norm_rope`), so every row past the anchor attended with the wrong
+  query: drafts stayed plausible but acceptance fell (a replay turn on
+  identical text: 4.61 -> 3.53 tokens per round with the int8 path, which
+  had copied the call). Fixed for both; the kernel test now uses the
+  engine's `q16` layout. Output was never affected (drafts only).
+
+End to end (`scripts/agent_replay.sh` agent-t1, T=1, to ~200K; base and
+this change back to back in one GPU hold, two holds; this build without
+the int8 Markov head, which adds ~1.5%):
+
+| run | decode t/s | DSpark tok/round | ms/round | plain-step tokens |
+|---|--:|--:|--:|--:|
+| base 1 | 280.8 | 2.76 | 10.14 | 356 |
+| new 1 | 324.9 (+15.7%) | 3.17 | 10.20 | 65 |
+| base 2 | 248.8 | 2.39 | 9.54 | 1207 |
+| new 2 | 288.3 (+15.9%) | 2.71 | 9.57 | 56 |
+
+The replies differ between runs (T=1 sampling is the same function of
+the seed, but verify-row rounding breaks near-ties differently), so two
+base runs alone are 12% apart; turns that hit the 4096-token limit
+(degenerate repeats, 3 / 4 / 0 / 1 per run) inflate both. Without them:
+276.8 -> 287.7 and 247.1 -> 284.2 t/s. The round cost stays the same
+while tokens per round rise ~14%, and the plain-step fallback almost
+disappears.
+
+Measured on the final build (one GPU hold, interleaved, single reps):
+- `inkling_bench --spec --forced --tasks json,free,rename -n 384 --ngram
+  off` (greedy, teacher-forced, the policy picking windows), t/s: base
+  404.8 / 395.6 / 250.2 (rename / json / free); this change with
+  `GROUT_INKLING_CONF_WINDOW=off` 418.8 / 387.8 / 249.5; default (margin
+  windows) 438.5 / 426.0 / 271.8, i.e. +8.3 / +7.7 / +8.6% over base.
+- Same with `GROUT_INKLING_SPEC_K=7` (acceptance only), tokens per round:
+  base 4.38 / 4.43 / 2.21, int8 draft cache off 4.21 / 4.39 / 2.21, on 4.21
+  / 4.44 / 2.21: the int8 draft cache costs no acceptance (rename's
+  teacher text differs slightly between the two builds: 378 vs 380 tokens).
+- Round cost per size (`FIXED_MS`, re-baked; ms, r1 = plain step):
+
+| depth | r1 | r2 | r3 | r4 | r5 | r6 | r7 | r8 | r16 |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 2.6K base | 3.97 | 6.01 | 6.65 | 7.47 | 8.42 | 9.30 | 9.80 | 10.27 | 13.59 |
+| 2.6K new | 3.96 | 6.46 | 7.03 | 7.78 | 8.63 | 9.32 | 9.75 | 10.16 | 13.57 |
+| 140K new | 5.43 | 8.31 | 9.07 | 9.72 | 10.73 | 12.26 | 12.56 | 13.19 | 17.49 |
+
+  (base at 100K / 200K: r2 7.66 / 9.10, r4 9.40 / 10.60, r8 13.32 /
+  14.50, r16 17.14 / 18.56.) Short windows cost more at shallow depth now
+  (every round drafts 7 steps, ~65 us each, plus ~0.1 ms of confidence
+  kernels and the sync); the int8 draft cache and two-tile attention pay
+  it back at depth.
+
+KL (verify mode, 8-row blocks, which take the two-tile kernel): wt2_4k
+1.440e-3 / 1.512e-3 -> 1.440e-3 / 1.475e-3 (0-1K / 1K-4K; positions < 1K
+are bit-identical, one key tile per split either way), rust 131K
+(grout-vs-grout int8 ref, decode-from 126976) 3.510e-3 -> 3.534e-3, top-1
+98.41 -> 98.49%: unchanged within noise. The draft changes (int8 cache,
+windows) never change outputs, only acceptance.
+
+Tests (final build, defaults): `inkling_kernels` simt_attn (4: the
+two-tile kernel against the host attention for 1-16 verify rows, and in
+draft mode against the tile `draft_attn_split` with the engine's `q16`
+layout), `inkling_simt` 9, `inkling_simt_verify` 2 (with the tensor-core
+dedup check), `inkling_mtp` 5, `inkling_sessions` 7, `inkling_rejection` 2,
+`inkling_prefix_cache` 2, `draft_policy` unit tests 5 (new:
+`confidence_windows_follow_the_bins`); with the int8 Markov head (since
+made the default) `inkling_mtp` 5, `inkling_sessions` 7 and
+`inkling_prefix_cache` 2 again. `FIXED_MS` was baked with the f16 head
+(r2 / r4 ~0.1 ms higher; ratios barely move). One earlier `inkling_simt` run sat
+at 100% CPU in `mix_norm_matches_tile` for 8 minutes with the GPU idle
+(killed); the rerun passed in 17 s.
+
+- **Int8 folded Markov head** (`GROUT_INKLING_MARKOV_Q8`, `rows_to_q8`):
+  per-row int8 codes + f32 scale, 51 instead of 102 MB, so it stays in L2
+  across a draft's 7 Markov steps (each f16 step re-reads the head from
+  DRAM, ~64 us). Same build, interleaved: round cost 10K r2 / r4 6.77 /
+  8.14 -> 6.63 / 8.04, 150K 8.51 / 9.77 -> 8.37 / 9.67 (r8 unchanged);
+  forced k = 7 tokens per round identical (4.21 / 4.44 / 2.21); forced
+  with the policy 434.9 / 428.7 / 270.5 -> 441.7 / 434.2 / 276.5 t/s
+  (+1.3-2.2%). An earlier, confounded run (with the q16 stride bug below)
+  had suggested an acceptance loss; it was the bug.
+- **`markov_step` with 8 state lanes per CTA** (32 CTAs; was 8 CTAs of
+  32 lanes, latency-bound): a 7-step draft -0.08 to -0.16 ms per round at
+  10K (16 lanes ties).
+- Costs found on the way: every Markov step re-reads the 102 MB f16
+  folded head from DRAM (~64 us, it does not fit in L2 next to the rest),
+  so drafting the whole block for a confidence window costs ~0.065 ms per
+  extra step (r2 at 10K 6.16 -> 6.72 ms with the confidence kernels); the
+  first `markov_conf` (a chunk loop in one CTA) cost ~60 us per step, the
+  one-shot version (all 3126 partials in one 4096-wide tile) ~3 us.
+
+Tried and dropped:
+- Tensor-core dedup NVFP4 verify MoE (`oxide-kernels/src/moe_mma.rs`,
+  opt-in `GROUT_INKLING_MOE_MMA=<rows>`): a warp computes 16 weight rows x
+  8 tokens with `mma.sync.m16n8k16`; each e2m1 nibble times its block's
+  e4m3 scale is exact in f16 (at most 8 significant bits, multiples of
+  2^-18 after a 2^6 pre-scale), so only the f32 summation order differs
+  (test: up within 2e-3 of the f16 outputs' peak, down within 1e-5).
+  Lost at every size (10K, ms per round, SIMT / tile dedup -> MMA): r2
+  6.55 -> 6.91, r3 7.17 -> 7.76, r4 7.80 -> 8.29, r6 9.61 -> 10.51, r8 10.70
+  -> 12.05, r16 14.89 -> 16.37 (150K the same deltas). One 16-row tile per
+  CTA of 4 (up) / 2 (down) warps; the next try should give a CTA several
+  row tiles (activations in shared memory once per CTA) and more loads in
+  flight, and check it with nsys before the round bench.
+- A context-restricted draft vocabulary (base logits and Markov passes
+  over the tokens seen so far): deep agent turns emit only 95.7% of their
+  tokens from the context's ~4.2K distinct tokens (158K context), 92.6%
+  over the whole replay, so it needs a measured frequency table on top
+  (the ids are not frequency ordered); the win would be ~0.3 ms a round.
+- A host sync between draft and verify costs ~0.01 ms (r2-r8 at 10K /
+  100K within 0.02 ms), so picking the window after drafting is free.
 
 ## Depth-independent decode / verify costs (2026-11-30, `grout-coredecode`)
 

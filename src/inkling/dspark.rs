@@ -59,7 +59,7 @@ use super::config::{
 };
 use super::dspark_kernels::{
     add_rms_norm, argmax_final, draft_attn_merge, draft_attn_split, fill_mask, head_norm_rope,
-    f32_to_f16_amax, markov_logits_argmax, markov_step, mix_rmsnorm, silu_mul,
+    f32_to_f16_amax, markov_conf, markov_logits_argmax, markov_step, rows_to_q8, mix_rmsnorm, silu_mul,
 };
 use super::engine::{
     ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph, dptr, hint_free, kerr,
@@ -188,6 +188,10 @@ const ATTN_SPLITS: usize = 16;
 /// Padded query rows of the block attention's MMA tile.
 const Q_ROWS: usize = 16;
 const LOGITS_BR: usize = 64;
+/// State lanes per CTA of `markov_step`: 32 CTAs of 8 lanes (8 CTAs of 32
+/// were latency-bound: a 7-step draft 0.08-0.16 ms slower per round at 10K;
+/// 16 lanes ties with 8).
+const MARKOV_R: usize = 8;
 
 /// `ring` / `ring_tiles` of a draft cache that never wraps.
 const NO_RING: i32 = 1 << 30;
@@ -214,6 +218,12 @@ pub struct Dspark {
     /// LM head folded with `hidden_out`: `[vocab, MTP_RANK]` f16 and `[vocab]`.
     wf: DTensor<f16>,
     bf: DTensor<f32>,
+    /// `wf` as int8 codes with an f32 scale per row (`GROUT_INKLING_MARKOV_Q8`,
+    /// default on; `0` keeps the f16 head): 51 instead of 102 MB, so a
+    /// draft's Markov steps after the first read it from L2. Placeholders
+    /// when `wq_on` is false.
+    wq: (DTensor<i8>, DTensor<f32>),
+    wq_on: bool,
     /// neox RoPE tables `[max_seq, HEAD_DIM / 2]`.
     cos: DTensor<f32>,
     sin: DTensor<f32>,
@@ -221,6 +231,13 @@ pub struct Dspark {
     /// `p` at row `p % ring[l]`. Sliding layers keep a ring of
     /// `draft_ring_rows`; the global layer keeps every position.
     cache: Vec<(DTensor<f16>, DTensor<f16>)>,
+    /// Per draft layer: the int8 cache (codes `[NUM_KV_HEADS, rows, 128]`,
+    /// f16 scales `[.., 2]`, `kv_conv_cache`'s format) that replaces the f16
+    /// one (then a 1-row placeholder) for the global layer with
+    /// `GROUT_INKLING_DRAFT_KV8` (default on with the cuda-oxide PTX).
+    kv8: Vec<Option<DraftKv8>>,
+    /// Placeholders for the int8 arguments of f16 layers.
+    kv8_none: DraftKv8,
     /// Per draft layer: cache rows (`max_seq` for a full cache).
     ring: [usize; MTP_LAYERS],
     // Block activations.
@@ -246,12 +263,38 @@ pub struct Dspark {
     latent: DTensor<f32>,
     mp_v: DTensor<f32>,
     mp_i: DTensor<i32>,
+    /// `[4, nb]` confidence partials of `markov_logits_argmax`.
+    mp_c: DTensor<f32>,
+    /// `[16]`: per draft, its probability under the draft head (0..7) and
+    /// its score margin (8..15), from `markov_conf` (when `conf_on`).
+    conf: DTensor<f32>,
+    /// Compute the draft confidences (`markov_conf` per Markov step).
+    conf_on: bool,
     // Context K/V staging, `t_max` rows.
     ctx16: DTensor<f16>,
     ctxkv: DTensor<f32>,
     /// At T > 0, sample drafts with the target's Gumbel noise instead of
     /// taking the draft's argmax (`GROUT_INKLING_GUMBEL_DRAFT`, default on).
     gumbel_draft: bool,
+}
+
+/// An int8 draft KV cache (see `Dspark::kv8`).
+struct DraftKv8 {
+    k: DTensor<i8>,
+    ks: DTensor<f16>,
+    v: DTensor<i8>,
+    vs: DTensor<f16>,
+}
+
+/// Whether the draft's global layer keeps an int8 KV cache
+/// (`GROUT_INKLING_DRAFT_KV8`, default on when the cuda-oxide PTX, whose
+/// `attn_decode_i8_mt` reads it, is embedded; `0` keeps f16). Drafts only
+/// steer acceptance: the output is the same either way.
+pub(super) fn draft_kv8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        super::simt::ptx().is_some() && std::env::var("GROUT_INKLING_DRAFT_KV8").map_or(true, |v| v != "0")
+    })
 }
 
 /// Lazily captured graphs of the speculative phases, per block size (rows
@@ -356,6 +399,21 @@ impl InklingEngine {
         // Fold `hidden_out` into the LM head: wf = U @ Wh, bf = U @ bh, with U
         // the target's (Q8_0) unembedding, dequantized for the fold only.
         let (wf, bf) = self.fold_markov_head(&w, fold_rows())?;
+        let wq_on = std::env::var("GROUT_INKLING_MARKOV_Q8").map_or(true, |v| v != "0");
+        let wq_rows = if wq_on { vocab } else { LOGITS_BR };
+        let q = Arc::new(api::zeros::<i8>(&[wq_rows, rank]).sync_on(&stream).map_err(|e| anyhow!("alloc: {e:?}"))?);
+        let sc = Arc::new(api::zeros::<f32>(&[wq_rows]).sync_on(&stream).map_err(|e| anyhow!("alloc: {e:?}"))?);
+        if wq_on {
+            self.eager(|ctx| unsafe {
+                rows_to_q8(&*q, &*sc, &*wf)
+                    .generics(vec![LOGITS_BR.to_string(), rank.to_string()])
+                    .grid((vocab.div_ceil(LOGITS_BR) as u32, 1, 1))
+                    .execute(ctx)
+                    .map_err(kerr("rows_to_q8"))
+                    .map(|_| ())
+            })?;
+        }
+        let wq = (q, sc);
         // neox RoPE: angle(p, i) = p * theta^(-2i / head_dim).
         let half = HEAD_DIM / 2;
         let mut cos = vec![0f32; max_seq * half];
@@ -379,14 +437,34 @@ impl InklingEngine {
         };
         let (cos, sin) = (upload(cos)?, upload(sin)?);
 
+        let zeros_i8 = |shape: &[usize]| -> Result<DTensor<i8>> {
+            Ok(Arc::new(
+                api::zeros::<i8>(shape)
+                    .sync_on(&stream)
+                    .map_err(|e| anyhow!("alloc: {e:?}"))?,
+            ))
+        };
+        let kv8_new = |rows: usize| -> Result<DraftKv8> {
+            Ok(DraftKv8 {
+                k: zeros_i8(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                ks: zeros_f16(&[NUM_KV_HEADS, rows, 2])?,
+                v: zeros_i8(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                vs: zeros_f16(&[NUM_KV_HEADS, rows, 2])?,
+            })
+        };
         let ring = self.draft_cache_rows()?;
         let mut cache = Vec::with_capacity(MTP_LAYERS);
-        for &rows in &ring {
+        let mut kv8 = Vec::with_capacity(MTP_LAYERS);
+        for (l, &rows) in ring.iter().enumerate() {
+            let q8 = window[l] == 0 && draft_kv8();
+            let f16_rows = if q8 { 1 } else { rows };
             cache.push((
-                zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
-                zeros_f16(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
+                zeros_f16(&[NUM_KV_HEADS, f16_rows, HEAD_DIM])?,
+                zeros_f16(&[NUM_KV_HEADS, f16_rows, HEAD_DIM])?,
             ));
+            kv8.push(if q8 { Some(kv8_new(rows)?) } else { None });
         }
+        let kv8_none = kv8_new(1)?;
         let nb = vocab.div_ceil(LOGITS_BR);
         let base8 = zeros_f32(&[MTP_BLOCK, vocab])?;
         let d = Dspark {
@@ -395,9 +473,13 @@ impl InklingEngine {
             eps: m.rms_norm_eps,
             wf,
             bf,
+            wq,
+            wq_on,
             cos,
             sin,
             cache,
+            kv8,
+            kv8_none,
             ring,
             x: zeros_f32(&[MTP_BLOCK, HIDDEN])?,
             dx: zeros_f32(&[MTP_BLOCK, HIDDEN])?,
@@ -421,6 +503,10 @@ impl InklingEngine {
             latent: zeros_f32(&[1, rank])?,
             mp_v: zeros_f32(&[1, nb])?,
             mp_i: zeros_i32(&[1, nb])?,
+            mp_c: zeros_f32(&[4, nb])?,
+            conf: zeros_f32(&[16])?,
+            conf_on: std::env::var("GROUT_MTP_CONF").is_ok_and(|v| v != "0")
+                || self.draft_policy.conf != super::draft_policy::ConfWindow::Off,
             ctx16: zeros_f16(&[t_max, HIDDEN])?,
             ctxkv: zeros_f32(&[t_max, 2 * KV_DIM])?,
             gumbel_draft: std::env::var("GROUT_INKLING_GUMBEL_DRAFT").map_or(true, |v| v != "0"),
@@ -588,9 +674,21 @@ impl InklingEngine {
         let vocab = self.cfg.text.unpadded_vocab_size as u64;
         let (max_seq, t_max) = (self.max_seq as u64, self.t_max as u64);
         let (h, rank, kvd) = (HIDDEN as u64, MTP_RANK as u64, KV_DIM as u64);
-        let folded = vocab * rank * 2 + vocab * 4 + MTP_BLOCK as u64 * vocab * 4;
+        // f16 head, bias, base logits, and the int8 head + row scales.
+        let folded = vocab * rank * 2 + vocab * 4 + MTP_BLOCK as u64 * vocab * 4 + vocab * (rank + 4);
         let rope = max_seq * HEAD_DIM as u64 * 4;
-        let ctx_kv: u64 = self.draft_cache_rows()?.iter().map(|&r| 2 * r as u64 * kvd * 2).sum();
+        let m = self.cfg.validate_mtp()?;
+        let ctx_kv: u64 = self
+            .draft_cache_rows()?
+            .iter()
+            .enumerate()
+            .map(|(l, &r)| {
+                let global = !m.local_layer_ids.contains(&l);
+                // int8: a code per value and an f16 scale per 64 values.
+                let per = if global && draft_kv8() { kvd + kvd / 64 * 2 } else { kvd * 2 };
+                2 * r as u64 * per
+            })
+            .sum();
         let staging = t_max * (h * 2 + 2 * kvd * 4)
             + (Q_ROWS.max(self.t_max) * (NUM_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM * 2) as u64;
         let scratch = fold_scratch_bytes(vocab as usize);
@@ -722,7 +820,7 @@ impl InklingEngine {
                 } else {
                     self.run_phase(Phase::Commit, commit_rows(rows))?;
                     if rows <= MTP_BLOCK {
-                        self.run_phase(Phase::Draft, draft_steps(rows))?;
+                        self.run_phase(Phase::Draft, draft_steps(self.round_draft_rows(rows)))?;
                     }
                     self.run_phase(Phase::Verify, rows)?;
                     self.read_u32(&self.b.ids, rows)?;
@@ -775,7 +873,11 @@ impl InklingEngine {
                 } else {
                     self.run_phase(Phase::Commit, commit_rows(rows))?;
                     if rows <= MTP_BLOCK {
-                        self.run_phase(Phase::Draft, draft_steps(rows))?;
+                        self.run_phase(Phase::Draft, draft_steps(self.round_draft_rows(rows)))?;
+                        if self.draft_policy.conf != super::draft_policy::ConfWindow::Off {
+                            // The loop reads the confidences before verifying.
+                            self.read_u32(&self.b.ids, MTP_BLOCK)?;
+                        }
                     }
                     self.run_phase(Phase::Verify, rows)?;
                     self.read_u32(&self.b.ids, rows)?;
@@ -790,6 +892,13 @@ impl InklingEngine {
         }
         self.parity = parity;
         Ok(out)
+    }
+
+    /// Verify rows whose drafts a round of `rows` rows drafts: the whole
+    /// block with draft-confidence windows (the window is picked after
+    /// drafting), else `rows`.
+    fn round_draft_rows(&self, rows: usize) -> usize {
+        if self.draft_policy.conf != super::draft_policy::ConfWindow::Off { MTP_BLOCK } else { rows }
     }
 
     /// Deterministic speculative decoding (`--deterministic`, also
@@ -890,6 +999,8 @@ impl InklingEngine {
             self.mix(ctx, &d.ctx16, l, &lw.dflare_norm, -1, t0, 1, 0, n)?;
             self.gemm(ctx, &lw.wkv_ctx, 2 * KV_DIM, HIDDEN, &d.ctx16, 0, n, dptr(&d.ctxkv))?;
             let ring = if d.ring[l] < self.max_seq { d.ring[l] as i32 } else { NO_RING };
+            let q8 = d.kv8[l].as_ref();
+            let k8 = q8.unwrap_or(&d.kv8_none);
             unsafe {
                 head_norm_rope(
                     &*d.q16,
@@ -906,6 +1017,11 @@ impl InklingEngine {
                     ring,
                     0i32,
                     d.eps,
+                    &*k8.k,
+                    &*k8.ks,
+                    &*k8.v,
+                    &*k8.vs,
+                    q8.is_some() as i32,
                 )
                 .grid((n as u32, (2 * NUM_KV_HEADS) as u32, 1))
                 .execute(ctx)
@@ -1067,6 +1183,8 @@ impl InklingEngine {
             } else {
                 (NO_RING, NO_RING)
             };
+            let q8 = d.kv8[l].as_ref();
+            let k8 = q8.unwrap_or(&d.kv8_none);
             unsafe {
                 head_norm_rope(
                     &*d.q16,
@@ -1083,12 +1201,51 @@ impl InklingEngine {
                     ring,
                     NUM_HEADS as i32,
                     eps,
+                    &*k8.k,
+                    &*k8.ks,
+                    &*k8.v,
+                    &*k8.vs,
+                    q8.is_some() as i32,
                 )
                 .grid((rows, (NUM_HEADS + 2 * NUM_KV_HEADS) as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("head_norm_rope"))?;
-            if super::simt_attn::attn_mode().draft {
+            if let Some(k8) = q8 {
+                // Int8 global cache: the multi-tile cuda-oxide kernel in draft
+                // mode, both 16-row tiles of the 24 block rows in one CTA.
+                let a = super::simt_attn::AttnI8 {
+                    part_acc: dptr(&*d.attn_acc),
+                    part_m: dptr(&*d.attn_m),
+                    part_l: dptr(&*d.attn_l),
+                    bmp: 0,
+                    q: dptr(&*d.q16),
+                    k8: dptr(&*k8.k),
+                    ks: dptr(&*k8.ks),
+                    v8: dptr(&*k8.v),
+                    vs: dptr(&*k8.vs),
+                    rows_cap: k8.k.shape()[1] as usize,
+                    ring_rows: usize::MAX,
+                    window: 0,
+                    rel: 0,
+                    pos: dptr(&*self.b.spec) + 4 * SPEC_ANCHOR_POS as u64,
+                    t_len: MTP_BLOCK,
+                    group: NUM_HEADS / NUM_KV_HEADS,
+                    // `q16` rows hold every head slot head_norm_rope writes
+                    // (`NUM_HEADS + 2 * NUM_KV_HEADS`): its row stride in heads.
+                    num_heads: NUM_HEADS + 2 * NUM_KV_HEADS,
+                    kv_heads: NUM_KV_HEADS,
+                    rel_extent: 0,
+                    min_tiles: 1,
+                    scale,
+                    splits: ATTN_SPLITS,
+                    kend_off: MTP_BLOCK,
+                    list: 0,
+                    cnt: 0,
+                    list_cap: 0,
+                };
+                unsafe { super::simt_attn::attn_decode_i8_mt(ctx, &a, 2, false) }?;
+            } else if super::simt_attn::attn_mode().draft {
                 // The cuda-oxide f16 kernel in draft mode (same partials).
                 let a = super::simt_attn::AttnI8 {
                     part_acc: dptr(&*d.attn_acc),
@@ -1105,9 +1262,9 @@ impl InklingEngine {
                     window: d.window[l],
                     rel: 0,
                     pos: dptr(&*self.b.spec) + 4 * SPEC_ANCHOR_POS as u64,
-                    t_len: Q_ROWS,
+                    t_len: MTP_BLOCK,
                     group: NUM_HEADS / NUM_KV_HEADS,
-                    num_heads: NUM_HEADS,
+                    num_heads: NUM_HEADS + 2 * NUM_KV_HEADS,
                     kv_heads: NUM_KV_HEADS,
                     rel_extent: 0,
                     min_tiles: 1,
@@ -1196,6 +1353,17 @@ impl InklingEngine {
             dptr(&d.rctx),
         )?;
         let nb = vocab.div_ceil(LOGITS_BR);
+        // The int8 head, or (f16 head) views of the f16 head's memory with
+        // the extents the kernel's launch checks expect (never read).
+        let (wq_t, ws_t) = if d.wq_on {
+            (unsafe { borrow::<i8>(&self.stream, dptr(&d.wq.0), &[vocab, MTP_RANK]) }, unsafe {
+                borrow::<f32>(&self.stream, dptr(&d.wq.1), &[vocab])
+            })
+        } else {
+            (unsafe { borrow::<i8>(&self.stream, dptr(&d.wf), &[vocab, MTP_RANK]) }, unsafe {
+                borrow::<f32>(&self.stream, dptr(&d.bf), &[vocab])
+            })
+        };
         for i in 0..steps {
             unsafe {
                 markov_step(
@@ -1210,7 +1378,8 @@ impl InklingEngine {
                     (i % 2) as i32,
                     ((i + 1) % 2) as i32,
                 )
-                .grid(((MTP_RANK / 32) as u32, 1, 1))
+                .generics(vec![MARKOV_R.to_string()])
+                .grid(((MTP_RANK / MARKOV_R) as u32, 1, 1))
                 .execute(ctx)
             }
             .map_err(kerr("markov_step"))?;
@@ -1218,7 +1387,11 @@ impl InklingEngine {
                 markov_logits_argmax(
                     &*d.mp_v,
                     &*d.mp_i,
+                    &*d.mp_c,
                     &*d.wf,
+                    &wq_t,
+                    &ws_t,
+                    d.wq_on as i32,
                     &*d.latent,
                     &*d.base8,
                     &*d.bf,
@@ -1242,6 +1415,15 @@ impl InklingEngine {
                     .execute(ctx)
             }
             .map_err(kerr("argmax_final"))?;
+            if d.conf_on {
+                unsafe {
+                    markov_conf(&*d.conf, &*d.mp_v, &*d.mp_c, nb as i32, i as i32)
+                        .generics(vec![nb.next_power_of_two().to_string()])
+                        .grid((1, 1, 1))
+                        .execute(ctx)
+                }
+                .map_err(kerr("markov_conf"))?;
+            }
         }
         Ok(())
     }
@@ -1516,6 +1698,11 @@ impl InklingEngine {
         // GROUT_MTP_TRACE=1: one stderr line per round, `mtp-round <anchor
         // pos> <forced drafts> <accepted drafts> <wall ms>`.
         let trace = std::env::var("GROUT_MTP_TRACE").is_ok_and(|v| v == "1");
+        // GROUT_MTP_CONF=trace: one stderr line per DSpark round with the
+        // drafts' confidences (`mtp-conf <pos> <drafts> <accepted> q .. m ..`).
+        let conf_trace = std::env::var("GROUT_MTP_CONF").is_ok_and(|v| v == "trace");
+        let conf_mode = self.draft_policy.conf;
+        let mut conf_bins: Vec<usize> = Vec::with_capacity(DRAFT_TOKENS);
         // Draft length per round (`draft_policy.rs`). `GROUT_INKLING_SPEC_K`
         // fixes it instead (0..=7; 7 is the whole block every round).
         let fixed_k = std::env::var("GROUT_INKLING_SPEC_K").ok().and_then(|v| v.parse::<usize>().ok()).map(|k| k.min(DRAFT_TOKENS));
@@ -1556,7 +1743,8 @@ impl InklingEngine {
                 break;
             }
             self.draft_policy.at_depth(p);
-            let (k_spec, spec_rate) = self.draft_policy.best_spec();
+            let k_spec = self.draft_policy.best_spec().0;
+            let spec_rate = self.draft_policy.spec_rate();
             let best_rate = spec_rate.max(self.draft_policy.plain_rate());
             // Long n-gram copies take a 16-row round while recent ones commit
             // more per second than the best alternative; otherwise only
@@ -1566,6 +1754,7 @@ impl InklingEngine {
             let long_match = |ng: &super::ngram::NgramIndex| {
                 long_min.and_then(|long| ng.lookup().filter(|m| m.len >= long && ng.seq().len() - m.start >= VERIFY_ROWS - 1))
             };
+            let mut probing = false;
             let k = if let Some(k) = fixed_k {
                 k
             } else if plain_left > 0 {
@@ -1584,6 +1773,7 @@ impl InklingEngine {
                     plain_run = (plain_run * 2).min(PLAIN_MAX);
                     plain_left = plain_run;
                 }
+                probing = true;
                 DRAFT_TOKENS
             } else if self.draft_policy.plain_rate() > spec_rate * PLAIN_MARGIN {
                 plain_run = PLAIN_MIN;
@@ -1668,6 +1858,12 @@ impl InklingEngine {
                 rows = rows.max(block.len());
             }
             let forced = block.len() - 1;
+            // Draft-confidence windows: draft the whole block, then verify
+            // the window the drafts' confidences favor.
+            // (Probes verify the whole block, but their confidences are
+            // still observed.)
+            let use_conf = conf_mode != super::draft_policy::ConfWindow::Off && forced == 0 && fixed_k.is_none();
+            let draft_rows = if use_conf { MTP_BLOCK } else { rows };
             lap(4);
             self.upload_spec(
                 [ctx_pos as i32, frnn_row as i32, p as i32, n as i32],
@@ -1681,7 +1877,24 @@ impl InklingEngine {
             }
             lap(1);
             if forced < DRAFT_TOKENS {
-                self.run_phase(Phase::Draft, draft_steps(rows))?;
+                self.run_phase(Phase::Draft, draft_steps(draft_rows))?;
+            }
+            if use_conf {
+                let mut c = [0f32; 16];
+                unsafe {
+                    memcpy_dtoh_async(c.as_mut_ptr(), dptr(&self.dsp()?.conf), 16, &self.stream)
+                        .map_err(|e| anyhow!("conf D2H failed: {e:?}"))?;
+                }
+                self.sync()?;
+                conf_bins.clear();
+                conf_bins.extend((0..DRAFT_TOKENS).map(|j| conf_mode.bin(c[j], c[8 + j])));
+                if !probing {
+                    // No exploration rounds: the bins are shared by all
+                    // positions, so short windows observe them too.
+                    let (kc, rate) = self.draft_policy.best_conf(&conf_bins);
+                    self.draft_policy.note_conf_rate(rate);
+                    rows = kc + 1;
+                }
             }
             lap(2);
             self.note_kv_write(p + rows);
@@ -1713,6 +1926,19 @@ impl InklingEngine {
             if trace {
                 eprintln!("mtp-round {p} {forced} {k} {:.3}", round_t0.elapsed().as_secs_f64() * 1e3);
             }
+            if conf_trace && forced == 0 {
+                let mut c = [0f32; 16];
+                let d = self.dsp()?;
+                unsafe {
+                    memcpy_dtoh_async(c.as_mut_ptr(), dptr(&d.conf), 16, &self.stream)
+                        .map_err(|e| anyhow!("conf D2H failed: {e:?}"))?;
+                }
+                self.sync()?;
+                let n = rows - 1;
+                let q: Vec<String> = c[..n].iter().map(|x| format!("{x:.4}")).collect();
+                let m: Vec<String> = c[8..8 + n].iter().map(|x| format!("{x:.3}")).collect();
+                eprintln!("mtp-conf {p} {n} {k} q {} m {}", q.join(","), m.join(","));
+            }
             rounds += 1;
             accepted += k;
             if forced > 0 {
@@ -1724,6 +1950,9 @@ impl InklingEngine {
                 ng_ema += NGRAM_EMA * ((k + 1) as f64 - ng_ema);
                 self.draft_policy.observe_cost(super::draft_policy::NGRAM, round_secs);
             } else if forced == 0 {
+                if use_conf {
+                    self.draft_policy.observe_conf(&conf_bins[..rows - 1], k);
+                }
                 self.draft_policy.observe_accept(rows - 1, k);
                 self.draft_policy.observe_cost(rows - 1, round_secs);
                 st.drafts[rows - 1] += 1;
