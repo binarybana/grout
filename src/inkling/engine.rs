@@ -43,10 +43,10 @@ use super::dspark_kernels::{
     argmax_final, conv_commit, conv_history, rms_norm_f32out, sample_partial,
 };
 use super::kernels::{
-    attention_merge_grouped, attention_prefill, attention_split_grouped, depth_attn, depth_attn_rows, embed_norm,
+    attention_merge_grouped, attention_prefill, attention_prefill_far, attention_split_grouped, depth_attn_rows, depth_attn_ns, embed_norm, q_post_tb, kv_conv_cache_tb,
     gemm_q8_rows, gemv_q8, hidden_conv, kv_conv_cache, logits_select, moe_combine, moe_count,
     moe_down_fp4, moe_down_mx8, moe_down_mxfp8, moe_down_nvfp4, moe_pack_fp4, moe_pack_mx8,
-    moe_plan, moe_quant_fp4, moe_quant_mx8, moe_up_fp4, moe_up_mx8, moe_up_mxfp8, moe_up_nvfp4,
+    moe_plan, moe_quant_fp4_rb, moe_quant_mx8, moe_up_fp4, moe_up_mx8, moe_up_mxfp8, moe_up_nvfp4,
     moe_dedup_pos, moe_down_nvfp4_dedup, moe_up_nvfp4_dedup,
     msg_gate_apply, msg_gate_apply_rows, msg_gate_apply_rows_n, msg_gate_down_rows, msg_gate_prep, q8_dequant, q_post,
     rel_table, rms_norm_f16out, route_topk, select_reduce, kv_dequant,
@@ -80,7 +80,8 @@ const NCH: i32 = (HIDDEN / CHUNK) as i32;
 const ROW_CH: usize = weights::MESSAGE_GATE_HALF;
 /// Chunk width for depth attention, which holds 8 block states per chunk.
 const DEPTH_CH: usize = 1024;
-/// Tokens per CTA for kernels that reuse a weight tile across tokens.
+/// Tokens per CTA of the token-blocked prefill kernels (`rel_table`, the
+/// message gate, `q_post_tb`, `kv_conv_cache_tb`).
 const TOKEN_BLOCK: usize = 16;
 
 const fn chunks(width: usize) -> i32 {
@@ -354,6 +355,8 @@ const MOE_BR: usize = 128;
 const MOE_BK: usize = 128;
 /// MXFP8 K step (128 spills registers with two activation terms).
 const MOE_MX8_BK: usize = 64;
+/// Rows per CTA of `moe_quant_fp4_rb` (divides `MOE_TG`).
+const QUANT_RB: usize = 16;
 
 /// Upper bound on the tiles of `n_assign` assignments in `tg`-row tiles.
 fn moe_max_tiles(n_assign: usize, tg: usize) -> usize {
@@ -394,6 +397,35 @@ macro_rules! pdl {
         let l = if pdl_on() { unsafe { l.programmatic_dependent_launch() } } else { l };
         l
     }};
+}
+
+/// The aligned run of block slots a depth attention reads: `(ns, blk,
+/// mask >> (blk * ns))` for the smallest `ns` in 1, 2, 4, 8 with every set
+/// bit of `mask` in slots `blk * ns..(blk + 1) * ns`.
+pub fn depth_slots(mask: u32) -> (usize, usize, u32) {
+    if mask == 0 {
+        return (1, 0, 0);
+    }
+    let (lo, hi) = (mask.trailing_zeros() as usize, 31 - mask.leading_zeros() as usize);
+    let ns = [1usize, 2, 4, 8].into_iter().find(|&n| lo / n == hi / n).unwrap_or(8);
+    let blk = lo / ns;
+    (ns, blk, mask >> (blk * ns))
+}
+
+/// Token blocks per CTA of the prefill `msg_gate_apply` (each CTA splits its
+/// gate weights into f16 hi + lo once for all of them).
+const MSG_NSUB: usize = 8;
+
+/// cuTile compile options for the prefill (long-chunk) launches of a few
+/// memory-bound row kernels: `occupancy = 2` (tileiras' default gives them
+/// 255 registers and one CTA per SM). Per 4096-row chunk on an RTX 5090:
+/// `moe_combine` 16.0 -> 10.6 ms, `depth_attn_ns` 27.0 -> 21.7,
+/// `rms_norm_f16out` 10.5 -> 9.0-9.3, `msg_gate_prep` 9.5 -> 7.3; no gain on
+/// `rel_table` or `hidden_conv`. (The same hint on the FP4 quantizers made
+/// the JIT run for 8+ minutes.)
+fn occ2(t: usize) -> cutile::tile_kernel::CompileOptions {
+    let o = cutile::tile_kernel::CompileOptions::new();
+    if row_path(t) { o } else { o.occupancy(2) }
 }
 
 /// `gemv_q8` K step (divides every Q8_0 weight's K) and load latency hint.
@@ -1984,11 +2016,13 @@ impl InklingEngine {
         } else {
             (DEPTH_CH, chunks(DEPTH_CH) as usize, 1)
         };
+        let (ns, blk, rel_mask) = depth_slots(block_mask);
         unsafe {
-            pdl!(depth_attn(
+            pdl!(depth_attn_ns(
                 &*self.b.st3,
                 queries,
-                block_mask as i32,
+                rel_mask as i32,
+                blk as i32,
                 partial as i32,
                 out_slot0 as i32,
                 chunks(DEPTH_CH),
@@ -1997,11 +2031,11 @@ impl InklingEngine {
                 1.0 / (HIDDEN as f32).sqrt(),
                 out_chunks as i32,
             )
-            .generics(vec![DEPTH_CH.to_string(), och.to_string()])
-            ).grid((t as u32, nq as u32, ctas as u32))
+            .generics(vec![DEPTH_CH.to_string(), och.to_string(), ns.to_string()])
+            ).compile_options(occ2(t)).grid((t as u32, nq as u32, ctas as u32))
             .execute(ctx)
         }
-        .map_err(kerr("depth_attn"))?;
+        .map_err(kerr("depth_attn_ns"))?;
         Ok(())
     }
 
@@ -2078,7 +2112,7 @@ impl InklingEngine {
                 self.cfg.text.rms_norm_eps,
             )
             .generics(vec![ROW_CH.to_string(), och.to_string()])
-            ).grid((t as u32, ctas as u32, 1))
+            ).compile_options(occ2(t)).grid((t as u32, ctas as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("rms_norm_f16out"))?;
@@ -2187,7 +2221,7 @@ impl InklingEngine {
                     self.cfg.text.rms_norm_eps,
                 )
                 .generics(vec![ROW_CH.to_string()])
-                .grid((t as u32, 1, 1))
+                .compile_options(occ2(t)).grid((t as u32, 1, 1))
                 .execute(ctx)
             }
             .map_err(kerr("msg_gate_prep"))?;
@@ -2240,9 +2274,10 @@ impl InklingEngine {
                     h_slot as i32,
                     m_slot as i32,
                     out_slot as i32,
+                    hint_free(t),
                 )
-                .generics(vec![TOKEN_BLOCK.to_string()])
-                .grid((t.div_ceil(TOKEN_BLOCK) as u32, NCH as u32, 1))
+                .generics(vec![TOKEN_BLOCK.to_string(), MSG_NSUB.to_string()])
+                .grid((t.div_ceil(TOKEN_BLOCK * MSG_NSUB) as u32, NCH as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("msg_gate_apply"))?;
@@ -2480,6 +2515,25 @@ impl InklingEngine {
         let log_scale = if sliding { 0i32 } else { 1i32 };
         let inv_n_floor = 1.0 / tc.log_scaling_n_floor;
         let q_post_rel = |c: &ExecutionContext| -> Result<()> {
+            if !row_path(t) {
+                let bt = TOKEN_BLOCK;
+                unsafe {
+                    pdl!(q_post_tb(
+                        &*self.b.q16,
+                        &*self.b.qs,
+                        &*a.q_scale,
+                        &*self.b.pos,
+                        log_scale,
+                        tc.qk_l2_clip_threshold,
+                        tc.log_scaling_alpha,
+                        inv_n_floor,
+                    )
+                    .generics(vec![bt.to_string()])
+                    ).grid((t.div_ceil(bt) as u32, NUM_HEADS as u32, 1))
+                    .execute(c)
+                }
+                .map_err(kerr("q_post_tb"))?;
+            } else {
             unsafe {
                 pdl!(q_post(
                     &*self.b.q16,
@@ -2495,6 +2549,7 @@ impl InklingEngine {
                 .execute(c)
             }
             .map_err(kerr("q_post"))?;
+            }
             unsafe {
                 pdl!(rel_table(
                     &*self.b.rel,
@@ -2538,6 +2593,40 @@ impl InklingEngine {
             } else {
                 (vs, &cs.v, &a.v_conv, vc, &k8.v, &k8.vs)
             };
+            if !row_path(t) {
+                let bt = TOKEN_BLOCK;
+                unsafe {
+                    pdl!(kv_conv_cache_tb(
+                        &**cache,
+                        &**src,
+                        &*state[par],
+                        &**wl,
+                        dynamic as i32,
+                        (KV_DIM / CONV_K) as i32,
+                        inv_div,
+                        is_key,
+                        tc.qk_l2_clip_threshold,
+                        tc.rms_norm_eps,
+                        &*self.b.pos,
+                        &*state[1 - par],
+                        hint_free(t),
+                        ring_rows,
+                        &**cache8,
+                        &**scale8,
+                        q8,
+                        src.shape()[1] as i32,
+                        state[par].shape()[1] as i32,
+                        cache.shape()[1] as i32,
+                        cache8.shape()[1] as i32,
+                    )
+                    .generics(vec![bt.to_string()])
+                    ).grid((t.div_ceil(bt) as u32, NUM_KV_HEADS as u32, 1))
+                    .execute(c)
+                }
+                .map_err(kerr("kv_conv_cache_tb"))?;
+                let hist = verify.then(|| (&*self.b.hist_kv, ci * 2 + (1 - is_key as usize)));
+                return self.conv_history(c, &state[par], src, 0, KV_DIM, t, hist);
+            }
             unsafe {
                 pdl!(kv_conv_cache(
                     &**cache,
@@ -2698,6 +2787,35 @@ impl InklingEngine {
                 } else {
                     (kc, vc, 0)
                 };
+                // Global layers: the far key tiles (all visible, past the
+                // relative-bias extent) in a mask-free kernel first.
+                let nqb = t.div_ceil(PREFILL_ATTN_BM);
+                let far_last = (self.pos + (nqb - 1) * PREFILL_ATTN_BM + 1).saturating_sub(REL_EXTENT) / PREFILL_ATTN_BN;
+                let far = !sliding && far_last > s0;
+                if far {
+                    unsafe {
+                        attention_prefill_far(
+                            &*self.b.q16,
+                            &**kd,
+                            &**vd,
+                            &*self.b.pos,
+                            group,
+                            REL_EXTENT as i32,
+                            scale,
+                            hint_free(off),
+                            hint_free(s0),
+                            hint_free(s1),
+                            &*seg.m,
+                            &*seg.l,
+                            &*seg.acc,
+                            (i == 0) as i32,
+                        )
+                        .generics(vec![PREFILL_ATTN_BM.to_string(), PREFILL_ATTN_BN.to_string()])
+                        .grid((nqb as u32, NUM_HEADS as u32, 1))
+                        .execute(ctx)
+                    }
+                    .map_err(kerr("attention_prefill_far"))?;
+                }
                 unsafe {
                     attention_prefill(
                         &*self.b.attn16,
@@ -2722,8 +2840,9 @@ impl InklingEngine {
                         &*seg.m,
                         &*seg.l,
                         &*seg.acc,
-                        (i == 0) as i32,
+                        (i == 0 && !far) as i32,
                         (i + 1 == segments.len()) as i32,
+                        (!sliding) as i32,
                     )
                     .generics(vec![
                         PREFILL_ATTN_BM.to_string(),
@@ -3048,7 +3167,7 @@ impl InklingEngine {
                     self.slot_row0(SLOT_TMP),
                     HIDDEN as i32,
                 )
-                ).grid((t as u32, NCH as u32, 1))
+                ).compile_options(occ2(t)).grid((t as u32, NCH as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("moe_combine"))?;
@@ -3157,12 +3276,12 @@ impl InklingEngine {
                 }
                 .map_err(kerr("moe_up_fp4"))?;
                 unsafe {
-                    moe_quant_fp4(&*d.a1_3, &*d.s1_3, &*d.a2_3, &*d.s2_3, &*d.gs, &*mp.h3, &*mp.plan, ch_i)
-                        .generics(q4(nb_i))
-                        .grid(((max_tiles * tg) as u32, 1, 1))
+                    moe_quant_fp4_rb(&*d.a1_3, &*d.s1_3, &*d.a2_3, &*d.s2_3, &*d.gs, &*mp.h3, &*mp.plan, ch_i)
+                        .generics(vec![tg.to_string(), QUANT_RB.to_string(), (8 * QUANT_RB).to_string()])
+                        .grid(((max_tiles * tg / QUANT_RB) as u32, 1, 1))
                         .execute(ctx)
                 }
-                .map_err(kerr("moe_quant_fp4"))?;
+                .map_err(kerr("moe_quant_fp4_rb"))?;
                 unsafe {
                     moe_down_fp4(
                         &*self.b.expert_out, &*d.a1, &*d.s1, &*d.a2, &*d.s2, &*d.gs, &*mp.plan,
@@ -3637,7 +3756,7 @@ impl InklingEngine {
                 tc.rms_norm_eps,
             )
             .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
-            ).grid((rows as u32, NCH as u32, 1))
+            ).compile_options(occ2(rows)).grid((rows as u32, NCH as u32, 1))
             .execute(ctx)
         }
         .map_err(kerr("rms_norm_f16out"))?;
@@ -4038,7 +4157,7 @@ impl InklingEngine {
                             eps,
                         )
                         .generics(vec![ROW_CH.to_string(), CHUNK.to_string()])
-                        .grid((chunk.len() as u32, NCH as u32, 1))
+                        .compile_options(occ2(chunk.len())).grid((chunk.len() as u32, NCH as u32, 1))
                         .execute(&ctx)
                     }
                     .map_err(kerr("rms_norm_f16out"))?;

@@ -561,10 +561,42 @@ long-prompt run fails the test's 0.03 decode-mean gate both before and after.
   latency-bound glue kernels is the target (PDL done; see the plan in the
   2026-11-27 section).
 - **Decode MoE GEMVs** run at ~0.85 TB/s with 144 CTAs per assignment set.
-- **L2 prefetch of next-visit experts**, and **int8/FP8 tensor cores for the
-  prefill dense GEMMs** (now ~13% of prefill).
+- **L2 prefetch of next-visit experts.** (int8 tensor cores for the prefill
+  dense GEMMs: rejected 2026-11-29, int8 activations raise KL; see below.)
 - ~~**128K context**~~: done with sliding-window rings and int8 global KV
   (2.86 GiB of KV at 128K).
+
+## Prefill profile and glue fixes (2026-11-29, `grout-prefill` workspace)
+
+nsys of a 61K prefill (4096 chunks; no host gaps). Per 4096-token chunk at d0,
+base -> now (ms): MoE GEMMs 96 -> 96, dense (dequant + cuBLAS) 55 -> 55,
+depth_attn 52 -> 22 (`depth_attn_ns`: only the aligned run of valid block
+slots, occupancy 2), MoE glue 52 -> 27 (`moe_quant_fp4_rb`, occupancy 2 on
+`moe_combine`), kv_conv_cache 33 -> 4 and q_post 31 -> 3 (token-blocked),
+msg gate 28 -> 15 (apply reuses split weights over 8 token blocks), attention
+30 -> 29, rel_table 13.5, rms_norm 11 -> 9.5, hidden_conv 9. Global attention
+at 57K: 23.8 -> 18.8 ms a visit (`attention_prefill_far`: mask- and bias-free
+far key tiles, occupancy 2, ~165 TFLOP/s). Total ~411 -> ~295 ms a chunk.
+
+Still open, with estimates (per 4096 chunk at d0, ~295 ms):
+- **Relative bias in the attention kernel** (Basalt: an MMA on a 96 x 16 band
+  per key tile) instead of a 384 MiB f32 table: rel_table 13 ms plus part of
+  the sliding attention; ~15 ms. An f16 table would halve both (numerics TBD).
+- **int8 dense GEMMs:** rejected. Rounding the f16 GEMM inputs to per-32
+  int8 (what an int8 x int8 GEMM sees) raised prefill KL 1.48e-3 -> 1.62e-3
+  (4K) and 2.30e-3 -> 2.67e-3 (16K).
+- **GQA-shared attention** (one CTA per kv head, 3 q heads) and a pipelined
+  int8-in-smem K/V path for global layers at depth (Basalt ~165 TFLOP/s on a
+  PRO 5000); ours is ~165 on the 5090, so maybe 1.2x on 140 ms at 57K.
+- **Chunk 2048** is ~4% slower than 4096 (was ~10%): +7 ms MoE GEMMs (64-row
+  expert tiles padded, 25% vs 12.5% waste), +5 ms cuBLAS tile choice, +3 ms
+  attention, per 4096 tokens.
+- **Activation memory at 4096 (~2.6 GiB):** slots 900 MiB (25 f32 slots;
+  slots 4-6 unused by this model), rel 384, expert_out 360, MXFP8 planes 278,
+  FP4 planes 152, taps 144, qs 102, moe_h 90. Aliasing the MoE buffers with
+  the attention-phase ones (rel, qs, ks/vs, q16, attn16, kv_seg: ~650 MiB) as
+  Basalt does, and FP4 with MXFP8 planes (never live in the same layer,
+  ~150 MiB), would save ~0.8 GiB.
 
 ## Agentic workloads (plan, 2026-11-26; status 2026-11-29: 1, 2, 3 done, 4 partly)
 

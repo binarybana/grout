@@ -31,6 +31,15 @@ fn argmax(xs: &[f32]) -> u32 {
         .0 as u32
 }
 
+/// `id` is the reference's argmax, or within `TIE` of it: the paths round
+/// differently (prefill kernels, verify vs decode), so a near-tie in the
+/// reference (seen: 28.8762 vs 28.8753) may flip without anything being wrong.
+fn picks(id: u32, reference: &[f32]) -> bool {
+    const TIE: f32 = 5e-3;
+    let best = reference[argmax(reference) as usize];
+    id == argmax(reference) || reference[id as usize] >= best - TIE
+}
+
 fn rel_err(a: &[f32], b: &[f32]) -> f64 {
     let (mut num, mut den) = (0f64, 0f64);
     for (x, y) in a.iter().zip(b) {
@@ -75,7 +84,7 @@ fn verify_and_commit_match_sequential_decode() -> Result<()> {
         worst = worst.max(err);
         println!("verify row {j}: rel err {err:.3e}, argmax {} vs {}", vids[j], argmax(&seq[j]));
         ensure!(vids[j] == argmax(&rows[j]), "device argmax disagrees with the logits in row {j}");
-        ensure!(vids[j] == argmax(&seq[j]), "verify row {j} argmax differs from decode");
+        ensure!(picks(vids[j], &seq[j]), "verify row {j} argmax differs from decode");
     }
     ensure!(worst < 0.03, "verify logits rel err {worst:.3e} >= 0.03");
 
@@ -89,7 +98,7 @@ fn verify_and_commit_match_sequential_decode() -> Result<()> {
             let l = e.step(toks[j])?;
             let err = rel_err(&l, &seq[j]);
             println!("commit {}: step {j} rel err {err:.3e}", k + 1);
-            ensure!(argmax(&l) == argmax(&seq[j]), "commit {} step {j}: argmax differs", k + 1);
+            ensure!(picks(argmax(&l), &seq[j]), "commit {} step {j}: argmax differs", k + 1);
             ensure!(err < 0.03, "commit {} step {j}: rel err {err:.3e}", k + 1);
         }
     }
@@ -104,7 +113,7 @@ fn verify_and_commit_match_sequential_decode() -> Result<()> {
     for j in 0..8 {
         let err = rel_err(&rows2[j], &seq[3 + j]);
         println!("second verify row {j}: rel err {err:.3e}");
-        ensure!(v2[j] == argmax(&seq[3 + j]), "second verify row {j} argmax differs");
+        ensure!(picks(v2[j], &seq[3 + j]), "second verify row {j} argmax differs");
         ensure!(err < 0.03, "second verify row {j}: rel err {err:.3e}");
     }
 
@@ -126,7 +135,7 @@ fn verify_and_commit_match_sequential_decode() -> Result<()> {
             let l = e.step(toks[j])?;
             let err = rel_err(&l, &seq[j]);
             println!("{rows}-row verify + commit: step {j} rel err {err:.3e}");
-            ensure!(argmax(&l) == argmax(&seq[j]) && err < 0.03, "{rows}-row commit: step {j} differs");
+            ensure!(picks(argmax(&l), &seq[j]) && err < 0.03, "{rows}-row commit: step {j} differs");
         }
     }
 
@@ -139,20 +148,20 @@ fn verify_and_commit_match_sequential_decode() -> Result<()> {
         let err = rel_err(&rows16[j], &seq[j]);
         println!("16-row verify row {j}: rel err {err:.3e}");
         ensure!(v16[j] == argmax(&rows16[j]), "device argmax disagrees in 16-row verify row {j}");
-        ensure!(v16[j] == argmax(&seq[j]), "16-row verify row {j} argmax differs from decode");
+        ensure!(picks(v16[j], &seq[j]), "16-row verify row {j} argmax differs from decode");
         ensure!(err < 0.03, "16-row verify row {j}: rel err {err:.3e}");
     }
     e.commit(13)?;
     let v3 = e.verify(&toks[13..21])?;
     e.commit(8)?;
     for j in 0..8 {
-        ensure!(v3[j] == argmax(&seq[13 + j]), "8-row verify after a 16-row commit: row {j} differs");
+        ensure!(picks(v3[j], &seq[13 + j]), "8-row verify after a 16-row commit: row {j} differs");
     }
     for j in 21..24 {
         let l = e.step(toks[j])?;
         let err = rel_err(&l, &seq[j]);
         println!("after 16 + 8 commits: step {j} rel err {err:.3e}");
-        ensure!(argmax(&l) == argmax(&seq[j]) && err < 0.03, "step {j} after 16 + 8 commits differs");
+        ensure!(picks(argmax(&l), &seq[j]) && err < 0.03, "step {j} after 16 + 8 commits differs");
     }
     Ok(())
 }

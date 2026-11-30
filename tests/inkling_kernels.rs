@@ -11,7 +11,7 @@ use cutile::cuda_core::{Context, Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use cutile::tile_kernel::TileKernel;
 use grout::inkling::kernels::{
-    load_bf16_to_f16, load_bf16_to_q8, attention_merge_grouped, attention_prefill, attention_split_grouped, logits_select, moe_up_mxfp8,
+    load_bf16_to_f16, load_bf16_to_q8, attention_merge_grouped, attention_prefill, attention_prefill_far, attention_split_grouped, logits_select, moe_up_mxfp8,
     moe_up_nvfp4, q_post, route_topk, select_reduce,
 };
 use std::sync::Arc;
@@ -330,6 +330,31 @@ fn prefill_attention_matches_host() -> Result<()> {
         let segments: Vec<(usize, usize)> = if split { vec![(0, 12), (12, total)] } else { vec![(0, 1 << 23)] };
         let (kd, vd) = (up(&s, f16v(&kc), &[NKV, rows, HD])?, up(&s, f16v(&vc), &[NKV, rows, HD])?);
         for (i, &(s0, s1)) in segments.iter().enumerate() {
+            // Global layers run the mask-free far tiles first (as the engine does).
+            let far = window == 0;
+            if far {
+                unsafe {
+                    attention_prefill_far(
+                        up(&s, f16v(&q), &[t_max, NH, HD])?,
+                        kd.clone(),
+                        vd.clone(),
+                        up(&s, vec![pos0 as i32], &[1])?,
+                        (NH / NKV) as i32,
+                        REL as i32,
+                        1.0 / (HD as f32).sqrt(),
+                        0.0,
+                        s0 as f32,
+                        s1 as f32,
+                        st_m.clone(),
+                        st_l.clone(),
+                        st_acc.clone(),
+                        (i == 0) as i32,
+                    )
+                    .generics(vec!["64".to_string(), "64".to_string()])
+                    .grid((t_len.div_ceil(64) as u32, NH as u32, 1))
+                    .sync_on(&s)?;
+                }
+            }
             unsafe {
                 attention_prefill(
                     out.clone(),
@@ -354,8 +379,9 @@ fn prefill_attention_matches_host() -> Result<()> {
                     st_m.clone(),
                     st_l.clone(),
                     st_acc.clone(),
-                    (i == 0) as i32,
+                    (i == 0 && !far) as i32,
                     (i + 1 == segments.len()) as i32,
+                    far as i32,
                 )
                 .generics(vec!["64".to_string(), "64".to_string()])
                 .grid((t_len.div_ceil(64) as u32, NH as u32, 1))
@@ -949,5 +975,190 @@ fn kv_int8_rounding_matches_exact_host() -> Result<()> {
     }
     eprintln!("int8 KV: {bad_s} scale and {bad_q} code mismatches ({bad_q_random} on random groups, {bad_q_sub} in groups with an f16-subnormal scale) of {} groups", t * KV / 64);
     assert_eq!((bad_s, bad_q), (0, 0), "int8 KV scale / code mismatches");
+    Ok(())
+}
+
+#[test]
+fn depth_attn_ns_matches_all_slots() -> Result<()> {
+    use grout::inkling::engine::depth_slots;
+    use grout::inkling::kernels::depth_attn_ns;
+    let Some(s) = gpu() else { return Ok(()) };
+    let (slots, t_max, t) = (24usize, 64usize, 61usize);
+    let st0 = lcg(91, slots * t_max * H, 2.0);
+    let queries = lcg(92, 4 * H, 0.5);
+    let (inv_n, eps, scale) = (1.0 / H as f32, 1e-6f32, 1.0 / (H as f32).sqrt());
+    for (mask, partial, nq) in [(0b1000_0000u32, 15usize, 4usize), (0b0000_0011, 16, 3), (0, 17, 1), (0b1111, 18, 1), (0b0111, 18, 1), (1, 15, 1)] {
+        let st = up(&s, st0.clone(), &[slots, t_max, H])?;
+        let q = up(&s, queries[..nq * H].to_vec(), &[nq, H])?;
+        let (ns, blk, rel) = depth_slots(mask);
+        unsafe {
+            // All 8 slots, masked: the reference.
+            depth_attn_ns(&*st, &*q, mask as i32, 0, partial as i32, 8, 3, inv_n, eps, scale, 3)
+                .generics(vec!["1024".to_string(), "1024".to_string(), "8".to_string()])
+                .grid((t as u32, nq as u32, 1))
+                .sync_on(&s)?;
+            depth_attn_ns(&*st, &*q, rel as i32, blk as i32, partial as i32, 19, 3, inv_n, eps, scale, 3)
+                .generics(vec!["1024".to_string(), "1024".to_string(), ns.to_string()])
+                .grid((t as u32, nq as u32, 1))
+                .sync_on(&s)?;
+        }
+        let got = st.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?;
+        let mut worst = 0f32;
+        for qi in 0..nq {
+            for r in 0..t {
+                let a = &got[((8 + qi) * t_max + r) * H..][..H];
+                let b = &got[((19 + qi) * t_max + r) * H..][..H];
+                worst = worst.max(max_abs_diff(a, b));
+            }
+        }
+        assert!(worst < 1e-5, "mask={mask:#b} ns={ns}: max abs diff {worst}");
+    }
+    Ok(())
+}
+
+/// The token-blocked prefill forms (`q_post_tb`, `kv_conv_cache_tb`) against
+/// the one-token kernels, bit for bit, on chunks that straddle the conv
+/// state, a ring wrap and a partial last block.
+#[test]
+fn token_blocked_prefill_kernels_match_row_kernels() -> Result<()> {
+    use grout::inkling::kernels::{kv_conv_cache, kv_conv_cache_tb, q_post_tb};
+    let Some(s) = gpu() else { return Ok(()) };
+    const KV: usize = NKV * HD;
+    let (t_max, t) = (96usize, 83usize);
+    let host = |x: &Arc<Tensor<f32>>| -> Result<Vec<f32>> { Ok(x.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?) };
+    // q_post
+    let qs = lcg(71, t_max * QS_COLS, 4.0);
+    let scale = round16(&lcg(72, NH * HD, 1.0).iter().map(|x| 1.0 + x * 0.5).collect::<Vec<_>>());
+    for log_scale in [0, 1] {
+        let pos = up(&s, vec![9000i32], &[1])?;
+        let a = Arc::new(api::zeros::<f16>(&[t_max, NH, HD]).sync_on(&s)?);
+        let b = Arc::new(api::zeros::<f16>(&[t_max, NH, HD]).sync_on(&s)?);
+        let qsd = up(&s, qs.clone(), &[t_max, QS_COLS])?;
+        let sd = up(&s, f16v(&scale), &[NH, HD])?;
+        unsafe {
+            q_post(a.clone(), qsd.clone(), sd.clone(), pos.clone(), log_scale, 22.6f32, 0.1, 1.0 / 8192.0)
+                .grid((t as u32, NH as u32, 1))
+                .sync_on(&s)?;
+            q_post_tb(b.clone(), qsd, sd, pos, log_scale, 22.6f32, 0.1, 1.0 / 8192.0)
+                .generics(vec!["16".to_string()])
+                .grid((t.div_ceil(16) as u32, NH as u32, 1))
+                .sync_on(&s)?;
+        }
+        let (ga, gb) = (a.to_host_vec().sync_on(&s)?, b.to_host_vec().sync_on(&s)?);
+        // Same arithmetic, but the reductions may round differently: a few
+        // f16 ulps at most.
+        let bad = (0..t * NH * HD).filter(|&i| ga[i].to_bits() != gb[i].to_bits()).count();
+        let worst = (0..t * NH * HD).map(|i| (ga[i].to_f32() - gb[i].to_f32()).abs() / ga[i].to_f32().abs().max(1e-3)).fold(0f32, f32::max);
+        eprintln!("q_post_tb log_scale={log_scale}: {bad} of {} differ, worst rel {worst:.2e}", t * NH * HD);
+        assert!(worst < 2e-3, "q_post_tb log_scale={log_scale}: worst rel diff {worst}");
+    }
+    // kv_conv_cache: static / dynamic, key / value, f16 ring / int8 global.
+    for (dynamic, is_key, q8, ring, pos0) in [(0, 1, 0, 128usize, 70usize), (1, 0, 0, 128, 70), (1, 1, 1, 1usize << 30, 5), (0, 0, 1, 1 << 30, 0)] {
+        let cols = KV + 32;
+        let src = up(&s, lcg(73, t_max * cols, 1.5), &[t_max, cols])?;
+        let state = up(&s, lcg(74, 3 * KV, 1.5), &[3, KV])?;
+        let wl = up(&s, lcg(75, 4 * KV, 0.5), &[4, KV])?;
+        let rows = if q8 == 1 { 256 } else { ring };
+        let mk16 = || -> Result<Arc<Tensor<f16>>> { up(&s, vec![f16::ZERO; NKV * rows * HD], &[NKV, rows, HD]) };
+        let mk8 = || -> Result<Arc<Tensor<i8>>> { up(&s, vec![0i8; NKV * rows * HD], &[NKV, rows, HD]) };
+        let mks = || -> Result<Arc<Tensor<f16>>> { up(&s, vec![f16::ZERO; NKV * rows * 2], &[NKV, rows, 2]) };
+        let (ca, cb, ka, kb, sa, sb) = (mk16()?, mk16()?, mk8()?, mk8()?, mks()?, mks()?);
+        let na = up(&s, vec![0f32; 3 * KV], &[3, KV])?;
+        let nb = up(&s, vec![0f32; 3 * KV], &[3, KV])?;
+        let pos = up(&s, vec![pos0 as i32], &[1])?;
+        let inv_div = 1.0 / 3.0f32;
+        unsafe {
+            kv_conv_cache(
+                &*ca, &*src, &*state, &*wl, 0i32, dynamic, (KV / 4) as i32, inv_div, is_key, 22.6f32, 1e-6f32, &*pos,
+                &*na, t as f32, ring as i32, &*ka, &*sa, q8,
+            )
+            .grid((t as u32, NKV as u32, 1))
+            .sync_on(&s)?;
+            kv_conv_cache_tb(
+                &*cb, &*src, &*state, &*wl, dynamic, (KV / 4) as i32, inv_div, is_key, 22.6f32, 1e-6f32, &*pos,
+                &*nb, t as f32, ring as i32, &*kb, &*sb, q8, cols as i32, KV as i32, rows as i32, rows as i32,
+            )
+            .generics(vec!["16".to_string()])
+            .grid((t.div_ceil(16) as u32, NKV as u32, 1))
+            .sync_on(&s)?;
+        }
+        let tag = format!("dynamic={dynamic} key={is_key} q8={q8} ring={ring}");
+        let (x, y) = (ca.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?, cb.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?);
+        let bad16 = x.iter().zip(&y).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let worst16 = x.iter().zip(&y).map(|(a, b)| (a.to_f32() - b.to_f32()).abs() / a.to_f32().abs().max(1e-3)).fold(0f32, f32::max);
+        let (x, y) = (ka.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?, kb.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?);
+        let bad8 = x.iter().zip(&y).filter(|(a, b)| a != b).count();
+        let worst8 = x.iter().zip(&y).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        let (x, y) = (sa.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?, sb.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?);
+        let bads = x.iter().zip(&y).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        eprintln!("{tag}: f16 cache {bad16} differ (worst rel {worst16:.2e}), codes {bad8} (worst {worst8}), scales {bads}");
+        assert!(worst16 < 2e-3 && worst8 <= 1 && bad8 * 1000 <= t * KV, "{tag}: caches differ");
+        assert_eq!(host(&na)?, host(&nb)?, "{tag}: conv state differs");
+    }
+    Ok(())
+}
+
+/// `moe_quant_fp4_rb` (row blocks, one chunk per step) against
+/// `moe_quant_fp4` (one row per CTA) on the live rows of a synthetic plan.
+#[test]
+fn moe_quant_fp4_rb_matches_rows() -> Result<()> {
+    use grout::inkling::kernels::{moe_quant_fp4, moe_quant_fp4_rb};
+    let Some(s) = gpu() else { return Ok(()) };
+    let (tg, nch) = (64usize, 9usize);
+    let counts: Vec<i32> = (0..128).map(|e| ((e * 37) % 90) as i32).collect();
+    let tiles: Vec<i32> = counts.iter().map(|&c| (c + tg as i32 - 1) / tg as i32).collect();
+    let incl: Vec<i32> = tiles.iter().scan(0, |a, &x| { *a += x; Some(*a) }).collect();
+    let excl: Vec<i32> = incl.iter().zip(&tiles).map(|(a, b)| a - b).collect();
+    let total = *incl.last().unwrap() as usize + 2; // two dead tiles past the plan
+    let rows = total * tg;
+    let plan = up(&s, [excl, incl, counts.clone()].concat(), &[3, 128])?;
+    let mut hv = lcg(77, rows * nch * 128, 3.0);
+    for (i, v) in hv.iter_mut().enumerate() {
+        if (i / (nch * 128)) % 97 == 5 {
+            *v = 0.0; // an all-zero row (g = 1)
+        }
+    }
+    let h = up(&s, f16v(&hv), &[rows, nch, 128])?;
+    let mk = |n: usize| -> Result<Arc<Tensor<u8>>> { up(&s, vec![0u8; n], &[n]) };
+    let outs = |a: &Arc<Tensor<u8>>, b: &Arc<Tensor<u8>>, c: &Arc<Tensor<u8>>, d: &Arc<Tensor<u8>>| -> Result<_> {
+        Ok((
+            a.reinterpret::<f4e2m1fnx2>(&[rows, nch, 64])?,
+            b.reinterpret::<f8e4m3fn>(&[rows, nch, 8])?,
+            c.reinterpret::<f4e2m1fnx2>(&[rows, nch, 64])?,
+            d.reinterpret::<f8e4m3fn>(&[rows, nch, 8])?,
+        ))
+    };
+    let bufs: Vec<Arc<Tensor<u8>>> = (0..8).map(|i| mk(if i % 2 == 0 { rows * nch * 64 } else { rows * nch * 8 })).collect::<Result<_>>()?;
+    let (ga, gb) = (up(&s, vec![0f32; rows], &[rows])?, up(&s, vec![0f32; rows], &[rows])?);
+    let (a1, s1, a2, s2) = outs(&bufs[0], &bufs[1], &bufs[2], &bufs[3])?;
+    let (b1, t1, b2, t2) = outs(&bufs[4], &bufs[5], &bufs[6], &bufs[7])?;
+    unsafe {
+        moe_quant_fp4(&*a1, &*s1, &*a2, &*s2, &*ga, &*h, &*plan, nch as i32)
+            .generics(vec![tg.to_string(), "16".to_string(), "128".to_string()])
+            .grid((rows as u32, 1, 1))
+            .sync_on(&s)?;
+        moe_quant_fp4_rb(&*b1, &*t1, &*b2, &*t2, &*gb, &*h, &*plan, nch as i32)
+            .generics(vec![tg.to_string(), "16".to_string(), "128".to_string()])
+            .grid(((rows / 16) as u32, 1, 1))
+            .sync_on(&s)?;
+    }
+    let host8 = |x: &Arc<Tensor<u8>>| -> Result<Vec<u8>> { Ok(x.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?) };
+    let (gah, gbh) = (ga.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?, gb.dup().sync_on(&s)?.to_host_vec().sync_on(&s)?);
+    let live = |r: usize| {
+        let p = r / tg;
+        (0..128).any(|e| {
+            let first: usize = tiles[..e].iter().sum::<i32>() as usize;
+            p >= first && p < first + tiles[e] as usize && r - tg * first < counts[e] as usize
+        })
+    };
+    let live_rows: Vec<usize> = (0..rows).filter(|&r| live(r)).collect();
+    assert!(live_rows.len() > 1000);
+    for (i, per_row) in [(0usize, nch * 64), (1, nch * 8), (2, nch * 64), (3, nch * 8)] {
+        let (x, y) = (host8(&bufs[i])?, host8(&bufs[i + 4])?);
+        let bad = live_rows.iter().filter(|&&r| x[r * per_row..(r + 1) * per_row] != y[r * per_row..(r + 1) * per_row]).count();
+        assert_eq!(bad, 0, "output {i}: {bad} live rows differ");
+    }
+    let bad = live_rows.iter().filter(|&&r| gah[r].to_bits() != gbh[r].to_bits()).count();
+    assert_eq!(bad, 0, "global scales: {bad} live rows differ");
     Ok(())
 }
