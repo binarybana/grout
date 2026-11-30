@@ -922,8 +922,8 @@ fn prefill_attention_far_split_matches_host() -> Result<()> {
                             sts[cur].0.clone(), sts[cur].1.clone(), sts[cur].2.clone(),
                             sts[1 - cur].0.clone(), sts[1 - cur].1.clone(), sts[1 - cur].2.clone(), (!started) as i32,
                         )
-                        .generics(vec!["64".to_string()])
-                        .grid((nqb as u32, NH as u32, 1))
+                        .generics(vec!["64".to_string(), "32".to_string()])
+                        .grid((nqb as u32, NH as u32, 4))
                         .sync_on(&s)?;
                     }
                     started = true;
@@ -1042,8 +1042,8 @@ fn far_split_matches_chained_at_engine_shapes() -> Result<()> {
                             sts[cur].0.clone(), sts[cur].1.clone(), sts[cur].2.clone(),
                             sts[1 - cur].0.clone(), sts[1 - cur].1.clone(), sts[1 - cur].2.clone(), (!started) as i32,
                         )
-                        .generics(vec!["64".to_string()])
-                        .grid((nqb as u32, NH as u32, 1))
+                        .generics(vec!["64".to_string(), "32".to_string()])
+                        .grid((nqb as u32, NH as u32, 4))
                         .sync_on(&s)?;
                     }
                     cur = 1 - cur;

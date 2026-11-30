@@ -1969,9 +1969,10 @@ pub mod inkling_kernels {
     /// Folds the `splits` partial states of `attention_prefill_far_split`
     /// (row block `z * qb_stride + qb`) and, unless `first`, the running
     /// state `in_*` into `st_*` (row block `qb`), for the next segment or
-    /// `attention_prefill` to continue from. Grid: (ceil(T / BM), heads).
+    /// `attention_prefill` to continue from. Grid: (ceil(T / BM), heads,
+    /// 128 / CW).
     #[cutile::entry(print_ir = false)]
-    unsafe fn attention_far_merge<const BM: i32>(
+    unsafe fn attention_far_merge<const BM: i32, const CW: i32>(
         part_m: &Tensor<f32, { [-1, -1] }>,
         part_l: &Tensor<f32, { [-1, -1] }>,
         part_acc: &Tensor<f32, { [-1, -1, -1] }>,
@@ -1988,11 +1989,15 @@ pub mod inkling_kernels {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let qb: i32 = pid.0;
         let h: i32 = pid.1;
+        // Channel slice `pid.2` of CW (the grid's z = 128 / CW): every CTA
+        // runs the same m / l recurrence, so the slices merge exactly as one
+        // CTA over all channels would; slice 0 stores m and l.
+        let cz: i32 = pid.2;
         let splits: i32 = convert_scalar(splits);
         let qb_stride: i32 = convert_scalar(qb_stride);
         let pmp = part_m.partition(const_shape![BM, 1]);
         let plp = part_l.partition(const_shape![BM, 1]);
-        let pap = part_acc.partition(const_shape![BM, 1, 128]);
+        let pap = part_acc.partition(const_shape![BM, 1, CW]);
         // The running state is read from `in_*` and written to `st_*`, two
         // different buffers: loading and storing the same state tensor in
         // this short kernel gave wrong accumulators now and then (a
@@ -2000,15 +2005,15 @@ pub mod inkling_kernels {
         // load and store theirs without trouble).
         let mut m: Tile<f32, { [BM] }> = constant(-1.0e30f32, const_shape![BM]);
         let mut l: Tile<f32, { [BM] }> = constant(0.0f32, const_shape![BM]);
-        let mut acc: Tile<f32, { [BM, 128] }> = constant(0.0f32, const_shape![BM, 128]);
+        let mut acc: Tile<f32, { [BM, CW] }> = constant(0.0f32, const_shape![BM, CW]);
         if first == 0i32 {
             let m2: Tile<f32, { [BM, 1] }> = in_m.partition(const_shape![BM, 1]).load([qb, h]);
             let l2: Tile<f32, { [BM, 1] }> = in_l.partition(const_shape![BM, 1]).load([qb, h]);
             m = m2.reshape(const_shape![BM]);
             l = l2.reshape(const_shape![BM]);
-            let s3: Tile<f32, { [BM, 1, 128] }> =
-                in_acc.partition(const_shape![BM, 1, 128]).load([qb, h, 0i32]);
-            acc = s3.reshape(const_shape![BM, 128]);
+            let s3: Tile<f32, { [BM, 1, CW] }> =
+                in_acc.partition(const_shape![BM, 1, CW]).load([qb, h, cz]);
+            acc = s3.reshape(const_shape![BM, CW]);
         }
         for z in 0i32..splits {
             let row: i32 = z * qb_stride + qb;
@@ -2016,25 +2021,27 @@ pub mod inkling_kernels {
             let lz: Tile<f32, { [BM, 1] }> = plp.load([row, h]);
             let mz: Tile<f32, { [BM] }> = mz.reshape(const_shape![BM]);
             let lz: Tile<f32, { [BM] }> = lz.reshape(const_shape![BM]);
-            let a3: Tile<f32, { [BM, 1, 128] }> = pap.load([row, h, 0i32]);
-            let az: Tile<f32, { [BM, 128] }> = a3.reshape(const_shape![BM, 128]);
+            let a3: Tile<f32, { [BM, 1, CW] }> = pap.load([row, h, cz]);
+            let az: Tile<f32, { [BM, CW] }> = a3.reshape(const_shape![BM, CW]);
             let m_new: Tile<f32, { [BM] }> = max_tile(m, mz);
             let a: Tile<f32, { [BM] }> = exp(m - m_new);
             let b: Tile<f32, { [BM] }> = exp(mz - m_new);
             l = l * a + lz * b;
             let a2: Tile<f32, { [BM, 1] }> = a.reshape(const_shape![BM, 1]);
             let b2: Tile<f32, { [BM, 1] }> = b.reshape(const_shape![BM, 1]);
-            acc = acc * a2.broadcast(const_shape![BM, 128]) + az * b2.broadcast(const_shape![BM, 128]);
+            acc = acc * a2.broadcast(const_shape![BM, CW]) + az * b2.broadcast(const_shape![BM, CW]);
             m = m_new;
         }
         let m: Tile<f32, { [BM, 1] }> = m.reshape(const_shape![BM, 1]);
         let l: Tile<f32, { [BM, 1] }> = l.reshape(const_shape![BM, 1]);
-        let mut mp = unsafe { st_m.partition_full_mut(const_shape![BM, 1]) };
-        mp.store(m, [qb, h]);
-        let mut lp = unsafe { st_l.partition_full_mut(const_shape![BM, 1]) };
-        lp.store(l, [qb, h]);
-        let mut ap = unsafe { st_acc.partition_full_mut(const_shape![BM, 1, 128]) };
-        ap.store(acc.reshape(const_shape![BM, 1, 128]), [qb, h, 0i32]);
+        if cz == 0i32 {
+            let mut mp = unsafe { st_m.partition_full_mut(const_shape![BM, 1]) };
+            mp.store(m, [qb, h]);
+            let mut lp = unsafe { st_l.partition_full_mut(const_shape![BM, 1]) };
+            lp.store(l, [qb, h]);
+        }
+        let mut ap = unsafe { st_acc.partition_full_mut(const_shape![BM, 1, CW]) };
+        ap.store(acc.reshape(const_shape![BM, 1, CW]), [qb, h, cz]);
     }
 
     /// `kv_dequant` for the key and the value cache in one launch.

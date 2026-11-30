@@ -159,8 +159,8 @@ fn main() -> Result<()> {
                         p_m.clone(), p_l.clone(), p_acc.clone(), z as f32, nqb as f32, st_m.clone(), st_l.clone(),
                         st_acc.clone(), st2_m.clone(), st2_l.clone(), st2_acc.clone(), (i == 0) as i32,
                     )
-                    .generics(vec![BM.to_string()])
-                    .grid((nqb as u32, NH as u32, 1))
+                    .generics(vec![BM.to_string(), "32".to_string()])
+                    .grid((nqb as u32, NH as u32, 4))
                     .sync_on(&s)?;
                 }
             }

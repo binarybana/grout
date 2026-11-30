@@ -211,9 +211,43 @@ const ATTN_MAX_SPLITS: usize = 64;
 /// these (chunks shorter than `PREFILL_ATTN_MIN_TOKENS`).
 const ATTN_GROUP_BMS: [usize; 3] = [16, 32, 64];
 /// Chunks of at least this many tokens use the tensor-core prefill attention;
-/// shorter ones use split-K `attention_split_grouped` + `attention_merge_grouped`.
-const PREFILL_ATTN_MIN_TOKENS: usize = 16;
+/// shorter ones use split-K `attention_split_grouped` + `attention_merge_grouped`
+/// (or the cuda-oxide flash-decode kernels), as decode and verify do. 22 is
+/// the most the 64-row grouped tile takes (`t * 3` rows); 16-21-token
+/// chunks were 1.9 ms (16K) to 12 ms (197K) slower on the prefill path
+/// (2026-11-30).
+const PREFILL_ATTN_MIN_TOKENS: usize = 22;
 const PREFILL_ATTN_BM: usize = 64;
+/// Context length from which `short_attn_tokens` applies. Below it the
+/// prefill path's fixed costs are small (gains <= 1 ms at 16K), and keeping
+/// it keeps a resumed short prompt's tail rounding like a fresh prefill's:
+/// the decode kernel's split-K boundaries depend on the chunk's last
+/// position (a snapshot resume at ~30 tokens moved from cosine 0.99996 to
+/// 0.99981 against a fresh prefill, KL 2e-9, `tests/inkling_prefix_cache.rs`).
+const SHORT_ATTN_MIN_POS: usize = 8192;
+/// Prefill chunks of `prefill_attn_min_tokens()` to this many tokens, from
+/// `SHORT_ATTN_MIN_POS` keys on, run their int8 global-layer attention on
+/// the decode / verify flash-decode kernel (`simt_attn::attn_decode_i8`,
+/// reading the int8 cache directly in 16-row tiles) instead of the
+/// segmented dequantize + tensor-core prefill path, whose fixed cost per
+/// chunk (every key dequantized to f16, 64-row query blocks) grows with
+/// depth: at 197K a 32-token chunk 36 -> 26 ms, 64 tokens 39 -> 33.5, 128
+/// tokens 50 -> 47 (2026-11-30). `GROUT_INKLING_SHORT_ATTN` sets the limit
+/// (0 = off); needs the PTX.
+fn short_attn_tokens() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("GROUT_INKLING_SHORT_ATTN").ok().and_then(|v| v.parse().ok()).unwrap_or(128))
+}
+
+/// `PREFILL_ATTN_MIN_TOKENS`, or `GROUT_INKLING_PREFILL_ATTN_MIN` (at most
+/// 22: `t * group` rows must fit the largest grouped row tile).
+fn prefill_attn_min_tokens() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let max = ATTN_GROUP_BMS[ATTN_GROUP_BMS.len() - 1] / (NUM_HEADS / NUM_KV_HEADS) + 1;
+        std::env::var("GROUT_INKLING_PREFILL_ATTN_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(PREFILL_ATTN_MIN_TOKENS).clamp(1, max)
+    })
+}
 const PREFILL_ATTN_BN: usize = 64;
 /// An int8 KV cache pair: codes `[kv_heads, rows, 128]` and an f16 scale
 /// per 64-channel group `[kv_heads, rows, 2]` (see `kv_conv_cache`).
@@ -482,6 +516,43 @@ pub fn depth_slots(mask: u32) -> (usize, usize, u32) {
 /// Token blocks per CTA of the prefill `msg_gate_apply` (each CTA splits its
 /// gate weights into f16 hi + lo once for all of them).
 const MSG_NSUB: usize = 8;
+
+/// Channels per `attention_far_merge` CTA (`HEAD_DIM / CW` CTAs per query
+/// block and head): the merge walks every partial-state slot in sequence,
+/// so a short chunk's few (block, head) CTAs (120 for 300 tokens) ran it
+/// at ~130 us a launch. The slices run the same recurrence, so the result
+/// is unchanged. `GROUT_INKLING_MERGE_CW` (32, 64 or 128) overrides it.
+fn merge_cw() -> usize {
+    static CW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CW.get_or_init(|| match std::env::var("GROUT_INKLING_MERGE_CW").ok().and_then(|v| v.parse().ok()) {
+        Some(cw @ (32 | 64 | 128)) => cw,
+        _ => 32,
+    })
+}
+
+/// Token blocks per `msg_gate_apply` CTA for a `t`-token chunk: `MSG_NSUB`,
+/// halved (to 1) while the grid would hold fewer than `MSG_MIN_CTAS` CTAs,
+/// so short chunks spread over the SMs instead of running a few CTAs
+/// through 8 blocks each (300 tokens: 27 CTAs, 32 us a launch). Every
+/// token block computes the same either way, so the result is unchanged.
+/// `GROUT_INKLING_MSG_MIN_CTAS` overrides the target (0: always `MSG_NSUB`).
+fn msg_nsub(t: usize) -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let min = *MIN.get_or_init(|| {
+        std::env::var("GROUT_INKLING_MSG_MIN_CTAS").ok().and_then(|v| v.parse().ok()).unwrap_or(MSG_MIN_CTAS)
+    });
+    let mut nsub = MSG_NSUB;
+    // From ~1K tokens up the split weights' reuse wins again (2048: +1%
+    // per chunk with smaller blocks).
+    if t >= 1024 {
+        return nsub;
+    }
+    while nsub > 1 && t.div_ceil(TOKEN_BLOCK * nsub) * (NCH as usize) < min {
+        nsub /= 2;
+    }
+    nsub
+}
+const MSG_MIN_CTAS: usize = 340;
 
 /// cuTile compile options for the prefill (long-chunk) launches of a few
 /// memory-bound row kernels: `occupancy = 2` (tileiras' default gives them
@@ -1036,6 +1107,10 @@ pub struct InklingEngine {
     /// Prefill attention over an int8 cache: f16 scratch for one segment of
     /// keys and the online-softmax state carried between segments.
     kv_seg: KvSegments,
+    /// Split-K partials of the short-chunk global attention
+    /// (`short_attn_tokens`): views of the far-split partials when they fit
+    /// (both live only inside a global layer's attention, never together).
+    short_parts: Option<AttnParts>,
     conv: Vec<ConvStates>,
     pub(super) parity: usize,
     /// Tokens already in the caches.
@@ -1526,6 +1601,38 @@ impl InklingEngine {
                 force_splits: std::env::var("GROUT_INKLING_FAR_Z").ok().and_then(|v| v.parse().ok()),
             }
         };
+        // Views of the far-split partials where they fit (chunk 2048: up to
+        // 128 tokens); small-`t_max` engines (tests, the KL harness) have
+        // little of `b.expert_out` to spare and get their own.
+        let short_parts = match short_attn_tokens().min(t_max) {
+            n if n >= prefill_attn_min_tokens() && kv_int8 && kv_seg.far_split => {
+                let rows = NUM_KV_HEADS * ATTN_MAX_SPLITS;
+                let bm = (n * (NUM_HEADS / NUM_KV_HEADS)).next_multiple_of(16);
+                let fits = rows * bm * HEAD_DIM <= kv_seg.part_acc.size() && rows * bm <= kv_seg.part_m.size();
+                // SAFETY: views of engine-owned buffers within their sizes
+                // (`fits`); the engine owns both.
+                let view = |t: &DTensor<f32>, shape: Vec<i32>, strides: Vec<i32>| -> DTensor<f32> {
+                    Arc::new(unsafe { Tensor::<f32>::borrow_raw_parts(dptr(t), t.context().clone(), shape, strides) })
+                };
+                let (r, b, d) = (rows as i32, bm as i32, HEAD_DIM as i32);
+                Some(if fits {
+                    AttnParts {
+                        bm,
+                        acc: view(&kv_seg.part_acc, vec![r, b, d], vec![b * d, d, 1]),
+                        m: view(&kv_seg.part_m, vec![r, b], vec![b, 1]),
+                        l: view(&kv_seg.part_l, vec![r, b], vec![b, 1]),
+                    }
+                } else {
+                    AttnParts {
+                        bm,
+                        acc: zeros_f32(&[rows, bm, HEAD_DIM])?,
+                        m: zeros_f32(&[rows, bm])?,
+                        l: zeros_f32(&[rows, bm])?,
+                    }
+                })
+            }
+            _ => None,
+        };
         let mut kv = Vec::with_capacity(n_cache);
         let mut kv8 = Vec::with_capacity(n_cache);
         let mut kv_bytes = 0usize;
@@ -1583,6 +1690,7 @@ impl InklingEngine {
             kv8,
             sparse,
             kv_seg,
+            short_parts,
             conv,
             parity: 0,
             pos: 0,
@@ -2604,8 +2712,8 @@ impl InklingEngine {
                     out_slot as i32,
                     hint_free(t),
                 )
-                .generics(vec![TOKEN_BLOCK.to_string(), MSG_NSUB.to_string()])
-                .grid((t.div_ceil(TOKEN_BLOCK * MSG_NSUB) as u32, NCH as u32, 1))
+                .generics(vec![TOKEN_BLOCK.to_string(), msg_nsub(t).to_string()])
+                .grid((t.div_ceil(TOKEN_BLOCK * msg_nsub(t)) as u32, NCH as u32, 1))
                 .execute(ctx)
             }
             .map_err(kerr("msg_gate_apply"))?;
@@ -3130,7 +3238,17 @@ impl InklingEngine {
             }?;
         }
         // Verify (captured in graphs, at any position) always runs split-K.
-        if t >= PREFILL_ATTN_MIN_TOKENS && !verify {
+        // Short chunks on an int8 global cache: the decode / verify
+        // flash-decode kernel over the int8 codes (16-row tiles of `t *
+        // group` rows), not the dequantize-then-tensor-core prefill path.
+        let simt_short = !verify
+            && !sliding
+            && k8.on
+            && super::simt_attn::attn_mode().i8
+            && t >= prefill_attn_min_tokens()
+            && t <= self.short_parts.as_ref().map_or(0, |p| p.bm / group as usize)
+            && self.pos >= SHORT_ATTN_MIN_POS;
+        if t >= prefill_attn_min_tokens() && !verify && !simt_short {
             // An int8 cache is read in segments of `seg.tiles` key tiles,
             // each first dequantized into f16 scratch (so every key is
             // dequantized once, not once per query-block CTA); f16 caches in
@@ -3180,8 +3298,8 @@ impl InklingEngine {
                         &*o.2,
                         (!*started) as i32,
                     )
-                    .generics(vec![PREFILL_ATTN_BM.to_string()])
-                    .grid((nqb as u32, NUM_HEADS as u32, 1))
+                    .generics(vec![PREFILL_ATTN_BM.to_string(), merge_cw().to_string()])
+                    .grid((nqb as u32, NUM_HEADS as u32, (HEAD_DIM / merge_cw()) as u32))
                     .execute(ctx)
                 }
                 .map_err(kerr("attention_far_merge"))?;
@@ -3321,12 +3439,15 @@ impl InklingEngine {
             } else {
                 self.attn_splits.global
             };
-            let parts = self
-                .b
-                .attn_parts
-                .iter()
-                .find(|p| p.bm >= t * group as usize)
-                .context("no grouped-attention row tile fits the chunk")?;
+            let parts = if simt_short {
+                self.short_parts.as_ref().context("no short-chunk attention partials")?
+            } else {
+                self.b
+                    .attn_parts
+                    .iter()
+                    .find(|p| p.bm >= t * group as usize)
+                    .context("no grouped-attention row tile fits the chunk")?
+            };
             let am = super::simt_attn::attn_mode();
             let simt_i8 = !sliding && k8.on && am.i8;
             let simt_f16 = (sliding || !k8.on) && am.f16;
@@ -3335,7 +3456,8 @@ impl InklingEngine {
                 let (kp, vp) = if simt_i8 { (dptr(&*k8.k), dptr(&*k8.v)) } else { (dptr(&**kc), dptr(&**vc)) };
                 let rows_cap = if simt_i8 { k8.k.shape()[1] } else { kc.shape()[1] } as usize;
                 let mut list = (0u64, 0u64, 0usize);
-                if let (true, Some(sum), Some(sp)) = (simt_i8, &k8.sum, &self.sparse) {
+                // Block-sparse selection is for decode / verify only.
+                if let (true, Some(sum), Some(sp)) = (simt_i8 && !simt_short, &k8.sum, &self.sparse) {
                     unsafe {
                         super::simt_attn::sparse_plan(
                             ctx,

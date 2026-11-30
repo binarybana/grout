@@ -245,6 +245,10 @@ Inkling-only environment variables:
 | `GROUT_INKLING_SIMT_ATTN` | `i8` with embedded PTX, else off | cuda-oxide decode / verify attention: `i8` (int8 global caches), opt-in `f16` (sliding rings, f16 global) and `draft` (DSpark block attention), `all`, or `0` (tile kernels) |
 | `GROUT_INKLING_SPARSE` | unset (off) | `<budget>[,<local>]`: lossy block-sparse global attention for decode / verify: the `budget` 64-key blocks with the highest score bound plus the last `local` (default 32) blocks |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
+| `GROUT_INKLING_SHORT_ATTN` | `128` with embedded PTX | Prefill chunks of 22 to this many tokens at 8K+ tokens of context run the int8 global layers' attention on the decode / verify flash-decode kernel (int8 codes read directly) instead of the segmented dequantize + tensor-core path; `0` off |
+| `GROUT_INKLING_PREFILL_ATTN_MIN` | `22` | Chunks shorter than this (max 22) run every attention layer on the split-K decode / verify kernels |
+| `GROUT_INKLING_MSG_MIN_CTAS` | `340` | Prefill `msg_gate_apply` on chunks under 1024 tokens: fewer token blocks per CTA until the grid has this many CTAs (`0`: always 8); same results |
+| `GROUT_INKLING_MERGE_CW` | `32` | Channels per `attention_far_merge` CTA (`32`, `64`, `128`); same results |
 | `GROUT_INKLING_SPEC_K` | unset | `0`..`7`: verify that many drafts every round instead of the draft policy (`7` = whole block, `0` = plain steps) |
 | `GROUT_INKLING_DETERMINISTIC` | unset | `1`: as `--deterministic` (for tests and benches) |
 

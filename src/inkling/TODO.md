@@ -38,9 +38,10 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   it was not integrated; the kernels live in `inkling_dense_bench` only.
 - Prefill at depth (2026-11-30, "Long-context prefill: split-K far
   attention" below): split-K far attention, 1.1-2.5x per append at 65-250K
-  (most for short appends). Left: short appends are host-launch-bound
-  (~2400 eager launches a chunk); f16-accumulate far attention is ~+13-19%
-  at 131-245K (lossy, under the 20% bar).
+  (most for short appends). f16-accumulate far attention is ~+13-19%
+  at 131-245K (lossy, under the 20% bar). Short appends are GPU-bound, not
+  host-launch-bound (round 2, "Short prefill chunks" below): 16-128-token
+  chunks at depth now run the decode / verify attention kernels.
 - Router as a cuTile GEMV fused with `route_topk` (~0.1 ms). Plan item 8.
 - Tile <-> SIMT interop (prototype in jj change `vppswuyr`, workspace
   `../grout-simt`, not merged): works with PDL and graph capture but gives no
@@ -833,14 +834,139 @@ attention is per-token work, so the chunk only moves the fixed part, while
 adaptive chunk is not worth building for prefill speed.
 
 Still open:
-- Short appends are host-launch-bound (~2400 cuTile launches a chunk; a
-  21-token append costs ~29 ms at 65K, of which little is GPU work): graph
-  capture per length bucket or overlapping the enqueue (engine work).
+- (Measured in round 2: short appends are GPU-bound, the GPU idles 0.5-3%;
+  see "Short prefill chunks".)
 - f16-accumulate far attention as an opt-in if deeper contexts (>300K) make
   it pay; int8 QK^T (int8 Q per 64 channels x the int8 cache, SageAttention
   style) if cuTile's int8 MMA path is fast, needs KL.
 - A GQA-shared far kernel (3 heads per K/V tile) only buys L2 traffic; the
   kernel is already within ~10% of the f32-accumulate peak.
+
+## Short prefill chunks: launch overhead and the short-chunk paths (2026-11-30 round 2, `grout-longprefill`)
+
+Brief: short appends (tool results, user turns) were thought host-launch-
+bound (~2100-2400 eager cuTile launches a chunk) and CUDA graphs per length
+bucket the fix. Measured first, and they are not:
+
+- nsys of warm appends (`inkling_bench --sweep --mtp`, chunk 2048, base
+  build): GPU busy / wall = 15.4 / 15.9 ms (8 tokens at 16K), 23.9 / 24.6
+  (21), 27.6 / 28.3 (64), 42.2 / 43.0 (256); at 98K 33.5 / 34.0 (64), 61.9 /
+  62.3 (300), 86.1 / 86.6 (500), 144.1 / 144.6 (1000), 267.8 / 268.4
+  (2048). The GPU idles 0.5-3% of an append; host enqueue (7-10 us a
+  launch, ~2 us of it in `cuLaunchKernel`) runs ahead of the GPU and the
+  queue fills ("host enqueue" ~50% of the total is the host blocked on the
+  full launch queue, not host cost).
+- Same in grout-server (`GROUT_PROMPT_TIMING=1`, agent replay T=1 to 200K):
+  303-1747-token appends enqueue in about half their feed time (e.g. 457 at
+  103K: 50.5 of 93.5 ms; 1300 at 198K: 127 of 246), GPU-bound like the
+  bench. The round-1 number (21 tokens at 15K, 26.8 ms enqueue of 38) was
+  probably taken with the host loaded by other agents' builds.
+- So graphs (or a cheaper launch path) could win at most the 0.5-3% idle.
+  Not built. Where the GPU time of a short chunk goes instead (21 tokens at
+  16K, 25 ms of kernels): MoE expert GEMMs 11 ms (reading every touched
+  expert, ~1.65 TB/s: inherent per chunk), `q8_dequant` + cuBLAS 4.5 ms,
+  attention 3 ms (and +6 ms at 98K, +14 ms at 197K from the far path's
+  fixed per-chunk costs), ~2000 glue launches ~6 ms; 300 tokens at 98K (64
+  ms): far attention 21 ms (at the tensor peak), MoE 18, dense 6.5, glue
+  ~15 (`msg_gate_apply` 3.1 ms on 27 CTAs, `attention_far_merge` 1 ms on
+  120 CTAs).
+
+KL (prefill, all-off env vs default; mean): wt2 16K chunk 21 2.352 ->
+2.330e-3, chunk 100 2.447 -> 2.364e-3; code 16K chunk 100 5.307 ->
+5.293e-3; wikitext 131K against grout's f16-KV chunk-4096 dump, chunk 100,
+1.873 -> 1.887e-3 (chunk-size noise floor ~1.8e-3): unchanged. (These ran
+before the 8K gate, so every chunk took the new path.)
+
+Done (all on by default; env toggles restore the old paths):
+- **Short-chunk attention on the decode / verify kernels**
+  (`GROUT_INKLING_SHORT_ATTN`, default 128): chunks of 22-128 tokens run
+  the int8 global layers on `simt_attn::attn_decode_i8` (int8 codes read
+  in place, 16-row tiles of `t * 3` rows, split-K + the tile
+  `attention_merge_grouped`) instead of segment dequantize + far split +
+  merge + near kernel, from 8K tokens of context on (`SHORT_ATTN_MIN_POS`:
+  below that it gains <= 1 ms, and applied there it moved
+  `inkling_prefix_cache`'s snapshot check from cosine 0.99996 to 0.99981,
+  KL 2e-9, under its 0.9999 bound: the decode kernel's split-K
+  boundaries depend on the chunk's last position, so a resumed tail and a
+  fresh prefill round differently). The partials (`[8 * 64, 384, 128]`
+  f32) are views of the far-split partials in `b.expert_out`: no new
+  memory (engines with a small `t_max` allocate their own). And
+  `PREFILL_ATTN_MIN_TOKENS` 16 -> 22 (`GROUT_INKLING_PREFILL_ATTN_MIN`):
+  16-21-token chunks run every layer (sliding too) on the split-K grouped
+  kernels, as chunks under 16 already did.
+- **Grids for short chunks (bit-identical)**: `msg_gate_apply` takes
+  fewer token blocks per CTA below 1024 tokens until the grid has 340 CTAs
+  (`GROUT_INKLING_MSG_MIN_CTAS`; 300 tokens: 27 -> 171 CTAs); at 2048 the
+  8-block CTAs stay (smaller blocks were +1%). `attention_far_merge` splits
+  the 128 channels over 4 CTAs (`GROUT_INKLING_MERGE_CW`, default 32), each
+  running the same m / l recurrence. KL at chunk 300 and 2048 identical to
+  the last digit with and without.
+
+Numbers (RTX 5090, `inkling_bench --sweep --mtp --prefill-chunk 2048 -d
+16384,98304,196608 -r 3`, feed + next token per append, median of reps
+2-3, base build A1 / A2 interleaved with this change N1 / N2; A-A spread
+<= 1%), ms:
+
+| append | 16K base | 16K new | 98K base | 98K new | 197K base | 197K new |
+| --: | --: | --: | --: | --: | --: | --: |
+| 8 | 15.7 | 15.7 | 16.5 | 16.5 | 17.7 | 17.9 |
+| 16 | 21.6 | 19.6 | 28.1 | 20.7 | 35.5 | 22.1 |
+| 21 | 24.4 | 22.0 | 30.8 | 23.3 | 38.5 | 25.2 |
+| 32 | 25.0 | 23.6 | 31.3 | 25.4 | 39.1 | 27.7 |
+| 64 | 28.4 | 26.6 | 34.5 | 30.2 | 42.4 | 34.4 |
+| 100 | 33.0 | 30.6 | 40.8 | 35.5 | 51.2 | 42.0 |
+| 128 | 34.2 | 32.0 | 42.7 | 38.9 | 52.9 | 47.0 |
+| 256 | 42.5 | 40.2 | 56.0 | 53.8 | 73.0 | 70.6 |
+| 512 | 62.2 | 60.8 | 87.2 | 85.3 | 117.4 | 115.7 |
+| 1000 | 97.5 | 98.2 | 143.9 | 144.6 | 200.3 | 201.5 |
+| 2048 | 176.5 | 177.0 | 265.5 | 265.5 | 375.7 | 376.8 |
+
+(1000 / 2048: within the A-A spread. The grid changes alone, bit-identical,
+were -2 to -8% at 48-512 tokens; the attention dispatch is the rest.)
+
+Tried, not kept:
+- **Q8_0 tensor-core dense for 9-64-token chunks** (q/k/v/o on
+  `gemm_q8_mma` with new 32- / 64-row variants instead of `q8_dequant` +
+  cuBLAS): -1.5 to -2 ms a chunk (9 tokens 17.5 -> 15.5 ms at 16K, 21:
+  24.1 -> 22.2, 64: 27.3 -> 26.4), but past 64 rows it loses (one launch per
+  64 rows re-reads weights and activations: 200 tokens +5 ms, 512 +15 ms),
+  and prefill KL rose in 4 of 5 cells (mean, off -> on: wt2 16K chunk 48
+  2.268 -> 2.440e-3, chunk 64 2.415 -> 2.454e-3; code 16K chunk 48 5.004 ->
+  5.269e-3, chunk 64 4.788 -> 5.456e-3; wt2 4K chunk 32 1.495 -> 1.501e-3;
+  medians -4 to +5%). Under the 20% bar for a lossy change, so dropped.
+
+grout-server, agent replay (T=1 to ~205K) + chat scenario, base vs this
+change, one run each (`GROUT_PROMPT_TIMING=1`): agent TTFT 26.1 s / 177.9K
+prefilled (6815 t/s) vs 25.0 s / 173.2K (6929 t/s), within replay noise
+(the replies differ); appends of 300-1750 tokens unchanged (302 at 28K
+62.1 vs 60.5 ms, 1267: 130.3 vs 125.6, 535 at 150-165K 114.3 vs 115.9).
+Chat user turns at ~20K: 19 tokens 35.4 -> 24.2 ms, 22: 38.2 -> 34.0, 32-33:
+39.2 -> 34.0, 42-43: 37.5 -> 42.0 (single samples; the server's host
+enqueue jitters by 5-10 ms, see below).
+
+The one place the host does matter: in grout-server, short appends
+enqueue at ~13 us a launch (19-43 tokens: 22-32 ms of 35-42 ms total)
+against ~7 us in `inkling_bench` (13-17 of 25 ms), so a 20-40-token user
+turn there is ~10-15 ms above its GPU time. Not investigated (CPU
+frequency after the idle gap between requests? lease scans over the
+server's larger allocation set?): `perf` on the server's engine thread
+during a chat replay is the next step; if it is launch cost, prefill
+graphs for short chunks pay there.
+
+Not done / leads (each small for the agent loop, where short chunks are
+~3% of a session's wall: appends are 200-20000 tokens and only the last
+chunk of each is short):
+- CUDA graphs for prefill chunks: <= 0.5-3% (GPU idle share), more only on
+  a loaded host.
+- A real W8A16 tensor-core GEMM for 65-512 rows (activations staged in
+  shared memory): the dequant pass (~2 ms a chunk) is what is left; cuBLAS
+  is at the f32-accumulate peak (see "Prefill dense GEMMs").
+- Sliding-window attention of 22-128-token chunks still runs the prefill
+  `attention_prefill` (24-120 CTAs, ~46-55 us a launch); a split-K form
+  would take ~1-2 ms a chunk.
+- Small glue kernels at 100-500 tokens (`rms_norm_f16out` 9.4 us on 300
+  CTAs, `depth_attn_ns`, `hidden_conv`, MoE quant/pack/combine): ~9 ms of a
+  300-token chunk, mostly one-wave latency.
 
 ## Prefill profile and glue fixes (2026-11-29, `grout-prefill` workspace)
 
@@ -1352,7 +1478,9 @@ appends at 27-30K: 38-75 ms enqueue of 66-131 ms. Long chunks enqueue at
 GPU speed (the launch queue fills). The int8 global caches' segmented
 prefill attention adds launches per 4K-key segment, so this grows with
 depth (462 tokens at 189K took 160 ms). Prefill-path work, for whoever
-owns it: fewer launches per segment, or graphs for short chunks.
+owns it: fewer launches per segment, or graphs for short chunks. (Round 2
+measured these GPU-bound: the GPU idles 0.5-3% of an append; see "Short
+prefill chunks".)
 
 pi end to end (pi 0.x, `PI_CODING_AGENT_DIR` recipe, T=1 server default,
 thinking medium): read two files, edit one, bash `wc -l`: correct results,
