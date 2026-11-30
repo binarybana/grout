@@ -68,9 +68,12 @@ Features and capacity:
   ~1 s of tokenizer + CUDA init before the load.
 
 Bugs and test hygiene:
-- `tests/inkling_prefix_cache.rs` `prefix_cache_matches_fresh_prefill_mtp`
-  flakes on its sampled turn (~1 in 3; a near-tie between cached and fresh
-  paths): seed the turn or compare top-k instead of argmax.
+- `--mtp` decoding is not bit-reproducible run to run: `draft_policy` picks
+  each round's window from measured round times, so verify row counts (and
+  the rounding of committed tokens' KV / conv state) vary, and greedy output
+  can differ at near-ties (seen in `tests/inkling_prefix_cache.rs`: 1 of 4
+  runs). Fixed `GROUT_INKLING_SPEC_K` is bit-identical; plain decode and
+  prefill are bit-identical. Kernels themselves are deterministic.
 - Model-loading tests need `-- --ignored --test-threads 1`.
 - `speculative_sampling_reproduces_plain_sampling` (`tests/inkling_mtp.rs`)
   runs with f16 KV: with int8, verify and plain decode break near-ties
@@ -715,6 +718,30 @@ divergence there are expected with any rounding change.
 
 
 # History
+
+## Prefix-cache test flake (fixed 2026-11-29)
+
+`tests/inkling_prefix_cache.rs` failed ~1 in 3-4 runs, mostly on the
+sampled turn's argmax (200001 vs 200006), once on cosine (0.99891 < 0.999).
+Causes: the sampled turn was unseeded (`SamplingParams::default()` draws
+from the OS), so each run checked different prompts, some of them
+near-ties between the two end-of-turn tokens; and with `--mtp` the
+timing-driven draft window changes verify shapes run to run. Kernels are
+deterministic: plain greedy logits (cached and fresh) are bit-identical
+across runs, and so is `--mtp` with `GROUT_INKLING_SPEC_K=4`.
+
+Decode-vs-prefill rounding over ~100 decoded tokens is larger than the old
+bounds allowed: across ~100 checks cosine went down to 0.99883, max |diff|
+up to 3.9 logits, single-position KL up to 0.44 (at the near-tie). The
+test now seeds the sampled turn and checks, per path: cosine and max
+|diff| (decoded prefixes > 0.998 and < 6; the snapshot path, which only
+differs in prefill chunking, > 0.9999 and < 1.5, measured 0.99996 / 0.62),
+KL < 1, and argmax equal or a near-tie (each in the other's top 3, gap
+< 1 logit). Injected bugs: dropping one reused token gives max |diff|
+9.2 (fails at the first check); skipping the conv-snapshot restore gives
+snapshot cosine 0.99944 / 0.99887 (fails; the old 0.999 bound missed it on
+the plain variant). KL alone catches neither (the next token is near
+certain), so it is a backstop, not the main check.
 
 ## Variable draft length per round (done 2026-11-29)
 
