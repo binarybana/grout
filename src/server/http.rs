@@ -3,6 +3,7 @@
 
 use crate::inkling::engine::SamplingParams;
 use crate::server::api::{BadRequest, ChatRequest, Usage, error_body, now_secs};
+use crate::server::encoder::PromptEncoder;
 use crate::server::parse::{Collected, Delta, OutputParser, SpecialTokens};
 use crate::server::template::ChatTemplate;
 use crate::server::worker::{Event, Job, Stats};
@@ -22,6 +23,8 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 pub struct AppState {
     pub jobs: Mutex<std::sync::mpsc::Sender<Job>>,
     pub tokenizer: Arc<Tokenizer>,
+    /// Prompt encoder with a per-segment cache (see `encoder.rs`).
+    pub encoder: PromptEncoder,
     pub template: ChatTemplate,
     pub special: SpecialTokens,
     pub model_id: String,
@@ -74,21 +77,41 @@ struct Prepared {
     ids: Vec<u32>,
     max_new_tokens: usize,
     sampling: Option<SamplingParams>,
+    host: HostTiming,
+}
+
+/// Host time spent on a request before the engine sees it.
+#[derive(Debug, Clone, Copy, Default)]
+struct HostTiming {
+    /// JSON body parse.
+    parse: f64,
+    /// Message normalization + chat-template render.
+    render: f64,
+    /// Tokenizer encode of the rendered prompt.
+    encode: f64,
+    /// Rendered prompt length in bytes.
+    bytes: usize,
 }
 
 #[allow(clippy::result_large_err)]
 fn prepare(st: &AppState, req: &ChatRequest) -> Result<Prepared, Response> {
+    let t0 = std::time::Instant::now();
     let ctx = req.template_context(st.default_effort.as_ref()).map_err(IntoResponse::into_response)?;
     let prompt = st
         .template
         .render(&ctx)
         .map_err(|e| error(StatusCode::BAD_REQUEST, &format!("{e:#}"), None))?;
+    let t1 = std::time::Instant::now();
     let ids = st
-        .tokenizer
-        .encode(prompt.as_str(), false)
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("tokenization failed: {e}"), None))?
-        .get_ids()
-        .to_vec();
+        .encoder
+        .encode(&prompt)
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("tokenization failed: {e:#}"), None))?;
+    let host = HostTiming {
+        parse: 0.0,
+        render: (t1 - t0).as_secs_f64(),
+        encode: t1.elapsed().as_secs_f64(),
+        bytes: prompt.len(),
+    };
     if st.verbose {
         eprintln!("grout-server: prompt ({} tokens): {prompt:?}", ids.len());
     }
@@ -126,17 +149,23 @@ fn prepare(st: &AppState, req: &ChatRequest) -> Result<Prepared, Response> {
             seed: req.seed,
         }),
     };
-    Ok(Prepared { ids, max_new_tokens, sampling })
+    Ok(Prepared { ids, max_new_tokens, sampling, host })
 }
 
 #[allow(clippy::result_large_err)]
 async fn chat_completions(State(st): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
-    let req: ChatRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => return error(StatusCode::BAD_REQUEST, &format!("invalid request body: {e}"), None),
-    };
     let st2 = st.clone();
-    let prepared = tokio::task::spawn_blocking(move || prepare(&st2, &req).map(|p| (p, req))).await;
+    // Parsing a long conversation takes milliseconds: off the async runtime.
+    let prepared = tokio::task::spawn_blocking(move || {
+        let t0 = std::time::Instant::now();
+        let req: ChatRequest = serde_json::from_slice(&body)
+            .map_err(|e| error(StatusCode::BAD_REQUEST, &format!("invalid request body: {e}"), None))?;
+        let parse = t0.elapsed().as_secs_f64();
+        let mut p = prepare(&st2, &req)?;
+        p.host.parse = parse;
+        Ok((p, req))
+    })
+    .await;
     let (prepared, req) = match prepared {
         Ok(Ok(v)) => v,
         Ok(Err(resp)) => return resp,
@@ -144,12 +173,25 @@ async fn chat_completions(State(st): State<Arc<AppState>>, body: axum::body::Byt
     };
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let max_new_tokens = prepared.max_new_tokens;
-    let job = Job { ids: prepared.ids, max_new_tokens, sampling: prepared.sampling, events: ev_tx };
+    let job = Job {
+        ids: prepared.ids,
+        max_new_tokens,
+        sampling: prepared.sampling,
+        events: ev_tx,
+        queued: std::time::Instant::now(),
+    };
     if st.jobs.lock().unwrap().send(job).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "engine thread is not running", None);
     }
     let id = format!("chatcmpl-{:016x}", rand::random::<u64>());
-    let job_gen = Generation { st: st.clone(), events: ev_rx, max_new_tokens, raw: Vec::new() };
+    let job_gen = Generation {
+        st: st.clone(),
+        events: ev_rx,
+        max_new_tokens,
+        raw: Vec::new(),
+        host: prepared.host,
+        parse_secs: 0.0,
+    };
     if req.stream {
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
         stream_response(job_gen, id, include_usage)
@@ -165,6 +207,9 @@ struct Generation {
     max_new_tokens: usize,
     /// Generated ids, kept for `--verbose` logging.
     raw: Vec<u32>,
+    host: HostTiming,
+    /// Output parsing + detokenization time.
+    parse_secs: f64,
 }
 
 enum Step {
@@ -183,19 +228,24 @@ impl Generation {
                 if self.st.verbose {
                     self.raw.push(t);
                 }
-                Some(Step::Deltas(parser.push(t)))
+                let t0 = std::time::Instant::now();
+                let ds = parser.push(t);
+                self.parse_secs += t0.elapsed().as_secs_f64();
+                Some(Step::Deltas(ds))
             }
             Event::Done(stats) => {
                 let tail = parser.finish();
                 let stopped = last.is_some_and(|t| self.st.special.is_stop(t));
-                let finish_reason = if parser.tool_calls() > 0 {
-                    "tool_calls"
-                } else if !stopped && stats.completion_tokens >= self.max_new_tokens {
+                // A reply cut off by max_tokens is "length" even inside a
+                // tool call (its arguments may be incomplete), as OpenAI does.
+                let finish_reason = if !stopped && stats.completion_tokens >= self.max_new_tokens {
                     "length"
+                } else if parser.tool_calls() > 0 {
+                    "tool_calls"
                 } else {
                     "stop"
                 };
-                log_request(&stats, finish_reason);
+                log_request(&stats, finish_reason, &self.host, self.parse_secs);
                 if self.st.verbose {
                     let text = self.st.tokenizer.decode(&self.raw, false).unwrap_or_default();
                     eprintln!("grout-server: raw output: {text:?}");
@@ -323,7 +373,7 @@ async fn full_response(mut job_gen: Generation, id: String) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, "engine thread stopped", None)
 }
 
-fn log_request(stats: &Stats, finish_reason: &str) {
+fn log_request(stats: &Stats, finish_reason: &str, host: &HostTiming, parse_secs: f64) {
     let prefilled = stats.prompt_tokens - stats.cached_tokens;
     let pp = prefilled as f64 / stats.prompt_elapsed.as_secs_f64().max(1e-9);
     let tg = stats.completion_tokens.saturating_sub(1) as f64 / stats.decode_elapsed.as_secs_f64().max(1e-9);
@@ -332,5 +382,15 @@ fn log_request(stats: &Stats, finish_reason: &str) {
         "grout-server: prompt {} tok ({} cached, {prefilled} prefilled at {pp:.0} t/s), \
          {} generated at {tg:.1} t/s{mtp}, finish={finish_reason}",
         stats.prompt_tokens, stats.cached_tokens, stats.completion_tokens
+    );
+    eprintln!(
+        "grout-server: host: parse {:.1} ms, render {:.1} ms, encode {:.1} ms ({} KB prompt), \
+         queue {:.1} ms, output parse {:.1} ms",
+        host.parse * 1e3,
+        host.render * 1e3,
+        host.encode * 1e3,
+        host.bytes / 1000,
+        stats.queue_elapsed.as_secs_f64() * 1e3,
+        parse_secs * 1e3
     );
 }

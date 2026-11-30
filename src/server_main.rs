@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use grout::inkling::dspark::MtpMode;
 use grout::inkling::engine::{KvDtype, SamplingParams};
+use grout::server::encoder::PromptEncoder;
 use grout::server::http::{AppState, router};
 use grout::server::parse::SpecialTokens;
 use grout::server::template::ChatTemplate;
@@ -151,6 +152,7 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(AppState {
         jobs: Mutex::new(jobs),
+        encoder: PromptEncoder::new(tokenizer.clone()),
         tokenizer,
         template,
         special,
