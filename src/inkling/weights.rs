@@ -376,7 +376,7 @@ fn contiguous_strides(shape: &[i32]) -> Vec<i32> {
 /// A view of `shape` at device address `ptr` (owned elsewhere).
 ///
 /// SAFETY: the memory must outlive every use of the view.
-unsafe fn borrow<T: cutile::DType>(stream: &Stream, ptr: u64, shape: &[usize]) -> Tensor<T> {
+pub(super) unsafe fn borrow<T: cutile::DType>(stream: &Stream, ptr: u64, shape: &[usize]) -> Tensor<T> {
     let shape: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
     let strides = contiguous_strides(&shape);
     unsafe { Tensor::borrow_raw_parts(ptr, stream.context().clone(), shape, strides) }

@@ -168,8 +168,9 @@ impl WarmupLog {
             return;
         }
         let (jit, tileiras, disk) = Self::counters();
+        let free = crate::inkling::dspark::device_free().map_or(f64::NAN, |b| b as f64 / (1u64 << 20) as f64);
         eprintln!(
-            "warmup {what:<14} {:7.2}s  jit +{:<3} tileiras +{:<3} disk +{}",
+            "warmup {what:<14} {:7.2}s  jit +{:<3} tileiras +{:<3} disk +{}  {free:.0} MiB free",
             self.last.elapsed().as_secs_f64(),
             jit - self.jit,
             tileiras - self.tileiras,
@@ -204,6 +205,10 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
         events.send(Event::Token(t)).is_ok() && !special.is_stop(t)
     };
     let result = engine.generate_ids_streaming(&job.ids, job.max_new_tokens, &mut on_token);
+    if std::env::var("GROUT_MEMLOG").is_ok_and(|v| v == "1") {
+        let free = crate::inkling::dspark::device_free().map_or(f64::NAN, |b| b as f64 / (1u64 << 20) as f64);
+        eprintln!("grout-server: memlog after request ({} prompt tokens): {free:.0} MiB free", job.ids.len());
+    }
     match result {
         Ok(out) => {
             let _ = events.send(Event::Done(Stats {

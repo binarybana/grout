@@ -342,3 +342,26 @@ fn draft_ring_matches_full_draft_caches() -> Result<()> {
     println!("ring == full for {rounds} draft rounds after a {n}-token prompt ({accepted} drafts compared)");
     Ok(())
 }
+
+/// The Markov head's LM-head fold runs in vocab chunks (`load_mtp`, default
+/// 40960 rows): the chunkings `fold_rows` relies on give the same bits as one
+/// pass over the whole vocab (the pre-chunking fold; its hashes were
+/// wf 9cb170127249e821, bf 10b5fee5283e02ff with the checkpoint of 2026-11).
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint with mtp.safetensors"]
+fn markov_fold_chunking_is_bit_identical() -> Result<()> {
+    let mut e = engine()?;
+    e.load_mtp()?;
+    let whole = e.markov_fold_hash(201024)?;
+    eprintln!("fold hash wf {:016x} bf {:016x}", whole.0, whole.1);
+    let mut bad = vec![];
+    for rows in [0, 36864, 40960, 65536, 98304] {
+        let h = e.markov_fold_hash(rows)?;
+        eprintln!("rows {rows}: wf {:016x} bf {:016x}", h.0, h.1);
+        if h != whole {
+            bad.push(rows);
+        }
+    }
+    assert!(bad.is_empty(), "chunkings that differ: {bad:?}");
+    Ok(())
+}
