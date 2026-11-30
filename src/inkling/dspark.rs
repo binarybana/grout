@@ -59,13 +59,13 @@ use super::config::{
 };
 use super::dspark_kernels::{
     add_rms_norm, argmax_final, draft_attn_merge, draft_attn_split, fill_mask, head_norm_rope,
-    markov_logits_argmax, markov_step, mix_rmsnorm, silu_mul,
+    f32_to_f16_amax, markov_logits_argmax, markov_step, mix_rmsnorm, silu_mul,
 };
 use super::engine::{
     ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph, dptr, hint_free, kerr,
 };
 use super::kernels::{embed_norm, q8_dequant};
-use super::weights::{self, DTensor, MtpWeights};
+use super::weights::{self, DTensor, MtpWeights, borrow};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::api;
 use cutile::core::f16;
@@ -128,10 +128,49 @@ impl MtpMode {
     }
 }
 
-/// Device memory `MtpMode::Auto` leaves free after the draft head is loaded
-/// (CUDA graphs, JIT modules, prefix-cache snapshots, the desktop's own
-/// fluctuations). The fold's temporaries during the load must fit too.
-const MTP_RESERVE: u64 = 3 << 29; // 1.5 GiB
+/// Device memory `MtpMode::Auto` leaves free after the draft head is loaded.
+/// Measured (RTX 5090, `GROUT_MEMLOG=1` / `GROUT_WARMUP_LOG=1`, 229K-320K
+/// tokens): the server's warmup allocates ~250 MiB after the head load (JIT
+/// modules and the decode / speculative CUDA graphs, cuBLAS), and 196K-303K
+/// token sessions (prefix snapshots, n-gram 16-row rounds, greedy, sampled
+/// and top-p requests) at most another 32 MiB; the other ~480 MiB leave the
+/// desktop room to grow (its use moved by ~0.6 GiB over a day here). The fold's scratch must fit too
+/// (`fold_scratch_bytes`, 220 MiB). `GROUT_INKLING_MTP_RESERVE_MIB` overrides it.
+const MTP_RESERVE: u64 = 768 << 20;
+
+/// Rows per block of `f32_to_f16_amax`.
+const FOLD_BR: usize = 16;
+
+/// Vocab rows per chunk of the Markov-head fold (`fold_markov_head`): 220
+/// MiB of scratch (f16 unembedding rows + f32 product) instead of 1.1 GiB.
+/// Sized for bit-identity with a single pass over the vocab: cuBLAS picks
+/// the `U @ Wh` kernel (m = 256) the same way for any chunk of >= 4096 rows,
+/// but its `U @ bh` GEMV (m = 1) reduces differently below ~36K rows (and
+/// at 131072) on the RTX 5090 / cuBLAS 13; 36864..98304 all match.
+/// `inkling_mtp::markov_fold_chunking_is_bit_identical` checks it.
+/// `GROUT_INKLING_FOLD_ROWS` overrides it (rounded up to 64 rows).
+fn fold_rows() -> usize {
+    std::env::var("GROUT_INKLING_FOLD_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&r| r > 0)
+        .unwrap_or(40960)
+        .next_multiple_of(64)
+}
+
+/// Device scratch of the fold for a `vocab`-row head.
+fn fold_scratch_bytes(vocab: usize) -> u64 {
+    let rows = fold_rows().min(vocab);
+    (rows * (HIDDEN * 2 + MTP_RANK * 4) + vocab.div_ceil(rows) * rows.div_ceil(FOLD_BR) * 4) as u64
+}
+
+/// `MTP_RESERVE`, or `GROUT_INKLING_MTP_RESERVE_MIB`.
+fn mtp_reserve() -> u64 {
+    std::env::var("GROUT_INKLING_MTP_RESERVE_MIB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(MTP_RESERVE, |m| m << 20)
+}
 
 /// Free device memory in bytes (`cuMemGetInfo`).
 pub fn device_free() -> Result<u64> {
@@ -316,41 +355,7 @@ impl InklingEngine {
 
         // Fold `hidden_out` into the LM head: wf = U @ Wh, bf = U @ bh, with U
         // the target's (Q8_0) unembedding, dequantized for the fold only.
-        let wf32 = zeros_f32(&[vocab, rank])?;
-        let bf = zeros_f32(&[vocab])?;
-        let u16 = zeros_f16(&[vocab, HIDDEN])?;
-        self.eager(|ctx| {
-            let u = &self.w.unembed;
-            unsafe {
-                q8_dequant(&*u16, &*u.q, &*u.s)
-                    .generics(vec!["64".into(), "128".into(), "4".into()])
-                    .grid((vocab.div_ceil(64) as u32, (HIDDEN / 128) as u32, 1))
-                    .execute(ctx)
-            }
-            .map_err(kerr("q8_dequant"))?;
-            self.gemm(ctx, &w.hidden_out_t, rank, HIDDEN, &u16, 0, vocab, dptr(&wf32))?;
-            self.gemm(ctx, &w.hidden_out_bias, 1, HIDDEN, &u16, 0, vocab, dptr(&bf))
-        })?;
-        drop(u16);
-        let mut host = vec![0f32; vocab * rank];
-        unsafe {
-            memcpy_dtoh_async(host.as_mut_ptr(), dptr(&wf32), host.len(), &self.stream)
-                .map_err(|e| anyhow!("fold D2H failed: {e:?}"))?;
-        }
-        self.sync()?;
-        let max_abs = host.iter().fold(0f32, |a, &x| a.max(x.abs()));
-        ensure!(max_abs < 6.0e4, "folded Markov head |w| = {max_abs} overflows f16");
-        let wf16: Vec<f16> = host.iter().map(|&x| f16::from_f32(x)).collect();
-        drop(host);
-        let wf = Arc::new(
-            api::copy_host_vec_to_device(&Arc::new(wf16))
-                .sync_on(&self.stream)
-                .map_err(|e| anyhow!("H2D copy failed: {e:?}"))?
-                .reshape(&[vocab, rank])
-                .map_err(|e| anyhow!("reshape failed: {e:?}"))?,
-        );
-        drop(wf32);
-
+        let (wf, bf) = self.fold_markov_head(&w, fold_rows())?;
         // neox RoPE: angle(p, i) = p * theta^(-2i / head_dim).
         let half = HEAD_DIM / 2;
         let mut cos = vec![0f32; max_seq * half];
@@ -431,6 +436,109 @@ impl InklingEngine {
         Ok(())
     }
 
+    /// The Markov head's LM-head fold `wf = f16(U @ Wh)` (`[vocab, rank]`)
+    /// and `bf = U @ bh` (`[vocab]`, f32), with `U` the target's Q8_0
+    /// unembedding. Runs on the device in `chunk`-row pieces of the vocab
+    /// (dequantize to f16, two cuBLAS GEMMs, round to f16 with a max-|x|
+    /// per row block for the overflow check), so the scratch is one chunk
+    /// (`fold_scratch_bytes`) instead of a whole f16 copy of the
+    /// unembedding. The last chunk ends at `vocab`, overlapping the one
+    /// before, so every GEMM has the same shape: cuBLAS chooses its kernel
+    /// (and so the summation order) by shape, and a short tail chunk would
+    /// round differently (see `fold_rows`).
+    fn fold_markov_head(&self, w: &MtpWeights, chunk: usize) -> Result<(DTensor<f16>, DTensor<f32>)> {
+        let vocab = self.cfg.text.unpadded_vocab_size;
+        let rank = MTP_RANK;
+        let u = &self.w.unembed;
+        ensure!(u.rows == vocab && u.cols == HIDDEN, "unembedding {}x{}", u.rows, u.cols);
+        ensure!(chunk > 0 && chunk % 64 == 0, "fold chunk {chunk} rows");
+        let chunk = chunk.min(vocab);
+        let alloc = |n: usize| -> Result<u64> {
+            unsafe { cutile::cuda_core::malloc_async(n, &self.stream) }.map_err(|e| anyhow!("fold alloc: {e:?}"))
+        };
+        let new_f16 = |shape: &[usize]| -> Result<DTensor<f16>> {
+            Ok(Arc::new(
+                api::zeros::<f16>(shape).sync_on(&self.stream).map_err(|e| anyhow!("alloc: {e:?}"))?,
+            ))
+        };
+        let wf = new_f16(&[vocab, rank])?;
+        let bf: DTensor<f32> = Arc::new(
+            api::zeros::<f32>(&[vocab]).sync_on(&self.stream).map_err(|e| anyhow!("alloc: {e:?}"))?,
+        );
+        let (nchunks, cblocks) = (vocab.div_ceil(chunk), chunk.div_ceil(FOLD_BR));
+        let nblocks = nchunks * cblocks;
+        let (u16p, f32p, amaxp) = (alloc(chunk * HIDDEN * 2)?, alloc(chunk * rank * 4)?, alloc(nblocks * 4)?);
+        let stream = &self.stream;
+        let res = self.eager(|ctx| {
+            for c in 0..nchunks {
+                // The last chunk ends at `vocab` (overlapping the one before),
+                // so every GEMM has the same shape (see the doc comment).
+                let row0 = (c * chunk).min(vocab - chunk);
+                let n = chunk;
+                unsafe {
+                    let uq = borrow::<i8>(stream, dptr(&u.q) + (row0 * HIDDEN) as u64, &[n, HIDDEN]);
+                    let us = borrow::<f16>(
+                        stream,
+                        dptr(&u.s) + (row0 * (HIDDEN / 32) * 2) as u64,
+                        &[n, HIDDEN / 32],
+                    );
+                    let u16 = borrow::<f16>(stream, u16p, &[n, HIDDEN]);
+                    q8_dequant(&u16, &uq, &us)
+                        .generics(vec!["64".into(), "128".into(), "4".into()])
+                        .grid((n.div_ceil(64) as u32, (HIDDEN / 128) as u32, 1))
+                        .execute(ctx)
+                        .map_err(kerr("q8_dequant"))?;
+                    self.gemm(ctx, &w.hidden_out_t, rank, HIDDEN, &u16, 0, n, f32p)?;
+                    self.gemm(ctx, &w.hidden_out_bias, 1, HIDDEN, &u16, 0, n, dptr(&bf) + (row0 * 4) as u64)?;
+                    let x = borrow::<f32>(stream, f32p, &[n, rank]);
+                    let out = borrow::<f16>(stream, dptr(&wf) + (row0 * rank * 2) as u64, &[n, rank]);
+                    let amax = borrow::<f32>(stream, amaxp + (c * cblocks * 4) as u64, &[cblocks]);
+                    f32_to_f16_amax(&out, &amax, &x, n as i32)
+                        .generics(vec![FOLD_BR.to_string(), rank.to_string()])
+                        .grid((n.div_ceil(FOLD_BR) as u32, 1, 1))
+                        .execute(ctx)
+                        .map_err(kerr("f32_to_f16_amax"))?;
+                }
+            }
+            let mut amax = vec![0f32; nblocks];
+            unsafe {
+                memcpy_dtoh_async(amax.as_mut_ptr(), amaxp, nblocks, &self.stream)
+                    .map_err(|e| anyhow!("fold D2H failed: {e:?}"))?;
+            }
+            Ok(amax)
+        });
+        for p in [u16p, f32p, amaxp] {
+            unsafe { cutile::cuda_core::free_async(p, &self.stream) }.map_err(|e| anyhow!("free: {e:?}"))?;
+        }
+        self.sync()?;
+        let max_abs = res?.iter().fold(0f32, |a, &x| a.max(x));
+        ensure!(max_abs < 6.0e4, "folded Markov head |w| = {max_abs} overflows f16");
+        Ok((wf, bf))
+    }
+
+    /// FNV-1a hashes of the folded Markov head's `wf` and `bf` bytes when
+    /// folded in `chunk`-row pieces (a multiple of 64; 0 hashes the loaded
+    /// head), for tests. Needs the draft head loaded.
+    #[doc(hidden)]
+    pub fn markov_fold_hash(&self, chunk: usize) -> Result<(u64, u64)> {
+        let d = self.dsp()?;
+        let (wf, bf) = if chunk == 0 { (d.wf.clone(), d.bf.clone()) } else { self.fold_markov_head(&d.w, chunk)? };
+        let mut a = vec![f16::from_f32(0.0); wf.shape().iter().product::<i32>() as usize];
+        let mut b = vec![0f32; bf.shape().iter().product::<i32>() as usize];
+        unsafe {
+            memcpy_dtoh_async(a.as_mut_ptr(), dptr(&wf), a.len(), &self.stream).map_err(|e| anyhow!("{e:?}"))?;
+            memcpy_dtoh_async(b.as_mut_ptr(), dptr(&bf), b.len(), &self.stream).map_err(|e| anyhow!("{e:?}"))?;
+        }
+        self.sync()?;
+        let fnv = |bytes: &mut dyn Iterator<Item = u8>| {
+            bytes.fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ x as u64).wrapping_mul(0x0100_0000_01b3))
+        };
+        Ok((
+            fnv(&mut a.iter().flat_map(|x| x.to_bits().to_le_bytes())),
+            fnv(&mut b.iter().flat_map(|x| x.to_le_bytes())),
+        ))
+    }
+
     /// Cache rows of each draft layer: a ring of `draft_ring_rows` for the
     /// sliding layers (unless `GROUT_INKLING_KV_RING=0`, or the ring would
     /// not be shorter than `max_seq`), `max_seq` for the global one.
@@ -475,15 +583,15 @@ impl InklingEngine {
         let ctx_kv: u64 = self.draft_cache_rows()?.iter().map(|&r| 2 * r as u64 * kvd * 2).sum();
         let staging = t_max * (h * 2 + 2 * kvd * 4)
             + (Q_ROWS.max(self.t_max) * (NUM_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM * 2) as u64;
-        let scratch = vocab * h * 2 + vocab * rank * 4;
+        let scratch = fold_scratch_bytes(vocab as usize);
         Ok((file + folded + rope + ctx_kv + staging + (128 << 20), scratch))
     }
 
     /// Loads the draft head per `mode`. `Auto` skips it, with a log line,
     /// when `mtp.safetensors` or the config's `mtp_config` is missing, when
-    /// it would leave less than `MTP_RESERVE` of device memory free (long
-    /// `max_seq`: the global draft layer's K/V is 4 KiB per token), or when the
-    /// load fails. Returns whether it is loaded.
+    /// it would leave less than `mtp_reserve()` of device memory free (long
+    /// `max_seq`: the global draft layer's K/V is 4 KiB per token), or when
+    /// the load fails. Returns whether it is loaded.
     pub fn load_mtp_mode(&mut self, mode: MtpMode) -> Result<bool> {
         if mode == MtpMode::Off {
             return Ok(false);
@@ -511,14 +619,15 @@ impl InklingEngine {
         self.sync()?;
         let free = device_free()?;
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-        if free < keep + MTP_RESERVE.max(scratch) {
+        let reserve = mtp_reserve();
+        if free < keep + reserve.max(scratch) {
             return skip(format!(
                 "the draft head needs {:.2} GiB at --max-seq-len {} and {:.2} GiB of device memory is free \
                  (keeping {:.2} GiB spare); a shorter --max-seq-len (or --prefill-chunk) enables it",
                 gib(keep),
                 self.max_seq,
                 gib(free),
-                gib(MTP_RESERVE)
+                gib(reserve)
             ));
         }
         if let Err(e) = self.load_mtp() {

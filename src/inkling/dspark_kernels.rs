@@ -811,6 +811,34 @@ pub mod dspark_kernels {
         vp.store(mx.reshape(const_shape![1, 1]), [0i32, b]);
         ip.store(ix.reshape(const_shape![1, 1]), [0i32, b]);
     }
+
+    /// f32 -> f16 rows (nearest even, like `f16::from_f32`) of the folded
+    /// Markov head, and each row block's max |x| (rows past `m` count as 0)
+    /// for the f16 overflow check. `x` and `out` are `[m, N]`, `amax` holds
+    /// one value per block. Grid: (ceil(m / BR),).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn f32_to_f16_amax<const BR: i32, const N: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        amax: &Tensor<f32, { [-1] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        m: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let v: Tile<f32, { [BR, N] }> = x.partition(const_shape![BR, N]).load([pid.0, 0i32]);
+        let lane: Tile<i32, { [BR] }> = iota(const_shape![BR]);
+        let row: Tile<i32, { [BR] }> = lane + broadcast_scalar(pid.0 * BR, const_shape![BR]);
+        let valid: Tile<bool, { [BR] }> = lt_tile(row, broadcast_scalar(m, const_shape![BR]));
+        let row_max: Tile<f32, { [BR] }> = reduce_max(absf(v), 1i32);
+        let zero: Tile<f32, { [BR] }> = constant(0.0f32, const_shape![BR]);
+        let blk_max: Tile<f32, { [1] }> = reduce_max(select(valid, row_max, zero), 0i32);
+        let y: Tile<f16, { [BR, N] }> = convert_tile(v);
+        let mut op = unsafe { out.partition_full_mut(const_shape![BR, N]) };
+        op.store(y, [pid.0, 0i32]);
+        let mut ap = unsafe { amax.partition_full_mut(const_shape![1]) };
+        let blk_s: f32 = tile_to_scalar(blk_max.reshape(const_shape![]));
+        let blk_t: Tile<f32, { [] }> = scalar_to_tile(blk_s);
+        ap.store(blk_t.reshape(const_shape![1]), [pid.0]);
+    }
 }
 
 pub use dspark_kernels::*;

@@ -54,7 +54,9 @@ struct Args {
     /// without it. By default it is loaded when the file exists and fits in
     /// device memory next to the KV caches (the draft's context K/V is 4.5
     /// KiB per token, so very long `--max-seq-len` turns it off with a log
-    /// line: past ~230K on a 32 GB card, ~310K with `--prefill-chunk 2048`). Speculation applies to greedy and plain temperature requests
+    /// line: past ~250K on a 32 GB card with ~4 GB of desktop use, ~320K
+    /// with `--prefill-chunk 2048`; `GROUT_INKLING_MTP_RESERVE_MIB` sets the
+    /// device memory it keeps spare, default 768). Speculation applies to greedy and plain temperature requests
     /// (no top-k / top-p / min-p), sampled ones by exact rejection sampling,
     /// and falls back to plain decoding where rounds don't pay.
     #[arg(long, overrides_with = "no_mtp")]

@@ -47,16 +47,16 @@ Features and capacity:
 - The >500K-token session (int8 KV should fit to ~600K). Plan and commands
   under History, "KV cache space". MTP turns itself off there (see "MTP on
   by default" under History).
-- MTP at long context: the draft's sliding layers have rings now (History,
-  "DSpark draft KV rings"); default-on MTP reaches ~230K (~310K with
-  `--prefill-chunk 2048`) on a 32 GB card next to 3.5 GB of desktop use.
-  ~400K is not reachable from the draft side: at 393216 the target alone
-  leaves 0.98 GiB free, less than the head's fixed ~0.9 GiB plus the 1.5 GiB
-  `MTP_RESERVE`. Int8 for the global draft layer would add only ~25K.
-  What would: a smaller target footprint (prefill activations scale with
-  the chunk: ~1.5 GiB from 4096 -> 2048; the 16.5 KiB/token int8 global KV),
-  or a smaller reserve. Also: chunk the LM-head fold in `load_mtp` (1.1 GiB
-  transient f16 unembedding + f32 result).
+- MTP at long context: default-on MTP reaches ~250K (~320K with
+  `--prefill-chunk 2048`) on a 32 GB card next to ~3.9 GB of desktop use
+  (History, "MTP memory: chunked fold, measured reserve"; was ~210K / ~285K
+  at that desktop use with the old 1.5 GiB reserve). Past that, what limits
+  it is the target: its int8 global KV (16.5 KiB/token) and the prefill
+  activations (~1.5 GiB from chunk 4096 -> 2048, for ~4% prefill t/s).
+  Picking a smaller chunk automatically when only the activations stand in
+  the way needs the MTP fit decided before the target allocates them (an
+  estimate of the target's footprint ahead of `load_with_kv`); not done.
+  Int8 for the global draft layer would add ~25K.
 - Device-side top-p / min-p (those requests still decode on the host path,
   ~21% slower, without speculation).
 - Batched decode across sessions (agentic plan item 6), shared-prefix
@@ -564,10 +564,42 @@ long-prompt run fails the test's 0.03 decode-mean gate both before and after.
   latency-bound glue kernels is the target (PDL done; see the plan in the
   2026-11-27 section).
 - **Decode MoE GEMVs** run at ~0.85 TB/s with 144 CTAs per assignment set.
-- **L2 prefetch of next-visit experts**, and **int8/FP8 tensor cores for the
-  prefill dense GEMMs** (now ~13% of prefill).
+- **L2 prefetch of next-visit experts.** (int8 tensor cores for the prefill
+  dense GEMMs: rejected 2026-11-29, int8 activations raise KL; see below.)
 - ~~**128K context**~~: done with sliding-window rings and int8 global KV
   (2.86 GiB of KV at 128K).
+
+## Prefill profile and glue fixes (2026-11-29, `grout-prefill` workspace)
+
+nsys of a 61K prefill (4096 chunks; no host gaps). Per 4096-token chunk at d0,
+base -> now (ms): MoE GEMMs 96 -> 96, dense (dequant + cuBLAS) 55 -> 55,
+depth_attn 52 -> 22 (`depth_attn_ns`: only the aligned run of valid block
+slots, occupancy 2), MoE glue 52 -> 27 (`moe_quant_fp4_rb`, occupancy 2 on
+`moe_combine`), kv_conv_cache 33 -> 4 and q_post 31 -> 3 (token-blocked),
+msg gate 28 -> 15 (apply reuses split weights over 8 token blocks), attention
+30 -> 29, rel_table 13.5, rms_norm 11 -> 9.5, hidden_conv 9. Global attention
+at 57K: 23.8 -> 18.8 ms a visit (`attention_prefill_far`: mask- and bias-free
+far key tiles, occupancy 2, ~165 TFLOP/s). Total ~411 -> ~295 ms a chunk.
+
+Still open, with estimates (per 4096 chunk at d0, ~295 ms):
+- **Relative bias in the attention kernel** (Basalt: an MMA on a 96 x 16 band
+  per key tile) instead of a 384 MiB f32 table: rel_table 13 ms plus part of
+  the sliding attention; ~15 ms. An f16 table would halve both (numerics TBD).
+- **int8 dense GEMMs:** rejected. Rounding the f16 GEMM inputs to per-32
+  int8 (what an int8 x int8 GEMM sees) raised prefill KL 1.48e-3 -> 1.62e-3
+  (4K) and 2.30e-3 -> 2.67e-3 (16K).
+- **GQA-shared attention** (one CTA per kv head, 3 q heads) and a pipelined
+  int8-in-smem K/V path for global layers at depth (Basalt ~165 TFLOP/s on a
+  PRO 5000); ours is ~165 on the 5090, so maybe 1.2x on 140 ms at 57K.
+- **Chunk 2048** is ~4% slower than 4096 (was ~10%): +7 ms MoE GEMMs (64-row
+  expert tiles padded, 25% vs 12.5% waste), +5 ms cuBLAS tile choice, +3 ms
+  attention, per 4096 tokens.
+- **Activation memory at 4096 (~2.6 GiB):** slots 900 MiB (25 f32 slots;
+  slots 4-6 unused by this model), rel 384, expert_out 360, MXFP8 planes 278,
+  FP4 planes 152, taps 144, qs 102, moe_h 90. Aliasing the MoE buffers with
+  the attention-phase ones (rel, qs, ks/vs, q16, attn16, kv_seg: ~650 MiB) as
+  Basalt does, and FP4 with MXFP8 planes (never live in the same layer,
+  ~150 MiB), would save ~0.8 GiB.
 
 ## Agentic workloads (plan, 2026-11-26; status 2026-11-29: 1, 2, 3 done, 4 partly)
 
@@ -831,6 +863,72 @@ inkling_prefix_cache all pass; draft_policy unit tests; pi at server
 defaults inventory 5/5 (3.0-4.8 s), ledger 5/5 (6.6-8.5 s).
 The remaining 2-3% on free prose is the probes (3 rounds of 13.6 ms for
 ~1.8 tokens each after every plain run).
+
+## MTP memory: chunked fold, measured reserve (done 2026-11-29)
+
+`MtpMode::Auto` loaded the head only if free memory after the target's load
+covered `mtp_device_bytes` plus `max(MTP_RESERVE = 1.5 GiB, fold scratch =
+1.1 GiB)`. Both are smaller now, so the cutoff moves by ~37K tokens.
+- Fold (`fold_markov_head`): `wf = f16(U @ Wh)`, `bf = U @ bh` ran as one
+  pass over the vocab (f16 copy of the whole Q8_0 unembedding, 0.86 GiB, f32
+  result 0.2 GiB, D2H + host f16 rounding + H2D). Now on the device in
+  40960-row chunks: `q8_dequant` of the chunk, the two cuBLAS GEMMs, and
+  `f32_to_f16_amax` (round to f16 in place in `wf`, per-16-row max |x| for
+  the overflow check, one small D2H at the end). Scratch 220 MiB
+  (`fold_scratch_bytes`). The last chunk ends at `vocab` and overlaps the
+  one before, so every GEMM has the same shape.
+- Bit-identity is a cuBLAS shape question: FNV hashes of `wf` / `bf` against
+  the pre-change fold (wf 9cb170127249e821, bf 10b5fee5283e02ff). With a
+  short tail chunk, `wf` differed at every chunk size (the tail's GEMM picks
+  another kernel); with equal-shape chunks `wf` matches for any chunk >=
+  4096 rows. The `U @ bh` GEMV (m = 1) is pickier: it matches for chunks of
+  36864..98304 rows but not 32768 or below, nor 131072. Hence 40960; the
+  test `inkling_mtp::markov_fold_chunking_is_bit_identical` checks the
+  loaded head and chunks of 36864 / 40960 / 65536 / 98304 against a single
+  pass (`GROUT_INKLING_FOLD_ROWS` overrides the chunk for experiments).
+- Head load time (KV caches line -> "DSpark draft ready", 200000 tokens,
+  ABAB): warm 0.55 / 0.58 s new vs 0.60 / 0.60 / 1.02 s old; cold page cache
+  0.68 / 0.74 vs 0.87 s; start to warmup 6.3-6.5 s vs 6.4-8.1 warm, 7.6 vs
+  7.9 cold. (Listening times in the ABAB were 12-16 s for both: alternating
+  binaries invalidate each other's JIT manifest; one binary alone listens
+  at 6.2-9.0 s.)
+- Headroom profile (`GROUT_MEMLOG=1` logs cuMemGetInfo after every request,
+  `GROUT_WARMUP_LOG=1` after every warmup step; nvidia-smi at 10 Hz).
+  Session: 195K-233K-token needle prompt (greedy, 256 out), a sampled
+  follow-up, an n-gram copy turn (700 out, 16-row rounds), a top-p turn,
+  a 512-token greedy needle turn, a short unrelated prompt. Free MiB:
+
+  | run | after head | greedy | sampled | top_p | spec graphs | prefill ladder | requests (min) |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 229376, chunk 4096, reserve 0 | 1188 | 1007 | 1005 | 997 | 937 | 937 | 935 |
+  | 229376, chunk 2048 | 2826 | 2637 | 2637 | 2629 | 2569 | 2569 | 2567 |
+  | 245760, chunk 4096 (new cutoff) | 870 | | | | | 614 (warm) | 583 |
+  | 229376, chunk 4096, MTP off | 3113 | 2891 | | | | 2891 | 2889 |
+
+  Post-load growth is 250-290 MiB, nearly all in the warmup's first greedy
+  generation (JIT modules, decode graph, cuBLAS; ~220 MiB of it happens
+  without MTP too) and the spec graphs (60 MiB); requests add 2-32 MiB (a
+  top-p turn at 234K). No transient: the 10 Hz samples stay flat (+-2 MiB)
+  through 195K-303K-token prefills. Desktop use (niri, hamilvox 1330 MiB,
+  Chrome ~390 MiB, ...) was flat within each run but drifted 3.35 -> 3.98
+  GB over the day. `MTP_RESERVE` = 768 MiB: ~290 MiB measured growth plus
+  ~480 MiB the desktop can still grow by once the server is warm
+  (`GROUT_INKLING_MTP_RESERVE_MIB` overrides it).
+- Cutoffs (binary search in 8192 steps, `--skip-prefill-warmup`, ~3.98 GB
+  used on the card besides grout): chunk 4096: 245760 on (2.79 -> 0.85 GiB
+  free), 253952 off ("needs 2.04 GiB ... 2.67 GiB free"); chunk 2048:
+  319488 on (3.17 -> 0.97), 327680 off. The old reserve at the same desktop
+  use: 229376 off (3.04 GiB free < 1.93 + 1.5), i.e. ~210K / ~285K.
+- Long sessions at the new cutoffs, default settings: 245760 / chunk 4096,
+  233301-token prompt (5241 t/s prefill) and all turns (180 t/s on the 512-token
+  needle turn, 2.34 tok/fwd), 583 MiB left at the end; 319488 / chunk 2048,
+  303004-token prompt (4406 t/s), 743 MiB left. Both answer all three needle
+  questions.
+- Prefill chunk trade-off at 195K tokens, MTP on: chunk 4096 5675 t/s,
+  2048 5450 t/s (-4%); 2048 frees 1.56 GiB (~75K tokens of MTP cutoff).
+- Gates: inkling_kernels (10), inkling_mtp (5, with the new fold test),
+  inkling_sessions (5); pi at server defaults inventory 5/5 (2.6-3.5 s),
+  ledger 5/5 (5.1-8.4 s).
 
 ## DSpark draft KV rings (done 2026-11-29)
 

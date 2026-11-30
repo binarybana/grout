@@ -356,8 +356,9 @@ thanks to the sliding-window rings).
   ones by exact rejection sampling (same distribution as plain sampling), falling
   back to plain decode steps where rounds don't pay; `--no-mtp` disables it. The
   draft head is skipped, with a log line, when `mtp.safetensors` is missing or it
-  doesn't fit next to a long `--max-seq-len` (4.5 KiB per token; on a 32 GB card
-  with ~3.5 GB of desktop use the limit is around 230K, ~310K with
+  doesn't fit next to a long `--max-seq-len` (4.5 KiB per token, keeping 768 MiB
+  of device memory spare, `GROUT_INKLING_MTP_RESERVE_MIB`; on a 32 GB card with
+  ~3.9 GB of desktop use the limit is around 250K, ~320K with
   `--prefill-chunk 2048`).
 - Prefix caching: requests run one at a time on the engine's session reuse
   (`generate_ids` keeps its caches; see src/inkling/TODO.md). A prompt that extends the
