@@ -30,6 +30,11 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   a fused W8A16 kernel has nothing to win (cuTile's ran 0.66x). f16
   accumulation (merged q/k/v launch) is +2-4% prefill but +5-15% mean KL, so
   it was not integrated; the kernels live in `inkling_dense_bench` only.
+- Prefill at depth (2026-11-30, "Long-context prefill: split-K far
+  attention" below): split-K far attention, 1.1-2.5x per append at 65-250K
+  (most for short appends). Left: short appends are host-launch-bound
+  (~2400 eager launches a chunk); f16-accumulate far attention is ~+13-19%
+  at 131-245K (lossy, under the 20% bar).
 - Router as a cuTile GEMV fused with `route_topk` (~0.1 ms). Plan item 8.
 - Tile <-> SIMT interop (prototype in jj change `vppswuyr`, workspace
   `../grout-simt`, not merged): works with PDL and graph capture but gives no
@@ -581,6 +586,109 @@ long-prompt run fails the test's 0.03 decode-mean gate both before and after.
 - ~~**128K context**~~: done with sliding-window rings and int8 global KV
   (2.86 GiB of KV at 128K).
 
+## Long-context prefill: split-K far attention (2026-11-30, `grout-longprefill`)
+
+Measured with `inkling_bench --sweep --mtp --prefill-chunk 2048` (one
+session: fill to each `-d` depth in timed pieces, then time appends of each
+`-p` size, feed + next token, as a reused agent session sees them; the draft
+head loaded as the server does). Before: an append at depth was dominated by
+the 8 global visits' far attention (`attention_prefill_far`, 67% of all
+kernel time at 245K); the DSpark head's prefill work is ~0.5 ms a chunk and
+`kv_dequant` 1-4%. Two problems in the far kernel: a short append has few
+query blocks (256 tokens: 4 x 24 = 96 CTAs for 340 resident slots, each
+streaming all 245K keys), and a 2048 chunk's 768 CTAs per segment run in 3
+waves of 340 (75% efficient). At full occupancy the kernel runs at ~190-200
+TFLOP/s, near the 5090's f16 x f16 -> f32 tensor rate (~210).
+
+Done (`GROUT_INKLING_FAR_SPLIT=0` restores the old path):
+- **Split-K far attention**: per KV segment, `attention_prefill_far_split`
+  covers each query block's far tiles in `z` splits (picked by `far_splits`
+  for 2 resident CTAs per SM: waves x (tiles per CTA + 2)), each writing a
+  partial online-softmax state to a slot; `attention_far_merge` folds the
+  slots into the running state when they run out or before a near kernel
+  (so usually one or two merges a visit, not one per segment).
+  `kv_dequant_kv` dequantizes K and V in one launch. A segment now costs 2
+  launches instead of 3-4 (the near kernel runs only on segments that reach
+  the near range).
+- The partial accumulators and the second running-state accumulator are
+  views of `b.expert_out` (dead during attention): no new device memory
+  beyond ~0.4 MiB of `m` / `l`.
+- Bug found on the way (cuTile 0.5): a short kernel that loads the running
+  state and stores the result back to the same tensor gave wrong
+  accumulators now and then (`m` and `l` right, `acc` off by O(1),
+  different elements each run; host syncs between launches did not help).
+  `attention_far_merge` reads one state set and writes the other
+  (`KvSegments::st`, ping-pong). The chained kernels (`attention_prefill`,
+  `attention_prefill_far`) still load and store the same state with a long
+  loop in between, and test clean, but are the same pattern.
+  Caught only by KL at depth (1.7e-2 vs 1.9e-3) and by
+  `far_split_matches_chained_at_engine_shapes` with peaked queries; random
+  q (flat attention) hid it.
+
+Numbers (RTX 5090, ABAB; the 256 / 2048 / 8192 rows are means of two
+rounds each, the 21 / 64 / 1024 rows one round of 3 appends each; runs agree
+within ~1%), ms per append:
+
+| append @ depth | before | after | gain |
+|---|--:|--:|--:|
+| 21 @ 65K | 49.4 | 30.0 | 1.65x |
+| 64 @ 65K | 53.8 | 33.7 | 1.60x |
+| 256 @ 65K | 71.6 | 57.7 | 1.24x |
+| 2048 @ 65K | 236.7 | 219.9 | 1.08x |
+| 21 @ 197K | 98.4 | 39.0 | 2.52x |
+| 64 @ 197K | 102.2 | 42.1 | 2.43x |
+| 256 @ 197K | 115.0 | 72.8 | 1.58x |
+| 1024 @ 198K | 255.1 | 200.4 | 1.27x |
+| 256 @ 131K | 90.2 | 61.8 | 1.46x |
+| 2048 @ 131K | 324.0 | 290.3 | 1.12x |
+| 256 @ 246K | 135.5 | 83.1 | 1.63x |
+| 2048 @ 246K | 476.6 | 420.9 | 1.13x |
+| 8192 @ 248K | 1931.8 | 1717.4 | 1.12x |
+
+Cold fill at chunk 2048 (pieces of 32K tokens from 32K to 245K): 6105 ->
+6740 t/s overall; piece at 240K 4470 -> 4940 t/s.
+KL (prefill, chunk 2048): wt2 16K 2.385e-3 (fp32 ref), code 16K 4.895e-3;
+131K wikitext against grout's f16-KV chunk-4096 dump 1.913e-3 vs 1.895e-3
+with `GROUT_INKLING_FAR_SPLIT=0` (the chunk-size noise floor is ~1.8e-3).
+
+Tried, not kept:
+- **Far attention straight from int8** (dequantize each tile in registers,
+  no scratch, no segments): 0.55-0.7x the f16 kernel's speed in cuTile 0.5
+  (90-108 TFLOP/s vs 154-188, 255 registers), also with the scales applied
+  outside the MMAs (int8 -> f16 convert only, two 64-wide halves) or 32-key
+  tiles. `inkling_far_bench` has the f16 path; the int8 variants were removed.
+- **f16 accumulation in the far kernel** (QK^T and PV MMAs into f16, added
+  to f32 per tile): 1.36x on the far kernel at 131K / 2048 (17.7 -> 13.0 ms
+  a visit, 253 TFLOP/s), 1.22x at 256 tokens. End to end that is ~+13% at
+  131K and ~+19% at 245K, under the 20% bar for a lossy change; KL not
+  measured cleanly (the run predates the merge fix). Not integrated.
+- `load_pipelined` K/V loads (latency 1-4) in the far kernel: within 2%.
+- `kv_dequant` tile shapes (16/32/64 rows, occupancy 2/4): all ~22 us per
+  256-tile launch; ncu shows it at ~2 TB/s of DRAM+L2 traffic, i.e. it is
+  already bandwidth-bound (16 MB int8 in, 32 MB f16 out per segment).
+- More splits for 4096 chunks: z=3 vs z=2 is 2.5% on the far kernel.
+- Smaller query tiles for tiny appends (`FAR_BM` in `inkling_far_bench`, far
+  split + merge at BM 32 / 16, near kernel unchanged): a 21-token append at
+  197K goes 2.04 -> 1.53 ms a visit at BM 32 (~4 ms of ~39 ms per append),
+  48 and 128 tokens lose. Only 16-32-token appends gain; not wired up.
+
+Chunk 2048 vs 4096 at depth (after this change, ABAB, 8192-token appends
+and 57K fill pieces): 4096 is only +1.5-2% (append at 65K 9190 -> 9388 t/s,
+131K 6917 -> 7045, 197K 5531 -> 5638; fills the same). At depth the far
+attention is per-token work, so the chunk only moves the fixed part, while
+2048 frees ~1.56 GiB for KV / MTP: keep 2048 for long contexts; an
+adaptive chunk is not worth building for prefill speed.
+
+Still open:
+- Short appends are host-launch-bound (~2400 cuTile launches a chunk; a
+  21-token append costs ~29 ms at 65K, of which little is GPU work): graph
+  capture per length bucket or overlapping the enqueue (engine work).
+- f16-accumulate far attention as an opt-in if deeper contexts (>300K) make
+  it pay; int8 QK^T (int8 Q per 64 channels x the int8 cache, SageAttention
+  style) if cuTile's int8 MMA path is fast, needs KL.
+- A GQA-shared far kernel (3 heads per K/V tile) only buys L2 traffic; the
+  kernel is already within ~10% of the f32-accumulate peak.
+
 ## Prefill profile and glue fixes (2026-11-29, `grout-prefill` workspace)
 
 nsys of a 61K prefill (4096 chunks; no host gaps). Per 4096-token chunk at d0,
@@ -848,6 +956,14 @@ flock /tmp/gpu.lock ./target/release/inkling_bench -p 0 -n 128 -d 4096 -r 3
 
 # agent turns: 16K starting context, 8 turns of +512 tokens in / 256 out
 flock /tmp/gpu.lock ./target/release/inkling_bench --agentic -d 16384 -p 512 -n 256 --turns 8 -r 1
+
+# prefill at depth in one session (fill pieces timed, then appends at each
+# depth; --mtp loads the draft head as the server does). GROUT_BENCH_PROFILE=1
+# brackets the deepest depth's appends for nsys --capture-range=cudaProfilerApi.
+GROUT_JIT_PREWARM=0 gpu-run -m sweep -M 14 -- ./target/release/inkling_bench --sweep --mtp \
+  --prefill-chunk 2048 -d 65536,131072,245760 -p 256,2048,8192 -r 1 --fill-piece 32768
+# far attention alone (int8 cache segments, split-K vs chained):
+cargo run --release --example inkling_far_bench -- 245760 2048 0,1,2,3
 
 # GEMV kernels in isolation (L2-defeating weight rotation):
 flock /tmp/gpu.lock ./target/release/inkling_gemv_bench --configs 8:256:2,16:256:2,64:256:2

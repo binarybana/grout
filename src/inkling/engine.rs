@@ -43,13 +43,13 @@ use super::dspark_kernels::{
     argmax_final, conv_commit, conv_history, rms_norm_f32out, sample_partial,
 };
 use super::kernels::{
-    attention_merge_grouped, attention_prefill, attention_prefill_far, attention_split_grouped, depth_attn_rows, depth_attn_ns, embed_norm, q_post_tb, kv_conv_cache_tb,
+    attention_far_merge, attention_merge_grouped, attention_prefill, attention_prefill_far, attention_prefill_far_split, attention_split_grouped, depth_attn_rows, depth_attn_ns, embed_norm, q_post_tb, kv_conv_cache_tb,
     gemm_q8_rows, gemv_q8, hidden_conv, kv_conv_cache, logits_select, moe_combine, moe_count,
     moe_down_fp4, moe_down_mx8, moe_down_mxfp8, moe_down_nvfp4, moe_pack_fp4, moe_pack_mx8,
     moe_plan, moe_quant_fp4_rb, moe_quant_mx8, moe_up_fp4, moe_up_mx8, moe_up_mxfp8, moe_up_nvfp4,
     moe_dedup_pos, moe_down_nvfp4_dedup, moe_up_nvfp4_dedup,
     msg_gate_apply, msg_gate_apply_rows, msg_gate_apply_rows_n, msg_gate_down_rows, msg_gate_prep, q8_dequant, q_post,
-    rel_table, rms_norm_f16out, route_topk, select_reduce, kv_dequant,
+    rel_table, rms_norm_f16out, route_topk, select_reduce, kv_dequant_kv,
 };
 use super::weights::{
     self, DTensor, ExpertWeights, KV_SIDE_ROWS_MAX, LayerWeights, MessageGate, ModelWeights, Q8Weight,
@@ -251,11 +251,42 @@ fn kv_seg_keys() -> Result<usize> {
 struct KvSegments {
     k: DTensor<f16>,
     v: DTensor<f16>,
-    m: DTensor<f32>,
-    l: DTensor<f32>,
-    acc: DTensor<f32>,
+    /// Two sets of running online-softmax state `(m, l, acc)`.
+    st: [(DTensor<f32>, DTensor<f32>, DTensor<f32>); 2],
     /// Key tiles per segment.
     tiles: usize,
+    /// Split-K far attention (`attention_prefill_far_split` +
+    /// `attention_far_merge` per segment); `GROUT_INKLING_FAR_SPLIT=0`
+    /// chains `attention_prefill_far` through the segments instead.
+    far_split: bool,
+    /// Partial states of the far splits (`part_rows` rows of
+    /// `[heads(, 128)]`): splits x query blocks x `PREFILL_ATTN_BM` rows
+    /// must fit. `part_acc` (and `st[1]`'s accumulator) are views of
+    /// `b.expert_out`.
+    part_m: DTensor<f32>,
+    part_l: DTensor<f32>,
+    part_acc: DTensor<f32>,
+    part_rows: usize,
+    /// Resident far-attention CTAs the GPU holds at once (2 per SM).
+    far_slots: usize,
+    /// `GROUT_INKLING_FAR_Z`: a fixed split count (tests, tuning).
+    force_splits: Option<usize>,
+}
+
+/// Host copy of `kernels::far_end`: far key tiles of a query block starting
+/// at position `p_min`.
+fn far_end_tiles(p_min: usize) -> usize {
+    (p_min + 1).saturating_sub(REL_EXTENT) / PREFILL_ATTN_BN
+}
+
+/// Splits for the far attention of `nqb` query blocks over at most
+/// `far_tiles` key tiles: the count that minimizes (waves of `slots`
+/// resident CTAs) x (tiles per CTA + ~2 tiles of fixed cost), within
+/// `max_splits`.
+fn far_splits(nqb: usize, far_tiles: usize, slots: usize, max_splits: usize) -> usize {
+    let ctas = nqb * NUM_HEADS;
+    let cost = |z: usize| ctas.saturating_mul(z).div_ceil(slots) * (far_tiles.div_ceil(z) + 2);
+    (1..=max_splits.min(far_tiles).max(1)).min_by_key(|&z| (cost(z), z)).unwrap_or(1)
 }
 
 fn ngram_from_env(var: &str, default: Option<usize>) -> Result<Option<usize>> {
@@ -1362,18 +1393,53 @@ impl InklingEngine {
         );
         let kv8_stub = kv8_set(ATTN_BN, false)?;
         let kv_seg = {
+            let far_split = std::env::var("GROUT_INKLING_FAR_SPLIT").map_or(true, |v| v != "0");
             let seg_keys = kv_seg_keys()?;
             let keys = if kv_int8 { seg_keys.min(max_seq.next_multiple_of(ATTN_BN)) } else { ATTN_BN };
             // cuTile checks every partition against the grid, so the state
             // is full size even when no segment ever spills into it.
             let rows = t_max.next_multiple_of(PREFILL_ATTN_BM);
+            // The far splits' partial accumulators and the second running
+            // state's accumulator live in `b.expert_out` (only live inside
+            // the MoE, never during attention): at least `6 * t_max` rows
+            // of `[heads, 128]` f32, `rows` of them for the state.
+            let eo_rows = b.expert_out.size() / (NUM_HEADS * HEAD_DIM);
+            let part_rows = if far_split { (eo_rows - rows) / PREFILL_ATTN_BM * PREFILL_ATTN_BM } else { PREFILL_ATTN_BM };
+            ensure!(!far_split || part_rows >= rows, "far-split partials do not fit in expert_out");
+            // SAFETY: `b.expert_out` outlives the views (both owned by the
+            // engine), and `part_rows + rows <= eo_rows`.
+            let eo_view = |row0: usize, n: usize| -> DTensor<f32> {
+                Arc::new(unsafe {
+                    Tensor::<f32>::borrow_raw_parts(
+                        dptr(&b.expert_out) + (row0 * NUM_HEADS * HEAD_DIM * 4) as u64,
+                        b.expert_out.context().clone(),
+                        vec![n as i32, NUM_HEADS as i32, HEAD_DIM as i32],
+                        vec![(NUM_HEADS * HEAD_DIM) as i32, HEAD_DIM as i32, 1],
+                    )
+                })
+            };
+            let sms = Context::new(0)
+                .and_then(|c| c.multiprocessor_count())
+                .map_err(|e| anyhow!("SM count: {e:?}"))? as usize;
             KvSegments {
                 k: zeros_f16(&[NUM_KV_HEADS, keys, HEAD_DIM])?,
                 v: zeros_f16(&[NUM_KV_HEADS, keys, HEAD_DIM])?,
-                m: zeros_f32(&[rows, NUM_HEADS])?,
-                l: zeros_f32(&[rows, NUM_HEADS])?,
-                acc: zeros_f32(&[rows, NUM_HEADS, HEAD_DIM])?,
+                st: [
+                    (zeros_f32(&[rows, NUM_HEADS])?, zeros_f32(&[rows, NUM_HEADS])?, zeros_f32(&[rows, NUM_HEADS, HEAD_DIM])?),
+                    (
+                        zeros_f32(&[rows, NUM_HEADS])?,
+                        zeros_f32(&[rows, NUM_HEADS])?,
+                        if far_split { eo_view(part_rows, rows) } else { zeros_f32(&[rows, NUM_HEADS, HEAD_DIM])? },
+                    ),
+                ],
                 tiles: seg_keys / ATTN_BN,
+                far_split,
+                part_m: zeros_f32(&[part_rows, NUM_HEADS])?,
+                part_l: zeros_f32(&[part_rows, NUM_HEADS])?,
+                part_acc: if far_split { eo_view(0, part_rows) } else { zeros_f32(&[part_rows, NUM_HEADS, HEAD_DIM])? },
+                part_rows,
+                far_slots: 2 * sms,
+                force_splits: std::env::var("GROUT_INKLING_FAR_Z").ok().and_then(|v| v.parse().ok()),
             }
         };
         let mut kv = Vec::with_capacity(n_cache);
@@ -2766,33 +2832,115 @@ impl InklingEngine {
             // chunk's first position.
             let seg = &self.kv_seg;
             let seg_tiles = seg.tiles;
+            let nqb = t.div_ceil(PREFILL_ATTN_BM);
+            // Global layers: the far key tiles (all visible, past the
+            // relative-bias extent) in mask-free kernels first, split along
+            // keys (`far_split`) or chained through each segment.
+            let far_tiles = if sliding { 0 } else { far_end_tiles(self.pos + (nqb - 1) * PREFILL_ATTN_BM) };
+            let near_lo = if sliding { 0 } else { far_end_tiles(self.pos) };
             let segments: Vec<(usize, usize)> = if k8.on {
                 let tiles = (self.pos + t - 1) / PREFILL_ATTN_BN + 1;
                 (0..tiles).step_by(seg_tiles).map(|s0| (s0, (s0 + seg_tiles).min(tiles))).collect()
             } else {
                 vec![(0, 1 << 23)]
             };
+            // The running state lives in one of two buffer sets (`cur`):
+            // `attention_far_merge` reads one and writes the other. Far
+            // splits fill partial-state slots, merged into the running
+            // state only when the slots run out or a near kernel needs it
+            // (fewer launches per segment, which short appends at depth
+            // are bound by).
+            let mut started = false;
+            let mut cur = 0usize;
+            let mut slots = 0usize;
+            let max_slots = seg.part_rows / (nqb * PREFILL_ATTN_BM);
+            let flush = |slots: &mut usize, cur: &mut usize, started: &mut bool| -> Result<()> {
+                if *slots == 0 {
+                    return Ok(());
+                }
+                let (i, o) = (&seg.st[*cur], &seg.st[1 - *cur]);
+                unsafe {
+                    attention_far_merge(
+                        &*seg.part_m,
+                        &*seg.part_l,
+                        &*seg.part_acc,
+                        hint_free(*slots),
+                        hint_free(nqb),
+                        &*i.0,
+                        &*i.1,
+                        &*i.2,
+                        &*o.0,
+                        &*o.1,
+                        &*o.2,
+                        (!*started) as i32,
+                    )
+                    .generics(vec![PREFILL_ATTN_BM.to_string()])
+                    .grid((nqb as u32, NUM_HEADS as u32, 1))
+                    .execute(ctx)
+                }
+                .map_err(kerr("attention_far_merge"))?;
+                *cur = 1 - *cur;
+                *started = true;
+                *slots = 0;
+                Ok(())
+            };
             for (i, &(s0, s1)) in segments.iter().enumerate() {
+                let last = i + 1 == segments.len();
+                let far = s0 < far_tiles;
+                let near = s1 > near_lo || last;
+                if !far && !near {
+                    continue;
+                }
                 let (kd, vd, off) = if k8.on {
-                    for (dst, codes, scales) in [(&seg.k, &k8.k, &k8.ks), (&seg.v, &k8.v, &k8.vs)] {
-                        unsafe {
-                            kv_dequant(&**dst, &**codes, &**scales, hint_free(s0))
-                                .generics(vec![PREFILL_ATTN_BN.to_string()])
-                                .grid((NUM_KV_HEADS as u32, (s1 - s0) as u32, 1))
-                                .execute(ctx)
-                        }
-                        .map_err(kerr("kv_dequant"))?;
+                    unsafe {
+                        kv_dequant_kv(&*seg.k, &*seg.v, &*k8.k, &*k8.ks, &*k8.v, &*k8.vs, hint_free(s0))
+                            .generics(vec![PREFILL_ATTN_BN.to_string()])
+                            .grid((NUM_KV_HEADS as u32, (s1 - s0) as u32, 1))
+                            .execute(ctx)
                     }
+                    .map_err(kerr("kv_dequant_kv"))?;
                     (&seg.k, &seg.v, s0)
                 } else {
                     (kc, vc, 0)
                 };
-                // Global layers: the far key tiles (all visible, past the
-                // relative-bias extent) in a mask-free kernel first.
-                let nqb = t.div_ceil(PREFILL_ATTN_BM);
-                let far_last = (self.pos + (nqb - 1) * PREFILL_ATTN_BM + 1).saturating_sub(REL_EXTENT) / PREFILL_ATTN_BN;
-                let far = !sliding && far_last > s0;
-                if far {
+                if far && seg.far_split {
+                    let span = far_tiles.min(s1) - s0;
+                    let z = match seg.force_splits {
+                        Some(z) => z.clamp(1, max_slots),
+                        None => far_splits(nqb, span, seg.far_slots, max_slots),
+                    };
+                    let per = span.div_ceil(z);
+                    let z = span.div_ceil(per);
+                    if slots + z > max_slots {
+                        flush(&mut slots, &mut cur, &mut started)?;
+                    }
+                    unsafe {
+                        attention_prefill_far_split(
+                            &*self.b.q16,
+                            &**kd,
+                            &**vd,
+                            &*self.b.pos,
+                            group,
+                            REL_EXTENT as i32,
+                            scale,
+                            hint_free(off),
+                            hint_free(s0),
+                            hint_free(s1),
+                            hint_free(per),
+                            hint_free(slots),
+                            hint_free(nqb),
+                            &*seg.part_m,
+                            &*seg.part_l,
+                            &*seg.part_acc,
+                        )
+                        .generics(vec![PREFILL_ATTN_BM.to_string(), PREFILL_ATTN_BN.to_string()])
+                        .grid((nqb as u32, NUM_HEADS as u32, z as u32))
+                        .execute(ctx)
+                    }
+                    .map_err(kerr("attention_prefill_far_split"))?;
+                    slots += z;
+                } else if far {
+                    let st = &seg.st[cur];
                     unsafe {
                         attention_prefill_far(
                             &*self.b.q16,
@@ -2805,16 +2953,23 @@ impl InklingEngine {
                             hint_free(off),
                             hint_free(s0),
                             hint_free(s1),
-                            &*seg.m,
-                            &*seg.l,
-                            &*seg.acc,
-                            (i == 0) as i32,
+                            &*st.0,
+                            &*st.1,
+                            &*st.2,
+                            (!started) as i32,
                         )
                         .generics(vec![PREFILL_ATTN_BM.to_string(), PREFILL_ATTN_BN.to_string()])
                         .grid((nqb as u32, NUM_HEADS as u32, 1))
                         .execute(ctx)
                     }
                     .map_err(kerr("attention_prefill_far"))?;
+                    started = true;
+                }
+                if near {
+                    flush(&mut slots, &mut cur, &mut started)?;
+                }
+                if !near {
+                    continue;
                 }
                 unsafe {
                     attention_prefill(
@@ -2837,21 +2992,22 @@ impl InklingEngine {
                         hint_free(off),
                         hint_free(s0),
                         hint_free(s1),
-                        &*seg.m,
-                        &*seg.l,
-                        &*seg.acc,
-                        (i == 0 && !far) as i32,
-                        (i + 1 == segments.len()) as i32,
+                        &*seg.st[cur].0,
+                        &*seg.st[cur].1,
+                        &*seg.st[cur].2,
+                        (!started) as i32,
+                        last as i32,
                         (!sliding) as i32,
                     )
                     .generics(vec![
                         PREFILL_ATTN_BM.to_string(),
                         PREFILL_ATTN_BN.to_string(),
                     ])
-                    .grid((t.div_ceil(PREFILL_ATTN_BM) as u32, NUM_HEADS as u32, 1))
+                    .grid((nqb as u32, NUM_HEADS as u32, 1))
                     .execute(ctx)
                 }
                 .map_err(kerr("attention_prefill"))?;
+                started = true;
             }
         } else {
             let splits = if sliding {

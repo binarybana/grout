@@ -112,6 +112,65 @@ struct Args {
     /// Agentic modes to run (comma separated: replay, reuse).
     #[arg(long, value_delimiter = ',', default_value = "replay,reuse")]
     modes: Vec<String>,
+
+    /// Depth sweep in one session (see `sweep_main`): fill to each `-d`
+    /// depth in `--fill-piece` pieces (each piece timed: cold prefill t/s
+    /// vs depth), and at each depth time an append of every `-p` size
+    /// (feed + next token, as a reused agent session sees it). Appends stay
+    /// in the context, so later depths include them.
+    #[arg(long)]
+    sweep: bool,
+
+    /// `--sweep`: tokens per timed fill piece.
+    #[arg(long, default_value_t = 16384)]
+    fill_piece: usize,
+
+    /// Load the DSpark draft head (prefill then also writes its context,
+    /// as the server does by default).
+    #[arg(long)]
+    mtp: bool,
+}
+
+/// `--sweep`: one session filled to each depth of `-d` (ascending) with
+/// timed pieces, and timed appends of each `-p` size at every depth.
+fn sweep_main(args: &Args, engine: &mut InklingEngine, rng: &mut StdRng, vocab: usize) -> Result<()> {
+    let mut depths = args.n_depth.clone();
+    depths.sort_unstable();
+    println!("| kind | tokens | at depth | ms | t/s |");
+    println!("| --- | --: | --: | --: | --: |");
+    engine.reset()?;
+    for &d in &depths {
+        while engine.pos() < d {
+            let n = args.fill_piece.min(d - engine.pos());
+            let at = engine.pos();
+            let toks = random_tokens(rng, n, vocab);
+            let t0 = Instant::now();
+            engine.feed(&toks)?;
+            let s = t0.elapsed().as_secs_f64();
+            println!("| fill | {n} | {at} | {:.1} | {:.0} |", s * 1e3, n as f64 / s);
+        }
+        // `GROUT_BENCH_PROFILE=1`: profile only the appends at the deepest
+        // depth (nsys --capture-range=cudaProfilerApi).
+        let profile = std::env::var("GROUT_BENCH_PROFILE").is_ok_and(|v| v == "1") && Some(&d) == depths.last();
+        if profile {
+            cudarc::driver::profiler_start()?;
+        }
+        for &a in &args.n_prompt {
+            for _ in 0..args.reps {
+                let at = engine.pos();
+                let toks = random_tokens(rng, a.max(1), vocab);
+                let t0 = Instant::now();
+                engine.feed(&toks)?;
+                let _ = engine.next_token()?;
+                let s = t0.elapsed().as_secs_f64();
+                println!("| append | {a} | {at} | {:.1} | {:.0} |", s * 1e3, a as f64 / s);
+            }
+        }
+        if profile {
+            cudarc::driver::profiler_stop()?;
+        }
+    }
+    Ok(())
 }
 
 fn random_tokens(rng: &mut StdRng, n: usize, vocab: usize) -> Vec<u32> {
@@ -421,6 +480,9 @@ fn main() -> Result<()> {
     let deepest = args.n_depth.iter().copied().max().unwrap_or(0);
     let needed = if args.spec {
         16384
+    } else if args.sweep {
+        let appends: usize = args.n_prompt.iter().map(|&a| a.max(1)).sum::<usize>() * args.reps * args.n_depth.len();
+        deepest + appends + 16
     } else if args.agentic {
         let turn = args.n_prompt.iter().copied().max().unwrap_or(0).max(1)
             + args.n_gen.iter().copied().max().unwrap_or(0).max(1);
@@ -432,6 +494,12 @@ fn main() -> Result<()> {
     let mut engine = InklingEngine::load(&args.model, max_seq, args.prefill_chunk)?;
     let vocab = engine.config().text.unpadded_vocab_size;
     let mut rng = StdRng::seed_from_u64(args.seed);
+    if args.mtp && !args.spec {
+        engine.load_mtp()?;
+    }
+    if args.sweep {
+        return sweep_main(&args, &mut engine, &mut rng, vocab);
+    }
     if args.spec {
         return spec_main(&args, &mut engine);
     }

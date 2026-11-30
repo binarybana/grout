@@ -11,7 +11,8 @@ use cutile::cuda_core::{Context, Stream, f4e2m1fnx2, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use cutile::tile_kernel::TileKernel;
 use grout::inkling::kernels::{
-    load_bf16_to_f16, load_bf16_to_q8, attention_merge_grouped, attention_prefill, attention_prefill_far, attention_split_grouped, logits_select, moe_up_mxfp8,
+    load_bf16_to_f16, load_bf16_to_q8, attention_far_merge, attention_merge_grouped, attention_prefill, attention_prefill_far,
+    attention_prefill_far_split, attention_split_grouped, logits_select, moe_up_mxfp8,
     moe_up_nvfp4, q_post, route_topk, select_reduce,
 };
 use std::sync::Arc;
@@ -405,6 +406,244 @@ fn prefill_attention_matches_host() -> Result<()> {
         }
         // P is rounded to f16 for the PV MMA.
         assert!(worst < 5e-3, "window={window} ring={ringed} split={split}: max abs err {worst}");
+    }
+    Ok(())
+}
+
+/// Split-K far attention as the engine runs it on a global layer: per key
+/// segment, `attention_prefill_far_split` (every split count from 1 to one
+/// split per tile, empty splits included) and `attention_far_merge` into
+/// the running state, then the near tiles in `attention_prefill`.
+#[test]
+fn prefill_attention_far_split_matches_host() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    // 140 queries at 2960..3100: far_end runs 30..32 tiles across the blocks.
+    let (t_len, t_max, pos0, max_seq) = (140usize, 192usize, 2960usize, 3200usize);
+    let q = round16(&lcg(51, t_max * NH * HD, 0.6));
+    let k = lcg(52, NKV * max_seq * HD, 0.6);
+    let v = lcg(53, NKV * max_seq * HD, 1.0);
+    let rel = lcg(54, t_max * NH * REL, 2.0);
+    let qs = lcg(55, t_max * QS_COLS, 3.0);
+    let (kq, vq) = (q8_kv(&k).2, q8_kv(&v).2);
+    let (kd, vd) = (up(&s, f16v(&kq), &[NKV, max_seq, HD])?, up(&s, f16v(&vq), &[NKV, max_seq, HD])?);
+    let nqb = t_len.div_ceil(64);
+    let rows_p = t_max.next_multiple_of(64);
+    let far_end = |p: usize| (p + 1).saturating_sub(REL) / 64;
+    let far_tiles = far_end(pos0 + (nqb - 1) * 64);
+    let near_lo = far_end(pos0);
+    let total = (pos0 + t_len - 1) / 64 + 1;
+    let max_z = far_tiles + 3;
+    let part_rows = max_z * nqb * 64;
+    let mk = || -> Result<_> {
+        Ok((
+            Arc::new(api::zeros::<f32>(&[rows_p, NH]).sync_on(&s)?),
+            Arc::new(api::zeros::<f32>(&[rows_p, NH]).sync_on(&s)?),
+            Arc::new(api::zeros::<f32>(&[rows_p, NH, HD]).sync_on(&s)?),
+        ))
+    };
+    let sts = [mk()?, mk()?];
+    let p_m = Arc::new(api::zeros::<f32>(&[part_rows, NH]).sync_on(&s)?);
+    let p_l = Arc::new(api::zeros::<f32>(&[part_rows, NH]).sync_on(&s)?);
+    let p_acc = Arc::new(api::zeros::<f32>(&[part_rows, NH, HD]).sync_on(&s)?);
+    let qd = up(&s, f16v(&q), &[t_max, NH, HD])?;
+    let posd = up(&s, vec![pos0 as i32], &[1])?;
+    let mut want = vec![0f32; t_len * NH * HD];
+    for t in 0..t_len {
+        for h in 0..NH {
+            want[(t * NH + h) * HD..][..HD].copy_from_slice(&host_attention(&q, &kq, &vq, &rel, &qs, max_seq, t, h, pos0, 0));
+        }
+    }
+    // Segment `[s0, s1)` of a cache as the engine's scratch: its tiles
+    // from row 0, read with `tile_off = s0`.
+    let seg_rows = 24 * 64;
+    let scratch = |c: &[f32], s0: usize, s1: usize| -> Result<Arc<Tensor<f16>>> {
+        let mut v = vec![0f32; NKV * seg_rows * HD];
+        for h in 0..NKV {
+            let src = &c[(h * max_seq + s0 * 64) * HD..(h * max_seq + s1 * 64) * HD];
+            v[h * seg_rows * HD..][..src.len()].copy_from_slice(src);
+        }
+        up(&s, f16v(&v), &[NKV, seg_rows, HD])
+    };
+    // One segment over the whole cache, three (the middle one straddling
+    // far_end), and 16-tile segments in engine-style scratch.
+    let tiled: Vec<(usize, usize)> = (0..total).step_by(16).map(|s0| (s0, (s0 + 16).min(total))).collect();
+    for (segments, scr) in [(vec![(0usize, total)], false), (vec![(0, 11), (11, 31), (31, total)], false), (tiled, true)] {
+        for z0 in [1usize, 2, 3, 7, far_tiles + 3] {
+            let mut started = false;
+            let mut cur = 0usize;
+            let out = Arc::new(api::zeros::<f16>(&[t_max, NH * HD]).sync_on(&s)?);
+            for (i, &(s0, s1)) in segments.iter().enumerate() {
+                let last = i + 1 == segments.len();
+                let (kd, vd, off) =
+                    if scr { (scratch(&kq, s0, s1)?, scratch(&vq, s0, s1)?, s0) } else { (kd.clone(), vd.clone(), 0) };
+                if s0 < far_tiles {
+                    let span = far_tiles.min(s1) - s0;
+                    let per = span.div_ceil(z0.min(span));
+                    let z = if z0 > span { z0 } else { span.div_ceil(per) };
+                    unsafe {
+                        attention_prefill_far_split(
+                            qd.clone(), kd.clone(), vd.clone(), posd.clone(),
+                            (NH / NKV) as i32, REL as i32, 1.0 / (HD as f32).sqrt(), off as f32, s0 as f32, s1 as f32,
+                            per as f32, 0.0, nqb as f32, p_m.clone(), p_l.clone(), p_acc.clone(),
+                        )
+                        .generics(vec!["64".to_string(), "64".to_string()])
+                        .grid((nqb as u32, NH as u32, z as u32))
+                        .sync_on(&s)?;
+                        attention_far_merge(
+                            p_m.clone(), p_l.clone(), p_acc.clone(), z as f32, nqb as f32,
+                            sts[cur].0.clone(), sts[cur].1.clone(), sts[cur].2.clone(),
+                            sts[1 - cur].0.clone(), sts[1 - cur].1.clone(), sts[1 - cur].2.clone(), (!started) as i32,
+                        )
+                        .generics(vec!["64".to_string()])
+                        .grid((nqb as u32, NH as u32, 1))
+                        .sync_on(&s)?;
+                    }
+                    started = true;
+                    cur = 1 - cur;
+                }
+                if !(s1 > near_lo || last) {
+                    continue;
+                }
+                unsafe {
+                    attention_prefill(
+                        out.clone(), qd.clone(), kd.clone(), vd.clone(),
+                        up(&s, rel.clone(), &[t_max, NH, REL])?, up(&s, qs.clone(), &[t_max, QS_COLS])?, posd.clone(),
+                        t_len as f32, 0, (NH / NKV) as i32, NH as i32, REL as i32, (QS_GATE / HD) as i32, QS_SINK as i32,
+                        1.0 / (HD as f32).sqrt(), NO_RING, off as f32, s0 as f32, s1 as f32,
+                        sts[cur].0.clone(), sts[cur].1.clone(), sts[cur].2.clone(), (!started) as i32, last as i32, 1,
+                    )
+                    .generics(vec!["64".to_string(), "64".to_string()])
+                    .grid((nqb as u32, NH as u32, 1))
+                    .sync_on(&s)?;
+                }
+                started = true;
+            }
+            let got: Vec<f32> = out.to_host_vec().sync_on(&s)?.iter().map(|x| x.to_f32()).collect();
+            let worst = max_abs_diff(&got[..t_len * NH * HD], &want);
+            assert!(worst < 5e-3, "segments={segments:?} scratch={scr} splits={z0}: max abs err {worst}");
+        }
+    }
+    Ok(())
+}
+
+/// Engine-sized split-K far attention (32 query blocks, 16-tile scratch
+/// segments at ~20K depth) against the chained far kernel: same output.
+#[test]
+fn far_split_matches_chained_at_engine_shapes() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let (t_len, t_max, pos0) = (2048usize, 2048usize, 20000usize);
+    let max_seq = (pos0 + t_len).next_multiple_of(64);
+    // Peaked queries (scores far apart, so the softmax rescaling between
+    // states matters), no bias; value channel `c` is 1 on keys of tiles
+    // `jt % 128 == c`, so a missed or doubled tile shows clearly.
+    let qscale: f32 = std::env::var("FAR_TEST_QSCALE").ok().map_or(8.0, |v| v.parse().unwrap());
+    let q = round16(&lcg(61, t_max * NH * HD, qscale));
+    let kq = round16(&lcg(62, NKV * max_seq * HD, 0.6));
+    let vq: Vec<f32> = (0..NKV * max_seq * HD).map(|i| if (i / HD % max_seq / 64) % HD == i % HD { 1.0 } else { 0.0 }).collect();
+    let rel = vec![0f32; t_max * NH * REL];
+    let qs = lcg(65, t_max * QS_COLS, 3.0);
+    let nqb = t_len.div_ceil(64);
+    let far_end = |p: usize| (p + 1).saturating_sub(REL) / 64;
+    let far_tiles = far_end(pos0 + (nqb - 1) * 64);
+    let near_lo = far_end(pos0);
+    let total = (pos0 + t_len - 1) / 64 + 1;
+    let seg = 16usize;
+    let seg_rows = seg * 64;
+    let part_rows = 8 * nqb * 64;
+    let z0s = |n: usize| -> Result<Arc<Tensor<f32>>> { Ok(Arc::new(api::zeros::<f32>(&[n, NH]).sync_on(&s)?)) };
+    let mk = || -> Result<_> { Ok((z0s(t_max)?, z0s(t_max)?, Arc::new(api::zeros::<f32>(&[t_max, NH, HD]).sync_on(&s)?))) };
+    let sts = [mk()?, mk()?];
+    let (p_m, p_l) = (z0s(part_rows)?, z0s(part_rows)?);
+    let p_acc = Arc::new(api::zeros::<f32>(&[part_rows, NH, HD]).sync_on(&s)?);
+    let qd = up(&s, f16v(&q), &[t_max, NH, HD])?;
+    let posd = up(&s, vec![pos0 as i32], &[1])?;
+    let reld = up(&s, rel.clone(), &[t_max, NH, REL])?;
+    let qsd = up(&s, qs.clone(), &[t_max, QS_COLS])?;
+    let sk = Arc::new(api::zeros::<f16>(&[NKV, seg_rows, HD]).sync_on(&s)?);
+    let sv = Arc::new(api::zeros::<f16>(&[NKV, seg_rows, HD]).sync_on(&s)?);
+    let (kfull, vfull) = (up(&s, f16v(&kq), &[NKV, max_seq, HD])?, up(&s, f16v(&vq), &[NKV, max_seq, HD])?);
+    let mut outs = Vec::new();
+    for z0 in [1usize, 101, 2, 3, 102, 103] {
+        let out = Arc::new(api::zeros::<f16>(&[t_max, NH * HD]).sync_on(&s)?);
+        let mut started = false;
+        let mut cur = 0usize;
+        for s0 in (0..total).step_by(seg) {
+            let s1 = (s0 + seg).min(total);
+            let last = s1 == total;
+            // Scratch: copy tiles [s0, s1) of the full cache (device copy).
+            for (dst, src) in [(&sk, &kfull), (&sv, &vfull)] {
+                for h in 0..NKV {
+                    let n = (s1 - s0) * 64 * HD;
+                    unsafe {
+                        cutile::cuda_core::memcpy_dtod_async::<f16>(
+                            dst.device_pointer().cu_deviceptr() + ((h * seg_rows * HD) * 2) as u64,
+                            src.device_pointer().cu_deviceptr() + ((h * max_seq + s0 * 64) * HD * 2) as u64,
+                            n,
+                            &s,
+                        )?;
+                    }
+                }
+            }
+            if s0 < far_tiles {
+                let span = far_tiles.min(s1) - s0;
+                if z0 == 1 {
+                    unsafe {
+                        attention_prefill_far(
+                            qd.clone(), sk.clone(), sv.clone(), posd.clone(), (NH / NKV) as i32, REL as i32,
+                            1.0 / (HD as f32).sqrt(), s0 as f32, s0 as f32, s1 as f32,
+                            sts[cur].0.clone(), sts[cur].1.clone(), sts[cur].2.clone(), (!started) as i32,
+                        )
+                        .generics(vec!["64".to_string(), "64".to_string()])
+                        .grid((nqb as u32, NH as u32, 1))
+                        .sync_on(&s)?;
+                    }
+                } else {
+                    let per = span.div_ceil(z0 % 100);
+                    let z = span.div_ceil(per);
+                    unsafe {
+                        attention_prefill_far_split(
+                            qd.clone(), sk.clone(), sv.clone(), posd.clone(), (NH / NKV) as i32, REL as i32,
+                            1.0 / (HD as f32).sqrt(), s0 as f32, s0 as f32, s1 as f32, per as f32, 0.0, nqb as f32,
+                            p_m.clone(), p_l.clone(), p_acc.clone(),
+                        )
+                        .generics(vec!["64".to_string(), "64".to_string()])
+                        .grid((nqb as u32, NH as u32, z as u32))
+                        .sync_on(&s)?;
+                        attention_far_merge(
+                            p_m.clone(), p_l.clone(), p_acc.clone(), z as f32, nqb as f32,
+                            sts[cur].0.clone(), sts[cur].1.clone(), sts[cur].2.clone(),
+                            sts[1 - cur].0.clone(), sts[1 - cur].1.clone(), sts[1 - cur].2.clone(), (!started) as i32,
+                        )
+                        .generics(vec!["64".to_string()])
+                        .grid((nqb as u32, NH as u32, 1))
+                        .sync_on(&s)?;
+                    }
+                    cur = 1 - cur;
+                }
+                started = true;
+            }
+            if !(s1 > near_lo || last) {
+                continue;
+            }
+            unsafe {
+                attention_prefill(
+                    out.clone(), qd.clone(), sk.clone(), sv.clone(), reld.clone(), qsd.clone(), posd.clone(),
+                    t_len as f32, 0, (NH / NKV) as i32, NH as i32, REL as i32, (QS_GATE / HD) as i32, QS_SINK as i32,
+                    1.0 / (HD as f32).sqrt(), NO_RING, s0 as f32, s0 as f32, s1 as f32,
+                    sts[cur].0.clone(), sts[cur].1.clone(), sts[cur].2.clone(), (!started) as i32, last as i32, 1,
+                )
+                .generics(vec!["64".to_string(), "64".to_string()])
+                .grid((nqb as u32, NH as u32, 1))
+                .sync_on(&s)?;
+            }
+            started = true;
+        }
+        let got: Vec<f32> = out.to_host_vec().sync_on(&s)?.iter().map(|x| x.to_f32()).collect();
+        outs.push(got);
+    }
+    for (i, o) in outs.iter().enumerate().skip(1) {
+        let worst = o.iter().zip(&outs[0]).map(|(a, b)| (a - b).abs() / b.abs().max(1e-4)).fold(0f32, f32::max);
+        assert!(worst < 1e-2, "split variant {i}: max rel diff vs chained {worst}");
     }
     Ok(())
 }
