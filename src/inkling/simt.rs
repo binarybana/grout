@@ -267,9 +267,11 @@ pub fn describe_path() -> String {
     let list = |v: &[&str]| if v.is_empty() { "off".to_string() } else { v.join(",") };
     match ptx_source() {
         Some((_, origin)) => format!(
-            "inkling: cuda-oxide kernels ({origin} PTX): fusion {}, SIMT GEMVs {}",
+            "inkling: cuda-oxide kernels ({origin} PTX): fusion {}, SIMT GEMVs {}, expert guess {:?}, gate2 {}",
             list(&fl),
-            list(&gl)
+            list(&gl),
+            guess_mode(),
+            gate2_on()
         ),
         None => "inkling: no cuda-oxide PTX (built without the oxide-kernels feature or \
                  cargo-oxide); decode glue and GEMVs on the cuTile kernels"
@@ -286,6 +288,10 @@ struct SimtModule {
     prepare: Arc<Function>,
     msg_gate: Arc<Function>,
     router: Arc<Function>,
+    router2: Arc<Function>,
+    gate_down: Arc<Function>,
+    gate_apply: Arc<Function>,
+    expert_prefetch: Arc<Function>,
 }
 
 fn simt_module() -> Result<&'static SimtModule> {
@@ -304,6 +310,10 @@ fn simt_module() -> Result<&'static SimtModule> {
                 prepare: f("prepare_k")?,
                 msg_gate: f("msg_gate_k")?,
                 router: f("router_k")?,
+                router2: f("router2_k")?,
+                gate_down: f("gate_down_k")?,
+                gate_apply: f("gate_apply_k")?,
+                expert_prefetch: f("expert_prefetch_k")?,
                 _module: module,
             })
         };
@@ -699,6 +709,8 @@ pub const MSG_GATE_MAX_ROWS: usize = 2;
 pub struct GateScratch {
     pub part: Arc<Tensor<f32>>,
     pub bar: Arc<Tensor<i32>>,
+    /// `gate_apply_k`'s per-row last-CTA counters.
+    pub cnt: Arc<Tensor<i32>>,
 }
 
 impl GateScratch {
@@ -706,7 +718,8 @@ impl GateScratch {
         use cutile::cuda_async::device_operation::DeviceOp;
         let part = cutile::api::zeros::<f32>(&[t_max, 64]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
         let bar = cutile::api::zeros::<i32>(&[t_max, 4]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
-        Ok(Self { part: Arc::new(part), bar: Arc::new(bar) })
+        let cnt = cutile::api::zeros::<i32>(&[t_max]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
+        Ok(Self { part: Arc::new(part), bar: Arc::new(bar), cnt: Arc::new(cnt) })
     }
 }
 
@@ -789,4 +802,186 @@ pub unsafe fn router(
     run(&m.router, "router_k", ctx, (16, t as u32, 1), 256, pdl, |b| {
         b.push_args((p(idx_out), p(w_out), p(logits), p(router), p(bias), p(xin), p(cnt), route_scale));
     })
+}
+
+/// `router2_k`: [`router`] for this visit plus the guess of the next
+/// visit's experts (its router `grouter` / `gbias` on this visit's MLP
+/// input `xin`) into `gidx` (`[t, 8]`; `gw`, `glogits` scratch; `gcnt` its
+/// own `[t]` counters).
+///
+/// # Safety
+/// As [`router`]; the guess buffers are written by the kernel.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn router2(
+    ctx: &ExecutionContext,
+    idx_out: &Tensor<i32>,
+    w_out: &Tensor<f32>,
+    logits: &Tensor<f32>,
+    router: &Tensor<cutile::core::f16>,
+    bias: &Tensor<f32>,
+    cnt: &Tensor<i32>,
+    gidx: u64,
+    gw: &Tensor<f32>,
+    glogits: &Tensor<f32>,
+    grouter: &Tensor<cutile::core::f16>,
+    gbias: &Tensor<f32>,
+    gcnt: &Tensor<i32>,
+    xin: &Tensor<cutile::core::f16>,
+    route_scale: f32,
+    t: usize,
+    pdl: bool,
+) -> Result<()> {
+    let m = simt_module()?;
+    run(&m.router2, "router2_k", ctx, (32, t as u32, 1), 256, pdl, |b| {
+        b.push_args((p(idx_out), p(w_out), p(logits), p(router), p(bias), p(cnt), gidx, p(gw), p(glogits), p(grouter), p(gbias), p(gcnt), p(xin), route_scale));
+    })
+}
+
+/// `expert_prefetch_k`: L2 prefetch of `n` experts listed at `gidx` (device
+/// `[rows, 8]` i32; expert `i` is entry `i % kpr` of row `i / kpr`), up to four per-expert ranges `(base, bytes)` (the
+/// expert's range starts at `base + e * bytes`; `bytes == 0` skips it).
+///
+/// # Safety
+/// The ranges must lie inside live allocations for every listed expert.
+pub unsafe fn expert_prefetch(ctx: &ExecutionContext, gidx: u64, n: usize, kpr: usize, ranges: [(u64, u64); 4], pdl: bool) -> Result<()> {
+    let m = simt_module()?;
+    let [r0, r1, r2, r3] = ranges;
+    run(&m.expert_prefetch, "expert_prefetch_k", ctx, (n as u32, 4, 1), 128, pdl, |b| {
+        b.push_args((gidx, r0.0, r1.0, r2.0, r3.0, r0.1 as u32, r1.1 as u32, r2.1 as u32, r3.1 as u32, kpr as u32));
+    })
+}
+
+/// `GROUT_INKLING_GUESS`: L2 prefetch of each decode visit's guessed
+/// experts (the visit's router on the previous visit's MLP input, Basalt's
+/// guess, `router2_k` beside the visit before's router), on its own stream
+/// so it streams while the glue before the experts runs (fork point:
+/// [`guess_at`]). `up` (gate/up weights + scales; the default with the
+/// cuda-oxide PTX), `all` (+ down: slower), `router` (only `router2_k`, no
+/// prefetch), `0` / `off` (cuBLAS router + `route_topk`, or `router_k` with
+/// `GROUT_INKLING_FUSE=route`). The prefetch needs the graph branches
+/// (`GROUT_INKLING_BRANCHES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guess {
+    Off,
+    /// `router2_k` only (the guess without the prefetch; for measuring).
+    Router,
+    Up,
+    All,
+}
+
+pub fn guess_mode() -> Guess {
+    static G: OnceLock<Guess> = OnceLock::new();
+    *G.get_or_init(|| match std::env::var("GROUT_INKLING_GUESS").unwrap_or_default().trim() {
+        "up" | "1" => Guess::Up,
+        "all" => Guess::All,
+        "router" => Guess::Router,
+        "" if ptx().is_some() => Guess::Up,
+        "" | "0" | "off" | "none" => Guess::Off,
+        v => {
+            eprintln!("inkling: GROUT_INKLING_GUESS: unknown value {v:?}");
+            Guess::Off
+        }
+    })
+}
+
+/// `GROUT_INKLING_GUESS_AT`: where the guess prefetch forks off, `qkv`
+/// (after the projections), `attn` (after the attention, default), `o`
+/// (after the output projection). 2026-11-30, tg128 d0/4K/32K t/s: qkv
+/// 238 / 222 / 200 (it slows the attention's KV reads), attn 245 / 232 /
+/// 209, o 242 / 229 / 207, no guess 235 / 223 / 202.
+pub fn guess_at() -> u32 {
+    static G: OnceLock<u32> = OnceLock::new();
+    *G.get_or_init(|| match std::env::var("GROUT_INKLING_GUESS_AT").unwrap_or_default().trim() {
+        "qkv" => 0,
+        "o" => 2,
+        _ => 1,
+    })
+}
+
+/// `GROUT_INKLING_GUESS_VERIFY`: the expert guess prefetch also for verify
+/// rounds of up to this many rows (default 4; 0: decode only). 2026-11-30
+/// at 2.6K: r2 6.06 -> 5.98 ms, r4 7.52 -> 7.45, r8 unchanged (8 rows),
+/// 16 experts in all (`GROUT_INKLING_GUESS_N=16`) slower at every size.
+pub fn guess_verify_rows() -> usize {
+    static G: OnceLock<usize> = OnceLock::new();
+    *G.get_or_init(|| std::env::var("GROUT_INKLING_GUESS_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
+
+/// `GROUT_INKLING_GUESS_N`: experts a verify round's guess prefetches in
+/// all (each row's best `n / rows`; default 8).
+pub fn guess_n() -> usize {
+    static G: OnceLock<usize> = OnceLock::new();
+    *G.get_or_init(|| std::env::var("GROUT_INKLING_GUESS_N").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+}
+
+/// The message gate as two launches (`gate_down_k`, then `gate_apply_k`
+/// with the norm done by the row's last CTA): same contract as [`msg_gate`]
+/// without grid barriers.
+///
+/// # Safety
+/// As [`msg_gate`].
+pub unsafe fn msg_gate2(
+    ctx: &ExecutionContext,
+    s: Slots,
+    down: &Tensor<cutile::core::f16>,
+    forget: &Tensor<f32>,
+    gain: &Tensor<f32>,
+    norm: Option<(&Tensor<cutile::core::f16>, usize)>,
+    g64: &Tensor<f32>,
+    scr: &GateScratch,
+    h_slot: usize,
+    m_slot: usize,
+    out_slot: usize,
+    eps: f32,
+    t: usize,
+    pdl: bool,
+) -> Result<()> {
+    let m = simt_module()?;
+    let (nw, blk, on) = match norm {
+        Some((w, b)) => (p(w), b as u32, 1u32),
+        None => (0u64, 0u32, 0u32),
+    };
+    let ld = down.shape()[1] as u32;
+    let tm = s.t_max as u32;
+    run(&m.gate_down, "gate_down_k", ctx, (64, t as u32, 1), 288, pdl, |b| {
+        b.push_args((p(s.st), p(down), p(g64), tm, h_slot as u32, m_slot as u32, ld, ld / 2, eps));
+    })?;
+    run(&m.gate_apply, "gate_apply_k", ctx, (64, t as u32, 1), 288, pdl, |b| {
+        b.push_args((
+            p(s.st),
+            p(s.xin),
+            p(forget),
+            p(gain),
+            nw,
+            p(g64),
+            p(&scr.part),
+            p(&scr.cnt),
+            tm,
+            h_slot as u32,
+            m_slot as u32,
+            out_slot as u32,
+            blk,
+            on,
+            eps,
+        ));
+    })
+}
+
+/// `GROUT_INKLING_GATE2`: the two-launch SIMT message gate ([`msg_gate2`])
+/// for per-row chunks. Default on with the PTX; `0` turns it off.
+pub fn gate2_on() -> bool {
+    static G: OnceLock<bool> = OnceLock::new();
+    *G.get_or_init(|| ptx().is_some() && std::env::var("GROUT_INKLING_GATE2").map_or(true, |v| v != "0"))
+}
+
+
+/// `GROUT_INKLING_PF_DOWN`: once a decode visit's experts are routed, an
+/// L2 prefetch of their down weights on
+/// the prefetch stream: it streams while the gate/up GEMV reads the guessed
+/// experts from L2. Default on (with the guess); `0` turns it off.
+/// 2026-11-30 tg128 d0 / 4K / 32K: 261.4 / 247.6 / 221.7 -> 266.9 / 252.6
+/// / 225.4. On 2-4 verify rows it lost 0.1 ms a round, so decode only.
+pub fn pf_down() -> bool {
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| std::env::var("GROUT_INKLING_PF_DOWN").map_or(true, |v| v != "0"))
 }

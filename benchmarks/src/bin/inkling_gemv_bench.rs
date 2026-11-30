@@ -330,6 +330,8 @@ fn moe_bench(s: &Arc<Stream>, args: &Args, configs: &[(usize, usize, usize)], it
         .collect::<Result<_>>()?;
     let act = zeros::<f16>(s, &[TOPK, I])?;
     let eout = zeros::<f32>(s, &[TOPK, H])?;
+    // MOE_SETS=1: the same experts every launch (they stay in L2).
+    let nsets: usize = std::env::var("MOE_SETS").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
     let up_bytes = (TOPK * up_rows * (H / 2 + H / 16)) as f64;
     let dn_bytes = (TOPK * dn_rows * (I / 2 + I / 16)) as f64;
     let up_bytes_m = (TOPK * up_rows * (H + H / 32)) as f64;
@@ -383,7 +385,7 @@ fn moe_bench(s: &Arc<Stream>, args: &Args, configs: &[(usize, usize, usize)], it
     }
     if !args.no_tile {
         let us = time_graph(s, iters, |ctx, i| unsafe {
-            let l = moe_up_mxfp8(&*act, &*x, &*order, &*idx_sets[i % 16], &*w13m, &*s13m, TOPK as i32, (up_rows / 64) as i32, (H / 256) as i32, 4.0, 25.0)
+            let l = moe_up_mxfp8(&*act, &*x, &*order, &*idx_sets[i % nsets], &*w13m, &*s13m, TOPK as i32, (up_rows / 64) as i32, (H / 256) as i32, 4.0, 25.0)
                 .generics(vec!["64".into(), "32".into(), "256".into(), "8".into(), "2".into()])
                 .grid((TOPK as u32, (up_rows / 64) as u32, 1));
             let l = if args.pdl { l.programmatic_dependent_launch() } else { l };
@@ -391,7 +393,7 @@ fn moe_bench(s: &Arc<Stream>, args: &Args, configs: &[(usize, usize, usize)], it
         })?;
         println!("| moe_up_mxfp8 | 64 x 256 lat2 | {us:.2} | {:.0} | |", up_bytes_m / us / 1e3);
         let us = time_graph(s, iters, |ctx, i| unsafe {
-            let l = moe_down_mxfp8(&*eout, &*act, &*order, &*idx_sets[i % 16], &*w2m, &*s2m, (dn_rows / 128) as i32, (I / 64) as i32)
+            let l = moe_down_mxfp8(&*eout, &*act, &*order, &*idx_sets[i % nsets], &*w2m, &*s2m, (dn_rows / 128) as i32, (I / 64) as i32)
                 .generics(vec!["128".into(), "64".into(), "2".into(), "2".into()])
                 .grid((TOPK as u32, (dn_rows / 128) as u32, 1));
             let l = if args.pdl { l.programmatic_dependent_launch() } else { l };
@@ -420,7 +422,7 @@ fn moe_bench(s: &Arc<Stream>, args: &Args, configs: &[(usize, usize, usize)], it
         for &warps in &args.simt_warps {
             let up = |ctx: &ExecutionContext, i: usize| unsafe {
                 simt_gemv::moe_up(
-                    ctx, ex(i), dptr(&act), dptr(&x), dptr(&idx_sets[i % 16]),
+                    ctx, ex(i), dptr(&act), dptr(&x), dptr(&idx_sets[i % nsets]),
                     TOPK, TOPK, up_rows, H, 4.0, 25.0, warps, args.pdl,
                 )
             };
@@ -436,7 +438,7 @@ fn moe_bench(s: &Arc<Stream>, args: &Args, configs: &[(usize, usize, usize)], it
             println!("| simt moe_up_{fmt} | w{warps} | {us:.2} | {:.0} | {:.1e} |", ub / us / 1e3, maxdiff(&got, &ref_act[fi]));
             let down = |ctx: &ExecutionContext, i: usize| unsafe {
                 simt_gemv::moe_down(
-                    ctx, exd, dptr(&eout), dptr(&act), dptr(&idx_sets[i % 16]),
+                    ctx, exd, dptr(&eout), dptr(&act), dptr(&idx_sets[i % nsets]),
                     TOPK, dn_rows, I, warps, args.pdl,
                 )
             };
@@ -466,7 +468,7 @@ fn moe_bench(s: &Arc<Stream>, args: &Args, configs: &[(usize, usize, usize)], it
             let us = time_graph(s, iters, |ctx, i| {
                 unsafe {
                     let l = moe_up_nvfp4(
-                        &*act, &*x, &*order, &*idx_sets[i % 16], &*w13, &*s13, &*g, TOPK as i32,
+                        &*act, &*x, &*order, &*idx_sets[i % nsets], &*w13, &*s13, &*g, TOPK as i32,
                         (up_rows / br) as i32, (H / bk) as i32, 4.0, 25.0,
                     )
                     .generics(gens.clone())
@@ -490,7 +492,7 @@ fn moe_bench(s: &Arc<Stream>, args: &Args, configs: &[(usize, usize, usize)], it
             let us = time_graph(s, iters, |ctx, i| {
                 unsafe {
                     let l = moe_down_nvfp4(
-                        &*eout, &*act, &*order, &*idx_sets[i % 16], &*w2, &*s2, &*g,
+                        &*eout, &*act, &*order, &*idx_sets[i % nsets], &*w2, &*s2, &*g,
                         (dn_rows / br) as i32, (I / bk) as i32,
                     )
                     .generics(gens.clone())

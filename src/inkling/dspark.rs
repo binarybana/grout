@@ -568,6 +568,16 @@ impl InklingEngine {
             .all(|(&w, &r)| w == 0 || r >= self.max_seq || end + VERIFY_ROWS <= pos + r - w)
     }
 
+    /// The draft's sliding-window rings, as `InklingEngine::ring_buffers`
+    /// lists them: K / V device bases, ring rows, window.
+    pub(super) fn draft_ring_buffers(&self) -> Vec<(u64, u64, usize, usize)> {
+        let Some(d) = &self.dspark else { return Vec::new() };
+        (0..MTP_LAYERS)
+            .filter(|&l| d.window[l] > 0 && d.ring[l] < self.max_seq)
+            .map(|l| (dptr(&d.cache[l].0), dptr(&d.cache[l].1), d.ring[l], d.window[l]))
+            .collect()
+    }
+
     /// Device memory the draft head keeps once loaded, and the transient
     /// extra `load_mtp` needs for the LM-head fold (f16 unembedding + f32
     /// result): weights (about the file size), folded head, RoPE tables, the
@@ -919,6 +929,62 @@ impl InklingEngine {
         spec[SPEC_CTX_POS] = pos0 as i32;
         self.upload_spec(spec, None, None)?;
         self.eager(|ctx| self.write_ctx_body(ctx, rows, SPEC_CTX_POS, sliding_from))
+    }
+
+    /// `feed` with the draft loaded: every chunk's forward (with taps) and
+    /// its draft-context write are enqueued without waiting on the host, as
+    /// in the plain `feed`, so the GPU runs the chunks back to back; one
+    /// sync at the end. Same kernels and arguments as `forward_chunk` +
+    /// `write_draft_context` per chunk (`GROUT_INKLING_FEED_SYNC=1`).
+    pub(super) fn feed_with_draft_context(&mut self, tokens: &[u32]) -> Result<()> {
+        let end = self.pos + tokens.len();
+        let window = self.dsp()?.window.iter().copied().max().unwrap_or(0);
+        let starts: Vec<i32> = (0..tokens.len()).step_by(self.t_max).map(|s| (self.pos + s) as i32).collect();
+        // Each chunk's `b.spec` (its context position), alive until the sync.
+        let specs: Vec<[i32; SPEC_SLOTS]> = starts
+            .iter()
+            .map(|&s| {
+                let mut sp = [0i32; SPEC_SLOTS];
+                sp.copy_from_slice(&self.spec_host[..SPEC_SLOTS]);
+                sp[SPEC_CTX_POS] = s;
+                sp[SPEC_FORCED_N] = 0;
+                sp
+            })
+            .collect();
+        let ctx = ExecutionContext::new(self.stream.clone());
+        let mut run = || -> Result<()> {
+            for ((chunk, start), spec) in tokens.chunks(self.t_max).zip(&starts).zip(&specs) {
+                let pos0 = self.pos;
+                // SAFETY: `tokens`, `starts` and `specs` outlive the sync below.
+                unsafe { self.enqueue_inputs(chunk, start)? };
+                self.note_kv_write(pos0 + chunk.len());
+                self.forward_body(&ctx, chunk.len(), FwdMode { taps: true, verify: false }, None)?;
+                unsafe {
+                    memcpy_htod_async(dptr(&self.b.spec), spec.as_ptr(), SPEC_SLOTS, &self.stream)
+                        .map_err(|e| anyhow!("spec H2D failed: {e:?}"))?;
+                }
+                let sliding_from = end.saturating_sub(window).saturating_sub(pos0);
+                self.write_ctx_body(&ctx, chunk.len(), SPEC_CTX_POS, sliding_from)?;
+                self.pos += chunk.len();
+                self.history.extend_from_slice(chunk);
+                self.parity ^= 1;
+            }
+            Ok(())
+        };
+        let te = Instant::now();
+        let ran = run();
+        let enq = te.elapsed();
+        let synced = self.sync();
+        if std::env::var("GROUT_PROMPT_TIMING").is_ok_and(|v| v == "1") {
+            eprintln!("feed: host enqueue {:.2} ms, total {:.2} ms", enq.as_secs_f64() * 1e3, te.elapsed().as_secs_f64() * 1e3);
+        }
+        drop(ctx);
+        ran?;
+        synced?;
+        if let Some(last) = specs.last() {
+            self.spec_host[..SPEC_SLOTS].copy_from_slice(last);
+        }
+        Ok(())
     }
 
     /// The draft forward and Markov sampling for the anchor in `b.ids[0]` at
@@ -1403,9 +1469,19 @@ impl InklingEngine {
         let t0 = Instant::now();
         let cached = self.resume(ids)?;
         let fed = ids.len() - cached;
+        let ta = Instant::now();
         self.feed(&ids[cached..])?;
+        let tb = Instant::now();
         self.take_snapshot()?;
         let mut anchor = self.next_token()?;
+        if std::env::var("GROUT_PROMPT_TIMING").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "prompt timing: {fed} fed at {cached}: resume {:.2} ms, feed {:.2} ms, snapshot+next {:.2} ms",
+                (ta - t0).as_secs_f64() * 1e3,
+                (tb - ta).as_secs_f64() * 1e3,
+                tb.elapsed().as_secs_f64() * 1e3
+            );
+        }
         if let Some(&r0) = self.spec_reference.as_ref().and_then(|r| r.first()) {
             anchor = r0;
         }

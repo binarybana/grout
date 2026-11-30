@@ -8,6 +8,12 @@ History.
 ## Open work
 
 Speed (details in the plan table under "Decode and verify breakdown"):
+- Depth-independent decode / verify costs (2026-11-30, section of that name
+  below): expert guess + L2 prefetch, routed down-weight prefetch, two-row
+  NVFP4 GEMVs, two-launch SIMT message gates, down weights before the PDL
+  wait. tg128 230 -> 266 t/s (d4096 219 -> 252, d32768 198 -> 225), verify
+  rounds -2.5 to -5% (plain step in the spec loop -13%). Left: post_attn (~5 us a visit), router into
+  post_attn, verify's dedup MoE and draft.
 - Whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV`, 2026-11-29, see
   "Whole-SIMT decode GEMVs" below): +7-12% decode, KL unchanged. On by
   default since build.rs builds and embeds the cuda-oxide PTX
@@ -30,6 +36,11 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   a fused W8A16 kernel has nothing to win (cuTile's ran 0.66x). f16
   accumulation (merged q/k/v launch) is +2-4% prefill but +5-15% mean KL, so
   it was not integrated; the kernels live in `inkling_dense_bench` only.
+- Prefill at depth (2026-11-30, "Long-context prefill: split-K far
+  attention" below): split-K far attention, 1.1-2.5x per append at 65-250K
+  (most for short appends). Left: short appends are host-launch-bound
+  (~2400 eager launches a chunk); f16-accumulate far attention is ~+13-19%
+  at 131-245K (lossy, under the 20% bar).
 - Router as a cuTile GEMV fused with `route_topk` (~0.1 ms). Plan item 8.
 - Tile <-> SIMT interop (prototype in jj change `vppswuyr`, workspace
   `../grout-simt`, not merged): works with PDL and graph capture but gives no
@@ -63,9 +74,15 @@ Features and capacity:
   estimate of the target's footprint ahead of `load_with_kv`); not done.
   Int8 for the global draft layer would add ~25K.
 - Device-side top-p / min-p (those requests still decode on the host path,
-  ~21% slower, without speculation).
+  ~21% slower, without speculation). Dropped for now (2026-11-30): the
+  user's pi sends plain temperature 1.
 - Batched decode across sessions (agentic plan item 6), shared-prefix
-  snapshots, free retries (snapshot at `len - 1`).
+  snapshots, free retries (snapshot at `len - 1`; since the ring backups
+  of 2026-11-30 a retry resumes at the previous turn's snapshot and
+  re-prefills only the last turn, see "Engine and server for agent loops").
+- Agent-loop replay benchmark: `scripts/agent_replay.sh` (History,
+  "Engine and server for agent loops"). Decode is ~72% of an agent
+  session's wall at T=1 and kernel-bound; TTFT ~26%, almost all GPU prefill.
 - Forced tokens / jump-forward and stop strings (agentic plan item 5).
 - Long-context decode (2026-11-30, History "Long-context decode / verify
   attention"): the int8 global attention is a cuda-oxide kernel at ~1.6
@@ -465,6 +482,142 @@ Remaining gap to Basalt (264 tok/s, ~3.8 ms): weight streaming (~3.9 ms at
 prepare into it), the loop controllers (~1 ms of `msg_gate_*` + norms on 24
 visits), and the router (cuBLAS, ~3.3 us + top-k 2.4 us per visit).
 
+## Depth-independent decode / verify costs (2026-11-30, `grout-coredecode`)
+
+Goal: the per-step cost every decode step and every verify round pays at any
+depth. Start: tg128 231 t/s (4.32 ms step span, nsys), Basalt 264.
+
+Breakdown first (nsys, default env, per-visit attribution of the step span
+by kernel end times, `target/prof/visits.py` in the workspace): a plain
+visit was ~72.5 us (mix_norm 3, q/k/v GEMVs ~13 at ~1.7 TB/s, prepare 2,
+attention split + merge 6, o_proj 5.7, post_attn 4.5, router (cuBLAS) 3.3,
+`route_topk` 2.2, NVFP4 up 20.5 (24 MB, 1.18 TB/s), down 11.4 (12 MB,
+1.05 TB/s), moe_finish 1.2); a loop visit (24 of 48, message gates) ~92 us:
+the attention-input gate chains (down 3.7 + apply 2.4 + norm 1.8 us) plus a
+join and a re-fork before the projections, and gate 3 before the router.
+So: the experts' "wait -> ids -> weights" latency and the gate chains were
+the two big depth-independent costs.
+
+What went in (each a switch; all default on with the cuda-oxide PTX):
+
+- **Expert guess + L2 prefetch** (`GROUT_INKLING_GUESS=up`, Basalt's
+  guess): `router2_k` runs this visit's router (= `router_k`: GEMV + top-8
+  by the last CTA) and, in 16 more CTAs, the *next* visit's router on this
+  visit's MLP input; its top 8 go to `guess_idx[visit]`. At the next visit,
+  after the attention (`GROUT_INKLING_GUESS_AT=attn`), a third graph stream
+  (`Branches::pf`, joined once at the end of the step) runs
+  `expert_prefetch_k`: `cp.async.bulk.prefetch.L2` of the guessed experts'
+  gate/up weights + scales (24 MB) in 32 KiB pieces. The gate/up GEMV then
+  reads mostly from L2: its attributed time 20.5 -> ~9.6 us.
+  Measured (tg128 d0 / d4096 / d32768): cuBLAS router 235 / 223 / 202 ->
+  guess forked after q/k/v 238 / 222 / 200 (it slows the attention's KV
+  reads), after attention **245 / 232 / 209**, after o_proj 242 / 229 /
+  207. On the main stream instead of its own stream the prefetch kernel
+  stalls the chain (its CTAs live until the bulk copies land): -4%. Also
+  prefetching the down weights (`GUESS=all`): -1%; prefetching the MXFP8
+  layers' experts: +0.2% (noise, left out). Verify rows (`router2_k` over
+  the rows, each row's best `8 / rows`, `GROUT_INKLING_GUESS_VERIFY=4`,
+  `GROUT_INKLING_GUESS_N`): r2 6.06 -> 5.98 ms, r4 7.52 -> 7.45, r8 and
+  16 experts in all no gain.
+- **`router_k` instead of cuBLAS + `route_topk`** (comes with the guess):
+  +0.8% alone (it was neutral on 11-29, before the guess).
+- **Down GEMV weights before the PDL wait** (`moe_down_*_simt`): the expert
+  ids are two launches back (router, then up), so the ids and the first
+  (only) weight batch load before `griddepcontrol.wait`; bit-identical.
+  +1.1% decode. The verify SIMT dedup down kernel does its dedup and an L2
+  prefetch of its rows before the wait the same way.
+- **Two rows per lane group in the NVFP4 expert GEMVs**
+  (`moe_up2_nvfp4_simt`, `moe_down2_nvfp4_simt`, `GROUT_INKLING_MOE_R2`):
+  NVFP4 reads 64 activation bytes per 16 weight bytes, so one row per lane
+  group was load-issue bound (MXFP8, with 2x the weight bytes, streamed
+  faster). The (gate, up) pair shares each activation load (no SwiGLU
+  shuffle); bit-identical. Microbench (L2-defeating) up 17.4 -> 16.5 us;
+  decode +1.7% (247.8 -> 251.8). The same for the verify dedup kernels
+  was 168 registers and lost (r2 6.07 -> 6.25 ms): not kept.
+- **Message gate as two SIMT launches** (`gate_down_k`, `gate_apply_k`;
+  `GROUT_INKLING_GATE2`): `msg_gate_k`'s phases without the grid barriers;
+  the input norm is done by the row's last CTA (counter + a fixed-order sum
+  of the 64 CTAs' partial sums of squares), so a chain is 2 launches
+  instead of 3 (down, apply, `rms_norm_f16out`). Weights in registers
+  before the PDL wait, precise `tanh` (not `tanh.approx`). +2.5% decode
+  (246.2 -> 252.3), verify r2 6.20 -> 6.06, r16 14.00 -> 13.68.
+- **Gate chains feed the projections directly** (`GROUT_INKLING_GATE_CHAIN`):
+  on loop visits the k / v GEMVs follow gates 1 / 2 on their side streams
+  (PDL edges) instead of a join and a re-fork: +0.4% (noise level).
+- **Down weights of the routed experts into L2** (`GROUT_INKLING_PF_DOWN`):
+  right after routing, `expert_prefetch_k` on the prefetch stream with the
+  real ids (`topk_idx`); DRAM is free while the gate/up GEMV reads the
+  guessed experts from L2. 261.4 / 247.6 / 221.7 -> 266.9 / 252.6 / 225.4
+  (+2.1%). Decode only: on 2-4 verify rows it cost ~0.1 ms a round (r2
+  5.99 -> 6.08).
+- **Eager loop visits norm each gate as the branched graph does**: with the
+  two-launch gate, eager steps (no branches: the first decode step, prefill
+  chunks) ran the gates unnormed + `rms_norm_f16out`, a different
+  arithmetic than the captured steps, which broke
+  `session_append_and_rollback_match_replay` (eager first step vs replayed
+  graph steps, bit for bit). Fixed: both run `message_gate_normed`.
+
+Result, interleaved in one GPU hold (`inkling_bench -p 0 -n 128 -r 3`, 2
+rounds, untouched build `base` vs this change, run-to-run noise ~0.5%):
+
+| | tg128 | @ d4096 | @ d32768 |
+|---|--:|--:|--:|
+| base | 229.6 | 219.0 | 198.3 |
+| this change | 266.3 (+16.0%) | 252.0 (+15.1%) | 225.3 (+13.6%) |
+
+(Before the routed down prefetch, against another base run: 231.3 / 219.6
+/ 198.5 -> 261.3 / 247.5 / 221.6.) nsys step span 4.32 -> 3.79 ms before
+the down prefetch (990 -> 890 kernels/step); Basalt's 264 t/s is ~3.79 ms.
+`inkling_bench --spec --ngram off` (3 tasks, 256 tokens, 2 reps, same
+text): rename 382 -> 389, json 336 -> 341, free 253 -> 259 t/s.
+
+Verify rounds (`inkling_verify_bench`, 2.6K, ms, medians, interleaved):
+
+| rows | 1 | 2 | 3 | 4 | 6 | 8 | 16 |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| base | 4.57 | 6.28 | 6.99 | 7.87 | 9.53 | 10.55 | 14.17 |
+| this change (final) | 3.98 | 6.00 | 6.65 | 7.48 | 9.24 | 10.29 | 13.74 |
+
+(2 interleaved pairs, medians of 30 rounds, pairs within 0.03 ms.) Steps on
+the way: before the verify guess and the routed down prefetch 4.05 / 6.06 /
+6.67 / 7.52 / 9.21 / 10.25 / 13.68; the verify guess (<= 4 rows) -0.07 ms
+at r2-r4. `FIXED_MS` (`draft_policy.rs`) re-baked from this build at 2.6K /
+16K / 58K / 140K.
+
+KL against fp32 (wikitext 4K, int8 KV; old = `GROUT_INKLING_GUESS=0
+GROUT_INKLING_GATE2=0`, same binary; the rest is bit-identical): decode
+1.281e-3 / 1.488e-3 (0-1K / 1K-4K) -> 1.264e-3 / 1.428e-3 (final build),
+top-1 97.95 -> 98.15%; verify 1.420e-3 / 1.556e-3 -> 1.418e-3 /
+1.491e-3. Unchanged within noise.
+
+Tests (final build, defaults): `inkling_simt` 9 (the message-gate case
+covers the two-launch gate at 1, 2, 5, 8 rows), `inkling_simt_gemv` 2
+(covers the two-row NVFP4 kernels), `inkling_simt_verify` 2,
+`inkling_kernels` 13, `inkling_rejection` 2, `inkling_mtp` 5 (sampling
+13/18 identical runs), `inkling_sessions` 5, `inkling_prefix_cache` 2 pass.
+`inkling_reference` not run (no reference dump on disk; the KL harness
+covers it).
+
+Tried and dropped (numbers above): q/k/v weight prefetch at the start of a
+visit (`PF_QKV`, -7% / -17% at d0 / d4096: it competes with the gate chains
+and evicts the guess), o_proj weight prefetch after q/k/v (-6%), the
+depth-mix sums of the block states before the PDL wait in
+`mix_norm_k` / `post_attn_k` (-0.7%, as `depth_attn_rows` on 11-27), the
+expert guess on the main stream, the 2-row dedup verify kernels.
+
+Left (largest first):
+- post_attn_k ~4.5-6 us after o_proj (one 768-thread CTA; Basalt's design).
+- `router2_k` ~4.5 us: fold the router into post_attn (redundant row CTAs).
+- Verify: the dedup NVFP4 MoE (r2 ~1.8 ms a round, DRAM-bound on ~14
+  distinct experts), the draft (~1.1 ms: base logits 0.3, f16 layers ~0.4,
+  Markov steps 60 us each over the 102 MB folded head). Q8_0 draft layers
+  (SIMT MMA GEMM, `target/prof/patches/draft_q8.patch` in the workspace)
+  cut a round by 0.14 ms but acceptance fell (tokens/round rename 3.19 ->
+  2.95, free 2.75 -> 2.42, same text): net slower, not kept.
+- A frequency-restricted draft vocabulary would cut the base logits and
+  Markov passes, but the tokenizer's ids are not frequency ordered (" the"
+  is 149876): it needs a measured frequency table.
+
 ## Ideas
 
 - **MoE GEMVs**: tile shape changes swing throughput 5x (64 x 64 runs at
@@ -585,6 +738,109 @@ long-prompt run fails the test's 0.03 decode-mean gate both before and after.
   dense GEMMs: rejected 2026-11-29, int8 activations raise KL; see below.)
 - ~~**128K context**~~: done with sliding-window rings and int8 global KV
   (2.86 GiB of KV at 128K).
+
+## Long-context prefill: split-K far attention (2026-11-30, `grout-longprefill`)
+
+Measured with `inkling_bench --sweep --mtp --prefill-chunk 2048` (one
+session: fill to each `-d` depth in timed pieces, then time appends of each
+`-p` size, feed + next token, as a reused agent session sees them; the draft
+head loaded as the server does). Before: an append at depth was dominated by
+the 8 global visits' far attention (`attention_prefill_far`, 67% of all
+kernel time at 245K); the DSpark head's prefill work is ~0.5 ms a chunk and
+`kv_dequant` 1-4%. Two problems in the far kernel: a short append has few
+query blocks (256 tokens: 4 x 24 = 96 CTAs for 340 resident slots, each
+streaming all 245K keys), and a 2048 chunk's 768 CTAs per segment run in 3
+waves of 340 (75% efficient). At full occupancy the kernel runs at ~190-200
+TFLOP/s, near the 5090's f16 x f16 -> f32 tensor rate (~210).
+
+Done (`GROUT_INKLING_FAR_SPLIT=0` restores the old path):
+- **Split-K far attention**: per KV segment, `attention_prefill_far_split`
+  covers each query block's far tiles in `z` splits (picked by `far_splits`
+  for 2 resident CTAs per SM: waves x (tiles per CTA + 2)), each writing a
+  partial online-softmax state to a slot; `attention_far_merge` folds the
+  slots into the running state when they run out or before a near kernel
+  (so usually one or two merges a visit, not one per segment).
+  `kv_dequant_kv` dequantizes K and V in one launch. A segment now costs 2
+  launches instead of 3-4 (the near kernel runs only on segments that reach
+  the near range).
+- The partial accumulators and the second running-state accumulator are
+  views of `b.expert_out` (dead during attention): no new device memory
+  beyond ~0.4 MiB of `m` / `l`.
+- Bug found on the way (cuTile 0.5): a short kernel that loads the running
+  state and stores the result back to the same tensor gave wrong
+  accumulators now and then (`m` and `l` right, `acc` off by O(1),
+  different elements each run; host syncs between launches did not help).
+  `attention_far_merge` reads one state set and writes the other
+  (`KvSegments::st`, ping-pong). The chained kernels (`attention_prefill`,
+  `attention_prefill_far`) still load and store the same state with a long
+  loop in between, and test clean, but are the same pattern.
+  Caught only by KL at depth (1.7e-2 vs 1.9e-3) and by
+  `far_split_matches_chained_at_engine_shapes` with peaked queries; random
+  q (flat attention) hid it.
+
+Numbers (RTX 5090, ABAB; the 256 / 2048 / 8192 rows are means of two
+rounds each, the 21 / 64 / 1024 rows one round of 3 appends each; runs agree
+within ~1%), ms per append:
+
+| append @ depth | before | after | gain |
+|---|--:|--:|--:|
+| 21 @ 65K | 49.4 | 30.0 | 1.65x |
+| 64 @ 65K | 53.8 | 33.7 | 1.60x |
+| 256 @ 65K | 71.6 | 57.7 | 1.24x |
+| 2048 @ 65K | 236.7 | 219.9 | 1.08x |
+| 21 @ 197K | 98.4 | 39.0 | 2.52x |
+| 64 @ 197K | 102.2 | 42.1 | 2.43x |
+| 256 @ 197K | 115.0 | 72.8 | 1.58x |
+| 1024 @ 198K | 255.1 | 200.4 | 1.27x |
+| 256 @ 131K | 90.2 | 61.8 | 1.46x |
+| 2048 @ 131K | 324.0 | 290.3 | 1.12x |
+| 256 @ 246K | 135.5 | 83.1 | 1.63x |
+| 2048 @ 246K | 476.6 | 420.9 | 1.13x |
+| 8192 @ 248K | 1931.8 | 1717.4 | 1.12x |
+
+Cold fill at chunk 2048 (pieces of 32K tokens from 32K to 245K): 6105 ->
+6740 t/s overall; piece at 240K 4470 -> 4940 t/s.
+KL (prefill, chunk 2048): wt2 16K 2.385e-3 (fp32 ref), code 16K 4.895e-3;
+131K wikitext against grout's f16-KV chunk-4096 dump 1.913e-3 vs 1.895e-3
+with `GROUT_INKLING_FAR_SPLIT=0` (the chunk-size noise floor is ~1.8e-3).
+
+Tried, not kept:
+- **Far attention straight from int8** (dequantize each tile in registers,
+  no scratch, no segments): 0.55-0.7x the f16 kernel's speed in cuTile 0.5
+  (90-108 TFLOP/s vs 154-188, 255 registers), also with the scales applied
+  outside the MMAs (int8 -> f16 convert only, two 64-wide halves) or 32-key
+  tiles. `inkling_far_bench` has the f16 path; the int8 variants were removed.
+- **f16 accumulation in the far kernel** (QK^T and PV MMAs into f16, added
+  to f32 per tile): 1.36x on the far kernel at 131K / 2048 (17.7 -> 13.0 ms
+  a visit, 253 TFLOP/s), 1.22x at 256 tokens. End to end that is ~+13% at
+  131K and ~+19% at 245K, under the 20% bar for a lossy change; KL not
+  measured cleanly (the run predates the merge fix). Not integrated.
+- `load_pipelined` K/V loads (latency 1-4) in the far kernel: within 2%.
+- `kv_dequant` tile shapes (16/32/64 rows, occupancy 2/4): all ~22 us per
+  256-tile launch; ncu shows it at ~2 TB/s of DRAM+L2 traffic, i.e. it is
+  already bandwidth-bound (16 MB int8 in, 32 MB f16 out per segment).
+- More splits for 4096 chunks: z=3 vs z=2 is 2.5% on the far kernel.
+- Smaller query tiles for tiny appends (`FAR_BM` in `inkling_far_bench`, far
+  split + merge at BM 32 / 16, near kernel unchanged): a 21-token append at
+  197K goes 2.04 -> 1.53 ms a visit at BM 32 (~4 ms of ~39 ms per append),
+  48 and 128 tokens lose. Only 16-32-token appends gain; not wired up.
+
+Chunk 2048 vs 4096 at depth (after this change, ABAB, 8192-token appends
+and 57K fill pieces): 4096 is only +1.5-2% (append at 65K 9190 -> 9388 t/s,
+131K 6917 -> 7045, 197K 5531 -> 5638; fills the same). At depth the far
+attention is per-token work, so the chunk only moves the fixed part, while
+2048 frees ~1.56 GiB for KV / MTP: keep 2048 for long contexts; an
+adaptive chunk is not worth building for prefill speed.
+
+Still open:
+- Short appends are host-launch-bound (~2400 cuTile launches a chunk; a
+  21-token append costs ~29 ms at 65K, of which little is GPU work): graph
+  capture per length bucket or overlapping the enqueue (engine work).
+- f16-accumulate far attention as an opt-in if deeper contexts (>300K) make
+  it pay; int8 QK^T (int8 Q per 64 channels x the int8 cache, SageAttention
+  style) if cuTile's int8 MMA path is fast, needs KL.
+- A GQA-shared far kernel (3 heads per K/V tile) only buys L2 traffic; the
+  kernel is already within ~10% of the f32-accumulate peak.
 
 ## Prefill profile and glue fixes (2026-11-29, `grout-prefill` workspace)
 
@@ -854,6 +1110,14 @@ flock /tmp/gpu.lock ./target/release/inkling_bench -p 0 -n 128 -d 4096 -r 3
 # agent turns: 16K starting context, 8 turns of +512 tokens in / 256 out
 flock /tmp/gpu.lock ./target/release/inkling_bench --agentic -d 16384 -p 512 -n 256 --turns 8 -r 1
 
+# prefill at depth in one session (fill pieces timed, then appends at each
+# depth; --mtp loads the draft head as the server does). GROUT_BENCH_PROFILE=1
+# brackets the deepest depth's appends for nsys --capture-range=cudaProfilerApi.
+GROUT_JIT_PREWARM=0 gpu-run -m sweep -M 14 -- ./target/release/inkling_bench --sweep --mtp \
+  --prefill-chunk 2048 -d 65536,131072,245760 -p 256,2048,8192 -r 1 --fill-piece 32768
+# far attention alone (int8 cache segments, split-K vs chained):
+cargo run --release --example inkling_far_bench -- 245760 2048 0,1,2,3
+
 # GEMV kernels in isolation (L2-defeating weight rotation):
 flock /tmp/gpu.lock ./target/release/inkling_gemv_bench --configs 8:256:2,16:256:2,64:256:2
 flock /tmp/gpu.lock ./target/release/inkling_gemv_bench --moe --configs 64:256:2,128:64:2
@@ -996,6 +1260,121 @@ selection than the channel max / min bound with GQA max, e.g. per-head
 selection, larger blocks budget, or a learned / landmark score).
 
 
+
+## Engine and server for agent loops (2026-11-30, `grout-engine` workspace)
+
+Replay benchmark: `scripts/agent_replay.py` drives grout-server's OpenAI API
+like pi's openai-completions provider (streaming + include_usage, pi's
+system prompt and read/bash/edit/write tool declarations, assistant messages
+sent back with `reasoning_content` and JSON-string tool arguments, every
+tool call answered). Tool results are 200-20000 tokens (log-uniform) of repo
+files, grep output, diffs, cargo JSON diagnostics and test logs, from a
+fixed jj revision and a fixed seed, so the context grows the same way each
+run until `--target` (default 200K); only the model's replies vary. Also
+`--scenario chat`, `--retry-every N` (same request twice),
+`--abort-every N` (ask for a long verbatim copy, drop the connection after
+`--abort-after` deltas, steer with a user message; pi drops aborted
+assistant messages). Per turn: prompt / cached / new tokens, prefix-cache
+misses, TTFT, decode t/s, the server's SpecStats line; JSON report.
+`scripts/agent_replay.sh OUTDIR [NAME:ARGS...]` starts the server as run.sh
+does (300K, chunk 2048), runs scenarios, stops it, with startup and
+scenario timeouts; run it under one `gpu-run`. The server logs host time per
+request (`grout-server: host: parse / render / encode / queue / output
+parse`) and, when a prompt leaves the cached history early, the tokens on
+both sides (`prompt leaves the cached history at token ...`).
+
+Where the time goes (baseline, T=1, template default effort, 33 turns to
+205K, RTX 5090 with other agents' idle processes): wall 116 s = TTFT 30.6 s
+(26%) + decode 83.7 s (72%); 185K tokens prefilled at 6.1K t/s, 20.2K
+generated at 241 t/s. Greedy loops on repeated tool calls (82-token turns),
+so it is 70% TTFT. Chat (8 turns to 20K): 92% decode, TTFT 30-60 ms.
+- Speculation pays at every depth: DSpark rounds 8.5 ms (10K) -> 12.1 ms
+  (200K) for 2.2-2.7 tokens at T=1, plain steps 4.8 -> 7.7 ms (~1.4x at
+  200K). MTP is on at 300K (1.1 GiB free after warmup). Round host
+  overhead is small: measured ms/round matches `FIXED_MS` GPU times.
+- Prefix cache: 0 misses in 70 normal turns (pi-style reasoning round trip
+  is exact); one natural miss in ~130 turns (a 2828-token reply re-rendered
+  differently from its first token). Retries and aborts were the problem:
+  a snapshot was dropped once ~t_max (2048) tokens were written past it, so
+  an abort or a retry after a long reply re-prefilled everything (76K
+  tokens / 7.6 s in the replay; ~40 s at 200K).
+- Host per request: JSON parse 0.3-1 ms, template render 0.3-6 ms, output
+  parse + detokenize 0.5-3 ms per reply, queue 0.1 ms; tokenizer encode of
+  the whole prompt 9 ms at 5K, 40 ms at 52K, 65-70 ms at 130K, 90-155 ms at
+  190-205K (2.1 s per 200K session, ~7% of TTFT, more than the GPU prefill
+  of a short tool result).
+- First long prompt after every start paid 0.63 s of cuTile frontend
+  (`attention_prefill` / `_far` 64x64 specializations never recorded: the
+  server records the JIT manifest only after warmup, and is stopped by a
+  signal, so record-on-drop never runs). Turn-0 TTFT 1.24 s -> 0.40 s.
+
+Changes (all on by default, lossless):
+- Segment-cached prompt encoding (`src/server/encoder.rs`): the tokenizer
+  splits at special tokens and encodes the pieces independently, so only
+  segments not in the previous prompt are encoded (new ones in parallel).
+  Tests: incremental == full encode (growing conversation, edits, look-alike
+  specials, unicode) and the transformers reference ids for every template
+  case. Encode 90-155 ms -> 0.4-27 ms at 200K (27 ms = a new ~20K-token tool
+  result); 2.1 -> 0.3 s per session. `GROUT_SERVER_SEGMENT_ENCODE=0` off.
+- Prefill t/s seen by the client (prefilled / TTFT, includes host time),
+  agent-t1 ABBA: baseline 6273 / 6472, new 6576 / 6694 (+4.1%; A-A spread
+  3%). Decode unchanged within T=1 run variance (251/249 vs 244/248).
+- Snapshot ring backups (engine.rs `backup_snapshot`): before the sliding
+  rings (target and draft) overwrite rows a prefix snapshot needs, those
+  rows (`window` positions, ~165 MiB) are copied to pinned host memory
+  (2D copies on the stream, ~7 ms once per snapshot) and restored on
+  resume. The newest 2 backed-up snapshots are kept
+  (`GROUT_INKLING_SNAPSHOT_BACKUPS`, 0 = old behavior); ~330 MiB pinned host
+  memory. Tests (`inkling_sessions`): resume past the wrap and a retry
+  match a replay bit for bit; draft-ring sessions with a long reply then an
+  abort match full draft caches exactly. Replay: retry TTFT 7.8 s -> 3.1 s
+  (resumes at the previous turn's snapshot, 76K -> 26K re-prefilled);
+  aborts after long replies (>2048 tokens) 0.97-1.15 s full re-prefills at
+  12-14K -> 0.07-0.11 s; the natural 2828-token miss resumed at the prompt
+  end instead of re-prefilling 58K.
+- JIT manifest recorded after any request that compiled kernels.
+- Overlapped MTP feed (`feed_with_draft_context`): with the draft loaded,
+  `feed` synced after every chunk and every draft-context write; now all
+  are enqueued back to back like the plain feed. Bit-identical (test);
+  +0.6% prefill t/s (7880/7899 -> 7929/7936, appends >= 2048 tokens), i.e.
+  host enqueue was already mostly hidden. `GROUT_INKLING_FEED_SYNC=1` old.
+- CUDA init race: the JIT prewarm thread and `InklingEngine::load` both
+  called `Context::new(0)` (primary context retain) at once and deadlocked
+  server startup now and then; the prewarm now retains it on the caller's
+  thread before spawning. `agent_replay.sh` gives up after 150 s.
+- `finish_reason` is `length` for a reply cut off inside a tool call.
+
+Short appends are host-launch-bound (`GROUT_PROMPT_TIMING=1` prints
+resume / feed / snapshot times and the feed's host enqueue time): a
+21-token tool result at 15K context spends 26.8 ms enqueueing launches and
+38 ms in all (16 tokens at position 0: 7.6 of 20 ms); 300-1300-token
+appends at 27-30K: 38-75 ms enqueue of 66-131 ms. Long chunks enqueue at
+GPU speed (the launch queue fills). The int8 global caches' segmented
+prefill attention adds launches per 4K-key segment, so this grows with
+depth (462 tokens at 189K took 160 ms). Prefill-path work, for whoever
+owns it: fewer launches per segment, or graphs for short chunks.
+
+pi end to end (pi 0.x, `PI_CODING_AGENT_DIR` recipe, T=1 server default,
+thinking medium): read two files, edit one, bash `wc -l`: correct results,
+every turn appended to the cache (the second `pi -p` session starts over:
+no snapshot at the end of the shared system prompt + tools, 1.7K tokens).
+
+Not done / leads (each < 3% of an agent session here):
+- Snapshot at the end of the shared prefix (system prompt + tool
+  declarations) so new sessions / sub-agents start warm (1.7K tokens for
+  pi; more with big AGENTS.md files).
+- Free exact retries: snapshot at `len - 1` (one extra t=1 forward per
+  request, ~8 ms at 200K) would make a retry ~free instead of re-feeding
+  the last turn.
+- Backups could be taken eagerly on a side stream right after the
+  snapshot (hides the ~7 ms copy); not measurable here.
+- Round host syncs (`upload_spec` sync + two pageable D2H readbacks): GPU
+  idle ~50-100 us per 9-12 ms round.
+- Jump-forward of tool-call scaffolding: DSpark already drafts it at high
+  acceptance; ~2-3 rounds per turn.
+- Gumbel-coupled drafting vs Leviathan rejection at T=1: the Gumbel-max
+  coupling's match probability is within a few % of 1 - TV on small worked
+  examples, so not pursued.
 
 ## Deterministic mode (2026-11-29)
 

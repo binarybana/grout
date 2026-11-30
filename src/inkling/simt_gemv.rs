@@ -108,6 +108,8 @@ struct Kernels {
     down_nvfp4: Arc<Function>,
     up_mxfp8: Arc<Function>,
     down_mxfp8: Arc<Function>,
+    up2_nvfp4: Arc<Function>,
+    down2_nvfp4: Arc<Function>,
 }
 
 fn kernels() -> Result<&'static Kernels> {
@@ -124,6 +126,8 @@ fn kernels() -> Result<&'static Kernels> {
                 down_nvfp4: f("moe_down_nvfp4_simt")?,
                 up_mxfp8: f("moe_up_mxfp8_simt")?,
                 down_mxfp8: f("moe_down_mxfp8_simt")?,
+                up2_nvfp4: f("moe_up2_nvfp4_simt")?,
+                down2_nvfp4: f("moe_down2_nvfp4_simt")?,
                 _module: module,
             })
         };
@@ -277,11 +281,13 @@ pub unsafe fn moe_up(
     pdl: bool,
 ) -> Result<()> {
     let ks = kernels()?;
+    let r2 = matches!(ex, ExpertPtrs::Nvfp4 { .. }) && moe_r2();
     let (f, lpr, vpc) = match ex {
+        ExpertPtrs::Nvfp4 { .. } if r2 => (&ks.up2_nvfp4, UP_NVFP4_LPR, 32),
         ExpertPtrs::Nvfp4 { .. } => (&ks.up_nvfp4, UP_NVFP4_LPR, 32),
         ExpertPtrs::Mxfp8 { .. } => (&ks.up_mxfp8, UP_MXFP8_LPR, 16),
     };
-    let rows_per_cta = (warps * 32 / lpr) as usize;
+    let rows_per_cta = (warps * 32 / lpr) as usize * if r2 { 2 } else { 1 };
     ensure!(rows_per_expert % rows_per_cta == 0 && k % (vpc * lpr as usize) == 0, "moe_up SIMT shape");
     let grid = (n_assign as u32, (rows_per_expert / rows_per_cta) as u32, 1);
     let (tk, rpe, kk) = (top_k as u32, rows_per_expert as u32, k as u32);
@@ -315,11 +321,13 @@ pub unsafe fn moe_down(
     pdl: bool,
 ) -> Result<()> {
     let ks = kernels()?;
+    let r2 = matches!(ex, ExpertPtrs::Nvfp4 { .. }) && moe_r2();
     let (f, lpr, vpc) = match ex {
+        ExpertPtrs::Nvfp4 { .. } if r2 => (&ks.down2_nvfp4, DOWN_NVFP4_LPR, 32),
         ExpertPtrs::Nvfp4 { .. } => (&ks.down_nvfp4, DOWN_NVFP4_LPR, 32),
         ExpertPtrs::Mxfp8 { .. } => (&ks.down_mxfp8, DOWN_MXFP8_LPR, 16),
     };
-    let rows_per_cta = (warps * 32 / lpr) as usize;
+    let rows_per_cta = (warps * 32 / lpr) as usize * if r2 { 2 } else { 1 };
     ensure!(rows_per_expert % rows_per_cta == 0 && k % (vpc * lpr as usize) == 0, "moe_down SIMT shape");
     let grid = (n_assign as u32, (rows_per_expert / rows_per_cta) as u32, 1);
     let (rpe, kk) = (rows_per_expert as u32, k as u32);
@@ -333,4 +341,12 @@ pub unsafe fn moe_down(
             }
         })
     }
+}
+
+/// `GROUT_INKLING_MOE_R2`: the NVFP4 expert GEMVs with two rows per lane
+/// group (`moe_up2_nvfp4_simt`, `moe_down2_nvfp4_simt`: one activation load
+/// for both rows; the same bits). Default on; `0` turns it off.
+pub fn moe_r2() -> bool {
+    static R2: OnceLock<bool> = OnceLock::new();
+    *R2.get_or_init(|| std::env::var("GROUT_INKLING_MOE_R2").map_or(true, |v| v != "0"))
 }

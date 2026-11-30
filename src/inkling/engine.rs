@@ -43,13 +43,13 @@ use super::dspark_kernels::{
     argmax_final, conv_commit, conv_history, rms_norm_f32out, sample_partial,
 };
 use super::kernels::{
-    attention_merge_grouped, attention_prefill, attention_prefill_far, attention_split_grouped, depth_attn_rows, depth_attn_ns, embed_norm, q_post_tb, kv_conv_cache_tb,
+    attention_far_merge, attention_merge_grouped, attention_prefill, attention_prefill_far, attention_prefill_far_split, attention_split_grouped, depth_attn_rows, depth_attn_ns, embed_norm, q_post_tb, kv_conv_cache_tb,
     gemm_q8_rows, gemv_q8, hidden_conv, kv_conv_cache, logits_select, moe_combine, moe_count,
     moe_down_fp4, moe_down_mx8, moe_down_mxfp8, moe_down_nvfp4, moe_pack_fp4, moe_pack_mx8,
     moe_plan, moe_quant_fp4_rb, moe_quant_mx8, moe_up_fp4, moe_up_mx8, moe_up_mxfp8, moe_up_nvfp4,
     moe_dedup_pos, moe_down_nvfp4_dedup, moe_up_nvfp4_dedup,
     msg_gate_apply, msg_gate_apply_rows, msg_gate_apply_rows_n, msg_gate_down_rows, msg_gate_prep, q8_dequant, q_post,
-    rel_table, rms_norm_f16out, route_topk, select_reduce, kv_dequant,
+    rel_table, rms_norm_f16out, route_topk, select_reduce, kv_dequant_kv,
 };
 use super::weights::{
     self, DTensor, ExpertWeights, KV_SIDE_ROWS_MAX, LayerWeights, MessageGate, ModelWeights, Q8Weight,
@@ -265,11 +265,42 @@ fn kv_seg_keys() -> Result<usize> {
 struct KvSegments {
     k: DTensor<f16>,
     v: DTensor<f16>,
-    m: DTensor<f32>,
-    l: DTensor<f32>,
-    acc: DTensor<f32>,
+    /// Two sets of running online-softmax state `(m, l, acc)`.
+    st: [(DTensor<f32>, DTensor<f32>, DTensor<f32>); 2],
     /// Key tiles per segment.
     tiles: usize,
+    /// Split-K far attention (`attention_prefill_far_split` +
+    /// `attention_far_merge` per segment); `GROUT_INKLING_FAR_SPLIT=0`
+    /// chains `attention_prefill_far` through the segments instead.
+    far_split: bool,
+    /// Partial states of the far splits (`part_rows` rows of
+    /// `[heads(, 128)]`): splits x query blocks x `PREFILL_ATTN_BM` rows
+    /// must fit. `part_acc` (and `st[1]`'s accumulator) are views of
+    /// `b.expert_out`.
+    part_m: DTensor<f32>,
+    part_l: DTensor<f32>,
+    part_acc: DTensor<f32>,
+    part_rows: usize,
+    /// Resident far-attention CTAs the GPU holds at once (2 per SM).
+    far_slots: usize,
+    /// `GROUT_INKLING_FAR_Z`: a fixed split count (tests, tuning).
+    force_splits: Option<usize>,
+}
+
+/// Host copy of `kernels::far_end`: far key tiles of a query block starting
+/// at position `p_min`.
+fn far_end_tiles(p_min: usize) -> usize {
+    (p_min + 1).saturating_sub(REL_EXTENT) / PREFILL_ATTN_BN
+}
+
+/// Splits for the far attention of `nqb` query blocks over at most
+/// `far_tiles` key tiles: the count that minimizes (waves of `slots`
+/// resident CTAs) x (tiles per CTA + ~2 tiles of fixed cost), within
+/// `max_splits`.
+fn far_splits(nqb: usize, far_tiles: usize, slots: usize, max_splits: usize) -> usize {
+    let ctas = nqb * NUM_HEADS;
+    let cost = |z: usize| ctas.saturating_mul(z).div_ceil(slots) * (far_tiles.div_ceil(z) + 2);
+    (1..=max_splits.min(far_tiles).max(1)).min_by_key(|&z| (cost(z), z)).unwrap_or(1)
 }
 
 fn ngram_from_env(var: &str, default: Option<usize>) -> Result<Option<usize>> {
@@ -341,6 +372,26 @@ struct ConvSnapshot {
     parity: usize,
     kv: DTensor<f32>,
     hid: DTensor<f32>,
+    /// The sliding rings' rows this snapshot needs, saved to the host
+    /// before they were overwritten (`note_kv_write`); `None` while they
+    /// are still in the rings.
+    backup: Option<RingBackup>,
+}
+
+/// Sliding-window ring rows for positions `lo..pos` of a snapshot at `pos`,
+/// for every ring in `InklingEngine::ring_buffers` order (per ring: K then V,
+/// each `[NUM_KV_HEADS, pos - lo, HEAD_DIM]` f16), in pinned host memory.
+struct RingBackup {
+    lo: usize,
+    host: PinnedHostBuffer<u8>,
+}
+
+/// Snapshots whose ring rows may be backed up at once (`RingBackup`, ~165
+/// MiB of pinned host memory each). `GROUT_INKLING_SNAPSHOT_BACKUPS`
+/// overrides; 0 restores the old behavior (a snapshot is dropped once
+/// generation runs about `t_max` tokens past it).
+fn max_ring_backups() -> usize {
+    std::env::var("GROUT_INKLING_SNAPSHOT_BACKUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
 }
 
 /// Rows of a sliding-window KV ring. A chunk of `t` tokens writes all its
@@ -356,6 +407,8 @@ fn sliding_ring_rows(window: usize, t_max: usize) -> usize {
 /// Chunks of at least this many tokens use the expert-grouped tensor-core
 /// MoE kernels; smaller ones (decode) use the per-assignment GEMVs.
 const GROUPED_MOE_MIN_TOKENS: usize = 8;
+/// Visit slots of the expert guess (`GROUT_INKLING_GUESS`); 48 visits now.
+const GUESS_VISITS: usize = 64;
 /// Most tokens the per-assignment GEMV path sees: decode chunks below
 /// `GROUPED_MOE_MIN_TOKENS` and speculative verify blocks. Sizes its buffers.
 const GEMV_MOE_TOKENS: usize = VERIFY_ROWS;
@@ -481,6 +534,11 @@ pub(super) struct Branches {
     side: [Arc<Stream>; 2],
     fork: cutile::cuda_core::Event,
     join: [cutile::cuda_core::Event; 2],
+    /// The expert-guess prefetch stream (`GROUT_INKLING_GUESS`): forked
+    /// after each visit's projections, joined once at the end of the step.
+    pf: Arc<Stream>,
+    pf_fork: cutile::cuda_core::Event,
+    pf_join: cutile::cuda_core::Event,
 }
 
 /// `GROUT_INKLING_MIX_NORM=1` runs the input norms inside the short-chunk
@@ -504,6 +562,11 @@ fn row_path(t: usize) -> bool {
 fn gate_rb_small() -> usize {
     static RB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *RB.get_or_init(|| std::env::var("GROUT_INKLING_GATE_RB").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
+fn gate_chain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_INKLING_GATE_CHAIN").map_or(true, |v| v != "0"))
 }
 
 fn branches_on() -> bool {
@@ -725,6 +788,13 @@ pub(super) struct Buffers {
     gate_scr: [super::simt::GateScratch; 3],
     /// `router_k` row counters (`GROUT_INKLING_FUSE=route`).
     route_cnt: DTensor<i32>,
+    /// `GROUT_INKLING_GUESS`: each decode visit's guessed experts (`[visit,
+    /// 8]`, written by the visit before's `router2_k`), and that guess's
+    /// scratch weights / logits / counter.
+    guess_idx: DTensor<i32>,
+    guess_w: DTensor<f32>,
+    guess_logits: DTensor<f32>,
+    guess_cnt: DTensor<i32>,
     /// f16 scratch for each dequantized Q8_0 weight shape `(rows, cols)`
     /// used by prefill GEMMs.
     wdq: Vec<(usize, usize, DTensor<f16>)>,
@@ -989,6 +1059,10 @@ pub struct InklingEngine {
     /// being captured (kept outside the capture so their leases are
     /// released with the streams idle).
     side_ctx: std::sync::Mutex<Option<[ExecutionContext; 2]>>,
+    /// The prefetch stream's context during capture, and whether a prefetch
+    /// was forked onto it since the last join.
+    pf_ctx: std::sync::Mutex<Option<ExecutionContext>>,
+    pf_pending: std::sync::atomic::AtomicBool,
     attn_splits: AttnSplits,
     /// Layer visits whose input `h` is tapped for the draft (the fourth tap
     /// is the final-norm output).
@@ -1023,6 +1097,8 @@ pub struct InklingEngine {
     /// Conv-state snapshots in increasing `pos` order, and spare buffers.
     snapshots: Vec<ConvSnapshot>,
     spare_snapshots: Vec<(DTensor<f32>, DTensor<f32>)>,
+    /// Spare `RingBackup` host buffers.
+    spare_backups: Vec<PinnedHostBuffer<u8>>,
     /// Writes the JIT prewarm manifest when the engine is dropped.
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
@@ -1074,7 +1150,7 @@ impl InklingEngine {
         let branches = if branches_on() {
             let ns = || device.new_stream().map_err(|e| anyhow!("stream creation failed: {e:?}"));
             let ne = || device.new_event().map_err(|e| anyhow!("event creation failed: {e:?}"));
-            Some(Branches { side: [ns()?, ns()?], fork: ne()?, join: [ne()?, ne()?] })
+            Some(Branches { side: [ns()?, ns()?], fork: ne()?, join: [ne()?, ne()?], pf: ns()?, pf_fork: ne()?, pf_join: ne()? })
         } else {
             None
         };
@@ -1267,6 +1343,10 @@ impl InklingEngine {
                 super::simt::GateScratch::new(&stream, t_max)?,
             ],
             route_cnt: zeros_i32(&[t_max])?,
+            guess_idx: zeros_i32(&[GUESS_VISITS * VERIFY_ROWS * TOP_K])?,
+            guess_w: zeros_f32(&[VERIFY_ROWS * TOP_K])?,
+            guess_logits: zeros_f32(&[VERIFY_ROWS * NUM_EXPERTS])?,
+            guess_cnt: zeros_i32(&[VERIFY_ROWS])?,
             wdq: [
                 (Q_SIDE_ROWS, HIDDEN),
                 (KV_DIM, HIDDEN),
@@ -1397,18 +1477,53 @@ impl InklingEngine {
         );
         let kv8_stub = kv8_set(ATTN_BN, false)?;
         let kv_seg = {
+            let far_split = std::env::var("GROUT_INKLING_FAR_SPLIT").map_or(true, |v| v != "0");
             let seg_keys = kv_seg_keys()?;
             let keys = if kv_int8 { seg_keys.min(max_seq.next_multiple_of(ATTN_BN)) } else { ATTN_BN };
             // cuTile checks every partition against the grid, so the state
             // is full size even when no segment ever spills into it.
             let rows = t_max.next_multiple_of(PREFILL_ATTN_BM);
+            // The far splits' partial accumulators and the second running
+            // state's accumulator live in `b.expert_out` (only live inside
+            // the MoE, never during attention): at least `6 * t_max` rows
+            // of `[heads, 128]` f32, `rows` of them for the state.
+            let eo_rows = b.expert_out.size() / (NUM_HEADS * HEAD_DIM);
+            let part_rows = if far_split { (eo_rows - rows) / PREFILL_ATTN_BM * PREFILL_ATTN_BM } else { PREFILL_ATTN_BM };
+            ensure!(!far_split || part_rows >= rows, "far-split partials do not fit in expert_out");
+            // SAFETY: `b.expert_out` outlives the views (both owned by the
+            // engine), and `part_rows + rows <= eo_rows`.
+            let eo_view = |row0: usize, n: usize| -> DTensor<f32> {
+                Arc::new(unsafe {
+                    Tensor::<f32>::borrow_raw_parts(
+                        dptr(&b.expert_out) + (row0 * NUM_HEADS * HEAD_DIM * 4) as u64,
+                        b.expert_out.context().clone(),
+                        vec![n as i32, NUM_HEADS as i32, HEAD_DIM as i32],
+                        vec![(NUM_HEADS * HEAD_DIM) as i32, HEAD_DIM as i32, 1],
+                    )
+                })
+            };
+            let sms = Context::new(0)
+                .and_then(|c| c.multiprocessor_count())
+                .map_err(|e| anyhow!("SM count: {e:?}"))? as usize;
             KvSegments {
                 k: zeros_f16(&[NUM_KV_HEADS, keys, HEAD_DIM])?,
                 v: zeros_f16(&[NUM_KV_HEADS, keys, HEAD_DIM])?,
-                m: zeros_f32(&[rows, NUM_HEADS])?,
-                l: zeros_f32(&[rows, NUM_HEADS])?,
-                acc: zeros_f32(&[rows, NUM_HEADS, HEAD_DIM])?,
+                st: [
+                    (zeros_f32(&[rows, NUM_HEADS])?, zeros_f32(&[rows, NUM_HEADS])?, zeros_f32(&[rows, NUM_HEADS, HEAD_DIM])?),
+                    (
+                        zeros_f32(&[rows, NUM_HEADS])?,
+                        zeros_f32(&[rows, NUM_HEADS])?,
+                        if far_split { eo_view(part_rows, rows) } else { zeros_f32(&[rows, NUM_HEADS, HEAD_DIM])? },
+                    ),
+                ],
                 tiles: seg_keys / ATTN_BN,
+                far_split,
+                part_m: zeros_f32(&[part_rows, NUM_HEADS])?,
+                part_l: zeros_f32(&[part_rows, NUM_HEADS])?,
+                part_acc: if far_split { eo_view(0, part_rows) } else { zeros_f32(&[part_rows, NUM_HEADS, HEAD_DIM])? },
+                part_rows,
+                far_slots: 2 * sms,
+                force_splits: std::env::var("GROUT_INKLING_FAR_Z").ok().and_then(|v| v.parse().ok()),
             }
         };
         let mut kv = Vec::with_capacity(n_cache);
@@ -1483,6 +1598,8 @@ impl InklingEngine {
             moe_tiles: MoeTiles::from_env()?,
             branches,
             side_ctx: std::sync::Mutex::new(None),
+            pf_ctx: std::sync::Mutex::new(None),
+            pf_pending: std::sync::atomic::AtomicBool::new(false),
             attn_splits,
             tap_visits,
             dspark: None,
@@ -1498,6 +1615,7 @@ impl InklingEngine {
             speculative: true,
             snapshots: Vec::new(),
             spare_snapshots: Vec::new(),
+            spare_backups: Vec::new(),
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         let identity_order: Vec<i32> = (0..(GEMV_MOE_TOKENS * TOP_K) as i32).collect();
@@ -1614,8 +1732,8 @@ impl InklingEngine {
         self.parity = 0;
         self.history.clear();
         self.pending_verify.clear();
-        for s in self.snapshots.drain(..) {
-            self.spare_snapshots.push((s.kv, s.hid));
+        for s in std::mem::take(&mut self.snapshots) {
+            self.recycle(s);
         }
         self.sync()
     }
@@ -1647,11 +1765,11 @@ impl InklingEngine {
     pub(super) fn take_snapshot(&mut self) -> Result<()> {
         if self.snapshots.last().is_some_and(|s| s.pos == self.pos) {
             let s = self.snapshots.pop().expect("checked");
-            self.spare_snapshots.push((s.kv, s.hid));
+            self.recycle(s);
         }
         if self.snapshots.len() >= MAX_SNAPSHOTS {
             let s = self.snapshots.remove(0);
-            self.spare_snapshots.push((s.kv, s.hid));
+            self.recycle(s);
         }
         let (kv, hid) = match self.spare_snapshots.pop() {
             Some(pair) => pair,
@@ -1674,14 +1792,117 @@ impl InklingEngine {
                     .map_err(|e| anyhow!("snapshot copy failed: {e:?}"))?;
             }
         }
-        self.snapshots.push(ConvSnapshot { pos: self.pos, parity: self.parity, kv, hid });
+        self.snapshots.push(ConvSnapshot { pos: self.pos, parity: self.parity, kv, hid, backup: None });
         Ok(())
+    }
+
+    /// Returns a dropped snapshot's buffers to the spare pools.
+    fn recycle(&mut self, s: ConvSnapshot) {
+        self.spare_snapshots.push((s.kv, s.hid));
+        if let Some(b) = s.backup {
+            self.spare_backups.push(b.host);
+        }
+    }
+
+    /// Every sliding-window KV ring: device base of the `[NUM_KV_HEADS,
+    /// ring, HEAD_DIM]` f16 K / V buffers, ring rows, and how many positions
+    /// before a snapshot a resume needs (the window).
+    fn ring_buffers(&self) -> Vec<(u64, u64, usize, usize)> {
+        let mut out = Vec::new();
+        if let Some(ring) = self.sliding_ring {
+            let window = self.cfg.text.sliding_window_size;
+            for (ci, (k, v)) in self.kv.iter().enumerate() {
+                if !self.kv8[ci].on && k.shape()[1] as usize == ring {
+                    out.push((dptr(k), dptr(v), ring, window));
+                }
+            }
+        }
+        out.extend(self.draft_ring_buffers());
+        out
+    }
+
+    /// Copies ring rows of positions `lo..pos` between the rings and `host`
+    /// (`to_host`: rings -> host), on the stream. Positions map to ring row
+    /// `p % ring`; a wrapped range is two 2D copies per buffer.
+    fn copy_ring_rows(&self, lo: usize, pos: usize, host: *mut u8, to_host: bool) -> Result<()> {
+        let row = HEAD_DIM * 2;
+        let n = pos - lo;
+        let mut off = 0usize;
+        for (k, v, ring, _) in self.ring_buffers() {
+            for base in [k, v] {
+                let mut p = lo;
+                while p < pos {
+                    let r0 = p % ring;
+                    let len = (ring - r0).min(pos - p);
+                    let (dev_pitch, host_pitch) = (ring * row, n * row);
+                    let mut c: cu_sys::CUDA_MEMCPY2D = unsafe { std::mem::zeroed() };
+                    let (dev_x, host_x) = (r0 * row, (p - lo) * row);
+                    let host_ptr = unsafe { host.add(off) };
+                    if to_host {
+                        c.srcMemoryType = cu_sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
+                        c.srcDevice = base;
+                        c.srcXInBytes = dev_x;
+                        c.srcPitch = dev_pitch;
+                        c.dstMemoryType = cu_sys::CUmemorytype_enum_CU_MEMORYTYPE_HOST;
+                        c.dstHost = host_ptr as *mut _;
+                        c.dstXInBytes = host_x;
+                        c.dstPitch = host_pitch;
+                    } else {
+                        c.srcMemoryType = cu_sys::CUmemorytype_enum_CU_MEMORYTYPE_HOST;
+                        c.srcHost = host_ptr as *const _;
+                        c.srcXInBytes = host_x;
+                        c.srcPitch = host_pitch;
+                        c.dstMemoryType = cu_sys::CUmemorytype_enum_CU_MEMORYTYPE_DEVICE;
+                        c.dstDevice = base;
+                        c.dstXInBytes = dev_x;
+                        c.dstPitch = dev_pitch;
+                    }
+                    c.WidthInBytes = len * row;
+                    c.Height = NUM_KV_HEADS;
+                    unsafe { cu_sys::cuMemcpy2DAsync_v2(&c, self.stream.cu_stream() as _) }
+                        .result()
+                        .map_err(|e| anyhow!("ring backup copy failed: {e:?}"))?;
+                    p += len;
+                }
+                off += NUM_KV_HEADS * n * row;
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves the ring rows snapshot `i` needs to the host, so it survives
+    /// the rings wrapping past it. Keeps at most `max_ring_backups()`
+    /// backed-up snapshots, dropping the oldest. False when backups are off.
+    fn backup_snapshot(&mut self, i: usize) -> Result<bool> {
+        let max = max_ring_backups();
+        if max == 0 {
+            return Ok(false);
+        }
+        let pos = self.snapshots[i].pos;
+        let need = self.ring_buffers().iter().map(|r| r.3).max().unwrap_or(0);
+        let lo = pos.saturating_sub(need);
+        let bytes = self.ring_buffers().len() * 2 * NUM_KV_HEADS * (pos - lo) * HEAD_DIM * 2;
+        let backed = self.snapshots.iter().filter(|s| s.backup.is_some()).count();
+        if backed >= max {
+            let j = self.snapshots.iter().position(|s| s.backup.is_some()).expect("counted");
+            let s = self.snapshots.remove(j);
+            self.recycle(s);
+            return self.backup_snapshot(if j < i { i - 1 } else { i });
+        }
+        let mut host = match self.spare_backups.iter().position(|b| b.as_slice().len() >= bytes) {
+            Some(k) => self.spare_backups.swap_remove(k),
+            None => PinnedHostBuffer::zeroed(self.stream.context(), bytes.max(1))
+                .map_err(|e| anyhow!("pinned ring backup alloc ({bytes} bytes) failed: {e:?}"))?,
+        };
+        self.copy_ring_rows(lo, pos, host.as_mut_slice().as_mut_ptr(), true)?;
+        self.snapshots[i].backup = Some(RingBackup { lo, host });
+        Ok(true)
     }
 
     fn drop_snapshots_after(&mut self, pos: usize) {
         while self.snapshots.last().is_some_and(|s| s.pos > pos) {
             let s = self.snapshots.pop().expect("checked");
-            self.spare_snapshots.push((s.kv, s.hid));
+            self.recycle(s);
         }
     }
 
@@ -1691,18 +1912,36 @@ impl InklingEngine {
     /// anything at or past `pos + ring - window + 1` is written, the
     /// snapshot can no longer be resumed and is dropped. The draft head's
     /// rings follow the same rule (`draft_ring_keeps`).
+    ///
+    /// Before dropping one, its ring rows are saved to the host
+    /// (`backup_snapshot`) so agent clients that abort, retry or rewrite the
+    /// last reply after a long generation still resume near the end.
     pub(super) fn note_kv_write(&mut self, end: usize) {
         let window = self.cfg.text.sliding_window_size;
         let ring = self.sliding_ring;
         let mut i = 0;
         while i < self.snapshots.len() {
             let pos = self.snapshots[i].pos;
-            let keep = ring.is_none_or(|r| end <= pos + r - window + 1) && self.draft_ring_keeps(pos, end);
+            let keep = self.snapshots[i].backup.is_some()
+                || (ring.is_none_or(|r| end <= pos + r - window + 1) && self.draft_ring_keeps(pos, end));
             if keep {
                 i += 1;
-            } else {
-                let s = self.snapshots.remove(i);
-                self.spare_snapshots.push((s.kv, s.hid));
+                continue;
+            }
+            let n = self.snapshots.len();
+            match self.backup_snapshot(i) {
+                // `backup_snapshot` may have dropped an older one.
+                Ok(true) => i = i + 1 - (n - self.snapshots.len()),
+                res => {
+                    if let Err(e) = res {
+                        eprintln!("inkling: snapshot ring backup failed, dropping it: {e:#}");
+                    }
+                    // `i` may have shifted if an older backup was dropped.
+                    let k = self.snapshots.iter().position(|s| s.pos == pos).expect("not dropped yet");
+                    let s = self.snapshots.remove(k);
+                    self.recycle(s);
+                    i = k;
+                }
             }
         }
     }
@@ -1734,6 +1973,11 @@ impl InklingEngine {
                 memcpy_dtod_async::<u8>(dptr(dst) + off, dptr(src), bytes, &self.stream)
                     .map_err(|e| anyhow!("snapshot restore failed: {e:?}"))?;
             }
+        }
+        if let Some(b) = &snap.backup {
+            // The rings wrapped past this snapshot: put its window back.
+            let host = b.host.as_slice().as_ptr() as *mut u8;
+            self.copy_ring_rows(b.lo, pos, host, false)?;
         }
         self.pos = pos;
         self.parity = parity;
@@ -2173,8 +2417,53 @@ impl InklingEngine {
         if t <= super::simt::MSG_GATE_MAX_ROWS && super::simt::fuse().gate {
             return self.message_gate_simt(ctx, gate, h_slot, m_slot, out_slot, t, g64, Some((w, blk)));
         }
+        if row_path(t) && super::simt::gate2_on() {
+            return self.message_gate_simt2(ctx, gate, h_slot, m_slot, out_slot, t, g64, Some((w, blk)));
+        }
         self.message_gate(ctx, gate, h_slot, m_slot, out_slot, t, g64)?;
         self.rms_norm(ctx, out_slot, w, blk, t)
+    }
+
+    /// The message gate as `gate_down_k` + `gate_apply_k` (+ its norm into
+    /// `xin` block `norm.1`), `GROUT_INKLING_GATE2`.
+    #[allow(clippy::too_many_arguments)]
+    fn message_gate_simt2(
+        &self,
+        ctx: &ExecutionContext,
+        gate: &MessageGate,
+        h_slot: usize,
+        m_slot: usize,
+        out_slot: usize,
+        t: usize,
+        g64: &Tensor<f32>,
+        norm: Option<(&Tensor<f16>, usize)>,
+    ) -> Result<()> {
+        let gp = dptr(g64);
+        let i = if gp == dptr(&self.b.g64_side[0]) {
+            1
+        } else if gp == dptr(&self.b.g64_side[1]) {
+            2
+        } else {
+            0
+        };
+        unsafe {
+            super::simt::msg_gate2(
+                ctx,
+                self.simt_slots(),
+                &gate.down,
+                &gate.forget,
+                &gate.gain,
+                norm,
+                g64,
+                &self.b.gate_scr[i],
+                h_slot,
+                m_slot,
+                out_slot,
+                self.cfg.text.rms_norm_eps,
+                t,
+                pdl_on(),
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2244,6 +2533,9 @@ impl InklingEngine {
         let rank = super::config::GATE_RANK;
         if t <= super::simt::MSG_GATE_MAX_ROWS && super::simt::fuse().gate {
             return self.message_gate_simt(ctx, gate, h_slot, m_slot, out_slot, t, g64, None);
+        }
+        if row_path(t) && super::simt::gate2_on() {
+            return self.message_gate_simt2(ctx, gate, h_slot, m_slot, out_slot, t, g64, None);
         }
         if !row_path(t) {
             unsafe {
@@ -2418,6 +2710,10 @@ impl InklingEngine {
         let messages = pass > 0 && cfg.is_loop_layer(l);
         let ci = cfg.cache_index(l, pass);
         let par = self.parity;
+        let guess = super::simt::guess_mode() != super::simt::Guess::Off
+            && super::simt::ptx().is_some()
+            && ((t == 1 && !verify) || (verify && t <= super::simt::guess_verify_rows()));
+        let (vi, next_l) = self.visit_index(l, pass);
 
         // Graph branches (decode graph capture, and verify graphs with
         // `GROUT_INKLING_SIMT_VERIFY=branch`): side-stream contexts.
@@ -2445,6 +2741,10 @@ impl InklingEngine {
         // mix_norm: with no message gate in between, the input norms run
         // inside the depth attention (one launch per query).
         let mut normed = false;
+        // Loop visits with branches and `GROUT_INKLING_GATE_CHAIN` (default
+        // on): gates 1 and 2 stay forked, so the k and v projections follow
+        // them on their side streams (PDL-chained) instead of a join + fork.
+        let mut sides_forked = false;
         if let Some(queries) = &lw.attn_queries {
             let nq = if sliding { 1 } else { 3 };
             if !messages && row_path(t) && super::simt::fuse().mix {
@@ -2506,15 +2806,23 @@ impl InklingEngine {
                     ev(br.join[i].record(&br.side[i]))?;
                 }
                 self.message_gate_normed(ctx, &gates[0], xs[0], SLOT_MSG, SLOT_GATED, t, &self.b.g64, norm_w(0), 0)?;
-                for jn in &br.join {
-                    ev(self.stream.wait_event(jn))?;
+                if gate_chain() {
+                    sides_forked = true;
+                } else {
+                    for jn in &br.join {
+                        ev(self.stream.wait_event(jn))?;
+                    }
                 }
                 normed = true;
             } else {
                 msg_attn(ctx)?;
+                // Each gate with its input norm, as the branched path does
+                // (the same kernels, so eager and captured steps keep the
+                // same bits with the two-launch SIMT gate).
                 for (i, x) in [xq, xk, xv].into_iter().enumerate() {
-                    self.message_gate(ctx, &gates[i], x, SLOT_MSG + i, SLOT_GATED + i, t, &self.b.g64)?;
+                    self.message_gate_normed(ctx, &gates[i], x, SLOT_MSG + i, SLOT_GATED + i, t, &self.b.g64, norm_w(i), i)?;
                 }
+                normed = true;
             }
             (xq, xk, xv) = (SLOT_GATED, SLOT_GATED + 1, SLOT_GATED + 2);
         }
@@ -2750,12 +3058,16 @@ impl InklingEngine {
         if let Some((sc, br)) = branch {
             // Graph branches: the key and value chains run on side streams
             // beside the query chain, joined before the attention.
-            ev(br.fork.record(&self.stream))?;
+            if !sides_forked {
+                ev(br.fork.record(&self.stream))?;
+            }
             for (i, (w, blk, out)) in [(&a.k_side, k_block, ks), (&a.v_side, v_block, vs)]
                 .into_iter()
                 .enumerate()
             {
-                ev(br.side[i].wait_event(&br.fork))?;
+                if !sides_forked {
+                    ev(br.side[i].wait_event(&br.fork))?;
+                }
                 self.dense(&sc[i], w, &self.b.xin, blk * self.t_max, t, out, 0, verify)?;
                 if !fuse_prep {
                     kv_conv(&sc[i], 1 - i as i32)?;
@@ -2763,6 +3075,9 @@ impl InklingEngine {
                 ev(br.join[i].record(&br.side[i]))?;
             }
             self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
+            if guess && super::simt::guess_at() == 0 {
+                self.prefetch_guess(ctx, &lw.experts, vi, t)?;
+            }
             if !fuse_prep {
                 q_post_rel(ctx)?;
             }
@@ -2776,6 +3091,9 @@ impl InklingEngine {
             self.dense(ctx, &a.q_side, &self.b.xin, 0, t, &self.b.qs, 0, verify)?;
             self.dense(ctx, &a.k_side, &self.b.xin, k_block * self.t_max, t, ks, 0, verify)?;
             self.dense(ctx, &a.v_side, &self.b.xin, v_block * self.t_max, t, vs, 0, verify)?;
+            if guess && super::simt::guess_at() == 0 {
+                self.prefetch_guess(ctx, &lw.experts, vi, t)?;
+            }
             if fuse_prep {
                 prep(ctx)?;
             } else {
@@ -2820,33 +3138,115 @@ impl InklingEngine {
             // chunk's first position.
             let seg = &self.kv_seg;
             let seg_tiles = seg.tiles;
+            let nqb = t.div_ceil(PREFILL_ATTN_BM);
+            // Global layers: the far key tiles (all visible, past the
+            // relative-bias extent) in mask-free kernels first, split along
+            // keys (`far_split`) or chained through each segment.
+            let far_tiles = if sliding { 0 } else { far_end_tiles(self.pos + (nqb - 1) * PREFILL_ATTN_BM) };
+            let near_lo = if sliding { 0 } else { far_end_tiles(self.pos) };
             let segments: Vec<(usize, usize)> = if k8.on {
                 let tiles = (self.pos + t - 1) / PREFILL_ATTN_BN + 1;
                 (0..tiles).step_by(seg_tiles).map(|s0| (s0, (s0 + seg_tiles).min(tiles))).collect()
             } else {
                 vec![(0, 1 << 23)]
             };
+            // The running state lives in one of two buffer sets (`cur`):
+            // `attention_far_merge` reads one and writes the other. Far
+            // splits fill partial-state slots, merged into the running
+            // state only when the slots run out or a near kernel needs it
+            // (fewer launches per segment, which short appends at depth
+            // are bound by).
+            let mut started = false;
+            let mut cur = 0usize;
+            let mut slots = 0usize;
+            let max_slots = seg.part_rows / (nqb * PREFILL_ATTN_BM);
+            let flush = |slots: &mut usize, cur: &mut usize, started: &mut bool| -> Result<()> {
+                if *slots == 0 {
+                    return Ok(());
+                }
+                let (i, o) = (&seg.st[*cur], &seg.st[1 - *cur]);
+                unsafe {
+                    attention_far_merge(
+                        &*seg.part_m,
+                        &*seg.part_l,
+                        &*seg.part_acc,
+                        hint_free(*slots),
+                        hint_free(nqb),
+                        &*i.0,
+                        &*i.1,
+                        &*i.2,
+                        &*o.0,
+                        &*o.1,
+                        &*o.2,
+                        (!*started) as i32,
+                    )
+                    .generics(vec![PREFILL_ATTN_BM.to_string()])
+                    .grid((nqb as u32, NUM_HEADS as u32, 1))
+                    .execute(ctx)
+                }
+                .map_err(kerr("attention_far_merge"))?;
+                *cur = 1 - *cur;
+                *started = true;
+                *slots = 0;
+                Ok(())
+            };
             for (i, &(s0, s1)) in segments.iter().enumerate() {
+                let last = i + 1 == segments.len();
+                let far = s0 < far_tiles;
+                let near = s1 > near_lo || last;
+                if !far && !near {
+                    continue;
+                }
                 let (kd, vd, off) = if k8.on {
-                    for (dst, codes, scales) in [(&seg.k, &k8.k, &k8.ks), (&seg.v, &k8.v, &k8.vs)] {
-                        unsafe {
-                            kv_dequant(&**dst, &**codes, &**scales, hint_free(s0))
-                                .generics(vec![PREFILL_ATTN_BN.to_string()])
-                                .grid((NUM_KV_HEADS as u32, (s1 - s0) as u32, 1))
-                                .execute(ctx)
-                        }
-                        .map_err(kerr("kv_dequant"))?;
+                    unsafe {
+                        kv_dequant_kv(&*seg.k, &*seg.v, &*k8.k, &*k8.ks, &*k8.v, &*k8.vs, hint_free(s0))
+                            .generics(vec![PREFILL_ATTN_BN.to_string()])
+                            .grid((NUM_KV_HEADS as u32, (s1 - s0) as u32, 1))
+                            .execute(ctx)
                     }
+                    .map_err(kerr("kv_dequant_kv"))?;
                     (&seg.k, &seg.v, s0)
                 } else {
                     (kc, vc, 0)
                 };
-                // Global layers: the far key tiles (all visible, past the
-                // relative-bias extent) in a mask-free kernel first.
-                let nqb = t.div_ceil(PREFILL_ATTN_BM);
-                let far_last = (self.pos + (nqb - 1) * PREFILL_ATTN_BM + 1).saturating_sub(REL_EXTENT) / PREFILL_ATTN_BN;
-                let far = !sliding && far_last > s0;
-                if far {
+                if far && seg.far_split {
+                    let span = far_tiles.min(s1) - s0;
+                    let z = match seg.force_splits {
+                        Some(z) => z.clamp(1, max_slots),
+                        None => far_splits(nqb, span, seg.far_slots, max_slots),
+                    };
+                    let per = span.div_ceil(z);
+                    let z = span.div_ceil(per);
+                    if slots + z > max_slots {
+                        flush(&mut slots, &mut cur, &mut started)?;
+                    }
+                    unsafe {
+                        attention_prefill_far_split(
+                            &*self.b.q16,
+                            &**kd,
+                            &**vd,
+                            &*self.b.pos,
+                            group,
+                            REL_EXTENT as i32,
+                            scale,
+                            hint_free(off),
+                            hint_free(s0),
+                            hint_free(s1),
+                            hint_free(per),
+                            hint_free(slots),
+                            hint_free(nqb),
+                            &*seg.part_m,
+                            &*seg.part_l,
+                            &*seg.part_acc,
+                        )
+                        .generics(vec![PREFILL_ATTN_BM.to_string(), PREFILL_ATTN_BN.to_string()])
+                        .grid((nqb as u32, NUM_HEADS as u32, z as u32))
+                        .execute(ctx)
+                    }
+                    .map_err(kerr("attention_prefill_far_split"))?;
+                    slots += z;
+                } else if far {
+                    let st = &seg.st[cur];
                     unsafe {
                         attention_prefill_far(
                             &*self.b.q16,
@@ -2859,16 +3259,23 @@ impl InklingEngine {
                             hint_free(off),
                             hint_free(s0),
                             hint_free(s1),
-                            &*seg.m,
-                            &*seg.l,
-                            &*seg.acc,
-                            (i == 0) as i32,
+                            &*st.0,
+                            &*st.1,
+                            &*st.2,
+                            (!started) as i32,
                         )
                         .generics(vec![PREFILL_ATTN_BM.to_string(), PREFILL_ATTN_BN.to_string()])
                         .grid((nqb as u32, NUM_HEADS as u32, 1))
                         .execute(ctx)
                     }
                     .map_err(kerr("attention_prefill_far"))?;
+                    started = true;
+                }
+                if near {
+                    flush(&mut slots, &mut cur, &mut started)?;
+                }
+                if !near {
+                    continue;
                 }
                 unsafe {
                     attention_prefill(
@@ -2891,21 +3298,22 @@ impl InklingEngine {
                         hint_free(off),
                         hint_free(s0),
                         hint_free(s1),
-                        &*seg.m,
-                        &*seg.l,
-                        &*seg.acc,
-                        (i == 0 && !far) as i32,
-                        (i + 1 == segments.len()) as i32,
+                        &*seg.st[cur].0,
+                        &*seg.st[cur].1,
+                        &*seg.st[cur].2,
+                        (!started) as i32,
+                        last as i32,
                         (!sliding) as i32,
                     )
                     .generics(vec![
                         PREFILL_ATTN_BM.to_string(),
                         PREFILL_ATTN_BN.to_string(),
                     ])
-                    .grid((t.div_ceil(PREFILL_ATTN_BM) as u32, NUM_HEADS as u32, 1))
+                    .grid((nqb as u32, NUM_HEADS as u32, 1))
                     .execute(ctx)
                 }
                 .map_err(kerr("attention_prefill"))?;
+                started = true;
             }
         } else {
             let splits = if sliding {
@@ -3034,7 +3442,13 @@ impl InklingEngine {
             }
             .map_err(kerr("attention_merge_grouped"))?;
         }
+        if guess && super::simt::guess_at() == 1 {
+            self.prefetch_guess(ctx, &lw.experts, vi, t)?;
+        }
         self.dense(ctx, &a.o_proj, &self.b.attn16, 0, t, &self.b.st, SLOT_TMP * self.t_max, verify)?;
+        if guess && super::simt::guess_at() == 2 {
+            self.prefetch_guess(ctx, &lw.experts, vi, t)?;
+        }
 
         // --- post-attention conv; boundary layers stash their input as a block
         let fuse_post = row_path(t) && super::simt::fuse().post;
@@ -3162,7 +3576,30 @@ impl InklingEngine {
         }
 
         // --- router + experts
-        if (row_path(t) && super::simt::fuse().route) || (verify && super::simt_verify::verify_mode().route) {
+        if let (true, Some(nl)) = (guess && vi + 1 < GUESS_VISITS, next_l) {
+            let nw = &self.w.layers[nl];
+            unsafe {
+                super::simt::router2(
+                    ctx,
+                    &self.b.topk_idx,
+                    &self.b.topk_w,
+                    &self.b.router_logits,
+                    &lw.router,
+                    &lw.router_bias,
+                    &self.b.route_cnt,
+                    dptr(&*self.b.guess_idx) + ((vi + 1) * VERIFY_ROWS * TOP_K * 4) as u64,
+                    &self.b.guess_w,
+                    &self.b.guess_logits,
+                    &nw.router,
+                    &nw.router_bias,
+                    &self.b.guess_cnt,
+                    &self.b.xin,
+                    tc.route_scale,
+                    t,
+                    pdl_on(),
+                )?;
+            }
+        } else if (row_path(t) && super::simt::fuse().route) || (verify && super::simt_verify::verify_mode().route) {
             unsafe {
                 super::simt::router(
                     ctx,
@@ -3232,6 +3669,17 @@ impl InklingEngine {
         }
         }
         let n_assign = t * TOP_K;
+        // The routed experts' down weights into L2 on the prefetch stream:
+        // they stream while the gate/up GEMV reads the guessed experts from
+        // L2 (`GROUT_INKLING_PF_DOWN`). Decode only: on 2-4 verify rows (the
+        // dedup GEMVs) it cost 0.1 ms a round.
+        if guess && t == 1 && super::simt::pf_down() {
+            if let ExpertWeights::Nvfp4 { w2, s2, .. } = &lw.experts {
+                let (h, i) = (HIDDEN as u64, INTERMEDIATE as u64);
+                let ranges = [(dptr(&**w2), h * i / 2), (dptr(&**s2), h * i / 16), (0, 0), (0, 0)];
+                self.prefetch_ranges(dptr(&*self.b.topk_idx), TOP_K, TOP_K, ranges)?;
+            }
+        }
         // Verify runs decode's per-assignment GEMVs, so verify logits track
         // decode's. (The block-scaled prefill kernels pad each expert's one or
         // two verify assignments to a full tile: ~25 vs ~19 ms per speculative
@@ -3728,7 +4176,7 @@ impl InklingEngine {
     /// # Safety
     /// `tokens` and `*pos` must stay alive and unchanged until the stream
     /// has executed the copies.
-    unsafe fn enqueue_inputs(&self, tokens: &[u32], pos: *const i32) -> Result<()> {
+    pub(super) unsafe fn enqueue_inputs(&self, tokens: &[u32], pos: *const i32) -> Result<()> {
         let t = tokens.len();
         ensure!(
             t > 0 && t <= self.t_max,
@@ -3754,6 +4202,90 @@ impl InklingEngine {
     /// `upload_inputs`: every op is enqueued on `ctx`'s stream with no host
     /// synchronization or allocation, so with `t == 1` it can be captured as
     /// a CUDA graph. Leaves the last token's raw logits in `b.logits`.
+    /// Index of visit `(l, pass)` in the forward order and the layer of the
+    /// visit after it (none for the last).
+    fn visit_index(&self, l: usize, pass: usize) -> (usize, Option<usize>) {
+        let tc = &self.cfg.text;
+        let lc = &tc.loop_config;
+        let core = lc.core_end - lc.core_start;
+        let vi = if l < lc.core_start {
+            l
+        } else if l < lc.core_end {
+            lc.core_start + pass * core + (l - lc.core_start)
+        } else {
+            lc.core_start + lc.num_passes * core + (l - lc.core_end)
+        };
+        let n = lc.core_start + lc.num_passes * core + (tc.num_hidden_layers - lc.core_end);
+        let next = vi + 1;
+        let nl = if next >= n {
+            None
+        } else if next < lc.core_start {
+            Some(next)
+        } else if next < lc.core_start + lc.num_passes * core {
+            Some(lc.core_start + (next - lc.core_start) % core)
+        } else {
+            Some(lc.core_end + (next - lc.core_start - lc.num_passes * core))
+        };
+        (vi, nl)
+    }
+
+    /// `GROUT_INKLING_GUESS`: L2 prefetch of visit `vi`'s guessed experts
+    /// (NVFP4 layers; decode only).
+    fn prefetch_guess(&self, _ctx: &ExecutionContext, ex: &ExpertWeights, vi: usize, t: usize) -> Result<()> {
+        let g = super::simt::guess_mode();
+        if g == super::simt::Guess::Router || vi == 0 || vi >= GUESS_VISITS {
+            return Ok(());
+        }
+        let up_rows = 2 * INTERMEDIATE as u64;
+        let h = HIDDEN as u64;
+        let i = INTERMEDIATE as u64;
+        let down = g == super::simt::Guess::All;
+        let ranges = match ex {
+            ExpertWeights::Nvfp4 { w13, s13, w2, s2, .. } => [
+                (dptr(&**w13), up_rows * h / 2),
+                (dptr(&**s13), up_rows * h / 16),
+                (dptr(&**w2), if down { h * i / 2 } else { 0 }),
+                (dptr(&**s2), if down { h * i / 16 } else { 0 }),
+            ],
+            // MXFP8 (4 layers): prefetching their gate/up weights too (6 MB
+            // an expert) measured +0.2% (noise), so they are left out.
+            ExpertWeights::Mxfp8 { .. } => return Ok(()),
+        };
+        let gidx = dptr(&*self.b.guess_idx) + (vi * VERIFY_ROWS * TOP_K * 4) as u64;
+        // Verify rows: each row's best `n / t` guesses (Basalt's window
+        // guess), `n` = `GROUT_INKLING_GUESS_N` (default 8) experts in all.
+        let kpr = if t == 1 { TOP_K } else { (super::simt::guess_n() / t).clamp(1, TOP_K) };
+        self.prefetch_ranges(gidx, t * kpr, kpr, ranges)
+    }
+
+    /// Launches `expert_prefetch_k` on the prefetch stream, forked off the
+    /// main stream here (graph capture only; a no-op otherwise).
+    fn prefetch_ranges(&self, gidx: u64, n: usize, kpr: usize, ranges: [(u64, u64); 4]) -> Result<()> {
+        // On the prefetch stream (graph capture only): the bulk prefetches
+        // hold their CTAs until the data lands, so on the main stream the
+        // kernel would stall the chain.
+        let pf = self.pf_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (Some(pf), Some(br)) = (pf, self.branches.as_ref()) else {
+            return Ok(());
+        };
+        let ev = |e: Result<(), cutile::cuda_core::DriverError>| e.map_err(|e| anyhow!("prefetch event failed: {e:?}"));
+        ev(br.pf_fork.record(&self.stream))?;
+        ev(br.pf.wait_event(&br.pf_fork))?;
+        self.pf_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        unsafe { super::simt::expert_prefetch(&pf, gidx, n, kpr, ranges, false) }
+    }
+
+    /// Joins the prefetch stream back into the main one (before the end of a
+    /// captured step).
+    fn join_prefetch(&self) -> Result<()> {
+        if !self.pf_pending.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let br = self.branches.as_ref().context("prefetch without branches")?;
+        br.pf_join.record(&br.pf).map_err(|e| anyhow!("prefetch join failed: {e:?}"))?;
+        self.stream.wait_event(&br.pf_join).map_err(|e| anyhow!("prefetch join failed: {e:?}"))
+    }
+
     pub(super) fn forward_body(
         &self,
         ctx: &ExecutionContext,
@@ -3841,6 +4373,7 @@ impl InklingEngine {
             h = out;
         }
 
+        self.join_prefetch()?;
         // final_input depth attention -> norm -> unembed (last token, or every
         // token in verify mode)
         self.depth_attn(ctx, &self.w.final_query, 1, mask, h, SLOT_BAR, t)?;
@@ -4069,8 +4602,14 @@ impl InklingEngine {
         if let Some(br) = &self.branches {
             let sc = [ExecutionContext::new(br.side[0].clone()), ExecutionContext::new(br.side[1].clone())];
             *self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(sc);
+            *self.pf_ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ExecutionContext::new(br.pf.clone()));
         }
         let graph = RawGraph::capture(&self.stream, record);
+        let pf = self.pf_ctx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let (Some(pf), Some(br)) = (pf, &self.branches) {
+            br.pf.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
+            drop(pf);
+        }
         // The branch streams are idle (capture only records): dropping their
         // contexts releases the capture-time leases.
         let sc = self.side_ctx.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -4136,13 +4675,17 @@ impl InklingEngine {
         ensure!(!tokens.is_empty(), "prefill needs at least one token");
         if self.dspark.is_some() {
             // The draft's context K/V is written from each chunk's taps.
-            let end = self.pos + tokens.len();
-            for chunk in tokens.chunks(self.t_max) {
-                let pos0 = self.pos;
-                self.forward_chunk(chunk, None)?;
-                self.write_draft_context(pos0, chunk.len(), end)?;
+            if std::env::var("GROUT_INKLING_FEED_SYNC").is_ok_and(|v| v == "1") {
+                // The old path: a host sync after every chunk and draft write.
+                let end = self.pos + tokens.len();
+                for chunk in tokens.chunks(self.t_max) {
+                    let pos0 = self.pos;
+                    self.forward_chunk(chunk, None)?;
+                    self.write_draft_context(pos0, chunk.len(), end)?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            return self.feed_with_draft_context(tokens);
         }
         // Every chunk is enqueued without waiting on the host (the expert
         // plan is built on the device), so the GPU runs the chunks back to

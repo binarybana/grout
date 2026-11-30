@@ -712,8 +712,19 @@ mod fused {
         let w = norm_w(&s, 114)?;
         let (h_slot, m_slot, out) = (8usize, 11usize, 20usize);
         let scr = simt::GateScratch::new(&s, TM)?;
-        for (t, norm, blk) in [(1usize, true, 1usize), (1, false, 0), (2, true, 2), (2, false, 0), (1, true, 0)] {
-            let tag = format!("t={t} norm={norm}");
+        for (t, norm, blk, two) in [
+            (1usize, true, 1usize, false),
+            (1, false, 0, false),
+            (2, true, 2, false),
+            (2, false, 0, false),
+            (1, true, 0, false),
+            (1, true, 1, true),
+            (1, false, 0, true),
+            (2, true, 2, true),
+            (5, true, 0, true),
+            (8, true, 1, true),
+        ] {
+            let tag = format!("t={t} norm={norm} two={two}");
             eprintln!("msg_gate case {tag}");
             let a = bufs(&s, 120 + t as u32)?;
             let b = bufs(&s, 120 + t as u32)?;
@@ -738,7 +749,11 @@ mod fused {
             for k in 0..2 {
                 eprintln!("  simt launch {k}");
                 unsafe {
-                    simt::msg_gate(&ctx, slots(&b), &down, &forget, &gain, norm.then_some((&*w, blk)), &gb, &scr, h_slot, m_slot, out, EPS, t, false)?;
+                    if two {
+                        simt::msg_gate2(&ctx, slots(&b), &down, &forget, &gain, norm.then_some((&*w, blk)), &gb, &scr, h_slot, m_slot, out, EPS, t, false)?;
+                    } else {
+                        simt::msg_gate(&ctx, slots(&b), &down, &forget, &gain, norm.then_some((&*w, blk)), &gb, &scr, h_slot, m_slot, out, EPS, t, false)?;
+                    }
                 }
                 s.synchronize()?;
             }
@@ -755,8 +770,13 @@ mod fused {
                 assert!(u <= 2.0, "{tag}: xin off by {u} ulps");
             }
             let bars = scr.bar.clone().to_host_vec().sync_on(&s)?;
+            let cnts = scr.cnt.clone().to_host_vec().sync_on(&s)?;
             for r in 0..t {
-                assert_eq!((bars[r * 4], bars[r * 4 + 2]), (0, 0), "{tag}: barrier counts left armed");
+                if two {
+                    assert_eq!(cnts[r], 0, "{tag}: row counter left armed");
+                } else {
+                    assert_eq!((bars[r * 4], bars[r * 4 + 2]), (0, 0), "{tag}: barrier counts left armed");
+                }
             }
         }
         Ok(())

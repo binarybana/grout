@@ -405,9 +405,21 @@ fn start_once() {
     let Some(path) = manifest_path() else { return };
     let manifest = read_manifest(&path).or_else(|| read_manifest(&legacy_manifest_path()?));
     let Some(manifest) = manifest else { return };
+    // Retain the primary context here, on the caller's thread, before the
+    // pool starts: `InklingEngine::load` calls `Context::new(0)` right after
+    // `start()`, and two threads retaining the primary context at once
+    // deadlocked in the driver (one spinning, one on a driver mutex;
+    // seen repeatedly at server startup, 2026-11-30).
+    let device = match Context::new(0) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("jit prewarm: CUDA init failed: {e:?}");
+            return;
+        }
+    };
     let handle = std::thread::Builder::new()
         .name("jit-prewarm".into())
-        .spawn(move || run(manifest.entries));
+        .spawn(move || run(device, manifest.entries));
     match handle {
         Ok(h) => *RUNNING.lock().unwrap() = Some(h),
         Err(e) => eprintln!("jit prewarm: thread spawn failed: {e}"),
@@ -430,7 +442,7 @@ pub fn wait() -> Option<Report> {
     }
 }
 
-fn run(entries: Vec<Entry>) -> Result<Report> {
+fn run(device: std::sync::Arc<Context>, entries: Vec<Entry>) -> Result<Report> {
     let t0 = Instant::now();
     let table = modules();
     let jobs: Vec<(&Entry, ModuleAstFn)> = entries
@@ -454,7 +466,6 @@ fn run(entries: Vec<Entry>) -> Result<Report> {
         // 0.2 s against 0.5 s for 12, for 0.3 s less end to end.
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).min(8)))
         .clamp(1, jobs.len().max(1));
-    let device = Context::new(0).map_err(|e| anyhow!("CUDA init: {e:?}"))?;
     let stream = device.new_stream().map_err(|e| anyhow!("stream: {e:?}"))?;
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);

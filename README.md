@@ -220,8 +220,8 @@ fills D tokens of context. Each test runs in a fresh process:
 |---|---|
 | pp512 / pp2048 | ~7100 / ~9350 |
 | pp4096 / pp16384 | ~10200 / ~9700 |
-| tg128 | ~231 (~175 with `GROUT_INKLING_FUSE=0 GROUT_INKLING_SIMT_GEMV=0`) |
-| tg128 @ d4096 | ~217 (~167) |
+| tg128 | ~267 (11-29: ~231, ~175 with `GROUT_INKLING_FUSE=0 GROUT_INKLING_SIMT_GEMV=0`) |
+| tg128 @ d4096 | ~253 |
 | tg128 @ d16384 | ~136 (older measurement, before the cuda-oxide kernels) |
 
 Inkling-only environment variables:
@@ -230,6 +230,13 @@ Inkling-only environment variables:
 |---|---|---|
 | `GROUT_INKLING_FUSE` | `all` with embedded PTX, else off | Fused cuda-oxide decode glue kernels: comma list of `mix`, `post`, `finish`, `prep` (= `all`), opt-in `gate`, `route`; `0` turns them off |
 | `GROUT_INKLING_SIMT_GEMV` | `all` with embedded PTX, else off | cuda-oxide decode GEMVs: `q8`, `moe`, `all`, or `0` |
+| `GROUT_INKLING_GUESS` | `up` with embedded PTX, else off | Expert guess (`router2_k`: the next visit's router on this visit's MLP input) and L2 prefetch of the guessed experts' gate/up weights on a side graph stream; `all` adds down weights, `router` only the router, `0` off (cuBLAS router + `route_topk`) |
+| `GROUT_INKLING_GUESS_AT` | `attn` | Where the guess prefetch forks off a visit: `qkv`, `attn`, `o` |
+| `GROUT_INKLING_GUESS_VERIFY` | `4` | Guess prefetch also for verify rounds of up to this many rows (`0`: decode only); `GROUT_INKLING_GUESS_N` (8) experts in all |
+| `GROUT_INKLING_PF_DOWN` | on (with the guess) | Decode: L2 prefetch of the routed experts' down weights right after routing; `0` off |
+| `GROUT_INKLING_MOE_R2` | on | NVFP4 expert GEMVs with two rows per lane group (shared activation loads); `0` off |
+| `GROUT_INKLING_GATE2` | on with embedded PTX | Loop message gates as two cuda-oxide launches (down; blend + norm by the last CTA); `0` keeps the cuTile chain |
+| `GROUT_INKLING_GATE_CHAIN` | on | Loop visits: the k / v projections follow their message gates on the side streams (no join + re-fork); `0` off |
 | `GROUT_SIMT_PTX` | unset | Load the cuda-oxide kernels from this `.ptx` file instead of the embedded PTX |
 | `GROUT_INKLING_MOE_{UP,DOWN}_{BR,BK}` | `64`/`256`, `128`/`64` | Decode expert-GEMV tile shape (rows x K per step) |
 | `GROUT_INKLING_MOE_LATENCY` | `2` | Load-pipelining hint of the decode expert GEMVs |

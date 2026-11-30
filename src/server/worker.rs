@@ -19,6 +19,8 @@ pub struct Job {
     /// when loaded.
     pub sampling: Option<SamplingParams>,
     pub events: mpsc::UnboundedSender<Event>,
+    /// When the job was queued (for the host-time log line).
+    pub queued: std::time::Instant,
 }
 
 #[derive(Debug)]
@@ -35,6 +37,8 @@ pub struct Stats {
     pub completion_tokens: usize,
     pub prompt_elapsed: Duration,
     pub decode_elapsed: Duration,
+    /// Queued until the engine thread picked the job up.
+    pub queue_elapsed: Duration,
     /// Speculative decoding's breakdown, when DSpark ran.
     pub spec: Option<SpecStats>,
 }
@@ -71,8 +75,22 @@ pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Send
                     return;
                 }
             };
+            let mut jit_seen = cutile::tile_kernel::jit_compile_count();
             for job in job_rx {
                 run_job(&mut engine, &special, cfg.prefix_cache, job);
+                // Kernels first compiled by a request (shapes the warmup
+                // doesn't reach, e.g. prefill attention far from position 0)
+                // go into the prewarm manifest now: the server is usually
+                // stopped by a signal, so the engine's record-on-drop never
+                // runs, and every start would compile them again (~0.6 s
+                // into the first long prompt).
+                let jit = cutile::tile_kernel::jit_compile_count();
+                if jit != jit_seen {
+                    jit_seen = jit;
+                    if let Err(e) = crate::jit_prewarm::record() {
+                        eprintln!("grout-server: JIT manifest not written: {e:#}");
+                    }
+                }
             }
         })?;
     ready_rx.recv().map_err(|_| anyhow!("engine thread exited during load"))??;
@@ -198,6 +216,7 @@ impl WarmupLog {
 
 fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bool, job: Job) {
     let events = job.events;
+    let queue_elapsed = job.queued.elapsed();
     if events.is_closed() {
         return; // Client went away while queued.
     }
@@ -210,6 +229,7 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
     // Deterministic mode: an unseeded request is seed 0, not OS entropy.
     let deterministic = engine.deterministic();
     engine.set_sampling(job.sampling.map(|sp| SamplingParams { seed: sp.seed.or(deterministic.then_some(0)), ..sp }));
+    log_divergence(engine, &job.ids);
     let mut on_token = |t: u32| {
         // A closed channel means the client disconnected: stop generating.
         events.send(Event::Token(t)).is_ok() && !special.is_stop(t)
@@ -227,6 +247,7 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
                 completion_tokens: out.token_ids.len(),
                 prompt_elapsed: out.prompt_elapsed,
                 decode_elapsed: out.decode_elapsed,
+                queue_elapsed,
                 spec: (out.spec.tokens() > 0).then_some(out.spec),
             }));
         }
@@ -237,4 +258,27 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
             let _ = events.send(Event::Error(format!("{e:#}")));
         }
     }
+}
+
+/// Logs where a prompt leaves the cached history before its end (the
+/// client changed earlier text, e.g. re-rendered a reply differently, or an
+/// abort / retry), with the tokens on both sides: such a prompt resumes at
+/// an older snapshot and re-prefills from there.
+fn log_divergence(engine: &InklingEngine, ids: &[u32]) {
+    let hist = engine.cached_tokens();
+    let lcp = hist.iter().zip(ids).take_while(|(a, b)| a == b).count();
+    if lcp == hist.len() || lcp == ids.len() || lcp == 0 {
+        return;
+    }
+    let show = |t: &[u32]| {
+        let t = &t[..t.len().min(12)];
+        format!("{:?} {:?}", engine.tokenizer().decode(t, false).unwrap_or_default(), t)
+    };
+    eprintln!(
+        "grout-server: prompt leaves the cached history at token {lcp} (cached {}, prompt {}): cached {} / prompt {}",
+        hist.len(),
+        ids.len(),
+        show(&hist[lcp..]),
+        show(&ids[lcp..])
+    );
 }

@@ -2,7 +2,7 @@
 //! `grout::inkling::simt` and launched on the engine's stream between cuTile
 //! kernels. Built and embedded by grout's build.rs (`cargo oxide build --arch sm_120`).
 
-use cuda_device::{SharedArray, kernel, launch_bounds, thread, warp};
+use cuda_device::{SharedArray, kernel, launch_bounds, ptx_asm, thread, warp};
 use cuda_device::convert::{cvt_f16x2_f32, cvt_f32_f16x2_hi, cvt_f32_f16x2_lo};
 use cuda_device::float::{div_rn_f32, ex2_approx_f32, lg2_approx_f32, rsqrt_approx_f32, sqrt_rn_f32, tanh_approx_f32};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
@@ -1002,6 +1002,197 @@ mod kernels {
         }
     }
 
+    /// `msg_gate_k`'s first phase as its own launch: CTA `r` of row `t`
+    /// forms rank `r` of `g = down . [rms(h) | rms(m)]` into `g64[t, r]`
+    /// (the down row in registers before the PDL wait). Grid: (64, T), 288
+    /// threads.
+    #[kernel]
+    #[launch_bounds(288, 1)]
+    pub unsafe fn gate_down_k(
+        st: *const f32,
+        down: *const u16,
+        g64: *mut f32,
+        t_max: u32,
+        h_slot: u32,
+        m_slot: u32,
+        down_ld: u32,
+        down_half: u32,
+        eps: f32,
+    ) {
+        static mut RED: SharedArray<f32, { 4 * 9 }> = SharedArray::UNINIT;
+        let tid = thread::threadIdx_x() as usize;
+        let r = thread::blockIdx_x() as usize;
+        let t = thread::blockIdx_y() as usize;
+        let tm = t_max as usize;
+        let mut dh = [0.0f32; 8];
+        let mut dm = [0.0f32; 8];
+        let drow = r * down_ld as usize;
+        #[unroll]
+        for k in 0..8usize {
+            let c = tid + 288 * k;
+            dh[k] = f16_to_f32(unsafe { *down.add(drow + c) });
+            dm[k] = f16_to_f32(unsafe { *down.add(drow + down_half as usize + c) });
+        }
+        unsafe { dependency::wait() };
+        unsafe { dependency::trigger_dependents() };
+        let hrow = (h_slot as usize * tm + t) * HID;
+        let mrow = (m_slot as usize * tm + t) * HID;
+        let mut p = [0.0f32; 4];
+        #[unroll]
+        for k in 0..8usize {
+            let c = tid + 288 * k;
+            let h = unsafe { *st.add(hrow + c) };
+            let m = unsafe { *st.add(mrow + c) };
+            p[0] += h * h;
+            p[1] += m * m;
+            p[2] += dh[k] * h;
+            p[3] += dm[k] * m;
+        }
+        let wid = tid / 32;
+        let lane = tid % 32;
+        wsum_store!(p, RED, 9, lane, wid; 0, 1, 2, 3);
+        thread::sync_threads();
+        if tid == 0 {
+            let mut s = [0.0f32; 4];
+            #[unroll]
+            for k in 0..4usize {
+                let mut i = 0usize;
+                while i < 9 {
+                    s[k] += unsafe { RED[k * 9 + i] };
+                    i += 1;
+                }
+            }
+            let ih = rsqrt_approx_f32(s[0] * INV_H + eps);
+            let im = rsqrt_approx_f32(s[1] * INV_H + eps);
+            unsafe { *g64.add(t * 64 + r) = s[2] * ih + s[3] * im };
+        }
+    }
+
+    /// `msg_gate_k`'s second and third phases as their own launch: CTA `r`
+    /// of row `t` blends channels `36 r ..` (`y = (1 - tanh(forget . g)) h +
+    /// tanh(gain . g) m`, the forget / gain rows in registers before the PDL
+    /// wait) into slot `out_slot`; with `do_norm`, the last CTA of the row
+    /// to finish (counter `cnt[t]`, reset by it) norms the whole row into
+    /// `xin` row block `blk` from the CTAs' partial sums of squares
+    /// (`part[t, 64]`, added in a fixed order). Grid: (64, T), 288 threads.
+    #[kernel]
+    #[launch_bounds(288, 1)]
+    pub unsafe fn gate_apply_k(
+        st: *mut f32,
+        xin: *mut u16,
+        forget: *const f32,
+        gain: *const f32,
+        nw: *const u16,
+        g64: *const f32,
+        part: *mut f32,
+        cnt: *mut u32,
+        t_max: u32,
+        h_slot: u32,
+        m_slot: u32,
+        out_slot: u32,
+        blk: u32,
+        do_norm: u32,
+        eps: f32,
+    ) {
+        static mut DOTS: SharedArray<f32, 72> = SharedArray::UNINIT;
+        static mut RED: SharedArray<f32, 2> = SharedArray::UNINIT;
+        static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+        let tid = thread::threadIdx_x() as usize;
+        let r = thread::blockIdx_x() as usize;
+        let t = thread::blockIdx_y() as usize;
+        let tm = t_max as usize;
+        let ch0 = r * 36;
+        let d = tid / 4;
+        let sub = tid % 4;
+        let wrow = if d < 36 { forget } else { gain };
+        let ch_d = ch0 + if d < 36 { d } else { d - 36 };
+        let mut wv = [0.0f32; 16];
+        #[unroll]
+        for k in 0..16usize {
+            wv[k] = unsafe { *wrow.add(ch_d * 64 + sub * 16 + k) };
+        }
+        let mut nwv = [0.0f32; 8];
+        if do_norm == 1 {
+            #[unroll]
+            for k in 0..8usize {
+                nwv[k] = f16_to_f32(unsafe { *nw.add(tid + 288 * k) });
+            }
+        }
+        unsafe { dependency::wait() };
+        unsafe { dependency::trigger_dependents() };
+        let hrow = (h_slot as usize * tm + t) * HID;
+        let mrow = (m_slot as usize * tm + t) * HID;
+        let orow = (out_slot as usize * tm + t) * HID;
+        let mut acc = 0.0f32;
+        #[unroll]
+        for k in 0..16usize {
+            let gk = unsafe { *g64.add(t * 64 + sub * 16 + k) };
+            acc += wv[k] * gk;
+        }
+        acc += warp::shuffle_xor_f32_sync(FULL, acc, 1);
+        acc += warp::shuffle_xor_f32_sync(FULL, acc, 2);
+        if sub == 0 {
+            unsafe { DOTS[d] = super::gemv::tanh_f32(acc) };
+        }
+        thread::sync_threads();
+        let mut y = 0.0f32;
+        if tid < 36 {
+            let c = ch0 + tid;
+            let f = unsafe { DOTS[tid] };
+            let gn = unsafe { DOTS[36 + tid] };
+            let h = unsafe { *st.add(hrow + c) };
+            let m = unsafe { *st.add(mrow + c) };
+            y = (1.0 - f) * h + gn * m;
+            unsafe { *st.add(orow + c) = y };
+        }
+        if do_norm != 1 {
+            return;
+        }
+        // the CTA's 36 channels sit in warps 0 and 1 (lanes 32..36)
+        let s = warp_sum(y * y);
+        if tid == 32 {
+            unsafe { RED[1] = s };
+        }
+        threadfence();
+        thread::sync_threads();
+        if tid == 0 {
+            unsafe { *part.add(t * 64 + r) = s + RED[1] };
+            threadfence();
+            let ctr = unsafe { DeviceAtomicU32::from_ptr(cnt.add(t)) };
+            let old = ctr.fetch_add(1, AtomicOrdering::AcqRel);
+            let last = old == 63;
+            if last {
+                ctr.store(0, AtomicOrdering::Relaxed);
+            }
+            unsafe { LAST[0] = last as u32 };
+        }
+        thread::sync_threads();
+        if unsafe { LAST[0] } == 0 {
+            return;
+        }
+        threadfence();
+        // the row's sum of squares: 64 partials in a fixed order
+        let wid = tid / 32;
+        let lane = tid % 32;
+        if wid < 2 {
+            let v = unsafe { core::ptr::read_volatile(part.add(t * 64 + wid * 32 + lane)) };
+            let sw = warp_sum(v);
+            if lane == 0 {
+                unsafe { RED[wid] = sw };
+            }
+        }
+        thread::sync_threads();
+        let tot = unsafe { RED[0] + RED[1] };
+        let inv = rsqrt_approx_f32(tot * INV_H + eps);
+        let dst = unsafe { xin.add((blk as usize * tm + t) * HID) };
+        #[unroll]
+        for k in 0..8usize {
+            let c = tid + 288 * k;
+            let yv = unsafe { core::ptr::read_volatile(st.add(orow + c)) };
+            unsafe { *dst.add(c) = f32_to_f16(yv * inv * nwv[k]) };
+        }
+    }
+
     /// The router GEMV (`logits = router . x`, f16 weights and input, f32
     /// sums) and `route_topk` in one launch: warp `w` of CTA `c` takes expert
     /// `8 c + w` (its weight row in registers before the PDL wait); the last
@@ -1103,6 +1294,171 @@ mod kernels {
                 *w_out.add(t * 8 + lane) = my_w * f;
             }
         }
+    }
+
+    /// `router_k` for this visit (CTAs 0..16) plus a guess of the next
+    /// visit's experts (CTAs 16..32): the next visit's router on this
+    /// visit's MLP input, its top 8 into `gidx` (Basalt's guess; the
+    /// prefetch of a visit's experts into L2 reads it). Each half has its
+    /// own counter, so the halves finish independently. Grid: (32, T),
+    /// 256 threads. The guess writes logits to `glogits` and weights to
+    /// `gw` (scratch).
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    pub unsafe fn router2_k(
+        idx_out: *mut i32,
+        w_out: *mut f32,
+        logits: *mut f32,
+        router: *const u32,
+        bias: *const f32,
+        cnt: *mut u32,
+        gidx: *mut i32,
+        gw: *mut f32,
+        glogits: *mut f32,
+        grouter: *const u32,
+        gbias: *const f32,
+        gcnt: *mut u32,
+        xin: *const u32,
+        route_scale: f32,
+    ) {
+        static mut LAST: SharedArray<u32, 1> = SharedArray::UNINIT;
+        let tid = thread::threadIdx_x() as usize;
+        let w = tid / 32;
+        let lane = tid % 32;
+        let half = thread::blockIdx_x() as usize / 16;
+        let c = thread::blockIdx_x() as usize % 16;
+        let t = thread::blockIdx_y() as usize;
+        let (idx_out, w_out, logits, router, bias, cnt) = if half == 0 {
+            (idx_out, w_out, logits, router, bias, cnt)
+        } else {
+            (gidx, gw, glogits, grouter, gbias, gcnt)
+        };
+        let e = c * 8 + w;
+        let mut wr = [0u32; 36];
+        #[unroll]
+        for i in 0..36usize {
+            wr[i] = unsafe { *router.add(e * (HID / 2) + lane + 32 * i) };
+        }
+        unsafe { dependency::wait() };
+        unsafe { dependency::trigger_dependents() };
+        let mut acc = 0.0f32;
+        #[unroll]
+        for i in 0..36usize {
+            let xv = unsafe { *xin.add(t * (HID / 2) + lane + 32 * i) };
+            acc += cvt_f32_f16x2_lo(wr[i]) * cvt_f32_f16x2_lo(xv);
+            acc += cvt_f32_f16x2_hi(wr[i]) * cvt_f32_f16x2_hi(xv);
+        }
+        let lg = warp_sum(acc);
+        if lane == 0 {
+            unsafe { *logits.add(t * 128 + e) = lg };
+            threadfence();
+        }
+        thread::sync_threads();
+        if tid == 0 {
+            threadfence();
+            let ctr = unsafe { DeviceAtomicU32::from_ptr(cnt.add(t)) };
+            let old = ctr.fetch_add(1, AtomicOrdering::AcqRel);
+            let last = old == 15;
+            if last {
+                ctr.store(0, AtomicOrdering::Relaxed);
+            }
+            unsafe { LAST[0] = last as u32 };
+        }
+        thread::sync_threads();
+        if unsafe { LAST[0] } == 0 || w != 0 {
+            return;
+        }
+        threadfence();
+        let base = t * 128 + lane * 4;
+        let mut sc = [0.0f32; 4];
+        let mut k = [0u32; 4];
+        #[unroll]
+        for j in 0..4usize {
+            let l = unsafe { core::ptr::read_volatile(logits.add(base + j)) };
+            let s = div_rn_f32(1.0, 1.0 + exp_f32(0.0 - l));
+            sc[j] = s;
+            k[j] = key(s + unsafe { *bias.add(lane * 4 + j) });
+        }
+        let mut my_id = 0i32;
+        let mut my_w = 0.0f32;
+        let mut wsum = 0.0f32;
+        let mut r = 0u32;
+        while r < 8 {
+            let mut best = k[0];
+            let mut slot = 0u32;
+            if k[1] > best { best = k[1]; slot = 1; }
+            if k[2] > best { best = k[2]; slot = 2; }
+            if k[3] > best { best = k[3]; slot = 3; }
+            let m = warp::redux_sync_max_u32(FULL, best);
+            let wl = warp::ballot_sync(FULL, best == m).trailing_zeros();
+            let w_local = if slot == 0 { sc[0] } else if slot == 1 { sc[1] } else if slot == 2 { sc[2] } else { sc[3] };
+            let slot_w = warp::shuffle_sync(FULL, slot, wl);
+            let wv = warp::shuffle_f32_sync(FULL, w_local, wl);
+            if lane as u32 == wl {
+                if slot == 0 { k[0] = 0; } else if slot == 1 { k[1] = 0; } else if slot == 2 { k[2] = 0; } else { k[3] = 0; }
+            }
+            if lane as u32 == r {
+                my_id = (wl * 4 + slot_w) as i32;
+                my_w = wv;
+            }
+            wsum += wv;
+            r += 1;
+        }
+        if lane < 8 {
+            let f = route_scale / (wsum + 1.0e-20f32);
+            unsafe {
+                *idx_out.add(t * 8 + lane) = my_id;
+                *w_out.add(t * 8 + lane) = my_w * f;
+            }
+        }
+    }
+
+    /// L2 prefetch of `n` guessed experts' weights (`gidx` `[rows, 8]`; CTA
+    /// `i` takes entry `i % kpr` of row `i / kpr`; -1 = none): CTA `(i, r)`
+    /// requests range `r` of that expert `e` (`base[r] + e *
+    /// stride[r]`, `bytes[r]` long) in 32 KiB `cp.async.bulk.prefetch.L2`
+    /// pieces, before `griddepcontrol.wait` (the guess was written several
+    /// launches back), then waits and triggers so PDL stays transitive.
+    /// Ranges with `bytes == 0` are skipped. Grid: (n, 4), 128 threads.
+    #[kernel]
+    #[launch_bounds(128, 1)]
+    pub unsafe fn expert_prefetch_k(
+        gidx: *const i32,
+        b0: u64,
+        b1: u64,
+        b2: u64,
+        b3: u64,
+        n0: u32,
+        n1: u32,
+        n2: u32,
+        n3: u32,
+        kpr: u32,
+    ) {
+        let tid = thread::threadIdx_x() as u64;
+        let i = thread::blockIdx_x() as usize;
+        let r = thread::blockIdx_y();
+        let kpr = kpr as usize;
+        let e = unsafe { *gidx.add((i / kpr) * 8 + i % kpr) };
+        let (base, n) = if r == 0 { (b0, n0) } else if r == 1 { (b1, n1) } else if r == 2 { (b2, n2) } else { (b3, n3) };
+        if e >= 0 && n > 0 {
+            let n = n as u64;
+            let start = base + e as u64 * n;
+            let mut o = tid * 32768;
+            while o < n {
+                let take = if n - o < 32768 { n - o } else { 32768 };
+                unsafe {
+                    ptx_asm!(
+                        "cp.async.bulk.prefetch.L2.global [%0], %1;",
+                        in("l") start + o,
+                        in("r") take as u32,
+                        clobber("memory"),
+                    );
+                }
+                o += 128 * 32768;
+            }
+        }
+        unsafe { dependency::wait() };
+        unsafe { dependency::trigger_dependents() };
     }
 }
 
