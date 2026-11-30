@@ -280,3 +280,65 @@ fn speculative_sampling_reproduces_plain_sampling() -> Result<()> {
     ensure!(full * 3 >= runs.len() * 2, "only {full}/{} sampled runs match plain sampling", runs.len());
     Ok(())
 }
+
+/// Low-level speculative rounds (draft, verify, commit of the accepted
+/// prefix) after `prompt`; returns every round's drafts, final draft hidden
+/// rows and Markov base logits.
+fn draft_rounds(e: &mut InklingEngine, prompt: &[u32], t_max: usize, rounds: usize) -> Result<Vec<(Vec<u32>, Vec<f32>, Vec<f32>)>> {
+    e.reset()?;
+    let mut anchor = argmax(&e.prefill(prompt)?);
+    let mut frnn_row = (prompt.len() - 1) % t_max;
+    let mut out = Vec::new();
+    for _ in 0..rounds {
+        let drafts = e.draft(anchor, frnn_row)?;
+        let (h, base) = e.draft_debug()?;
+        let block: Vec<u32> = std::iter::once(anchor).chain(drafts.iter().copied()).collect();
+        let v = e.verify(&block)?;
+        let k = drafts.iter().zip(&v).take_while(|(d, t)| d == t).count();
+        e.commit(k + 1)?;
+        anchor = v[k];
+        frnn_row = k;
+        out.push((drafts, h, base));
+    }
+    Ok(out)
+}
+
+/// The sliding draft layers keep a ring of `window + t_max + 16` rows
+/// (1600 at `t_max = 512`). Past the wrap, the draft's hidden rows and base
+/// logits must match full-length draft caches bit for bit (the prefill only
+/// writes the sliding layers' last `window` positions in both).
+#[test]
+#[ignore = "needs a GPU and the Inkling-2-Mini checkpoint with mtp.safetensors"]
+fn draft_ring_matches_full_draft_caches() -> Result<()> {
+    let model = PathBuf::from(
+        std::env::var("GROUT_INKLING_MODEL").context("set GROUT_INKLING_MODEL to the checkpoint")?,
+    );
+    let (max_seq, t_max, rounds) = (8192, 512, 48);
+    let prompt_text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/inkling/engine.rs"))?;
+    let run = |ring: bool| -> Result<(Vec<(Vec<u32>, Vec<f32>, Vec<f32>)>, usize)> {
+        // SAFETY: run with --test-threads 1; the variable is read at load.
+        if ring {
+            unsafe { std::env::remove_var("GROUT_INKLING_KV_RING") };
+        } else {
+            unsafe { std::env::set_var("GROUT_INKLING_KV_RING", "0") };
+        }
+        let mut e = InklingEngine::load(&model, max_seq, t_max)?;
+        e.load_mtp()?;
+        unsafe { std::env::remove_var("GROUT_INKLING_KV_RING") };
+        let ids = e.encode(&prompt_text)?;
+        let prompt = &ids[..3000];
+        Ok((draft_rounds(&mut e, prompt, t_max, rounds)?, prompt.len()))
+    };
+    let (full, n) = run(false)?;
+    let (ring, _) = run(true)?;
+    let mut accepted = 0;
+    for (i, (a, b)) in full.iter().zip(&ring).enumerate() {
+        ensure!(a.0 == b.0, "round {i}: drafts differ: {:?} vs {:?}", a.0, b.0);
+        let dh = a.1.iter().zip(&b.1).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let dl = a.2.iter().zip(&b.2).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        ensure!(dh == 0 && dl == 0, "round {i}: {dh} hidden and {dl} base logits differ");
+        accepted += a.0.len();
+    }
+    println!("ring == full for {rounds} draft rounds after a {n}-token prompt ({accepted} drafts compared)");
+    Ok(())
+}

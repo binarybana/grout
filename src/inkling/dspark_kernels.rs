@@ -296,7 +296,7 @@ pub mod dspark_kernels {
         a3: f32,
         spec: &Tensor<i32, { [-1] }>,
         row_idx: i32,
-        src_row0: i32,
+        src_row0: f32,
         src_step: i32,
         out_row0: i32,
         out_chunk0: i32,
@@ -304,6 +304,8 @@ pub mod dspark_kernels {
         inv_n: f32,
         eps: f32,
     ) {
+        // f32 so row offsets don't each JIT their own copy (`engine::hint_free`).
+        let src_row0: i32 = convert_scalar(src_row0);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let mut row: i32 = src_row0 + t * src_step;
@@ -350,11 +352,12 @@ pub mod dspark_kernels {
     }
 
     /// Per-head post-processing of a fused projection `src[t, h * 128 ..]`
-    /// at position `p = spec[pos_idx] + t`: heads `h < nq` are queries
-    /// (RMSNorm with `qw`, neox RoPE, to `q_out[t, h]`), the next 8 are keys
-    /// (RMSNorm with `kw`, RoPE, to `kc[h - nq, p]`) and the next 8 values
-    /// (as is, to `vc[h - nq - 8, p]`). `cosb`/`sinb` are `[max_seq, 64]`.
-    /// Grid: (T, nq + 16).
+    /// at position `p = spec[pos_idx] + t_off + t`: heads `h < nq` are
+    /// queries (RMSNorm with `qw`, neox RoPE, to `q_out[t, h]`), the next 8
+    /// are keys (RMSNorm with `kw`, RoPE, to `kc[h - nq, p % ring]`) and the
+    /// next 8 values (as is, to `vc[h - nq - 8, p % ring]`). `ring` is the
+    /// cache's rows (a sliding layer's ring; past any position for a global
+    /// layer). `cosb`/`sinb` are `[max_seq, 64]`. Grid: (T, nq + 16).
     #[cutile::entry(print_ir = false)]
     unsafe fn head_norm_rope(
         q_out: &Tensor<f16, { [-1, -1, -1] }>,
@@ -367,13 +370,18 @@ pub mod dspark_kernels {
         sinb: &Tensor<f32, { [-1, -1] }>,
         spec: &Tensor<i32, { [-1] }>,
         pos_idx: i32,
+        t_off: f32,
+        ring: i32,
         nq: i32,
         eps: f32,
     ) {
+        // f32 so row offsets don't each JIT their own copy (`engine::hint_free`).
+        let t_off: i32 = convert_scalar(t_off);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let h: i32 = pid.1;
-        let p: i32 = load_i32_at(spec, pos_idx) + t;
+        let p: i32 = load_i32_at(spec, pos_idx) + t_off + t;
+        let row: i32 = p % ring;
         let sp = src.partition(const_shape![1, 64]);
         let x1: Tile<f32, { [1, 64] }> = sp.load([t, 2i32 * h]);
         let x2: Tile<f32, { [1, 64] }> = sp.load([t, 2i32 * h + 1i32]);
@@ -413,24 +421,27 @@ pub mod dspark_kernels {
                 qp.store(o2h.reshape(const_shape![1, 1, 64]), [t, h, 1i32]);
             } else {
                 let mut kp = unsafe { kc.partition_full_mut(const_shape![1, 1, 64]) };
-                kp.store(o1h.reshape(const_shape![1, 1, 64]), [h - nq, p, 0i32]);
-                kp.store(o2h.reshape(const_shape![1, 1, 64]), [h - nq, p, 1i32]);
+                kp.store(o1h.reshape(const_shape![1, 1, 64]), [h - nq, row, 0i32]);
+                kp.store(o2h.reshape(const_shape![1, 1, 64]), [h - nq, row, 1i32]);
             }
         } else {
             let v1: Tile<f16, { [1, 64] }> = convert_tile(x1);
             let v2: Tile<f16, { [1, 64] }> = convert_tile(x2);
             let mut vp = unsafe { vc.partition_full_mut(const_shape![1, 1, 64]) };
-            vp.store(v1.reshape(const_shape![1, 1, 64]), [h - nq - 8i32, p, 0i32]);
-            vp.store(v2.reshape(const_shape![1, 1, 64]), [h - nq - 8i32, p, 1i32]);
+            vp.store(v1.reshape(const_shape![1, 1, 64]), [h - nq - 8i32, row, 0i32]);
+            vp.store(v2.reshape(const_shape![1, 1, 64]), [h - nq - 8i32, row, 1i32]);
         }
     }
 
     /// Split-K draft block attention: the 8 block queries of head `h` (rows
     /// 0..8 of a zero-padded 16-row tile) attend, with no mask inside the
     /// block, to every key in `[start, p + 8)` where `p = spec[pos_idx]` and
-    /// `start = max(0, p - window)` (`window = 0`: from 0). Split `s` covers
-    /// the s-th run of BN-key tiles and writes its unnormalized max, sum and
-    /// value accumulator. Grid: (heads, SPLITS).
+    /// `start = max(0, p - window)` (`window = 0`: from 0). Key tile `jt`
+    /// (positions `jt * BN..`) lives at cache tile `jt % ring_tiles` (a
+    /// sliding layer's ring; global layers pass a count past any tile); the
+    /// masks use logical positions. Split `s` covers the s-th run of BN-key
+    /// tiles and writes its unnormalized max, sum and value accumulator.
+    /// Grid: (heads, SPLITS).
     #[cutile::entry(print_ir = false)]
     unsafe fn draft_attn_split<const BN: i32, const SPLITS: i32>(
         part_acc: &Tensor<f32, { [-1, -1, -1] }>,
@@ -442,6 +453,7 @@ pub mod dspark_kernels {
         spec: &Tensor<i32, { [-1] }>,
         pos_idx: i32,
         window: i32,
+        ring_tiles: i32,
         group: i32,
         scale: f32,
     ) {
@@ -482,7 +494,7 @@ pub mod dspark_kernels {
         let mut l: Tile<f32, { [16, 1] }> = constant(0.0f32, const_shape![16, 1]);
         let mut acc: Tile<f32, { [16, 128] }> = constant(0.0f32, const_shape![16, 128]);
         for jt in jt0..jt1 {
-            let k16: Tile<f16, { [1, BN, 128] }> = kp.load([kvh, jt, 0i32]);
+            let k16: Tile<f16, { [1, BN, 128] }> = kp.load([kvh, jt % ring_tiles, 0i32]);
             let kt: Tile<f16, { [BN, 128] }> = k16.reshape(const_shape![BN, 128]);
             let sc: Tile<f32, { [16, BN] }> = mma(qt, kt.transpose(), zero_s);
             let sc: Tile<f32, { [16, BN] }> = sc * scale_t;
@@ -498,7 +510,7 @@ pub mod dspark_kernels {
             let pr: Tile<f32, { [16, BN] }> = exp(sc - m_new.broadcast(const_shape![16, BN]));
             let psum: Tile<f32, { [16] }> = reduce_sum(pr, 1i32);
             l = l * alpha + psum.reshape(const_shape![16, 1]);
-            let v16: Tile<f16, { [1, BN, 128] }> = vp.load([kvh, jt, 0i32]);
+            let v16: Tile<f16, { [1, BN, 128] }> = vp.load([kvh, jt % ring_tiles, 0i32]);
             let vt: Tile<f16, { [BN, 128] }> = v16.reshape(const_shape![BN, 128]);
             let okv: Tile<bool, { [BN, 1] }> = ok.reshape(const_shape![BN, 1]);
             let vt: Tile<f16, { [BN, 128] }> = select(okv.broadcast(const_shape![BN, 128]), vt, zero_v);
