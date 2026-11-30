@@ -1022,6 +1022,38 @@ impl InklingEngine {
                 .execute(ctx)
             }
             .map_err(kerr("head_norm_rope"))?;
+            if super::simt_attn::attn_mode().draft {
+                // The cuda-oxide f16 kernel in draft mode (same partials).
+                let a = super::simt_attn::AttnI8 {
+                    part_acc: dptr(&*d.attn_acc),
+                    part_m: dptr(&*d.attn_m),
+                    part_l: dptr(&*d.attn_l),
+                    bmp: 3 * Q_ROWS,
+                    q: dptr(&*d.q16),
+                    k8: dptr(&**kc),
+                    ks: 0,
+                    v8: dptr(&**vc),
+                    vs: 0,
+                    rows_cap: kc.shape()[1] as usize,
+                    ring_rows: if ring_tiles == NO_RING { usize::MAX } else { ring_tiles as usize * ATTN_BN },
+                    window: d.window[l],
+                    rel: 0,
+                    pos: dptr(&*self.b.spec) + 4 * SPEC_ANCHOR_POS as u64,
+                    t_len: Q_ROWS,
+                    group: NUM_HEADS / NUM_KV_HEADS,
+                    num_heads: NUM_HEADS,
+                    kv_heads: NUM_KV_HEADS,
+                    rel_extent: 0,
+                    min_tiles: 1,
+                    scale,
+                    splits: ATTN_SPLITS,
+                    kend_off: MTP_BLOCK,
+                    list: 0,
+                    cnt: 0,
+                    list_cap: 0,
+                };
+                unsafe { super::simt_attn::attn_decode_f16(ctx, &a, false) }?;
+            } else {
             unsafe {
                 draft_attn_split(
                     &*d.attn_acc,
@@ -1042,6 +1074,7 @@ impl InklingEngine {
                 .execute(ctx)
             }
             .map_err(kerr("draft_attn_split"))?;
+            }
             unsafe {
                 draft_attn_merge(&*d.attn16, &*d.attn_acc, &*d.attn_m, &*d.attn_l)
                     .generics(vec![ATTN_SPLITS.to_string()])

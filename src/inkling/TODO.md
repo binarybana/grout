@@ -67,8 +67,13 @@ Features and capacity:
 - Batched decode across sessions (agentic plan item 6), shared-prefix
   snapshots, free retries (snapshot at `len - 1`).
 - Forced tokens / jump-forward and stop strings (agentic plan item 5).
-- Long-context decode: re-tune global attention split counts (~113 t/s at
-  128K).
+- Long-context decode (2026-11-30, History "Long-context decode / verify
+  attention"): the int8 global attention is a cuda-oxide kernel at ~1.6
+  TB/s (plain 170 t/s at 131K, 134 at 280K). Left: the DSpark draft's f16
+  global layer (~0.4-0.8 ms per drafted round at 131-280K; an int8 draft
+  cache or a faster draft-mode kernel), 8-16-row verify reads the KV once
+  per 16-row tile (L2 absorbs most of it), and the block-sparse toggle's
+  accuracy (KL 9-20x the dense run at 128K).
 - Startup leftovers: `load_mtp` (0.6 GB) still on the host path (~0.45 s),
   ~1 s of tokenizer + CUDA init before the load.
 
@@ -872,6 +877,126 @@ divergence there are expected with any rounding change.
 
 # History
 
+## Long-context decode / verify attention (2026-11-30, `GROUT_INKLING_SIMT_ATTN`, `GROUT_INKLING_SPARSE`)
+
+Workspace `grout-longdecode`. Kernels in `oxide-kernels/src/attn.rs`, host
+side `src/inkling/simt_attn.rs`, tests `tests/inkling_kernels.rs`
+(`simt_attn_*`). Measured with `examples/inkling_verify_bench.rs` (now
+`CHUNK=` and one incremental fill for ascending depths: a 280K run costs
+one fill, not one per depth).
+
+Before (2026-11-30 baseline build, chunk 2048, ms per round, r1 = plain
+step): 2.6K 4.57; 65K 5.61; 131K 6.54; 200K 7.54; 280K 8.69. Plain decode
+grew 14.9 ns per token of context, i.e. the global attention read its
+16.5 KiB/token of int8 KV at ~1.1 TB/s; nsys at 200K: 3.04 ms of a 7.5 ms
+step in `attention_split_grouped` (8 launches, 0.38 ms each), and verify
+was much worse: 16 rows 1.06 ms per launch (8.5 ms of a 24 ms round), the
+`BM = 64` tile kernel compute-bound. `GROUT_INKLING_ATTN_SPLITS` 16/64
+moved plain steps -1..-6% only.
+
+What changed (all whole cuda-oxide kernels, PTX embedded by build.rs):
+- `attn_decode_i8` replaces `attention_split_grouped` for int8 global
+  caches (decode and 2-16-row verify). CTA = (16-row tile, key split, KV
+  head), 4 warps on interleaved 16-key blocks, each with its own online
+  softmax (base 2), merged in shared memory; same partials, so the tile
+  `attention_merge_grouped` is unchanged. QK^T and PV on `mma.sync
+  m16n8k16` with the int8 codes converted to f16 exactly (`prmt` +
+  `sub.f16x2`); the k index inside each MMA is permuted so each lane loads
+  16 contiguous key bytes per scale group; one f32 accumulator per
+  64-channel group, so the K scales multiply f32 dot products (no f16
+  rounding of `code * scale` as in the tile dequant); the V scale is
+  folded into P (two A fragments, one per group; the PV output channels
+  are permuted so tiles 0-7 / 8-15 use one group each). Blocks more than
+  `rel_extent` before the first query skip every mask and bias lookup. The
+  next block's K / V / scales are loaded before the current one is used,
+  and with PDL the first block (old keys only) before
+  `griddepcontrol.wait`.
+- `attn_decode_f16`: the same for f16 caches (sliding-window rings, the
+  `--kv-dtype f16` global caches) and, in draft mode, the DSpark block
+  attention (`draft_attn_split`'s semantics and partial layout: every row
+  sees `[max(p - window, 0), p + 8)`; one CTA per KV head instead of one
+  per query head, so each key is read once rather than three times).
+- `GROUT_INKLING_SIMT_ATTN` = comma list of `i8`, `f16`, `draft` (default
+  see below; `0` = the tile kernels).
+- Block-sparse (lossy, opt-in `GROUT_INKLING_SPARSE=<budget>[,<local>]`,
+  Quest-style): `ksum_update` keeps per 64-key block the channel max / min
+  of the dequantized keys (`[kv_heads, blocks, 256]` f16 per global cache,
+  refreshed for the blocks every forward call writes, prefill included);
+  per decode / verify call `sparse_score` bounds each far block's score
+  (`sum_c max(q_c max_c, q_c min_c)`, max over the KV head's query rows)
+  and `sparse_select` (one CTA per KV head, radix select in shared memory)
+  lists the top `budget` blocks plus the last `local` blocks (dense when
+  there are no more than that); `attn_decode_i8` walks the list. Far blocks
+  past 8192 (512K keys) are not ranked. Memory: 8 B per token per global
+  cache (~154 MB at 300K for the 8 caches).
+
+Defaults: `GROUT_INKLING_SIMT_ATTN=i8` only (with the PTX). The f16
+sliding-window kernel (`f16`) and the DSpark draft mode (`draft`) are
+correct (tests) but measured slower than the tile kernels, so they are
+opt-in: at 2.6K `i8,f16,draft` vs `i8` r1 4.60 vs 4.56, r8 10.58 vs 10.48;
+at 280K r2 (drafted) 10.90 vs 10.45 and `i8,draft` alone r2 10.86 vs
+10.45 ms. (Draft mode: every CTA runs 3 row tiles for the 16 padded block
+rows, and the f16 loop issues the next block's loads only after QK^T / PV:
+no full prefetch at 242 registers.) A fused split merge (the last CTA of
+each KV head merging the splits, no `attention_merge_grouped` launch) lost
+too (r1 +0.10, r4 +0.3 ms at 2.6K: the merge runs serially at the end of
+the kernel) and was removed.
+
+Results (interleaved A B A, `inkling_verify_bench` chunk 2048, 20 rounds,
+medians in ms; second pass of the new build within 0.05 ms of the first):
+
+| ctx | build | r1 (plain) | r2 | r4 | r8 | r16 |
+|---|---|--:|--:|--:|--:|--:|
+| 2.6K | base | 4.57 | 6.26 | 7.86 | 10.46 | 14.13 |
+| 2.6K | new | 4.55 | 6.24 | 7.85 | 10.48 | 14.00 |
+| 65K | base | 5.62 | 7.81 | 9.73 | 13.41 | 18.78 |
+| 65K | new | 5.24 | 7.46 | 9.43 | 12.89 | 16.96 |
+| 131K | base | 6.57 | 9.01 | 10.88 | 14.88 | 21.51 |
+| 131K | new | 5.89 | 8.36 | 10.23 | 13.86 | 17.96 |
+| 200K | base | 7.55 | 10.15 | 11.93 | 16.15 | 24.14 |
+| 200K | new | 6.61 | 9.22 | 11.02 | 14.68 | 18.95 |
+| 280K | base | 8.73 | 11.69 | 13.44 | 18.16 | 27.10 |
+| 280K | new | 7.45 | 10.43 | 12.14 | 16.08 | 19.70 |
+
+Plain decode: +7% t/s at 65K, +12% at 131K (152 -> 170 t/s), +14% at 200K,
++17% at 280K (115 -> 134 t/s); verify rounds -4..-11% (2-8 rows) and
+-10..-27% (16 rows). The plain step now grows 10.4 ns per token of
+context (was 14.9): the global attention reads its KV at ~1.6 TB/s (nsys
+at 200K: 0.267 ms per launch, was 0.38; a 16-row verify 0.37 ms, was
+1.06). Short contexts are unchanged. `GROUT_INKLING_ATTN_SPLITS` 16/64 on
+the old kernel moved plain steps by 1-6% only.
+
+KL (lossless check, int8 KV default, `inkling_kld`, chunk 2048; KL mean /
+top-1): 16K wikitext vs fp32, decode from 12288, 4096 steps: base 3.359e-3
+/ 98.19%, new 3.374e-3 / 98.02%; verify mode 3.442e-3 / 98.00% vs
+3.401e-3 / 98.02%; 128K wikitext vs grout's f16-KV prefill reference,
+decode from 126976, 4096 steps: 1.495e-3 / 98.02% vs 1.518e-3 / 98.05%.
+All within run-to-run noise (rounding order only: the int8 kernel
+multiplies the K scale into f32 dot products instead of rounding `code *
+scale` to f16). Tests: `inkling_kernels` (16, incl. `simt_attn_i8`,
+`_draft`, `_sparse`), `inkling_mtp` (5), `inkling_sessions` (5) pass.
+
+`FIXED_MS` (deterministic draft policy) re-baked with the new kernel.
+
+Block-sparse (`GROUT_INKLING_SPARSE`, opt-in, lossy). Speed (with the f16 /
+draft kernels on, so compare with that build: r1 4.60 / 5.94 / 7.49):
+budget 64 + local 32 blocks, r1 4.65 at 2.6K, 4.76 at 131K, 4.84 ms at
+280K (+54% plain t/s over the dense new kernel at 280K, +24% at 131K);
+drafted rounds r2 7.52 / 8.28 ms at 131K / 280K (the DSpark draft's own
+global attention is then the largest depth cost). But the accuracy cost is
+large: 128K wikitext decode KL 1.518e-3 (dense) -> 3.17e-2 / top-1 91.2%
+(budget 64) and 1.30e-2 / 94.4% (budget 256 = 16K keys + 2K local).
+On Rust code (new reference `../hf_models/kld/rust_131k_grout_int8_k128.safetensors`,
+grout's own int8 prefill over `../hf_models/corpora/rust_long.txt`, decode
+from 126976, 4096 steps): dense base 3.359e-3 / 98.63%, dense new
+3.593e-3 / 98.73%, budget 64 6.05e-2 / 93.97%, budget 256 1.83e-2 /
+96.34%.
+Not recommended as is; kept behind the toggle for further work (better
+selection than the channel max / min bound with GQA max, e.g. per-head
+selection, larger blocks budget, or a learned / landmark score).
+
+
+
 ## Deterministic mode (2026-11-29)
 
 `--deterministic` (server and CLI; `GROUT_INKLING_DETERMINISTIC=1`) makes
@@ -1428,7 +1553,9 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
   activations at 4096; also sizes the rings), the DSpark draft KV (rings
   done; the global layer 1 is 4 KiB/token f16, int8 would make it ~2).
 - Decode cost at 1M: global attention reads all of that KV every token
-  (113 tok/s at 128K with int8). Re-tune the split counts for long contexts.
+  (170 tok/s at 131K, 134 at 280K with int8 and the cuda-oxide kernel,
+  2026-11-30); block-sparse attention exists behind `GROUT_INKLING_SPARSE`
+  but costs too much accuracy so far.
 
 ## Server startup (done 2026-11-26: 33-35 s -> 7.3-8.5 s to listening)
 

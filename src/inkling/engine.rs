@@ -225,6 +225,20 @@ struct Kv8 {
     vs: DTensor<f16>,
     /// Whether this is a real cache (false: the placeholder).
     on: bool,
+    /// Block-sparse decode (`GROUT_INKLING_SPARSE`): per 64-key block the
+    /// channel max / min of the keys, `[kv_heads, blocks, 256]` f16.
+    sum: Option<DTensor<f16>>,
+}
+
+/// Block-sparse decode scratch shared by the global layers (see
+/// `simt_attn::SparseCfg`): block scores, the selected tile lists and their
+/// lengths per KV head.
+struct SparseBufs {
+    cfg: super::simt_attn::SparseCfg,
+    nblk_cap: usize,
+    score: DTensor<f32>,
+    list: DTensor<i32>,
+    cnt: DTensor<i32>,
 }
 
 /// Keys per `attention_prefill` segment of an int8 global cache: the size of
@@ -948,6 +962,7 @@ pub struct InklingEngine {
     /// int8 K / V caches (`GROUT_INKLING_KV=int8`, global caches only): one
     /// placeholder set for the f16 caches.
     kv8: Vec<Kv8>,
+    sparse: Option<SparseBufs>,
     /// Prefill attention over an int8 cache: f16 scratch for one segment of
     /// keys and the online-softmax state carried between segments.
     kv_seg: KvSegments,
@@ -1346,6 +1361,8 @@ impl InklingEngine {
                     .map_err(|e| anyhow!("alloc: {e:?}"))?,
             ))
         };
+        let sparse_cfg = if kv_int8 { super::simt_attn::sparse_cfg() } else { None };
+        let nblk_cap = max_seq.div_ceil(ATTN_BN) + 1;
         let kv8_set = |rows: usize, on: bool| -> Result<Kv8> {
             Ok(Kv8 {
                 k: zeros_i8(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
@@ -1353,7 +1370,25 @@ impl InklingEngine {
                 v: zeros_i8(&[NUM_KV_HEADS, rows, HEAD_DIM])?,
                 vs: zeros_f16(&[NUM_KV_HEADS, rows, 2])?,
                 on,
+                sum: if on && sparse_cfg.is_some() { Some(zeros_f16(&[NUM_KV_HEADS, nblk_cap, 256])?) } else { None },
             })
+        };
+        let sparse = match sparse_cfg {
+            Some(cfg) => {
+                let list_cap = nblk_cap.max(cfg.budget + cfg.local + 1);
+                eprintln!(
+                    "inkling: block-sparse global attention: top {} far blocks of 64 keys + the last {} blocks (lossy)",
+                    cfg.budget, cfg.local
+                );
+                Some(SparseBufs {
+                    cfg,
+                    nblk_cap,
+                    score: zeros_f32(&[NUM_KV_HEADS, nblk_cap])?,
+                    list: zeros_i32(&[NUM_KV_HEADS, list_cap])?,
+                    cnt: zeros_i32(&[NUM_KV_HEADS])?,
+                })
+            }
+            None => None,
         };
         // One key tile of each format stands in for the format a cache lacks.
         let f16_stub = (
@@ -1431,6 +1466,7 @@ impl InklingEngine {
             b,
             kv,
             kv8,
+            sparse,
             kv_seg,
             conv,
             parity: 0,
@@ -2757,6 +2793,24 @@ impl InklingEngine {
         };
         let group = (NUM_HEADS / NUM_KV_HEADS) as i32;
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        // Block-sparse decode: refresh the key summaries of the blocks this
+        // call wrote (prefill chunks too).
+        if let (false, Some(sum), Some(sp)) = (sliding, &k8.sum, &self.sparse) {
+            unsafe {
+                super::simt_attn::ksum_update(
+                    ctx,
+                    dptr(&**sum),
+                    dptr(&*k8.k),
+                    dptr(&*k8.ks),
+                    k8.k.shape()[1] as usize,
+                    sp.nblk_cap,
+                    dptr(&*self.b.pos),
+                    t,
+                    NUM_KV_HEADS,
+                    pdl_on(),
+                )
+            }?;
+        }
         // Verify (captured in graphs, at any position) always runs split-K.
         if t >= PREFILL_ATTN_MIN_TOKENS && !verify {
             // An int8 cache is read in segments of `seg.tiles` key tiles,
@@ -2865,6 +2919,70 @@ impl InklingEngine {
                 .iter()
                 .find(|p| p.bm >= t * group as usize)
                 .context("no grouped-attention row tile fits the chunk")?;
+            let am = super::simt_attn::attn_mode();
+            let simt_i8 = !sliding && k8.on && am.i8;
+            let simt_f16 = (sliding || !k8.on) && am.f16;
+            if simt_i8 || simt_f16 {
+                // The cuda-oxide flash-decode kernels.
+                let (kp, vp) = if simt_i8 { (dptr(&*k8.k), dptr(&*k8.v)) } else { (dptr(&**kc), dptr(&**vc)) };
+                let rows_cap = if simt_i8 { k8.k.shape()[1] } else { kc.shape()[1] } as usize;
+                let mut list = (0u64, 0u64, 0usize);
+                if let (true, Some(sum), Some(sp)) = (simt_i8, &k8.sum, &self.sparse) {
+                    unsafe {
+                        super::simt_attn::sparse_plan(
+                            ctx,
+                            sp.cfg,
+                            dptr(&*sp.score),
+                            dptr(&*sp.list),
+                            dptr(&*sp.cnt),
+                            sp.list.shape()[1] as usize,
+                            dptr(&**sum),
+                            sp.nblk_cap,
+                            dptr(&*self.b.q16),
+                            dptr(&*self.b.pos),
+                            t,
+                            group as usize,
+                            NUM_HEADS,
+                            NUM_KV_HEADS,
+                            pdl_on(),
+                        )
+                    }?;
+                    list = (dptr(&*sp.list), dptr(&*sp.cnt), sp.list.shape()[1] as usize);
+                }
+                let a = super::simt_attn::AttnI8 {
+                    list: list.0,
+                    cnt: list.1,
+                    list_cap: list.2,
+                    part_acc: dptr(&*parts.acc),
+                    part_m: dptr(&*parts.m),
+                    part_l: dptr(&*parts.l),
+                    bmp: parts.bm,
+                    q: dptr(&*self.b.q16),
+                    k8: kp,
+                    ks: dptr(&*k8.ks),
+                    v8: vp,
+                    vs: dptr(&*k8.vs),
+                    rows_cap,
+                    ring_rows: if ring_tiles == NO_RING { usize::MAX } else { ring_tiles as usize * ATTN_BN },
+                    window: window as usize,
+                    rel: dptr(&*self.b.rel),
+                    pos: dptr(&*self.b.pos),
+                    t_len: t,
+                    group: group as usize,
+                    num_heads: NUM_HEADS,
+                    kv_heads: NUM_KV_HEADS,
+                    rel_extent: REL_EXTENT,
+                    min_tiles: self.attn_splits.min_tiles,
+                    scale,
+                    splits,
+                    kend_off: 0,
+                };
+                if simt_i8 {
+                    unsafe { super::simt_attn::attn_decode_i8(ctx, &a, pdl_on()) }?;
+                } else {
+                    unsafe { super::simt_attn::attn_decode_f16(ctx, &a, pdl_on()) }?;
+                }
+            } else {
             unsafe {
                 attention_split_grouped(
                     &*parts.acc,
@@ -2898,6 +3016,7 @@ impl InklingEngine {
                 .execute(ctx)
             }
             .map_err(kerr("attention_split_grouped"))?;
+            }
             unsafe {
                 pdl!(attention_merge_grouped(
                     &*self.b.attn16,

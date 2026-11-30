@@ -297,6 +297,434 @@ fn attention_window_bias_and_sinks_match_host() -> Result<()> {
     Ok(())
 }
 
+/// The cuda-oxide int8 global-cache decode / verify attention
+/// (`attn_decode_i8`, then the tile merge) against the host attention on the
+/// exactly dequantized cache: far blocks (no masks), the relative-bias /
+/// causal blocks near the queries, verify row tiles (t * 3 rows up to 48),
+/// empty splits and `min_tiles`.
+#[test]
+fn simt_attn_i8_matches_host() -> Result<()> {
+    use cutile::cuda_async::device_operation::ExecutionContext;
+    use grout::inkling::simt_attn::{AttnI8, attn_decode_f16, attn_decode_i8};
+    let Some(s) = gpu() else { return Ok(()) };
+    if grout::inkling::simt::ptx().is_none() {
+        eprintln!("skipping: no cuda-oxide PTX");
+        return Ok(());
+    }
+    let dptr = |t: &Tensor<f32>| t.device_pointer().cu_deviceptr();
+    let max_seq = 4160usize;
+    let k = lcg(2, NKV * max_seq * HD, 0.6);
+    let v = lcg(3, NKV * max_seq * HD, 1.0);
+    let exact = |c: &[f32]| -> Vec<f32> {
+        let (codes, scales, _) = q8_kv(c);
+        codes.iter().enumerate().map(|(i, &q)| q as f32 * scales[i / 64].to_f32()).collect()
+    };
+    let (kx, vx) = (exact(&k), exact(&v));
+    let k8 = up_kv8(&s, &k, &v, max_seq)?;
+    // f16 caches: linear, and a sliding ring of 1088 rows.
+    let (k16, v16) = (round16(&k), round16(&v));
+    let (kd16, vd16) = (up(&s, f16v(&k16), &[NKV, max_seq, HD])?, up(&s, f16v(&v16), &[NKV, max_seq, HD])?);
+    let ring = 1088usize;
+    // kind 0: int8 global, 1: f16 global, 2: f16 sliding window on a ring.
+    for kind in 0..3usize {
+    for (t_len, pos0, splits, min_tiles) in [
+        (1usize, 4000usize, 32usize, 1usize),
+        (1, 2, 64, 1),
+        (1, 1100, 4, 1),
+        (2, 3333, 16, 4),
+        (5, 4100, 64, 1),
+        (6, 1490, 8, 2),
+        (11, 4000, 32, 1),
+        (16, 4100, 64, 1),
+        (16, 17, 1, 1),
+    ] {
+        let q = round16(&lcg(1 + t_len as u32, t_len * NH * HD, 0.6));
+        let rel = lcg(4, t_len * NH * REL, 2.0);
+        let qs = lcg(5, t_len * QS_COLS, 3.0);
+        let qd = up(&s, f16v(&q), &[t_len, NH, HD])?;
+        let reld = up(&s, rel.clone(), &[t_len, NH, REL])?;
+        let qsd = up(&s, qs.clone(), &[t_len, QS_COLS])?;
+        let bm = [16usize, 32, 64].into_iter().find(|&b| b >= t_len * 3).unwrap();
+        let rows = NKV * splits;
+        let acc = Arc::new(api::zeros::<f32>(&[rows, bm, HD]).sync_on(&s)?);
+        let m = Arc::new(api::zeros::<f32>(&[rows, bm]).sync_on(&s)?);
+        let l = Arc::new(api::zeros::<f32>(&[rows, bm]).sync_on(&s)?);
+        let out = Arc::new(api::zeros::<f16>(&[t_len, NH * HD]).sync_on(&s)?);
+        let posd = up(&s, vec![pos0 as i32], &[1])?;
+        let window = if kind == 2 { 1024usize } else { 0 };
+        let ringd = if kind == 2 {
+            let last = pos0 + t_len - 1;
+            Some((
+                up(&s, f16v(&to_ring(&k16, max_seq, ring, last)), &[NKV, ring, HD])?,
+                up(&s, f16v(&to_ring(&v16, max_seq, ring, last)), &[NKV, ring, HD])?,
+            ))
+        } else {
+            None
+        };
+        let (kp, vp, rows_cap, ring_rows) = match (kind, &ringd) {
+            (0, _) => (k8.0.device_pointer().cu_deviceptr(), k8.2.device_pointer().cu_deviceptr(), max_seq, usize::MAX),
+            (1, _) => (kd16.device_pointer().cu_deviceptr(), vd16.device_pointer().cu_deviceptr(), max_seq, usize::MAX),
+            (_, Some((kr, vr))) => (kr.device_pointer().cu_deviceptr(), vr.device_pointer().cu_deviceptr(), ring, ring),
+            _ => unreachable!(),
+        };
+        let a = AttnI8 {
+            part_acc: dptr(&acc),
+            part_m: dptr(&m),
+            part_l: dptr(&l),
+            bmp: bm,
+            q: qd.device_pointer().cu_deviceptr(),
+            k8: kp,
+            ks: k8.1.device_pointer().cu_deviceptr(),
+            v8: vp,
+            vs: k8.3.device_pointer().cu_deviceptr(),
+            rows_cap,
+            ring_rows,
+            window,
+            rel: dptr(&reld),
+            pos: posd.device_pointer().cu_deviceptr(),
+            t_len,
+            group: NH / NKV,
+            num_heads: NH,
+            kv_heads: NKV,
+            rel_extent: REL,
+            min_tiles,
+            scale: 1.0 / (HD as f32).sqrt(),
+            splits,
+            kend_off: 0,
+            list: 0,
+            cnt: 0,
+            list_cap: 0,
+        };
+        let ctx = ExecutionContext::new(s.clone());
+        if kind == 0 {
+            unsafe { attn_decode_i8(&ctx, &a, false)? };
+        } else {
+            unsafe { attn_decode_f16(&ctx, &a, false)? };
+        }
+        s.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        drop(ctx);
+        unsafe {
+            attention_merge_grouped(
+                out.clone(),
+                acc,
+                m,
+                l,
+                qsd,
+                (NH / NKV) as i32,
+                (QS_GATE / HD) as i32,
+                QS_SINK as i32,
+            )
+            .generics(vec![splits.to_string(), bm.to_string()])
+            .grid((t_len as u32, NH as u32, 1))
+            .sync_on(&s)?;
+        }
+        let got: Vec<f32> = out.to_host_vec().sync_on(&s)?.iter().map(|x| x.to_f32()).collect();
+        let mut want = Vec::new();
+        for t in 0..t_len {
+            for h in 0..NH {
+                let (kr, vr) = if kind == 0 { (&kx, &vx) } else { (&k16, &v16) };
+                want.extend(host_attention(&q, kr, vr, &rel, &qs, max_seq, t, h, pos0, window));
+            }
+        }
+        let err = max_abs_diff(&got, &want);
+        let peak = want.iter().fold(0f32, |a, x| a.max(x.abs()));
+        assert!(
+            err < 4e-3 * peak + 2e-5,
+            "kind={kind} t_len={t_len} pos0={pos0} splits={splits} min_tiles={min_tiles}: max abs err {err} (peak {peak})"
+        );
+    }
+    }
+    Ok(())
+}
+
+/// `attn_decode_f16` in draft mode against the tile `draft_attn_split`
+/// (both through `draft_attn_merge`): global and windowed ring caches.
+#[test]
+fn simt_attn_draft_matches_tile() -> Result<()> {
+    use cutile::cuda_async::device_operation::ExecutionContext;
+    use grout::inkling::dspark_kernels::{draft_attn_merge, draft_attn_split};
+    use grout::inkling::simt_attn::{AttnI8, attn_decode_f16};
+    let Some(s) = gpu() else { return Ok(()) };
+    if grout::inkling::simt::ptx().is_none() {
+        eprintln!("skipping: no cuda-oxide PTX");
+        return Ok(());
+    }
+    let (qr, splits) = (16usize, 16usize);
+    let max_seq = 4160usize;
+    let k = round16(&lcg(12, NKV * max_seq * HD, 1.5));
+    let v = round16(&lcg(13, NKV * max_seq * HD, 1.0));
+    let mut q = round16(&lcg(11, qr * NH * HD, 1.5));
+    q[8 * NH * HD..].iter_mut().for_each(|x| *x = 0.0);
+    let qd = up(&s, f16v(&q), &[qr, NH, HD])?;
+    for (p, window, ring) in [(3000usize, 0usize, 0usize), (5, 0, 0), (4100, 0, 0), (2500, 1024, 1152), (700, 1024, 1152)] {
+        let (kd, vd, rows, ring_tiles) = if ring > 0 {
+            (
+                up(&s, f16v(&to_ring(&k, max_seq, ring, p + 7)), &[NKV, ring, HD])?,
+                up(&s, f16v(&to_ring(&v, max_seq, ring, p + 7)), &[NKV, ring, HD])?,
+                ring,
+                (ring / 64) as i32,
+            )
+        } else {
+            (up(&s, f16v(&k), &[NKV, max_seq, HD])?, up(&s, f16v(&v), &[NKV, max_seq, HD])?, max_seq, NO_RING)
+        };
+        let spec = up(&s, vec![0i32, 0, p as i32, 0], &[4])?;
+        let mut outs = Vec::new();
+        for simt in [false, true] {
+            let acc = Arc::new(api::zeros::<f32>(&[NH * splits, qr, HD]).sync_on(&s)?);
+            let m = Arc::new(api::zeros::<f32>(&[NH * qr, splits]).sync_on(&s)?);
+            let l = Arc::new(api::zeros::<f32>(&[NH * qr, splits]).sync_on(&s)?);
+            let out = Arc::new(api::zeros::<f16>(&[qr, NH * HD]).sync_on(&s)?);
+            if simt {
+                let a = AttnI8 {
+                    part_acc: acc.device_pointer().cu_deviceptr(),
+                    part_m: m.device_pointer().cu_deviceptr(),
+                    part_l: l.device_pointer().cu_deviceptr(),
+                    bmp: 3 * qr,
+                    q: qd.device_pointer().cu_deviceptr(),
+                    k8: kd.device_pointer().cu_deviceptr(),
+                    ks: 0,
+                    v8: vd.device_pointer().cu_deviceptr(),
+                    vs: 0,
+                    rows_cap: rows,
+                    ring_rows: if ring > 0 { ring } else { usize::MAX },
+                    window,
+                    rel: 0,
+                    pos: spec.device_pointer().cu_deviceptr() + 8,
+                    t_len: qr,
+                    group: NH / NKV,
+                    num_heads: NH,
+                    kv_heads: NKV,
+                    rel_extent: 0,
+                    min_tiles: 1,
+                    scale: 1.0 / (HD as f32).sqrt(),
+                    splits,
+                    kend_off: 8,
+                    list: 0,
+                    cnt: 0,
+                    list_cap: 0,
+                };
+                let ctx = ExecutionContext::new(s.clone());
+                unsafe { attn_decode_f16(&ctx, &a, false)? };
+                s.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                drop(ctx);
+            } else {
+                unsafe {
+                    draft_attn_split(
+                        acc.clone(),
+                        m.clone(),
+                        l.clone(),
+                        qd.clone(),
+                        kd.clone(),
+                        vd.clone(),
+                        spec.clone(),
+                        2,
+                        window as i32,
+                        ring_tiles,
+                        (NH / NKV) as i32,
+                        1.0 / (HD as f32).sqrt(),
+                    )
+                    .generics(vec!["64".to_string(), splits.to_string()])
+                    .grid((NH as u32, splits as u32, 1))
+                    .sync_on(&s)?;
+                }
+            }
+            unsafe {
+                draft_attn_merge(out.clone(), acc, m, l)
+                    .generics(vec![splits.to_string()])
+                    .grid((NH as u32, 1, 1))
+                    .sync_on(&s)?;
+            }
+            outs.push(out.to_host_vec().sync_on(&s)?.iter().map(|x| x.to_f32()).collect::<Vec<f32>>());
+        }
+        let err = max_abs_diff(&outs[0], &outs[1]);
+        let peak = outs[0].iter().fold(0f32, |a, x| a.max(x.abs()));
+        assert!(outs[1].iter().all(|x| x.is_finite()), "p={p} window={window}: non-finite output");
+        assert!(err < 4e-3 * peak + 2e-5, "p={p} window={window} ring={ring}: max abs err {err} (peak {peak})");
+    }
+    Ok(())
+}
+
+/// Block-sparse decode: `ksum_update` + `sparse_plan` pick the top-`budget`
+/// far blocks by the summary bound (checked against the host bound) plus the
+/// last `local` blocks, and `attn_decode_i8` over that list matches the host
+/// attention restricted to those keys.
+#[test]
+fn simt_attn_sparse_matches_host() -> Result<()> {
+    use cutile::cuda_async::device_operation::ExecutionContext;
+    use grout::inkling::simt_attn::{AttnI8, SparseCfg, attn_decode_i8, ksum_update, sparse_plan};
+    let Some(s) = gpu() else { return Ok(()) };
+    if grout::inkling::simt::ptx().is_none() {
+        eprintln!("skipping: no cuda-oxide PTX");
+        return Ok(());
+    }
+    let dptr32 = |t: &Tensor<f32>| t.device_pointer().cu_deviceptr();
+    let max_seq = 8256usize;
+    let nblk = max_seq.div_ceil(64) + 1;
+    let k = lcg(22, NKV * max_seq * HD, 0.6);
+    let v = lcg(23, NKV * max_seq * HD, 1.0);
+    let (codes, scales, _) = q8_kv(&k);
+    let kx: Vec<f32> = codes.iter().enumerate().map(|(i, &q)| q as f32 * scales[i / 64].to_f32()).collect();
+    let vx: Vec<f32> = {
+        let (c, sc, _) = q8_kv(&v);
+        c.iter().enumerate().map(|(i, &q)| q as f32 * sc[i / 64].to_f32()).collect()
+    };
+    let k8 = up_kv8(&s, &k, &v, max_seq)?;
+    let cfg = SparseCfg { budget: 16, local: 8 };
+    for (t_len, pos0) in [(1usize, 8000usize), (5, 8100), (1, 700)] {
+        let q = round16(&lcg(31 + t_len as u32, t_len * NH * HD, 0.6));
+        let rel = lcg(4, t_len * NH * REL, 2.0);
+        let qs = lcg(5, t_len * QS_COLS, 3.0);
+        let qd = up(&s, f16v(&q), &[t_len, NH, HD])?;
+        let reld = up(&s, rel.clone(), &[t_len, NH, REL])?;
+        let qsd = up(&s, qs.clone(), &[t_len, QS_COLS])?;
+        let sum = up(&s, vec![f16::from_f32(0.0); NKV * nblk * 256], &[NKV, nblk, 256])?;
+        let score = Arc::new(api::zeros::<f32>(&[NKV, nblk]).sync_on(&s)?);
+        let list = up(&s, vec![0i32; NKV * nblk], &[NKV, nblk])?;
+        let cnt = up(&s, vec![0i32; NKV], &[NKV])?;
+        let zero = up(&s, vec![0i32], &[1])?;
+        let posd = up(&s, vec![pos0 as i32], &[1])?;
+        let bm = [16usize, 32, 64].into_iter().find(|&b| b >= t_len * 3).unwrap();
+        let splits = 16usize;
+        let acc = Arc::new(api::zeros::<f32>(&[NKV * splits, bm, HD]).sync_on(&s)?);
+        let m = Arc::new(api::zeros::<f32>(&[NKV * splits, bm]).sync_on(&s)?);
+        let l = Arc::new(api::zeros::<f32>(&[NKV * splits, bm]).sync_on(&s)?);
+        let out = Arc::new(api::zeros::<f16>(&[t_len, NH * HD]).sync_on(&s)?);
+        let p = |t: &Arc<Tensor<i32>>| t.device_pointer().cu_deviceptr();
+        let ctx = ExecutionContext::new(s.clone());
+        unsafe {
+            let sp = sum.device_pointer().cu_deviceptr();
+            let (k8p, ksp) = (k8.0.device_pointer().cu_deviceptr(), k8.1.device_pointer().cu_deviceptr());
+            // Summaries of every block written so far, then the new rows.
+            ksum_update(&ctx, sp, k8p, ksp, max_seq, nblk, p(&zero), pos0, NKV, false)?;
+            ksum_update(&ctx, sp, k8p, ksp, max_seq, nblk, p(&posd), t_len, NKV, false)?;
+            sparse_plan(&ctx, cfg, dptr32(&score), p(&list), p(&cnt), nblk, sp, nblk, qd.device_pointer().cu_deviceptr(),
+                p(&posd), t_len, NH / NKV, NH, NKV, false)?;
+            let a = AttnI8 {
+                part_acc: dptr32(&acc),
+                part_m: dptr32(&m),
+                part_l: dptr32(&l),
+                bmp: bm,
+                q: qd.device_pointer().cu_deviceptr(),
+                k8: k8p,
+                ks: ksp,
+                v8: k8.2.device_pointer().cu_deviceptr(),
+                vs: k8.3.device_pointer().cu_deviceptr(),
+                rows_cap: max_seq,
+                ring_rows: usize::MAX,
+                window: 0,
+                rel: dptr32(&reld),
+                pos: p(&posd),
+                t_len,
+                group: NH / NKV,
+                num_heads: NH,
+                kv_heads: NKV,
+                rel_extent: REL,
+                min_tiles: 1,
+                scale: 1.0 / (HD as f32).sqrt(),
+                splits,
+                kend_off: 0,
+                list: p(&list),
+                cnt: p(&cnt),
+                list_cap: nblk,
+            };
+            attn_decode_i8(&ctx, &a, false)?;
+        }
+        s.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        drop(ctx);
+        unsafe {
+            attention_merge_grouped(out.clone(), acc, m, l, qsd, (NH / NKV) as i32, (QS_GATE / HD) as i32, QS_SINK as i32)
+                .generics(vec![splits.to_string(), bm.to_string()])
+                .grid((t_len as u32, NH as u32, 1))
+                .sync_on(&s)?;
+        }
+        let got: Vec<f32> = out.to_host_vec().sync_on(&s)?.iter().map(|x| x.to_f32()).collect();
+        let lists = list.to_host_vec().sync_on(&s)?;
+        let cnts = cnt.to_host_vec().sync_on(&s)?;
+        let p_last = pos0 + t_len - 1;
+        let tile_end = p_last / 64 + 1;
+        let n_far = tile_end.saturating_sub(cfg.local);
+        let mut want = vec![0f32; t_len * NH * HD];
+        for kvh in 0..NKV {
+            let n = cnts[kvh] as usize;
+            let mut tiles: Vec<usize> = lists[kvh * nblk..kvh * nblk + n].iter().map(|&x| x as usize).collect();
+            tiles.sort();
+            if n_far <= cfg.budget {
+                assert_eq!(tiles, (0..tile_end).collect::<Vec<_>>(), "dense fallback");
+            } else {
+                assert_eq!(n, cfg.budget + cfg.local, "list length");
+                assert_eq!(&tiles[cfg.budget..], &(n_far..tile_end).collect::<Vec<_>>()[..], "local tiles");
+                // Host bound of every far block (f16-rounded summaries).
+                let bound = |b: usize| -> f32 {
+                    let mut best = f32::MIN;
+                    for r in 0..t_len * 3 {
+                        let (tok, h) = (r / 3, kvh * 3 + r % 3);
+                        let mut sc = 0f32;
+                        for c in 0..HD {
+                            let col = (b * 64..b * 64 + 64).map(|j| kx[(kvh * max_seq + j) * HD + c]);
+                            let (mx, mn) = col.fold((f32::MIN, f32::MAX), |(a, z), x| (a.max(x), z.min(x)));
+                            let (mx, mn) = (f16::from_f32(mx).to_f32(), f16::from_f32(mn).to_f32());
+                            let qv = q[(tok * NH + h) * HD + c];
+                            sc += (qv * mx).max(qv * mn);
+                        }
+                        best = best.max(sc);
+                    }
+                    best
+                };
+                let scores: Vec<f32> = (0..n_far).map(bound).collect();
+                let mut sorted = scores.clone();
+                sorted.sort_by(|a, b| b.total_cmp(a));
+                let kth = sorted[cfg.budget - 1];
+                for &b in &tiles[..cfg.budget] {
+                    assert!(scores[b] >= kth - 1e-3 * kth.abs().max(1.0), "kvh {kvh}: block {b} bound {} < kth {kth}", scores[b]);
+                }
+            }
+            // Host attention over the listed keys of this head's 3 query heads.
+            let keep: Vec<bool> = {
+                let mut k = vec![false; tile_end * 64];
+                for &t in &tiles {
+                    k[t * 64..t * 64 + 64].iter_mut().for_each(|x| *x = true);
+                }
+                k
+            };
+            for t in 0..t_len {
+                for h in kvh * 3..kvh * 3 + 3 {
+                    let p = pos0 + t;
+                    let qv = &q[(t * NH + h) * HD..][..HD];
+                    let keys: Vec<usize> = (0..=p).filter(|&j| keep[j]).collect();
+                    let sc: Vec<f32> = keys
+                        .iter()
+                        .map(|&j| {
+                            let kv = &kx[(kvh * max_seq + j) * HD..][..HD];
+                            let mut s0: f32 = qv.iter().zip(kv).map(|(a, b)| a * b).sum::<f32>() / (HD as f32).sqrt();
+                            if p - j < REL {
+                                s0 += rel[(t * NH + h) * REL + p - j];
+                            }
+                            s0
+                        })
+                        .collect();
+                    let sink = qs[t * QS_COLS + QS_SINK + h];
+                    let mx = sc.iter().cloned().fold(sink, f32::max);
+                    let z: f32 = sc.iter().map(|x| (x - mx).exp()).sum::<f32>() + (sink - mx).exp();
+                    let o = &mut want[(t * NH + h) * HD..][..HD];
+                    for (i, &j) in keys.iter().enumerate() {
+                        let w = (sc[i] - mx).exp() / z;
+                        for d in 0..HD {
+                            o[d] += w * vx[(kvh * max_seq + j) * HD + d];
+                        }
+                    }
+                    for (d, x) in o.iter_mut().enumerate() {
+                        *x *= sigmoid(qs[t * QS_COLS + QS_GATE + h * HD + d]);
+                    }
+                }
+            }
+        }
+        let err = max_abs_diff(&got, &want);
+        let peak = want.iter().fold(0f32, |a, x| a.max(x.abs()));
+        assert!(err < 4e-3 * peak + 2e-5, "t_len={t_len} pos0={pos0}: max abs err {err} (peak {peak})");
+    }
+    Ok(())
+}
+
 #[test]
 fn prefill_attention_matches_host() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };

@@ -235,6 +235,8 @@ Inkling-only environment variables:
 | `GROUT_INKLING_MOE_LATENCY` | `2` | Load-pipelining hint of the decode expert GEMVs |
 | `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` | `32`, `16` | Key splits of decode attention for global / sliding layers (powers of two <= 64) |
 | `GROUT_INKLING_ATTN_MIN_TILES` | `1` | Minimum 64-key tiles per split |
+| `GROUT_INKLING_SIMT_ATTN` | `i8` with embedded PTX, else off | cuda-oxide decode / verify attention: `i8` (int8 global caches), opt-in `f16` (sliding rings, f16 global) and `draft` (DSpark block attention), `all`, or `0` (tile kernels) |
+| `GROUT_INKLING_SPARSE` | unset (off) | `<budget>[,<local>]`: lossy block-sparse global attention for decode / verify: the `budget` 64-key blocks with the highest score bound plus the last `local` (default 32) blocks |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
 | `GROUT_INKLING_SPEC_K` | unset | `0`..`7`: verify that many drafts every round instead of the draft policy (`7` = whole block, `0` = plain steps) |
 | `GROUT_INKLING_DETERMINISTIC` | unset | `1`: as `--deterministic` (for tests and benches) |

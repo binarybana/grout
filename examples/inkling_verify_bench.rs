@@ -7,7 +7,9 @@
 //! `rows` + readback; size 1 is a plain step), the verified block being
 //! the text's next 16 tokens (so its rows route like real continuations).
 //! MODE=verify: the verify graph alone. GAP=<s>: sleep before each size
-//! (to split an nsys profile).
+//! (to split an nsys profile). CHUNK=<n>: prefill chunk (default 4096).
+//! Ascending `ctxs` are fed incrementally (one fill for all depths; the
+//! timed rounds leave the position unchanged).
 
 use anyhow::Result;
 use grout::inkling::InklingEngine;
@@ -27,7 +29,8 @@ fn main() -> Result<()> {
     let gap: f64 = std::env::var("GAP").ok().map(|s| s.parse().unwrap()).unwrap_or(0.0);
     let max_ctx = *ctxs.iter().max().unwrap();
 
-    let mut e = InklingEngine::load(&model, max_ctx + 64, 4096)?;
+    let chunk: usize = std::env::var("CHUNK").ok().map(|s| s.parse().unwrap()).unwrap_or(4096);
+    let mut e = InklingEngine::load(&model, max_ctx + 64, chunk)?;
     e.load_mtp()?;
     let hello = e.encode(&e.render_prompt("Hello"))?;
     e.warm_spec_graphs(&hello)?;
@@ -36,9 +39,15 @@ fn main() -> Result<()> {
     while all.len() < max_ctx + 32 {
         all.extend_from_within(..);
     }
+    let mut fed = 0usize;
     for &ctx in &ctxs {
-        e.reset()?;
-        e.feed(&all[..ctx])?;
+        if ctx < fed || fed == 0 {
+            e.reset()?;
+            e.feed(&all[..ctx])?;
+        } else if ctx > fed {
+            e.feed(&all[fed..ctx])?;
+        }
+        fed = ctx;
         let block = all[ctx..ctx + 16].to_vec();
         // One untimed pass so every graph is captured and warm.
         e.time_spec_rounds(&block, &sizes, 2, verify_only)?;
