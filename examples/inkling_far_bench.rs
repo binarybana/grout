@@ -5,6 +5,9 @@
 //! - `split z`: per segment, `attention_prefill_far_split` with `z` splits +
 //!   `attention_far_merge` (timing only: the merge's ping-pong state is not
 //!   chained here, and every launch syncs, ~10-20 us each).
+//! - `i8` / `i8h`: the cuda-oxide int8 kernels (`GROUT_FAR_I8_Z` splits, 0 =
+//!   auto) over all far tiles in one launch + one merge, and their error
+//!   against `seg` (normalized output, per row).
 //! Env: `DQ_R` / `DQ_OCC` (dequant tile rows / occupancy), `DQ_KV=1`
 //! (`kv_dequant_kv`), `DQ_ONLY=1` (dequant only).
 //!
@@ -106,6 +109,82 @@ fn main() -> Result<()> {
     };
     let ms = time(&seg)?;
     println!("seg      pos0={pos0} t={t}: {ms:8.3} ms {:6.1} TFLOP/s", flops(ms));
+    // Reference output (normalized) of the chained f16 path.
+    seg()?;
+    s.synchronize()?;
+    let norm_out = |m: &Arc<Tensor<f32>>, l: &Arc<Tensor<f32>>, acc: &Arc<Tensor<f32>>| -> Result<Vec<f32>> {
+        let _ = m;
+        let l: Vec<f32> = api::copy_device_to_host_vec(l).sync_on(&s)?;
+        let a: Vec<f32> = api::copy_device_to_host_vec(acc).sync_on(&s)?;
+        Ok((0..t * NH * HD).map(|i| a[i] / l[i / HD]).collect())
+    };
+    let ref_out = norm_out(&st_m, &st_l, &st_acc)?;
+    if std::env::var("FAR_I8").map_or(true, |v| v != "0") {
+        use grout::inkling::simt_far::{FarI8, attn_far_i8};
+        use cutile::cuda_async::device_operation::ExecutionContext;
+        let dp = |x: &Arc<Tensor<f32>>| x.device_pointer().cu_deviceptr();
+        let zenv: usize = std::env::var("GROUT_FAR_I8_Z").ok().map_or(0, |v| v.parse().unwrap());
+        let zcap: usize = std::env::var("GROUT_FAR_I8_ZMAX").ok().map_or(z_max, |v| v.parse().unwrap());
+        let z = if zenv > 0 { zenv } else { grout::inkling::simt_far::splits(t, NKV, far_tiles, sms, zcap) };
+        let per = far_tiles.div_ceil(z);
+        let z = far_tiles.div_ceil(per);
+        for hacc in [false, true] {
+            let run = || -> Result<()> {
+                let ctx = ExecutionContext::new(s.clone());
+                let a = FarI8 {
+                    part_acc: dp(&p_acc),
+                    part_m: dp(&p_m),
+                    part_l: dp(&p_l),
+                    q: q.device_pointer().cu_deviceptr(),
+                    k8: kc.device_pointer().cu_deviceptr(),
+                    ks: ks.device_pointer().cu_deviceptr(),
+                    v8: vc.device_pointer().cu_deviceptr(),
+                    vs: vs.device_pointer().cu_deviceptr(),
+                    rows_cap: max_seq,
+                    pos: pos.device_pointer().cu_deviceptr(),
+                    t_len: t,
+                    num_heads: NH,
+                    kv_heads: NKV,
+                    rel_extent: REL,
+                    scale,
+                    nqb,
+                    split_tiles: per,
+                    splits: z,
+                    slot0: 0,
+                    hacc,
+                };
+                unsafe { attn_far_i8(&ctx, &a, false)? };
+                s.synchronize()?;
+                unsafe {
+                    attention_far_merge(
+                        p_m.clone(), p_l.clone(), p_acc.clone(), z as f32, nqb as f32, st_m.clone(), st_l.clone(),
+                        st_acc.clone(), st2_m.clone(), st2_l.clone(), st2_acc.clone(), 1,
+                    )
+                    .generics(vec![BM.to_string(), "32".to_string()])
+                    .grid((nqb as u32, NH as u32, 4))
+                    .sync_on(&s)?;
+                }
+                Ok(())
+            };
+            run()?;
+            s.synchronize()?;
+            let out = norm_out(&st2_m, &st2_l, &st2_acc)?;
+            let (mut e2, mut r2, mut emax) = (0.0f64, 0.0f64, 0.0f32);
+            for (a, b) in out.iter().zip(&ref_out) {
+                e2 += ((a - b) as f64).powi(2);
+                r2 += (*b as f64).powi(2);
+                emax = emax.max((a - b).abs());
+            }
+            let ms = time(&run)?;
+            println!(
+                "{} z={z} pos0={pos0} t={t}: {ms:8.3} ms {:6.1} TFLOP/s (incl. merge + sync)  rel rms err {:.3e} max abs {:.3e}",
+                if hacc { "i8h" } else { "i8 " },
+                flops(ms),
+                (e2 / r2.max(1e-30)).sqrt(),
+                emax
+            );
+        }
+    }
     for &z0 in &zs {
         let run = || -> Result<String> {
             let mut zs_used = Vec::new();

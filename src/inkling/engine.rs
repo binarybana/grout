@@ -3308,9 +3308,49 @@ impl InklingEngine {
                 *slots = 0;
                 Ok(())
             };
+            // `GROUT_INKLING_FAR_I8`: every far tile of every query block
+            // in one cuda-oxide launch straight from the int8 cache (no
+            // dequantize pass); the segments below then only run the near
+            // part.
+            let far_i8 = k8.on
+                && seg.far_split
+                && far_tiles > 0
+                && super::simt_far::far_mode() != super::simt_far::FarMode::Off;
+            if far_i8 {
+                let z = match seg.force_splits {
+                    Some(z) => z.clamp(1, max_slots),
+                    None => super::simt_far::splits(t, NUM_KV_HEADS, far_tiles, (seg.far_slots / 2).max(1), max_slots),
+                };
+                let per = far_tiles.div_ceil(z);
+                let z = far_tiles.div_ceil(per);
+                let a = super::simt_far::FarI8 {
+                    part_acc: dptr(&*seg.part_acc),
+                    part_m: dptr(&*seg.part_m),
+                    part_l: dptr(&*seg.part_l),
+                    q: dptr(&*self.b.q16),
+                    k8: dptr(&*k8.k),
+                    ks: dptr(&*k8.ks),
+                    v8: dptr(&*k8.v),
+                    vs: dptr(&*k8.vs),
+                    rows_cap: k8.k.shape()[1] as usize,
+                    pos: dptr(&*self.b.pos),
+                    t_len: t,
+                    num_heads: NUM_HEADS,
+                    kv_heads: NUM_KV_HEADS,
+                    rel_extent: REL_EXTENT,
+                    scale,
+                    nqb,
+                    split_tiles: per,
+                    splits: z,
+                    slot0: 0,
+                    hacc: super::simt_far::far_mode() == super::simt_far::FarMode::Qk8Hacc,
+                };
+                unsafe { super::simt_far::attn_far_i8(ctx, &a, pdl_on()) }?;
+                slots = z;
+            }
             for (i, &(s0, s1)) in segments.iter().enumerate() {
                 let last = i + 1 == segments.len();
-                let far = s0 < far_tiles;
+                let far = s0 < far_tiles && !far_i8;
                 let near = s1 > near_lo || last;
                 if !far && !near {
                     continue;

@@ -10,6 +10,7 @@
 //! - `ngram`:   the prompt-lookup drafter that forces DSpark's leading drafts
 //! - `simt`:    tile <-> SIMT interop experiments (cuda-oxide tile library)
 //! - `simt_attn`: cuda-oxide decode / verify / draft attention (`GROUT_INKLING_SIMT_ATTN`)
+//! - `simt_far`: cuda-oxide int8 far attention for prefill at depth (`GROUT_INKLING_FAR_I8`)
 //! - `simt_gemv`: whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV`)
 //! - `simt_verify`: whole-SIMT multi-row verify kernels (`GROUT_INKLING_SIMT_VERIFY`)
 
@@ -22,6 +23,7 @@ pub mod kernels;
 pub mod ngram;
 pub mod simt;
 pub mod simt_attn;
+pub mod simt_far;
 pub mod simt_gemv;
 pub mod simt_verify;
 mod upload;
