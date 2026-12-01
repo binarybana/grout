@@ -12,6 +12,7 @@ use cuda_host::cuda_module;
 
 mod attn;
 mod attn_mt;
+mod far;
 mod gemv;
 mod moe_mma;
 mod verify;

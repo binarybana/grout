@@ -1005,11 +1005,9 @@ adaptive chunk is not worth building for prefill speed.
 Still open:
 - (Measured in round 2: short appends are GPU-bound, the GPU idles 0.5-3%;
   see "Short prefill chunks".)
-- f16-accumulate far attention as an opt-in if deeper contexts (>300K) make
-  it pay; int8 QK^T (int8 Q per 64 channels x the int8 cache, SageAttention
-  style) if cuTile's int8 MMA path is fast, needs KL.
-- A GQA-shared far kernel (3 heads per K/V tile) only buys L2 traffic; the
-  kernel is already within ~10% of the f32-accumulate peak.
+- (Done in round 2: int8 Q K^T + f16-accumulate P V as a cuda-oxide
+  kernel reading the int8 cache, GQA-shared; see "int8 tensor-core far
+  attention".)
 
 ## Short prefill chunks: launch overhead and the short-chunk paths (2026-11-30 round 2, `grout-longprefill`)
 
@@ -1136,6 +1134,147 @@ chunk of each is short):
 - Small glue kernels at 100-500 tokens (`rms_norm_f16out` 9.4 us on 300
   CTAs, `depth_attn_ns`, `hidden_conv`, MoE quant/pack/combine): ~9 ms of a
   300-token chunk, mostly one-wave latency.
+
+## int8 tensor-core far attention for prefill at depth (2026-11-30 round 2, `grout-longprefill`, `GROUT_INKLING_FAR_I8`)
+
+Goal: the far attention of the 8 global-layer visits (~67% of prefill
+kernel time at 245K) was at ~190-200 TFLOP/s, near the RTX 5090's f16 x f16
+-> f32 tensor rate, so only lower-precision tensor math could speed it up.
+
+Measured `mma.sync` rates on the 5090 (a CUDA C loop of 8 independent MMAs per warp, nvcc,
+TFLOP/s, 4-16 warps/CTA alike): f16 -> f32 248, f16 -> f16 494, s8 -> s32
+984, e4m3 -> f32 493, e4m3 -> f16 985, s4 -> s32 ~100 (emulated). So int8 is
+4x the f32-accumulate f16 rate, f16 accumulation 2x, and FP8 has no edge over
+int8 (and loses precision on both sides: V codes up to 127 are not exact in
+e4m3).
+
+Done: `attn_far_i8` (cuda-oxide, `oxide-kernels/src/far.rs`, host side
+`src/inkling/simt_far.rs`), on by default with the PTX
+(`GROUT_INKLING_FAR_I8=qk`; `h` = f16-accumulate P V; `0` = the old
+`kv_dequant_kv` + `attention_prefill_far_split` path):
+- One launch covers every far key tile of every query block (split along
+  keys, `simt_far::splits` picks the count for 1 CTA per SM) and writes the
+  tile split kernel's partial layout, so `attention_far_merge` folds it and
+  the near kernels run unchanged; segments that are only far are no longer
+  dequantized at all (only the near segment still goes through
+  `kv_dequant_kv`).
+- CTA = 64 tokens x the 3 heads of a KV head (12 warps, one 16-row MMA tile
+  each), so K / V tiles are shared by the GQA group. Three shared-memory
+  stages (90 KB): K codes + scales by `cp.async`; V codes read two tiles
+  ahead into registers and stored dequantized to f16 one tile ahead
+  (`round_f16(code * scale)`, exactly as `kv_dequant`, via prmt + f16x2
+  math). Per stage a "full" mbarrier (every thread's V stores + its
+  `cp.async.mbarrier.arrive`) and an "empty" one (one arrival per warp when
+  done reading), instead of a `bar.sync` per tile: the warps drift apart and
+  one warp's softmax overlaps another's MMAs. With the CTA barrier all 12
+  warps ran in lockstep (ncu: 20% barrier stalls, tensor pipe 68% busy) and
+  `qk` was 1.32x slower (12.5 vs 9.45 ms below); `h` gained only 2% from
+  it. Shared rows are padded (K 192 B, V 272 B) instead of swizzled: with
+  XOR swizzles LLVM hoisted ~48 per-lane offsets out of the loop
+  (168-register cap, 250 B of spills, 226 TFLOP/s); padded, every offset is
+  an immediate on one base register (259 TFLOP/s, barrier version).
+- Q K^T: Q quantized in the kernel to int8 per (token, head, 64 channels)
+  (amax / 127, round to nearest even), `mma.m16n8k32.s8` into one int32
+  accumulator per scale group (exact), the accumulators started at the f32
+  bits of 1.5 * 2^23 so the int -> float conversion is one FADD (no I2F),
+  then the Q and K group scales in f32. Softmax in base 2 with the state
+  rescaled only when a row of the warp gets a new max (exact: alpha = 1
+  otherwise).
+- P V: P in f16 (as the tile kernel), V f16; `qk` accumulates in f32 (the
+  tile kernel's products); `h` accumulates each 64-key tile in f16 (`mma
+  ... f16.f16.f16.f16`, P <= 1) and adds it to the f32 state per tile.
+  With the pipeline both run at ~350 TFLOP/s, so the default is `qk`.
+
+Kernel (`inkling_far_bench 131072 2048`, far tiles of a 2048-token chunk,
+incl. the merge and a sync; ABAB): tile split path 17.3-17.6 ms (187-190
+TFLOP/s); pipelined `qk` 9.44-9.51 ms (347-349), `h` 9.41-9.47 (348-351);
+the barrier version was `qk` 12.4-12.5 ms (263-265), `h` 9.6-9.7 (338-344).
+256 tokens at 245760: split 5.35 ms, `qk` 2.27-2.29 (barrier 2.89), `h`
+2.22-2.24. ncu of the barrier version (`qk`): tensor pipe 68% busy, barrier
+stalls 20% of cycles; (`h`): tensor 56% (HMMA 37%, IMMA 19%), barrier 5%,
+math-pipe throttle and fixed-latency waits lead, 35% issue-slot use. Error
+against the f16 chained path on random data: rel rms 2.0e-3 (both modes).
+
+End to end (`inkling_bench --sweep --mtp --prefill-chunk 2048 -d
+131072,245760 -p 512,2048,8192 -r 2 --fill-piece 32768`, one binary,
+`GROUT_INKLING_FAR_I8=0` / `qk` / `h` in the order A1 Q1 H1 H2 Q2 A2), ms:
+
+| kind | tokens @ context | base A1 / A2 | `qk` Q1 / Q2 | `h` H1 / H2 | `qk` | `h` |
+| --- | --- | --: | --: | --: | --: | --: |
+| fill | 32768 @ 32768 | 3231.1 / 3296.8 | 2916.1 / 2928.9 | 2893.6 / 2889.6 | 1.12x | 1.13x |
+| fill | 32768 @ 65536 | 3820.8 / 3898.2 | 3267.5 / 3326.2 | 3216.0 / 3214.0 | 1.17x | 1.20x |
+| fill | 32768 @ 98304 | 4410.7 / 4546.3 | 3623.6 / 3720.5 | 3547.6 / 3543.1 | 1.22x | 1.26x |
+| append | 512 @ 131584 | 94.0 / 94.5 | 78.2 / 78.6 | 76.1 / 75.9 | 1.20x | 1.24x |
+| append | 2048 @ 132096 | 291.4 / 301.5 | 234.1 / 236.4 | 227.3 / 228.0 | 1.26x | 1.30x |
+| append | 2048 @ 134144 | 296.3 / 306.2 | 237.7 / 241.0 | 232.0 / 231.5 | 1.26x | 1.30x |
+| append | 8192 @ 136192 | 1211.5 / 1250.5 | 968.4 / 1012.9 | 944.9 / 944.3 | 1.24x | 1.30x |
+| append | 8192 @ 144384 | 1249.2 / 1279.5 | 992.1 / 1055.3 | 967.3 / 966.3 | 1.24x | 1.31x |
+| fill | 32768 @ 152576 | 5400.4 / 5534.1 | 4219.1 / 4351.0 | 4109.7 / 4108.4 | 1.28x | 1.33x |
+| fill | 32768 @ 185344 | 5995.1 / 6094.5 | 4592.1 / 4678.8 | 4445.5 / 4448.4 | 1.30x | 1.36x |
+| fill | 27648 @ 218112 | 5540.2 / 5679.6 | 4173.8 / 4209.5 | 4029.2 / 4038.3 | 1.34x | 1.39x |
+| append | 512 @ 245760 | 129.6 / 133.3 | 96.2 / 98.3 | 94.2 / 93.5 | 1.35x | 1.40x |
+| append | 512 @ 246272 | 129.8 / 139.4 | 96.8 / 97.2 | 93.9 / 94.1 | 1.39x | 1.43x |
+| append | 2048 @ 246784 | 421.7 / 424.8 | 314.5 / 315.7 | 301.3 / 303.0 | 1.34x | 1.40x |
+| append | 2048 @ 248832 | 427.5 / 431.5 | 319.8 / 321.0 | 306.9 / 310.0 | 1.34x | 1.39x |
+| append | 8192 @ 250880 | 1735.9 / 1778.8 | 1296.6 / 1312.5 | 1246.9 / 1248.9 | 1.35x | 1.41x |
+| append | 8192 @ 259072 | 1772.2 / 1822.9 | 1319.8 / 1330.9 | 1268.3 / 1304.7 | 1.36x | 1.40x |
+
+Cold fill 32K -> 245K (the six pieces): base 28.72 s, qk 23.00 s (1.25x), h 22.24 s (1.29x).
+(Pipelined kernel; the first 512 append at 131072 pays ~1 s of one-off
+warmup in every run and is left out. A1 / A2 differ by 2-4% in this
+session; the barrier version measured `qk` 1.15-1.19x at 131K and 1.23-1.27x
+at 245K, `h` as now.)
+
+grout-server agent replay (`scripts/agent_replay.sh`, agent-t1, T=1, grows
+to ~200K, `GROUT_PROMPT_TIMING=1`; one binary, env 0 / `qk` / `qk` / 0):
+TTFT 23.71 s for 176.1K prefilled tokens (7428 t/s) and 25.62 s / 185.2K
+(7230 t/s) off, 21.65 s / 185.2K (8555 t/s) and 20.17 s / 173.7K (8613 t/s)
+with `qk`: prefill +17% over a whole session (it mixes depths 0-200K and
+includes short appends below the far range). Same with the barrier `h`
+kernel earlier: 7277 / 7255 -> 8849 / 8759 t/s (+21%). Wall times vary with
+the T=1 replies (78-127 s).
+
+KL (prefill mode, chunk 2048 unless noted; mean, the medians move <10%):
+
+| set | off (tile path) | off, chunk 4096 (noise) | `qk` | `h` |
+| --- | --: | --: | --: | --: |
+| wt2 16K (fp32 ref) | 2.385e-3 | 2.303e-3 | 2.361e-3 | 2.330e-3 |
+| code 16K (fp32 ref) | 4.895e-3 | 5.201e-3 | 5.174e-3 | 5.036e-3 |
+| wt2 131K (grout f16-KV chunk-4096 ref) | 1.913e-3 | (~1.8e-3, round 1) | 1.919e-3 | 1.930e-3 |
+| rust 131K (grout int8 ref) | 2.256e-3 | 2.822e-3 (1024: 2.780e-3) | 2.675e-3 | 2.566e-3 |
+
+Both modes sit inside the chunk-size noise floor on every set (the rust
+reference was made at chunk 2048 by the old path, so `off` there is not a
+noise-free baseline: changing only the chunk moves it more than `qk` / `h`
+do). The pipelined kernel computes the same values as the barrier version
+these KL runs used (same per-warp order; wt2 16K `qk` rechecked). `qk`
+passes the lossy-change bar (>20% at 131K-250K, KL within noise) and is the
+default; its only loss is Q's int8 rounding (int32 Q K^T is exact, P V as
+before).
+
+Tests: `simt_far_i8_matches_host` (tests/inkling_kernels.rs) against a host
+emulation of the int8 Q rounding (peaked queries, 2048 tokens at ~20K and a
+ragged 300 at ~70K, 1-40 splits, a value channel that flags missed or doubled
+tiles): worst rel err 1e-4 (`qk`), 1e-3 (`h`); inkling_kernels, inkling_sessions,
+inkling_prefix_cache, inkling_mtp pass with `h` on.
+
+Tried, not kept (barrier version):
+- 32 tokens x 3 heads per CTA (6 warps, 2 CTAs per SM, 32-key tiles): `qk`
+  +5%, `h` -10%; 64 tokens with 32-key tiles: -6 / -12%.
+- One Q scale per row (both channel groups) so a score is two FFMAs: +1-2%,
+  ~3% more error. Not kept.
+- `fmax` as compare + select compiled to FSETP + FSEL; `max.f32` (FMNMX)
+  +2%. The int -> f16 V dequantize via prmt instead of I2F: same speed,
+  same bits (kept, fewer instructions).
+
+Leads (ranked):
+- `qk` at ~350 TFLOP/s is ~88% of its MMA bound (int8 at 984 + f16 -> f32
+  at 248: ~396), so it is done; more needs f16 accumulation, and `h` at the
+  same ~350 is only 53% of its bound (~660): it is now limited elsewhere
+  (168-register cap, 96 B of spills, fixed-latency waits on the 2-deep IMMA
+  chains). A producer warp is not possible (no setmaxnreg on sm_120).
+- The near segment still dequantizes 16K keys and runs the f16 tile kernel;
+  an int8 near kernel would drop `kv_dequant_kv` entirely (~1-4% of prefill).
 
 ## Prefill profile and glue fixes (2026-11-29, `grout-prefill` workspace)
 

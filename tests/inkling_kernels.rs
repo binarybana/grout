@@ -1941,3 +1941,152 @@ fn moe_quant_fp4_rb_matches_rows() -> Result<()> {
     assert_eq!(bad, 0, "global scales: {bad} live rows differ");
     Ok(())
 }
+
+/// The cuda-oxide int8 far attention (`attn_far_i8` / `attn_far_i8h`, split
+/// along keys, then the tile `attention_far_merge`) against a host
+/// emulation: Q quantized to int8 per (token, head, 64 channels) exactly as
+/// the kernel does, exact int32 dot products, the f16-dequantized V, f64
+/// softmax. Peaked queries (scores far apart, so the online rescaling
+/// matters), a 2048-token chunk at ~20K and a ragged 300-token one at ~70K
+/// (rows past `t_len`, many splits), and value channel `c` = 1 on keys of
+/// tiles `jt % 128 == c` so a missed or doubled tile shows.
+#[test]
+fn simt_far_i8_matches_host() -> Result<()> {
+    use cutile::cuda_async::device_operation::ExecutionContext;
+    use grout::inkling::simt_far::{FarI8, attn_far_i8};
+    use rayon::prelude::*;
+    let Some(s) = gpu() else { return Ok(()) };
+    if grout::inkling::simt::ptx().is_none() {
+        eprintln!("skipping: no cuda-oxide PTX");
+        return Ok(());
+    }
+    let dp = |t: &Tensor<f32>| t.device_pointer().cu_deviceptr();
+    let far_end = |p: usize| (p + 1).saturating_sub(REL) / 64;
+    for (case, &(t_len, pos0, qscale)) in [(2048usize, 20000usize, 8.0f32), (300, 70000, 3.0)].iter().enumerate() {
+        let max_seq = (pos0 + t_len).next_multiple_of(64);
+        let q = round16(&lcg(71 + case as u32, t_len * NH * HD, qscale));
+        let k = lcg(72 + case as u32, NKV * max_seq * HD, 0.6);
+        let v: Vec<f32> = (0..NKV * max_seq * HD)
+            .map(|i| {
+                let (key, c) = (i / HD % max_seq, i % HD);
+                if (key / 64) % HD == c { 1.0 } else { 0.05 * ((i * 7919 % 23) as f32 - 11.0) / 11.0 }
+            })
+            .collect();
+        let (kc, ks, _) = q8_kv(&k);
+        let (_, _, vdeq) = q8_kv(&v);
+        let k8 = up_kv8(&s, &k, &v, max_seq)?;
+        let nqb = t_len.div_ceil(64);
+        let far_tiles = far_end(pos0 + (nqb - 1) * 64);
+        let scale = 1.0 / (HD as f32).sqrt();
+        // Host: rows of every 5th token (all heads).
+        let toks: Vec<usize> = (0..t_len).step_by(5).collect();
+        let host: Vec<Vec<f32>> = toks
+            .par_iter()
+            .flat_map_iter(|&tok| (0..NH).map(move |h| (tok, h)))
+            .map(|(tok, h)| {
+                let qr = &q[(tok * NH + h) * HD..][..HD];
+                let mut q8 = [0i32; HD];
+                let mut qd = [0f32; 2];
+                for grp in 0..2 {
+                    let g = &qr[64 * grp..][..64];
+                    let amax = g.iter().fold(0f32, |m, x| m.max(x.abs()));
+                    let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                    for (j, &x) in g.iter().enumerate() {
+                        q8[64 * grp + j] = (x * inv).round_ties_even() as i32;
+                    }
+                    qd[grp] = amax * (1.0 / 127.0);
+                }
+                let kvh = h / 3;
+                let n = far_end(pos0 + tok / 64 * 64) * 64;
+                let mut sc = vec![0f64; n];
+                for (key, sv) in sc.iter_mut().enumerate() {
+                    let row = kvh * max_seq + key;
+                    let mut acc = [0i64; 2];
+                    for ch in 0..HD {
+                        acc[ch / 64] += q8[ch] as i64 * kc[row * HD + ch] as i64;
+                    }
+                    *sv = (0..2).map(|grp| acc[grp] as f64 * qd[grp] as f64 * ks[row * 2 + grp].to_f32() as f64).sum::<f64>()
+                        * scale as f64;
+                }
+                let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+                let mut out = vec![0f64; HD];
+                let mut l = 0f64;
+                for (key, sv) in sc.iter().enumerate() {
+                    let p = (sv - mx).exp();
+                    l += p;
+                    let vr = &vdeq[(kvh * max_seq + key) * HD..][..HD];
+                    for c in 0..HD {
+                        out[c] += p * vr[c] as f64;
+                    }
+                }
+                out.iter().map(|x| (x / l) as f32).collect()
+            })
+            .collect();
+        let zs: Vec<usize> = if case == 0 { vec![1, 3, 7] } else { vec![1, 13, 40] };
+        let zmax = *zs.iter().max().unwrap();
+        let rows = nqb * 64;
+        let z0s = |n: usize| -> Result<Arc<Tensor<f32>>> { Ok(Arc::new(api::zeros::<f32>(&[n, NH]).sync_on(&s)?)) };
+        let (p_m, p_l) = (z0s(rows * zmax)?, z0s(rows * zmax)?);
+        let p_acc = Arc::new(api::zeros::<f32>(&[rows * zmax, NH, HD]).sync_on(&s)?);
+        let (st_m, st_l) = (z0s(rows)?, z0s(rows)?);
+        let st_acc = Arc::new(api::zeros::<f32>(&[rows, NH, HD]).sync_on(&s)?);
+        let qd = up(&s, f16v(&q), &[t_len, NH, HD])?;
+        let posd = up(&s, vec![pos0 as i32], &[1])?;
+        for hacc in [false, true] {
+            for &z0 in &zs {
+                let per = far_tiles.div_ceil(z0);
+                let z = far_tiles.div_ceil(per);
+                let ctx = ExecutionContext::new(s.clone());
+                let a = FarI8 {
+                    part_acc: dp(&p_acc),
+                    part_m: dp(&p_m),
+                    part_l: dp(&p_l),
+                    q: qd.device_pointer().cu_deviceptr(),
+                    k8: k8.0.device_pointer().cu_deviceptr(),
+                    ks: k8.1.device_pointer().cu_deviceptr(),
+                    v8: k8.2.device_pointer().cu_deviceptr(),
+                    vs: k8.3.device_pointer().cu_deviceptr(),
+                    rows_cap: max_seq,
+                    pos: posd.device_pointer().cu_deviceptr(),
+                    t_len,
+                    num_heads: NH,
+                    kv_heads: NKV,
+                    rel_extent: REL,
+                    scale,
+                    nqb,
+                    split_tiles: per,
+                    splits: z,
+                    slot0: 0,
+                    hacc,
+                };
+                unsafe { attn_far_i8(&ctx, &a, false)? };
+                s.synchronize()?;
+                unsafe {
+                    attention_far_merge(
+                        p_m.clone(), p_l.clone(), p_acc.clone(), z as f32, nqb as f32, st_m.clone(), st_l.clone(),
+                        st_acc.clone(), st_m.clone(), st_l.clone(), st_acc.clone(), 1,
+                    )
+                    .generics(vec!["64".to_string(), "32".to_string()])
+                    .grid((nqb as u32, NH as u32, 4))
+                    .sync_on(&s)?;
+                }
+                let l: Vec<f32> = st_l.clone().to_host_vec().sync_on(&s)?;
+                let acc: Vec<f32> = st_acc.clone().to_host_vec().sync_on(&s)?;
+                let mut worst = 0f32;
+                for (i, (tok, h)) in toks.iter().flat_map(|&t| (0..NH).map(move |h| (t, h))).enumerate() {
+                    let r = tok * NH + h;
+                    for c in 0..HD {
+                        let got = acc[r * HD + c] / l[r];
+                        let want = host[i][c];
+                        let err = (got - want).abs() / want.abs().max(0.05);
+                        worst = worst.max(err);
+                    }
+                }
+                let tol = if hacc { 1e-2 } else { 4e-3 };
+                eprintln!("case {case} hacc {hacc} z {z}: worst rel err {worst:.3e}");
+                assert!(worst < tol, "case {case} hacc {hacc} z {z}: worst rel err {worst} vs host");
+            }
+        }
+    }
+    Ok(())
+}
