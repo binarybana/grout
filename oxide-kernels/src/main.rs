@@ -13,6 +13,7 @@ use cuda_host::cuda_module;
 mod attn;
 mod attn_mt;
 mod far;
+mod draft;
 mod gemv;
 mod moe_mma;
 mod verify;
@@ -443,10 +444,16 @@ mod kernels {
                 unsafe { *new.add((t + 3 - tl) * HID + c) = xs[j][0] };
             }
             if t == 0 && tl < 3 {
-                let mut i = 0usize;
-                while i < 3 - tl {
-                    unsafe { *new.add(i * HID + c) = *old.add((i + tl) * HID + c) };
-                    i += 1;
+                // new[i] = old[i + tl], already in registers: xs[lag] =
+                // old[3 - lag] for lag >= 1 at t == 0 (no reload after the
+                // stores; selects, not a dynamic index into xs).
+                #[unroll]
+                for i in 0..2usize {
+                    if i + tl < 3 {
+                        let k = 3 - i - tl;
+                        let v = if k == 1 { xs[j][1] } else if k == 2 { xs[j][2] } else { xs[j][3] };
+                        unsafe { *new.add(i * HID + c) = v };
+                    }
                 }
             }
             if boundary {
@@ -521,6 +528,7 @@ mod kernels {
                 xs[lag] = acc;
             }
         }
+        let xs_old = xs;
         unsafe { *st.add((tmp_slot as usize * tm + t) * HID + c) = xs[0] };
         let mut acc = 0.0f32;
         #[unroll]
@@ -537,10 +545,15 @@ mod kernels {
             unsafe { *new.add((t + 3 - tl) * HID + c) = xs[0] };
         }
         if t == 0 && tl < 3 {
-            let mut i = 0usize;
-            while i < 3 - tl {
-                unsafe { *new.add(i * HID + c) = *old.add((i + tl) * HID + c) };
-                i += 1;
+            // new[i] = old[i + tl], in registers: at t == 0, xs[lag] = old[3 - lag]
+            // for lag >= 1 (loaded before the wait), so no reload after the stores.
+            #[unroll]
+            for i in 0..2usize {
+                if i + tl < 3 {
+                    let k = 3 - i - tl;
+                    let v = if k == 1 { xs_old[1] } else if k == 2 { xs_old[2] } else { xs_old[3] };
+                    unsafe { *new.add(i * HID + c) = v };
+                }
             }
         }
     }

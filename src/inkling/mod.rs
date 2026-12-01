@@ -9,6 +9,7 @@
 //!   (`mtp.safetensors`), with its kernels in `dspark_kernels`
 //! - `ngram`:   the prompt-lookup drafter that forces DSpark's leading drafts
 //! - `simt`:    tile <-> SIMT interop experiments (cuda-oxide tile library)
+//! - `simt_draft`: cuda-oxide DSpark draft-head kernels (`GROUT_INKLING_SIMT_DRAFT`)
 //! - `simt_attn`: cuda-oxide decode / verify / draft attention (`GROUT_INKLING_SIMT_ATTN`)
 //! - `simt_far`: cuda-oxide int8 far attention for prefill at depth (`GROUT_INKLING_FAR_I8`)
 //! - `simt_gemv`: whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV`)
@@ -25,6 +26,7 @@ pub mod simt;
 pub mod simt_attn;
 pub mod simt_far;
 pub mod simt_dense;
+pub mod simt_draft;
 pub mod simt_gemv;
 pub mod simt_verify;
 mod upload;

@@ -517,7 +517,7 @@ fn moe_dedup() -> bool {
 /// launched with programmatic
 /// dependent launch, so each one's CTAs are scheduled, and its weight loads
 /// issued, while the kernel before it finishes.
-fn pdl_on() -> bool {
+pub(super) fn pdl_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("GROUT_INKLING_PDL").map_or(true, |v| v != "0"))
 }
@@ -2373,7 +2373,7 @@ impl InklingEngine {
     /// rows past the chunk receive junk, so every `out` here is a per-chunk
     /// scratch buffer of at least `2 * Q8_ROWS` rows.
     #[allow(clippy::too_many_arguments)]
-    fn dense(
+    pub(super) fn dense(
         &self,
         ctx: &ExecutionContext,
         w: &Q8Weight,

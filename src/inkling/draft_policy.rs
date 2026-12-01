@@ -82,15 +82,17 @@ pub const PLAIN_REFRESH_NEAR: f64 = 0.85;
 /// RTX 5090, 2026-11-30 round 2: draft-confidence windows, so every DSpark
 /// round drafts the whole block; int8 draft global cache; re-baked in round
 /// 3 with the streaming tensor-core verify MoE and the verify guess prefetch
-/// up to 8 rows: 6-8 row rounds -1.2 to -1.7 ms, 16 rows -2.3 to -3.7). Only ratios matter
+/// up to 8 rows: 6-8 row rounds -1.2 to -1.7 ms, 16 rows -2.3 to -3.7; re-baked
+/// again after integrating round 3 (cuda-oxide draft kernels, Q8_0 draft
+/// layers, int8 far prefill attention): mean of two passes). Only ratios matter
 /// to the picks (a rate is compared with other rates at the same depth), and
 /// they barely move with depth.
 pub const FIXED_DEPTHS: [f64; 4] = [2600.0, 16000.0, 58000.0, 140000.0];
 pub const FIXED_MS: [[f64; SIZES]; 4] = [
-    [3.95, 6.20, 6.63, 7.24, 7.82, 8.17, 8.55, 8.90, 11.25],
-    [4.08, 6.49, 6.97, 7.45, 8.16, 8.73, 9.38, 9.95, 12.57],
-    [4.57, 7.10, 7.75, 8.32, 8.81, 9.32, 9.70, 9.97, 12.98],
-    [5.40, 7.93, 8.71, 9.32, 9.96, 10.60, 11.04, 11.51, 14.47],
+    [3.91, 5.70, 6.16, 6.81, 7.42, 7.80, 8.21, 8.57, 11.21],
+    [4.05, 6.08, 6.78, 7.10, 7.48, 7.89, 8.20, 8.57, 12.25],
+    [4.54, 6.66, 7.40, 8.00, 8.64, 9.23, 9.75, 10.11, 13.59],
+    [5.38, 7.62, 8.43, 8.96, 9.65, 10.34, 10.90, 11.32, 14.68],
 ];
 
 /// Draft-confidence windows: the draft head's own confidence in each draft

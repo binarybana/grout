@@ -236,6 +236,9 @@ Inkling-only environment variables:
 | `GROUT_INKLING_PF_DOWN` | on (with the guess) | Decode: L2 prefetch of the routed experts' down weights right after routing; `0` off |
 | `GROUT_INKLING_MOE_R2` | on | NVFP4 expert GEMVs with two rows per lane group (shared activation loads); `0` off |
 | `GROUT_INKLING_GATE2` | on with embedded PTX | Loop message gates as two cuda-oxide launches (down; blend + norm by the last CTA); `0` keeps the cuTile chain |
+| `GROUT_INKLING_SIMT_DRAFT` | `all` with embedded PTX, else off | cuda-oxide DSpark draft-head kernels: `markov` (Markov step + logits/argmax/confidence in two launches, int8 head only), `norm` (whole-row draft norms); `0` keeps the cuTile kernels. Changes drafts in near-ties only, never outputs |
+| `GROUT_INKLING_MARKOV_L2` | `last` | L2 cache policy of the int8 Markov head's loads in `markov_logits_k`: `last` (`evict_last`, the head stays in L2 across a draft's steps) or `normal` |
+| `GROUT_INKLING_DRAFT_Q8` | on with embedded PTX | DSpark draft block projections (q/k/v, o, gate/up, down) as Q8_0 rounded on the device at load, on the verify Q8_0 MMA kernels (0.38 instead of 0.59 GiB, -0.14 ms a round, same acceptance); `0` keeps f16 + cuBLAS |
 | `GROUT_INKLING_GATE_CHAIN` | on | Loop visits: the k / v projections follow their message gates on the side streams (no join + re-fork); `0` off |
 | `GROUT_SIMT_PTX` | unset | Load the cuda-oxide kernels from this `.ptx` file instead of the embedded PTX |
 | `GROUT_INKLING_MOE_{UP,DOWN}_{BR,BK}` | `64`/`256`, `128`/`64` | Decode expert-GEMV tile shape (rows x K per step) |

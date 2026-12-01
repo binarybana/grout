@@ -14,6 +14,12 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   wait. tg128 230 -> 266 t/s (d4096 219 -> 252, d32768 198 -> 225), verify
   rounds -2.5 to -5% (plain step in the spec loop -13%). Left: post_attn (~5 us a visit), router into
   post_attn, verify's dedup MoE and draft.
+- DSpark draft fixed cost (2026-11-30 round 3, section "DSpark draft fixed
+  cost and decode glue"): cuda-oxide Markov / norm kernels, an L2
+  `evict_last` Markov head, Q8_0 draft layers: rounds -0.30 to -0.49 ms
+  (r2 -6 to -8%, r8 -2 to -3%) at 2.6K-131K, same acceptance. Left: the
+  base-logits pass (unembedding at bandwidth), Markov logits 2x their
+  isolated time in the graph; router-into-post_attn fusion measured no gain.
 - Whole-SIMT decode GEMVs (`GROUT_INKLING_SIMT_GEMV`, 2026-11-29, see
   "Whole-SIMT decode GEMVs" below): +7-12% decode, KL unchanged. On by
   default since build.rs builds and embeds the cuda-oxide PTX
@@ -655,6 +661,133 @@ Tried and dropped:
   (the ids are not frequency ordered); the win would be ~0.3 ms a round.
 - A host sync between draft and verify costs ~0.01 ms (r2-r8 at 10K /
   100K within 0.02 ms), so picking the window after drafting is free.
+
+## DSpark draft fixed cost and decode glue (2026-11-30 round 3, `grout-glue`, agent K)
+
+Goal: the per-round cost of the DSpark draft head and the remaining
+per-visit decode / verify glue. Profiles (nsys, verify bench r2 at 2.6K,
+base ltopkylt): the draft phase (commit + draft, before the verify graph)
+was 1.29 ms of a 6.4 ms r2 round: base logits (`gemm_q8_rows`, 490 MB
+unembedding, 300 us, at bandwidth), 3 draft layers of cuBLAS f16 (~345
+us, 1.45 TB/s), 7 Markov steps at ~52 us each (`markov_logits_argmax`,
+not bandwidth-bound: 51 MB in 52 us) plus `argmax_final` 3.1 + `markov_conf`
+3.0 + `markov_step` 2.4 us each, 14 tile norms (`add_rms_norm`,
+`mix_rmsnorm`: one CTA per row looping over 256-channel chunks) at ~9-10
+us each, draft attention ~65 us.
+
+What went in (each a switch, defaults on with the cuda-oxide PTX):
+
+- **cuda-oxide draft kernels** (`GROUT_INKLING_SIMT_DRAFT`, `markov`,
+  `norm`; `oxide-kernels/src/draft.rs`, host `src/inkling/simt_draft.rs`):
+  `markov_logits_k` does a Markov step's logits over the int8 head, the
+  argmax and the confidence in one launch (per-CTA argmax / runner-up /
+  online-softmax partials, the last CTA reduces them; lane groups of 16
+  per row, one lane per row for the epilogue; one wave of 3 CTAs an SM
+  grid-striding over 256-row chunks), `markov_step_k` the recurrent step
+  (weights before the PDL wait), `draft_add_norm_k` / `draft_mix_norm_k`
+  whole-row norms (768 threads, ~1.5 us instead of ~9.5). Tests:
+  `tests/inkling_simt_draft.rs` against the tile kernels (same draft ids for
+  greedy, Gumbel T = 0.7 and forced steps; norms within 4e-3 f16).
+  Isolated at full vocab the logits pass is 16.6 us vs 59.9 for the tile
+  kernel (+ 6.4 us of argmax / conf launches); in the graph ~38 us a step
+  (the head comes from DRAM after the base-logits pass evicts it).
+- **Int8 Markov head with an L2 `evict_last` policy**
+  (`GROUT_INKLING_MARKOV_L2`, default `last`; `createpolicy` +
+  `ld.global.nc.L2::cache_hint`): steps 2-7 read it from L2. -0.1 ms a
+  round at 2.6K / 65K / 131K, no cost at r8 (it does pin 51 MB of the 96 MB
+  L2 through the verify graph; measured neutral there).
+- **Q8_0 draft block projections** (`GROUT_INKLING_DRAFT_Q8`): q/k/v, o,
+  gate/up, down rounded to Q8_0 on the device at load
+  (`q8_from_f16_k`, bit-identical to `weights::quantize_q8_0`, tested) and
+  run on the verify Q8_0 MMA kernels (`dense(.., verify = true)`); the f16
+  copies are dropped (draft 0.59 -> 0.38 GiB; `mtp_device_bytes` counts it).
+  -0.14 ms a round. Acceptance unchanged: `inkling_bench --spec --forced
+  --ngram off` with `GROUT_INKLING_SPEC_K=7`, tokens/round rename / json /
+  free 4.21 / 4.44 / 2.21 with and without (the round-1 Q8_0 experiment
+  that lost acceptance, 3.19 -> 2.95, used its own SIMT MMA GEMM; this one
+  reuses the verify path's kernels and Q8_0 rounding).
+- **Conv-state copy from registers** in `post_attn_k` / `moe_finish_k`: the
+  decode step's `new[i] = old[i + 1]` re-loaded `old` after the stores
+  (aliasing); the values are already in registers. Bit-identical; post_attn
+  alone 5.86 -> 5.31 us (nsys, no PDL, `examples/inkling_glue_bench`), no
+  measurable tg change.
+
+Round cost (`inkling_verify_bench`, CHUNK=2048, ms, medians of 20, base /
+this change interleaved, 2 runs each, run-to-run within ~0.05 except one
+noisy pair):
+
+| depth | r1 | r2 | r4 | r8 |
+|---|--:|--:|--:|--:|
+| 2.6K base | 3.95 | 6.34 | 7.69 | 10.16 |
+| 2.6K new | 3.91 | 5.85 (-7.7%) | 7.27 (-5.5%) | 9.85 (-3.1%) |
+| 65K base | 4.60 | 7.19 | 8.69 | 11.64 |
+| 65K new | 4.57 | 6.73 (-6.4%) | 8.29 (-4.6%) | 11.34 (-2.6%) |
+| 131K base | 5.29 | 7.95 | 9.51 | 12.89 |
+| 131K new | 5.26 | 7.49 (-5.8%) | 9.11 (-4.2%) | 12.59 (-2.3%) |
+
+Final build vs base, one GPU hold, interleaved (A B B A):
+- Plain decode (`inkling_bench -p 0 -n 128 -r 3`): d0 256.9 / 255.6 ->
+  255.6 / 255.4, d32768 228.6 / 227.3 -> 229.1 / 227.9, d131072 186.8 /
+  182.9 -> 187.0 / 187.7 t/s: unchanged (the draft is not in plain decode;
+  the conv-copy fix is below the noise). This hold ran ~4% slower than the
+  earlier ones (base 266-269 at d0 there).
+- Speculative, the policy picking windows (`inkling_bench --spec --forced
+  --tasks json,free,rename -n 384 --ngram off`, t/s): rename 428.6 / 427.3
+  -> 454.1 / 444.1 (+4.8%), json 404.4 / 410.3 -> 462.5 / 447.7 (+11.7%),
+  free 260.3 / 251.2 -> 296.8 / 284.3 (+13.6%); tokens/round about equal
+  (3.85-3.97 vs 3.93; the cheaper rounds also shift the policy's windows).
+- Outputs: bit-identical by construction (drafts only change which tokens
+  are proposed; the conv copy moves the same values); `inkling_mtp` (greedy
+  and sampled speculation match plain decoding), `inkling_sessions`,
+  `inkling_prefix_cache` pass. No KL run (no target numerics changed).
+- Round costs from the final build at 2.6K / 16K / 58K / 140K, sizes 1-8
+  and 16 (`inkling_verify_bench` CHUNK=2048, 30 reps; the slow hold above,
+  so absolute values ~3% high): 4.10 6.09 6.85 7.74 8.63 9.34 9.86 10.33
+  14.14 / 4.30 6.48 7.08 7.96 8.81 10.12 10.67 11.17 15.75 / 4.71 7.06 7.87
+  8.39 9.16 10.87 11.25 12.17 17.10 / 5.61 8.28 9.16 9.85 10.73 12.52 12.72
+  13.40 19.07. `FIXED_MS` not re-baked here (merged on top of another
+  re-bake; re-bake after the merge).
+
+Tests (final build): `inkling_simt_draft` 4 (new), `inkling_simt` 9,
+`inkling_kernels` 19, `inkling_simt_gemv` 2, `inkling_simt_verify` 2,
+`inkling_mtp` 5, `inkling_sessions` 8, `inkling_prefix_cache` 2,
+`inkling_rejection` 2.
+
+Tried and dropped:
+- **Router folded into `post_attn_k`** (redundant row CTAs, 6 per half,
+  router rows prefetched into L2, bit-identical to `post_attn_k` +
+  `router2_k`, tested): tg128 268.5 / 269.0 -> 268.3 / 268.9 (no gain);
+  standalone the fused kernel takes 10.9 us vs 5.3 + 4.6 for the two.
+  The router's post-wait chain (weights after the norm, the counter, the
+  last-CTA top-k), not the kernel boundary, is the cost. A cluster
+  (DSMEM + cluster barrier instead of the counter) version: cuda-async
+  refuses PDL together with cluster launch, and standalone it was no
+  faster (10.9 us). Code saved in the round-3 workspace history only.
+- The opt-in SIMT f16 draft attention (`GROUT_INKLING_SIMT_ATTN=i8,draft`):
+  r2 / r4 / r8 within 0.01 ms of the tile kernel at 2.6K and 65K.
+- A frequency-restricted draft vocabulary: merge-rank order is no
+  frequency proxy (top 65K by merge rank covers 51% of tokens of a code
+  corpus), and context tokens + top 65K still miss 2.2% of emitted
+  tokens (`target/k3/vocab/cov.py`): each miss ends a draft, about what
+  the 0.3 ms base-logits saving buys back.
+- The last visit's cuBLAS router + `route_topk` (lead 3): 2.8 + 2.4 us once
+  a step (0.15%), and switching changes its rounding; left.
+- `markov_logits_k` with one CTA per 256 rows (1.5 waves, 142 registers,
+  1 CTA an SM) was ~47 us a step; 3 CTAs an SM ~41; the grid-stride wave
+  ~38 (-0.02 ms a round).
+
+Left (largest first):
+- The draft's cuBLAS-free floor is now base logits 300 us + Q8 layers
+  ~190 us + Markov ~6 x 25 us; the base logits are the unembedding at
+  bandwidth (only a smaller vocabulary helps, see above).
+- `markov_logits_k` in the graph is still 2x its isolated time: the head
+  is read from DRAM on step 1 and the CTAs share SMs with the early
+  (PDL) `markov_step_k`.
+- Decode glue per visit: `post_attn_k` ~5 us, `router2_k` ~4.5 us,
+  `gate_apply_k` ~2.7 us: each is a single latency chain (wait -> L2 loads
+  -> block reductions -> counter -> last CTA); fusing two chains does not
+  shorten them. The next step would be fewer L2 round trips inside each
+  (e.g. the router's top-k without the logits store/reload).
 
 ## Depth-independent decode / verify costs (2026-11-30, `grout-coredecode`)
 
