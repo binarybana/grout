@@ -226,6 +226,12 @@ struct Args {
     /// Launches per captured graph.
     #[arg(long, default_value_t = 20)]
     iters: usize,
+    /// Instead: short-chunk rows (`--rows`, e.g. 9..128) on the dequant-free
+    /// `gemm_q8d_mma` variants (`simt_dense`) against `q8_dequant` + cuBLAS,
+    /// with 8 weight copies rotated (one chunk reads each layer's weights
+    /// once, so neither side may keep them in L2).
+    #[arg(long)]
+    q8d: bool,
 }
 
 type T<E> = Arc<Tensor<E>>;
@@ -346,6 +352,9 @@ fn main() -> Result<()> {
     let s = Context::new(0).map_err(|e| anyhow!("{e:?}"))?.new_stream().map_err(|e| anyhow!("{e:?}"))?;
     if let Some(kv) = args.qkv {
         return qkv_bench(&s, &args, kv);
+    }
+    if args.q8d {
+        return q8d_bench(&s, &args, &shapes);
     }
     println!("| shape | M x K | rows | kernel | us | TFLOP/s | max rel err |");
     println!("| --- | --- | --: | --- | --: | --: | --: |");
@@ -507,6 +516,67 @@ fn qkv_bench(s: &Arc<Stream>, args: &Args, kv: usize) -> Result<()> {
             Ok(())
         })?;
         row("hacc merged", us);
+    }
+    Ok(())
+}
+
+/// `--q8d`: see [`Args::q8d`].
+fn q8d_bench(s: &Arc<Stream>, args: &Args, shapes: &[(String, usize, usize)]) -> Result<()> {
+    use grout::inkling::simt_dense::{Q8d, gemm_q8d, q8d_choice};
+    use std::cell::Cell;
+    const COPIES: usize = 8;
+    println!("| shape | M x K | rows | kernel | us | x vs dequant+cuBLAS | max rel err |");
+    println!("| --- | --- | --: | --- | --: | --: | --: |");
+    let max_rows = *args.rows.iter().max().unwrap_or(&128);
+    for (name, m, k) in shapes {
+        let (m, k) = (*m, *k);
+        let wf: Vec<f32> = lcg(1, m * k).into_iter().map(|v| v * 0.05).collect();
+        let (qh, sh) = quantize_q8_0(&wf, k);
+        let mut qs = Vec::new();
+        for _ in 0..COPIES {
+            qs.push((upload(s, qh.clone(), &[m, k])?, upload(s, sh.clone(), &[m, k / 32])?));
+        }
+        let wdq = upload(s, vec![f16::ZERO; m * k], &[m, k])?;
+        let x = upload(s, lcg(2, max_rows * k).into_iter().map(f16::from_f32).collect(), &[max_rows, k])?;
+        let out = upload(s, vec![0f32; max_rows * m], &[max_rows, m])?;
+        let it = Cell::new(0usize);
+        let next = || {
+            let i = it.get();
+            it.set(i + 1);
+            &qs[i % COPIES]
+        };
+        for &n in &args.rows {
+            let reference = |ctx: &ExecutionContext| -> Result<()> {
+                let (q, sc) = next();
+                unsafe {
+                    q8_dequant(&*wdq, &**q, &**sc)
+                        .generics(vec!["64".into(), "128".into(), "4".into()])
+                        .grid((m.div_ceil(64) as u32, (k / 128) as u32, 1))
+                        .execute(ctx)
+                }
+                .map_err(|e| anyhow!("q8_dequant: {e:?}"))?;
+                unsafe { cublas::gemm_f16_f32out_raw(ctx, dptr(&wdq), dptr(&x), dptr(&out), m, n, k) }
+            };
+            let base = time_graph(s, args.iters, reference)?;
+            println!("| {name} | {m} x {k} | {n} | dequant + cuBLAS | {base:.1} | 1.00 | |");
+            let want: Vec<f32> = download(s, &out, n * m)?;
+            let scale = want.iter().map(|v| v.abs()).fold(0.0, f32::max).max(1e-6);
+            let pick = q8d_choice(m, k, n);
+            for v in Q8d::ALL {
+                if n > 8 * v.nt as usize || (k / 32) % v.w as usize != 0 {
+                    continue;
+                }
+                unsafe { cu_sys::cuMemsetD32_v2(dptr(&out), 0, (n * m) as _).result() }.map_err(|e| anyhow!("{e:?}"))?;
+                let us = time_graph(s, args.iters, |ctx| {
+                    let (q, sc) = next();
+                    unsafe { gemm_q8d(ctx, v, dptr(&out), dptr(&x), dptr(q), dptr(sc), m, k, n, 0, 0, false) }
+                })?;
+                let got: Vec<f32> = download(s, &out, n * m)?;
+                let err = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max) / scale;
+                let mark = if pick == Some(v) { " (default)" } else { "" };
+                println!("| {name} | {m} x {k} | {n} | {}{mark} | {us:.1} | {:.2} | {err:.1e} |", v.name(), base / us);
+            }
+        }
     }
     Ok(())
 }

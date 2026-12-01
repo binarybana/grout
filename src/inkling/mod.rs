@@ -24,6 +24,7 @@ pub mod ngram;
 pub mod simt;
 pub mod simt_attn;
 pub mod simt_far;
+pub mod simt_dense;
 pub mod simt_gemv;
 pub mod simt_verify;
 mod upload;

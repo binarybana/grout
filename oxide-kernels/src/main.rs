@@ -16,6 +16,7 @@ mod far;
 mod gemv;
 mod moe_mma;
 mod verify;
+mod q8d;
 
 #[cuda_module]
 mod kernels {

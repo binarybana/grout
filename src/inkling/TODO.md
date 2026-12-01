@@ -2210,6 +2210,261 @@ Not done / leads (each < 1% of an agent session here):
 - The end-of-reply eager commit of the last round (`commit` is eager, a
   few ms before `Done`): could use the commit graph.
 
+## MathDx tile libraries and cuBLASDx (2026-11-30 round 3, `grout-mathdx`, agent L)
+
+Question: can NVIDIA's MathDx device libraries (the new MathDx Tile
+`.tilelib`s and the classic header-only cuBLASDx) be building blocks for the
+Inkling kernels on the RTX 5090, and do they beat what we have? Short
+answer: **no GEMM building block from MathDx beats ours**; the MMA-rate
+survey turned up one useful fact (block-scaled FP8 MMA runs at the full FP8
+rate with f32 accumulation), and the short-chunk dense path got a
+dequant-free kernel (in cuda-oxide, not cuBLASDx) that is on by default.
+
+The CUDA C++ benches are in `benchmarks/mathdx/` (`mma_peak.cu`,
+`dx_gemm.cu`, `dx_w8a16.cu`, `dx_pdl_{kernel,host}.cu`; build line in each
+header). The downloaded wheels (`target/mathdx/dl/`) and the doc-check crates
+(`target/tilelib-doc/`) stayed in the grout-mathdx workspace's target/.
+
+### What is installed / what is needed
+
+- CUDA 13.5 (nvcc + tileiras V13.5.37) is installed; no MathDx was. Two
+  small PyPI wheels hold everything: `nvidia-libmathdx-cu13` 0.5.0.7 (16 MB:
+  MathDx Tile's `cublasdx/cufftdx/cusolverdx/nvcompdx.tilelib` +
+  `libmathdx.so.0`) and `nvidia-mathdx` 25.6.0 (23 MB: the cuBLASDx 0.4 /
+  cuFFTDx / cuSolverDx / nvCOMPDx C++ headers + CUTLASS). Unzipped under
+  `target/mathdx/dl/`; nothing installed system-wide.
+- **MathDx Tile has no GEMM.** `cublasdx.tilelib`'s interface (extracted
+  from its `.nvtlifc` section and disassembled with `tileirdisasm
+  --preview=simt`) declares only `trsm`; `cusolverdx.tilelib` has the
+  factorizations / solves / eig / svd; the Python `nvmath.tile.linalg` docs
+  say "real float32/float64 tiles with compile-time, power-of-two shapes"
+  only. So nothing for f16/int8/fp8/fp4 matmuls through TileLib.
+- cuTile Rust 0.5.0 calls the real MathDx Tile providers fine: the
+  `cutile-book` `cholesky` declaration, verbatim, against
+  `cusolverdx.tilelib` (`TileLibrarySpec::new(..).dependency(libmathdx.so.0)`)
+  factors a 32x32 f64 SPD matrix, info 0, |LL^T - A| 2e-14, with `<_, _, _>`
+  inference and with `<1, 32, f64>`. (The provider dlopens libmathdx.so.0 via
+  RUNPATH $ORIGIN; no env needed.)
+- Classic cuBLASDx 0.4 (MathDx 25.06) supports sm_120 by forwarding every
+  SM120 config to the **SM89** database (`database/configs.hpp`): register
+  `mma.sync` only; no `kind::f8f6f4`, no block-scaled MMA, no FP4 types
+  (`Precision` accepts e4m3/e5m2, f16, bf16, tf32, f32, f64, 8-64-bit ints).
+  It is CUDA C++ only: usable from grout as an nvcc-compiled kernel loaded as
+  PTX (what we do with the cuda-oxide PTX) or linked into cuda-oxide via
+  LTOIR (`cuda-oxide/.../examples/mathdx_ffi_test`; its README claims
+  cuBLASDx emits empty PTX on sm_120 ("BUG-004"): not what we see, our
+  sm_120a builds have real HMMA/IMMA/QMMA and are exact). Not callable from
+  a cuTile kernel: a block GEMM needs shared memory, which TileLib exports
+  (and `#[tile_export]`) cannot have.
+- PDL + graphs: a cuBLASDx GEMM kernel compiled to PTX, loaded with
+  `cuModuleLoadData` and launched twice (second launch with programmatic
+  stream serialization, `griddepcontrol.wait` / `launch_dependents` in the
+  kernel) inside a captured CUDA graph, 10 replays: exact
+  (`benchmarks/mathdx/dx_pdl_*.cu`). Same mechanism as the oxide kernels, so it would
+  integrate the same way. The TileLib path itself already works under PDL
+  and in graphs (2026-11-27 interop study).
+
+### MMA rates on the 5090 (mma.sync, register-only loop, dense TFLOP/s)
+
+| instruction | TFLOP/s |
+| --- | --: |
+| f16 x f16 -> f32 (m16n8k16) | 246 |
+| bf16 x bf16 -> f32 | 247 |
+| f16 x f16 -> f16 | 493 |
+| s8 x s8 -> s32 (m16n8k32) | 984 |
+| e4m3 x e4m3 -> f32 (m16n8k32, also `kind::f8f6f4`) | 493 |
+| e4m3 x e4m3 -> f16 | 985 |
+| **`kind::mxf8f6f4.block_scale` e4m3 x e4m3 -> f32, ue8m0 scales** | **982** |
+| `kind::mxf4nvf4.block_scale.scale_vec::4X` e2m1 -> f32, ue4m3 scales | 1968 |
+
+The GeForce halving of f32 accumulation applies to f16 and plain FP8, but
+**not to the block-scaled instructions**: with every ue8m0 scale = 127
+(2^0) the MXFP8 MMA is an exact e4m3 x e4m3 -> f32 MMA at 2x the plain
+e4m3 -> f32 rate (4x f16 -> f32). cuBLASLt's e4m3 -> f32 GEMM (820 TFLOP/s
+at 4096^3) is above the plain-instruction cap, so it presumably uses this.
+Relevant to FP8 P.V in attention (lossy: P and V in e4m3) and to any MXFP8
+expert GEMM that wants f32 accumulation. Agrees with agent H's numbers.
+
+### cuBLASDx GEMMs vs cuBLAS(Lt) (4096^3, simple 3-stage cp.async kernel per tile)
+
+| precision | cuBLASLt | cuBLASDx block GEMM (best tile) |
+| --- | --: | --: |
+| f16 -> f32 | 231 | 180 (128x128x32) |
+| f16 -> f16 | 441 | 290 |
+| s8 -> s32 | 804 | 541 (128x128x128) |
+| e4m3 -> f32 | 820 | 370 (capped by the SM89 instruction at 493) |
+| e4m3 -> f16 | - | 561 |
+
+55-75% of the instruction peaks, below cuBLAS and below agent H's
+hand-written int8 far-attention kernel (348 effective, ~88% of its bound).
+cuBLASDx's value is the tuned smem layouts/swizzles, not new instructions;
+on sm_120 it offers nothing our cuda-oxide `mma.sync` + `ldmatrix` kernels
+can't do, and it would add an nvcc + MathDx-headers build dependency.
+
+### Per question
+
+- **(a) far prefill attention, low precision:** answered by agent H's
+  `attn_far_i8` (int8 QK^T at the s8 rate, 348 TFLOP/s effective). cuBLASDx
+  does not beat it (s8 block GEMM 541 at best in a plain GEMM, i.e. less
+  headroom than H already uses). Open lead for H: P.V in e4m3 with f32
+  accumulation via the block-scaled instruction (982) instead of f16 -> f32
+  (248) or f16 -> f16 (494); lossy (P and V rounded to e4m3), needs KL.
+- **(b) verify-round MoE (2-16 rows x NVFP4 / MXFP8):** memory-bound (16 rows
+  x 2 FLOP per 0.56-byte NVFP4 weight is ~100 TFLOP/s at full bandwidth, far
+  below any MMA rate), so the MMA instruction is not the limit; the
+  conversion ALU and the weight stream are. cuBLASDx cannot read e2m1 or
+  block scales on sm_120 at all. The native block-scaled MMAs need the
+  activations quantized too (`mxf4nvf4`: e2m1 activations;
+  `mxf8f6f4`: e4m3/e2m1 activations with ue8m0 per-32 scales, and NVFP4's
+  e4m3 per-16 weight scales do not fit it), i.e. lossy and different from
+  decode's numerics. Nothing to hand to agent I beyond the rate table.
+- **(c) short prefill chunks, Q8_0 dense:** a fused W8A16 cuBLASDx kernel
+  (int8 tile + scales cp.async'd to smem, dequantized to an f16 B tile,
+  cuBLASDx f16 -> f32 block GEMM; bit-identical to dequant + cuBLAS where
+  cuBLAS doesn't split K) **loses everywhere**: 0.1-0.95x of dequant + cuBLAS
+  at 64-2048 rows (too few CTAs for k/v and o_proj at
+  short chunks, ~130-160 TFLOP/s at long ones; `benchmarks/mathdx/dx_w8a16.cu`). What did win is a cuda-oxide
+  kernel in the `gemm_q8_mma` (verify) mould with the prefill path's
+  numerics, below.
+- **(d) cuFFTDx / cuSolverDx / nvCOMPDx:** nothing in the model. No FFTs (the
+  short causal convs are a few taps, direct is cheaper than any transform),
+  no factorizations or solves anywhere in inference, and nvCOMPDx's LZ4/ANS
+  chunks would only pay for compressing KV or weights, which are already 4-8
+  bits of near-incompressible codes and must be read at full bandwidth inside
+  attention / GEMV kernels.
+
+### Done: dequant-free dense projections for 9-64-token chunks (`GROUT_INKLING_Q8D`, default 64)
+
+Short prefill chunks (9+ tokens; up to 8 run the Q8_0 rows kernel) ran every
+dense projection as `q8_dequant` of the whole weight to an f16 scratch
+(about 2 ms a chunk over all layers, whatever the chunk length) + cuBLAS.
+`gemm_q8d_mma_*` (`oxide-kernels/src/q8d.rs`, host `src/inkling/simt_dense.rs`)
+is `gemm_q8_mma`'s layout (16 weight rows a CTA, 4-8 warps splitting K,
+weights streamed straight to registers, one Q8_0 block = 2
+`mma.m16n8k16`), but it dequantizes with the prefill path's rounding: int8
+-> exact f16, `mul.rn.f16x2` by the f16 block scale (the product of an
+int8 and an f16 is exact in f32, so this is `q8_dequant`'s single RN
+rounding), then f16 x f16 -> f32 MMAs accumulating straight into f32 (8-row
+n-tiles, up to 64 rows). Same weights as the cuBLAS path; only the f32
+summation order differs (max rel diff vs dequant + cuBLAS 3e-7 - 3.5e-6,
+the same order as cuBLAS's own algorithm choices across row counts). Each
+output is a fixed-order sum, independent of the chunk length.
+
+Microbench (`inkling_dense_bench --q8d --rows ...`, 8 weight copies
+rotated, us; dequant + cuBLAS -> q8d):
+
+| shape | 9 rows | 16 | 32 | 48 | 64 | 128 (not used) |
+| --- | --- | --- | --- | --- | --- | --- |
+| q_side 6552 x 2304 | 26.5 -> 15.5 | 26.4 -> 15.7 | 28.1 -> 19.1 | 34.9 -> 27.8 | 35.1 -> 34.2 | 47.5 -> 69.3 |
+| o_proj 2304 x 3072 | 14.1 -> 6.6 | 14.0 -> 7.9 | 14.5 -> 9.8 | 17.0 -> 14.0 | 17.2 -> 15.5 | 24.8 -> 33.1 |
+| k/v 1056 x 2304 | 8.2 -> 4.3 | 7.7 -> 4.5 | 7.8 -> 5.2 | 9.2 -> 7.3 | 9.2 -> 7.9 | 11.4 -> 21.4 |
+
+Past 64 rows the activations (re-read once per 16 weight rows) cost more
+than the dequant saves, so the default stops at 64.
+
+End to end (`inkling_bench --sweep --mtp --prefill-chunk 2048 -d
+16384,98304 -r 3`, append = feed + next token, median of reps 2-3,
+interleaved off / on / on / off; A-A spread <= 0.5 ms), ms:
+
+| append @ depth | off A1 | on B1 | on B2 | off A2 | on vs off |
+| --- | --: | --: | --: | --: | --: |
+| 12 @ 16K | 18.9 | 17.2 | 17.1 | 18.9 | -1.8 ms (-9.3%) |
+| 21 @ 16K | 22.1 | 20.8 | 20.4 | 22.1 | -1.6 ms (-7.1%) |
+| 33 @ 16K | 24.4 | 23.4 | 22.9 | 24.5 | -1.3 ms (-5.3%) |
+| 48 @ 16K | 25.7 | 24.6 | 24.6 | 25.5 | -1.0 ms (-3.8%) |
+| 64 @ 16K | 27.0 | 26.5 | 26.2 | 27.4 | -0.8 ms (-2.9%) |
+| 100 @ 16K | 30.4 | 30.8 | 30.4 | 30.5 | +0.2 ms (+0.6%) (path not taken) |
+| 128 @ 16K | 32.2 | 33.0 | 32.4 | 32.4 | +0.4 ms (+1.1%) (path not taken) |
+| 256 @ 16K | 40.4 | 40.5 | 40.1 | 40.2 | +0.0 ms (+0.1%) (path not taken) |
+| 12 @ 98K | 20.4 | 18.4 | 18.4 | 20.2 | -1.9 ms (-9.6%) |
+| 21 @ 98K | 23.9 | 21.6 | 21.5 | 23.6 | -2.2 ms (-9.4%) |
+| 33 @ 98K | 27.1 | 24.9 | 25.1 | 26.6 | -1.8 ms (-6.6%) |
+| 48 @ 98K | 28.6 | 26.9 | 27.4 | 28.1 | -1.3 ms (-4.5%) |
+| 64 @ 98K | 30.6 | 29.4 | 29.8 | 30.1 | -0.8 ms (-2.6%) |
+| 100 @ 98K | 36.0 | 35.5 | 35.5 | 35.8 | -0.4 ms (-1.1%) (path not taken) |
+| 128 @ 98K | 39.1 | 38.6 | 38.6 | 38.6 | -0.2 ms (-0.6%) (path not taken) |
+| 256 @ 98K | 54.3 | 53.8 | 54.0 | 54.0 | -0.3 ms (-0.6%) (path not taken) |
+
+KL (prefill, fp32 references, mean / median; off = `GROUT_INKLING_Q8D=off`,
+chunk sizes chosen so every chunk takes the new path):
+
+| ref | chunk | off mean | q8d mean | q8d-w4 mean | q8d - off (95% CI) | q8d - w4 (control) | median off / q8d |
+| --- | --: | --: | --: | --: | --: | --: | --: |
+| wt2_16k | 16 | 2.345e-03 | 2.481e-03 | 2.335e-03 | +1.36e-04 (+5.4e-05, +2.4e-04) | +1.46e-04 | 7.170e-04 / 7.444e-04 |
+| wt2_16k | 32 | 2.296e-03 | 2.424e-03 | 2.339e-03 | +1.28e-04 (+3.0e-05, +2.5e-04) | +8.42e-05 | 7.169e-04 / 7.319e-04 |
+| wt2_16k | 48 | 2.383e-03 | 2.321e-03 | 2.306e-03 | -6.17e-05 (-1.7e-04, +4.3e-05) | +1.55e-05 | 7.153e-04 / 7.108e-04 |
+| wt2_16k | 64 | 2.329e-03 | 2.454e-03 | 2.323e-03 | +1.25e-04 (+2.7e-05, +2.3e-04) | +1.31e-04 | 7.064e-04 / 7.318e-04 |
+| code_16k | 16 | 5.019e-03 | 5.133e-03 | 5.113e-03 | +1.14e-04 (-1.2e-04, +3.4e-04) | +2.07e-05 | 3.614e-05 / 3.527e-05 |
+| code_16k | 32 | 5.127e-03 | 5.422e-03 | 5.302e-03 | +2.95e-04 (-9.7e-05, +8.2e-04) | +1.20e-04 | 3.556e-05 / 3.541e-05 |
+| code_16k | 48 | 5.141e-03 | 5.308e-03 | 5.196e-03 | +1.66e-04 (-1.2e-04, +4.8e-04) | +1.12e-04 | 3.598e-05 / 3.454e-05 |
+| code_16k | 64 | 5.118e-03 | 5.040e-03 | 5.194e-03 | -7.81e-05 (-3.8e-04, +2.4e-04) | -1.54e-04 | 3.403e-05 / 3.415e-05 |
+| wt2_16k | all | 2.338e-03 | 2.420e-03 | 2.326e-03 | +8.17e-05 (+2.3e-05, +1.3e-04) | +9.42e-05 | 7.137e-04 / 7.306e-04 |
+| code_16k | all | 5.101e-03 | 5.226e-03 | 5.201e-03 | +1.24e-04 (-4.5e-05, +3.1e-04) | +2.44e-05 | 3.547e-05 / 3.479e-05 |
+
+(`inkling_kld --mode prefill --chunk 16 / 17 / 33 / 64 --dump`; the engine
+rounds `t_max` up to a multiple of 16, so 17 and 33 run 32- and 48-token
+chunks. CI = per-position paired bootstrap.) `q8d-w4` is the same kernel
+with K summed in 4 parts instead of 8 (`GROUT_INKLING_Q8D_W4=1`): an
+order-only control. Reading: the q8d - off differences (pooled +3.5% wt2,
++2.4% code; medians +2.4% / -1.9%) are the size of the q8d - q8d-w4
+differences (+4.0% / +0.5%), which share identical arithmetic, and of the
+off path's own chunk-size spread (wt2 2.30-2.38e-3, code 5.02-5.14e-3).
+Each row's sums are the same function for every chunk length, so the
+cells of one variant are one rounding realization seen at four chunkings,
+not four samples: the wt2 shift of the 8-warp variant is consistent across
+chunk sizes for that reason, while the 4-warp realization sits on the off
+path. KL unchanged within summation-order noise, as expected for the same
+f16 weights and f32 accumulation.
+
+Tests: new `inkling_simt_dense` (every variant against the host product of `q8_dequant`'s weights and against cuBLAS, rows below / past the chunk untouched, each row bit-identical across chunk lengths) 1/1; `inkling_kernels` 19/19, `inkling_sessions` 8/8, `inkling_prefix_cache` 2/2, `inkling_mtp` 5/5 (all `--include-ignored`, default config).
+
+Not done / leads:
+- The DSpark draft head's prefill (`dspark.rs`) still dequantizes its Q8_0
+  weights per chunk; the same kernel would apply (~0.2-0.5 ms a short chunk,
+  not measured).
+- 65-512 rows need activation reuse across weight rows (smem-staged x, a
+  real tiled W8A16 GEMM with split-K for the small k/v / o_proj grids); the
+  cuBLASDx attempt shows the mainloop must reach cuBLAS's ~210 TFLOP/s to
+  gain, and the dequant is only ~2 ms a chunk there (<= 3-4% of a 256-512
+  append, <1% of a 2048 chunk).
+- FP8 P.V via the block-scaled MMA (see the rate table) for agent H.
+
+### TileLib documentation check (user's report of a doc bug)
+
+Followed the documented steps end to end on this box: `cargo oxide tilelib
+--arch sm_120 [--print]` on a copy of `tilelib_relu`, the Tile C++ caller
+(`nvcc --enable-tile --tile-preview simt -Xtileiras=-l=...`, 3/3 PASS; the
+implicit output-only form of `relu` without its `relu_out` parameter also
+compiles), the cuTile Rust caller per `cutile-book/guide/tile-libraries.md`
+(relu / scale_in_place / warp_sum PASS, per-launch and
+`set_default_tile_libraries`; no library -> the documented error naming
+`relu`), the book's pointer-operand example compiles against the 0.6 source
+tree, and the book's `cholesky` declaration against the real MathDx Tile
+provider. Every step works. What is wrong in the text (patch:
+`target/mathdx/tilelib-doc-fix.patch`, against /home/jason/src/cuda-rust):
+1. cuda-oxide book, `advanced/tile-libraries.md`, "Compile-Time Rules":
+   "**Inputs before outputs:** All `in` parameters must precede `&mut`
+   (`inout`) parameters". The checker (`oxide-tile-export`,
+   `TileExportError`, from tileiras's "out/inout fragment args must be one
+   contiguous run") only rejects an `in` parameter *between* outputs; the
+   book's own `scale(x: &mut f32, factor: f32)` example breaks the stated
+   rule and builds (so does any `fn f(a: &mut f32, b: f32)`); only
+   `fn f(a: &mut f32, b: f32) -> f32` fails (the return slot is an `out`
+   after `b`). Fix: state the contiguous-run rule.
+2. The same page says cuTile Rust caller support is "to follow" (intro) and
+   "planned" (Current Limitations); `cutile` 0.5.0 has `#[cutile::foreign]`
+   and runs these libraries (grout has used it since 2026-11-27).
+3. `tilelib_relu/README.md`, "Current export limitations": "Static
+   libraries are supported; on-demand linkage providers are not",
+   contradicting the same README's `--provider` steps.
+4. cutile-book "Configuring tile libraries": the provider example names
+   `lib/solver.tilelib`, `lib/libmathdx_tile.so` and version `26.01`; MathDx
+   Tile 0.5.0 ships `lib/cusolverdx.tilelib` + `lib/libmathdx.so.0`, and a
+   `.dependency()` on a missing file fails the launch (it is hashed). The
+   chapter calls the paths illustrative, but copying it fails.
+Which of these the user meant is not known; 1 is the only one that misstates
+a rule a reader would follow.
+
 ## Deterministic mode (2026-11-29)
 
 `--deterministic` (server and CLI; `GROUT_INKLING_DETERMINISTIC=1`) makes
