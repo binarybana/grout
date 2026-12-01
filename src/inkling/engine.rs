@@ -409,8 +409,13 @@ impl KvDtype {
 
 /// `ring` / `ring_tiles` for caches that never wrap.
 const NO_RING: i32 = 1 << 30;
-/// Conv-state snapshots kept for rolling a session back (`resume`).
+/// Conv-state snapshots kept for rolling a session back (`resume`),
+/// besides the pinned shared-prefix one.
 const MAX_SNAPSHOTS: usize = 4;
+/// A prefix mark this far past the cached tokens splits the prompt's
+/// prefill to snapshot there (shorter prefixes are cheaper to re-prefill
+/// than the extra chunk costs).
+const PREFIX_MARK_MIN: usize = 512;
 
 /// The current-parity half of `conv_kv` / `conv_hid` after `pos` tokens:
 /// with the position-indexed KV caches, all the state needed to continue a
@@ -424,6 +429,16 @@ struct ConvSnapshot {
     /// before they were overwritten (`note_kv_write`); `None` while they
     /// are still in the rings.
     backup: Option<RingBackup>,
+    /// The end of a prompt's shared prefix (`set_prefix_mark`): kept until
+    /// a prompt diverges before it, outside the `MAX_SNAPSHOTS` /
+    /// backup limits, so the next session with the same system prompt and
+    /// tools resumes there.
+    pinned: bool,
+    /// The same ring rows, copied on the backup stream after the reply
+    /// (`eager_backup`) while they are still in the rings; becomes `backup`
+    /// (after the main stream waits on the event) if the rings wrap past
+    /// the snapshot, so that copy is off the critical path.
+    eager: Option<(RingBackup, cutile::cuda_core::Event)>,
 }
 
 /// Sliding-window ring rows for positions `lo..pos` of a snapshot at `pos`,
@@ -440,6 +455,13 @@ struct RingBackup {
 /// generation runs about `t_max` tokens past it).
 fn max_ring_backups() -> usize {
     std::env::var("GROUT_INKLING_SNAPSHOT_BACKUPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2)
+}
+
+/// `GROUT_INKLING_EAGER_BACKUP=0`: take ring backups only when the rings
+/// are about to wrap past a snapshot (on the main stream, ~7 ms), not
+/// ahead of time on a side stream after the reply (`eager_backup`).
+fn eager_backups_on() -> bool {
+    std::env::var("GROUT_INKLING_EAGER_BACKUP").map_or(true, |v| v != "0")
 }
 
 /// Rows of a sliding-window KV ring. A chunk of `t` tokens writes all its
@@ -934,6 +956,8 @@ struct HostStaging {
     samp: PinnedHostBuffer<i32>,
     next: PinnedHostBuffer<u32>,
     logits: PinnedHostBuffer<f32>,
+    /// A speculative round's drafts and verify picks (`read_u32_pair`).
+    pair: PinnedHostBuffer<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1191,6 +1215,10 @@ pub struct InklingEngine {
     spare_snapshots: Vec<(DTensor<f32>, DTensor<f32>)>,
     /// Spare `RingBackup` host buffers.
     spare_backups: Vec<PinnedHostBuffer<u8>>,
+    /// Stream for eager ring backups (`eager_backup`), made on first use.
+    backup_stream: Option<Arc<Stream>>,
+    /// The next prompt's shared-prefix length (`set_prefix_mark`).
+    prefix_mark: Option<usize>,
     /// Writes the JIT prewarm manifest when the engine is dropped.
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
@@ -1489,6 +1517,7 @@ impl InklingEngine {
             samp: PinnedHostBuffer::zeroed(cu, 2).map_err(pinned_err)?,
             next: PinnedHostBuffer::zeroed(cu, 1).map_err(pinned_err)?,
             logits: PinnedHostBuffer::zeroed(cu, vocab).map_err(pinned_err)?,
+            pair: PinnedHostBuffer::zeroed(cu, 64).map_err(pinned_err)?,
         };
 
         let n_cache = cfg.num_cache_layers();
@@ -1743,6 +1772,8 @@ impl InklingEngine {
             speculative: true,
             snapshots: Vec::new(),
             spare_snapshots: Vec::new(),
+            prefix_mark: None,
+            backup_stream: None,
             spare_backups: Vec::new(),
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
@@ -1866,6 +1897,20 @@ impl InklingEngine {
         self.sync()
     }
 
+    /// Reads `n` u32 from `a`, then `n` from `b`, with one sync (both
+    /// copies into pinned memory, so the second doesn't wait for the
+    /// first's round trip).
+    pub(super) fn read_u32_pair(&mut self, a: &Tensor<u32>, b: &Tensor<u32>, n: usize) -> Result<Vec<u32>> {
+        ensure!(2 * n <= self.host.pair.as_slice().len(), "read_u32_pair of {n}");
+        let dst = self.host.pair.as_mut_ptr();
+        unsafe {
+            memcpy_dtoh_async(dst, dptr(a), n, &self.stream).map_err(|e| anyhow!("ids D2H failed: {e:?}"))?;
+            memcpy_dtoh_async(dst.add(n), dptr(b), n, &self.stream).map_err(|e| anyhow!("ids D2H failed: {e:?}"))?;
+        }
+        self.sync()?;
+        Ok(self.host.pair.as_slice()[..2 * n].to_vec())
+    }
+
     /// Tokens currently in the caches.
     pub fn cached_tokens(&self) -> &[u32] {
         &self.history
@@ -1889,14 +1934,18 @@ impl InklingEngine {
     }
 
     /// Copies the current conv states, recording `pos`. Keeps the newest
-    /// `MAX_SNAPSHOTS`; a snapshot at the same position is replaced.
+    /// `MAX_SNAPSHOTS` besides the pinned one; a snapshot at the same
+    /// position is replaced (keeping its pin).
     pub(super) fn take_snapshot(&mut self) -> Result<()> {
+        let mut pinned = false;
         if self.snapshots.last().is_some_and(|s| s.pos == self.pos) {
             let s = self.snapshots.pop().expect("checked");
+            pinned = s.pinned;
             self.recycle(s);
         }
-        if self.snapshots.len() >= MAX_SNAPSHOTS {
-            let s = self.snapshots.remove(0);
+        if self.snapshots.iter().filter(|s| !s.pinned).count() >= MAX_SNAPSHOTS {
+            let i = self.snapshots.iter().position(|s| !s.pinned).expect("counted");
+            let s = self.snapshots.remove(i);
             self.recycle(s);
         }
         let (kv, hid) = match self.spare_snapshots.pop() {
@@ -1920,8 +1969,135 @@ impl InklingEngine {
                     .map_err(|e| anyhow!("snapshot copy failed: {e:?}"))?;
             }
         }
-        self.snapshots.push(ConvSnapshot { pos: self.pos, parity: self.parity, kv, hid, backup: None });
+        self.snapshots.push(ConvSnapshot { pos: self.pos, parity: self.parity, kv, hid, backup: None, pinned, eager: None });
         Ok(())
+    }
+
+    /// Sets where the next prompt's shared prefix ends (agent clients: the
+    /// system prompt and tool declarations, the same in every session of a
+    /// client and its sub-agents). When that prompt prefills past the mark
+    /// from at least `PREFIX_MARK_MIN` tokens before it, the prefill stops
+    /// there for a pinned snapshot, so a later prompt that shares the prefix
+    /// but nothing after it (a new session) resumes at the mark instead of
+    /// starting over. Applies to the next `generate_ids*` call only.
+    pub fn set_prefix_mark(&mut self, mark: Option<usize>) {
+        self.prefix_mark = mark;
+    }
+
+    /// `resume`, then feeds `ids` past the cached tokens, stopping at the
+    /// prefix mark (if any) for a pinned snapshot, and snapshots the end.
+    /// Returns (cached tokens, where the last `feed` started).
+    pub(super) fn prefill_prompt(&mut self, ids: &[u32]) -> Result<(usize, usize)> {
+        let cached = self.resume(ids)?;
+        let mut start = cached;
+        if let Some(m) = self.prefix_mark.take()
+            && m >= cached + PREFIX_MARK_MIN
+            && m < ids.len()
+        {
+            self.feed(&ids[cached..m])?;
+            self.take_snapshot()?;
+            for s in &mut self.snapshots {
+                s.pinned = s.pos == m;
+            }
+            start = m;
+        }
+        self.feed(&ids[start..])?;
+        self.take_snapshot()?;
+        Ok((cached, start))
+    }
+
+    /// Starts copying the ring rows of the newest snapshot and the pinned
+    /// one (if not backed up yet) to pinned host memory on the backup
+    /// stream, after the work queued so far, and drops the eager copies of
+    /// older snapshots. For servers, after a reply is sent: the GPU then
+    /// idles while the client works (runs tools, the user types), and the
+    /// next prompt's prefill, which usually wraps the rings past the last
+    /// prompt's snapshot, finds the backup made instead of stopping for
+    /// the ~165 MiB copy. (Right after the snapshot the copy would hold up
+    /// the generation's own readbacks: one copy engine serves both.) The
+    /// first calls allocate the pinned buffers (tens of ms). Errors are
+    /// logged, not returned. `GROUT_INKLING_EAGER_BACKUP=0`: no-op.
+    pub fn eager_backup(&mut self) {
+        if let Err(e) = self.try_eager_backup() {
+            eprintln!("inkling: eager ring backup failed: {e:#}");
+        }
+    }
+
+    fn try_eager_backup(&mut self) -> Result<()> {
+        if max_ring_backups() == 0 || !eager_backups_on() || self.ring_buffers().is_empty() {
+            return Ok(());
+        }
+        let Some(last) = self.snapshots.len().checked_sub(1) else {
+            return Ok(());
+        };
+        for i in 0..last {
+            if !self.snapshots[i].pinned
+                && let Some((b, ev)) = self.snapshots[i].eager.take()
+            {
+                self.release_eager(b, ev);
+            }
+        }
+        let todo: Vec<usize> = (0..=last)
+            .filter(|&i| {
+                let s = &self.snapshots[i];
+                (i == last || s.pinned) && s.backup.is_none() && s.eager.is_none()
+            })
+            .collect();
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let side = match &self.backup_stream {
+            Some(s) => s.clone(),
+            None => {
+                let s = self.stream.context().new_stream().map_err(|e| anyhow!("backup stream: {e:?}"))?;
+                self.backup_stream = Some(s.clone());
+                s
+            }
+        };
+        let ctx = self.stream.context().clone();
+        let ev = |e| anyhow!("backup event failed: {e:?}");
+        let fork = ctx.new_event().map_err(ev)?;
+        fork.record(&self.stream).map_err(ev)?;
+        side.wait_event(&fork).map_err(ev)?;
+        for i in todo {
+            // Still in the rings: a snapshot whose rows were about to be
+            // overwritten got its backup (or was dropped) in `note_kv_write`.
+            let pos = self.snapshots[i].pos;
+            let lo = pos.saturating_sub(self.ring_window());
+            let mut host = self.backup_buffer(self.ring_backup_bytes(lo, pos))?;
+            self.copy_ring_rows_on(&side, lo, pos, host.as_mut_slice().as_mut_ptr(), true)?;
+            let done = ctx.new_event().map_err(ev)?;
+            done.record(&side).map_err(ev)?;
+            self.snapshots[i].eager = Some((RingBackup { lo, host }, done));
+        }
+        Ok(())
+    }
+
+    /// Returns an eager copy's buffer to the spares once its copy is done.
+    fn release_eager(&mut self, b: RingBackup, done: cutile::cuda_core::Event) {
+        if let Err(e) = done.synchronize() {
+            eprintln!("inkling: eager ring backup failed: {e:?}");
+        }
+        self.spare_backups.push(b.host);
+    }
+
+    /// Positions before a snapshot that a resume needs from the rings.
+    fn ring_window(&self) -> usize {
+        self.ring_buffers().iter().map(|r| r.3).max().unwrap_or(0)
+    }
+
+    /// Bytes of a `RingBackup` of positions `lo..pos`.
+    fn ring_backup_bytes(&self, lo: usize, pos: usize) -> usize {
+        self.ring_buffers().len() * 2 * NUM_KV_HEADS * (pos - lo) * HEAD_DIM * 2
+    }
+
+    /// A spare pinned buffer of at least `bytes`, or a new one.
+    fn backup_buffer(&mut self, bytes: usize) -> Result<PinnedHostBuffer<u8>> {
+        Ok(match self.spare_backups.iter().position(|b| b.as_slice().len() >= bytes) {
+            Some(k) => self.spare_backups.swap_remove(k),
+            None => PinnedHostBuffer::zeroed(self.stream.context(), bytes.max(1))
+                .map_err(|e| anyhow!("pinned ring backup alloc ({bytes} bytes) failed: {e:?}"))?,
+        })
     }
 
     /// Returns a dropped snapshot's buffers to the spare pools.
@@ -1929,6 +2105,9 @@ impl InklingEngine {
         self.spare_snapshots.push((s.kv, s.hid));
         if let Some(b) = s.backup {
             self.spare_backups.push(b.host);
+        }
+        if let Some((b, ev)) = s.eager {
+            self.release_eager(b, ev);
         }
     }
 
@@ -1953,6 +2132,11 @@ impl InklingEngine {
     /// (`to_host`: rings -> host), on the stream. Positions map to ring row
     /// `p % ring`; a wrapped range is two 2D copies per buffer.
     fn copy_ring_rows(&self, lo: usize, pos: usize, host: *mut u8, to_host: bool) -> Result<()> {
+        self.copy_ring_rows_on(&self.stream, lo, pos, host, to_host)
+    }
+
+    /// `copy_ring_rows` on `stream`.
+    fn copy_ring_rows_on(&self, stream: &Stream, lo: usize, pos: usize, host: *mut u8, to_host: bool) -> Result<()> {
         let row = HEAD_DIM * 2;
         let n = pos - lo;
         let mut off = 0usize;
@@ -1987,7 +2171,7 @@ impl InklingEngine {
                     }
                     c.WidthInBytes = len * row;
                     c.Height = NUM_KV_HEADS;
-                    unsafe { cu_sys::cuMemcpy2DAsync_v2(&c, self.stream.cu_stream() as _) }
+                    unsafe { cu_sys::cuMemcpy2DAsync_v2(&c, stream.cu_stream() as _) }
                         .result()
                         .map_err(|e| anyhow!("ring backup copy failed: {e:?}"))?;
                     p += len;
@@ -2007,21 +2191,24 @@ impl InklingEngine {
             return Ok(false);
         }
         let pos = self.snapshots[i].pos;
-        let need = self.ring_buffers().iter().map(|r| r.3).max().unwrap_or(0);
-        let lo = pos.saturating_sub(need);
-        let bytes = self.ring_buffers().len() * 2 * NUM_KV_HEADS * (pos - lo) * HEAD_DIM * 2;
-        let backed = self.snapshots.iter().filter(|s| s.backup.is_some()).count();
-        if backed >= max {
-            let j = self.snapshots.iter().position(|s| s.backup.is_some()).expect("counted");
+        let lo = pos.saturating_sub(self.ring_window());
+        // The pinned snapshot's backup is extra.
+        let backed = self.snapshots.iter().filter(|s| s.backup.is_some() && !s.pinned).count();
+        if !self.snapshots[i].pinned && backed >= max {
+            let j = self.snapshots.iter().position(|s| s.backup.is_some() && !s.pinned).expect("counted");
             let s = self.snapshots.remove(j);
             self.recycle(s);
             return self.backup_snapshot(if j < i { i - 1 } else { i });
         }
-        let mut host = match self.spare_backups.iter().position(|b| b.as_slice().len() >= bytes) {
-            Some(k) => self.spare_backups.swap_remove(k),
-            None => PinnedHostBuffer::zeroed(self.stream.context(), bytes.max(1))
-                .map_err(|e| anyhow!("pinned ring backup alloc ({bytes} bytes) failed: {e:?}"))?,
-        };
+        if let Some((b, done)) = self.snapshots[i].eager.take() {
+            // Copied on the backup stream after the snapshot: the writes
+            // that follow wait for it.
+            debug_assert_eq!(b.lo, lo);
+            self.stream.wait_event(&done).map_err(|e| anyhow!("backup event wait failed: {e:?}"))?;
+            self.snapshots[i].backup = Some(b);
+            return Ok(true);
+        }
+        let mut host = self.backup_buffer(self.ring_backup_bytes(lo, pos))?;
         self.copy_ring_rows(lo, pos, host.as_mut_slice().as_mut_ptr(), true)?;
         self.snapshots[i].backup = Some(RingBackup { lo, host });
         Ok(true)
@@ -5170,9 +5357,7 @@ impl InklingEngine {
         let (mut rng, inv_temp) = self.selection_rng();
         self.upload_selection(inv_temp, rng.r#gen())?;
         let t0 = Instant::now();
-        let cached = self.resume(ids)?;
-        self.feed(&ids[cached..])?;
-        self.take_snapshot()?;
+        let (cached, _) = self.prefill_prompt(ids)?;
         let mut next = match host_sampling {
             Some(sp) => pick(sp, self.fetch_logits()?, &mut rng),
             None => self.next_token()?,

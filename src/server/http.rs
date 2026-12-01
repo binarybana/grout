@@ -173,8 +173,15 @@ async fn chat_completions(State(st): State<Arc<AppState>>, body: axum::body::Byt
     };
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let max_new_tokens = prepared.max_new_tokens;
+    // GROUT_SERVER_PREFIX_SNAPSHOT=0: no snapshot at the end of the system
+    // messages (new sessions re-prefill them).
+    let prefix_mark = std::env::var("GROUT_SERVER_PREFIX_SNAPSHOT")
+        .map_or(true, |v| v != "0")
+        .then(|| st.special.system_prefix_len(&prepared.ids))
+        .filter(|&m| m > 0);
     let job = Job {
         ids: prepared.ids,
+        prefix_mark,
         max_new_tokens,
         sampling: prepared.sampling,
         events: ev_tx,

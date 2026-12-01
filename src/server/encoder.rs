@@ -26,6 +26,66 @@ pub struct PromptEncoder {
     specials: Option<HashMap<String, u32>>,
     /// Segment text -> ids, for the previous prompt's segments.
     cache: Mutex<HashMap<String, Arc<Vec<u32>>>>,
+    /// Long segments may be cut at line starts and the pieces encoded in
+    /// parallel (`line_cuts`): the pre-tokenizer is the one that argument
+    /// holds for.
+    cut_lines: bool,
+}
+
+/// The Split regex of the pre-tokenizer `line_cuts` is proven for (the
+/// Inkling / GPT-4o-style one, followed by a regex-free ByteLevel).
+const KNOWN_SPLIT: &str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+/// Segments longer than this are encoded in pieces of about this size.
+const CUT_BYTES: usize = 4 << 10;
+
+/// Whether `tok` pre-tokenizes with exactly `KNOWN_SPLIT` (isolated) then
+/// a ByteLevel without its own regex, with no normalizer.
+fn known_pretokenizer(tok: &Tokenizer) -> bool {
+    if tok.get_normalizer().is_some() {
+        return false;
+    }
+    let Some(pt) = tok.get_pre_tokenizer().and_then(|p| serde_json::to_value(p).ok()) else {
+        return false;
+    };
+    let seq = &pt["pretokenizers"];
+    pt["type"] == "Sequence"
+        && seq.as_array().is_some_and(|a| a.len() == 2)
+        && seq[0]["type"] == "Split"
+        && seq[0]["pattern"]["Regex"] == KNOWN_SPLIT
+        && seq[0]["behavior"] == "Isolated"
+        && seq[0]["invert"] == false
+        && seq[1]["type"] == "ByteLevel"
+        && seq[1]["use_regex"] == false
+}
+
+/// Byte offsets (ascending, excluding 0 and `text.len()`) at which `text`
+/// can be cut so that encoding the pieces separately gives the ids of the
+/// whole: about every `CUT_BYTES`, at a line start whose first character
+/// is ASCII graphic and not `/`. With `KNOWN_SPLIT`, no pre-token crosses
+/// such a point: the only alternatives that can contain the `\n` before
+/// it are whitespace runs (which end there, the next character not being
+/// whitespace) and punctuation runs followed by `[\r\n/]*` (which end
+/// there too, the next character not being `\r`, `\n` or `/`); the regex
+/// has no look-behind, and its look-ahead `(?!\S)` only applies to
+/// whitespace runs. BPE merges never cross pre-tokens, so the pieces'
+/// ids concatenate to the whole's.
+fn line_cuts(text: &str) -> Vec<usize> {
+    let b = text.as_bytes();
+    let mut cuts = Vec::new();
+    let mut from = CUT_BYTES;
+    while from < b.len() {
+        let Some(off) = b[from - 1..].windows(2).position(|w| w[0] == b'\n' && w[1].is_ascii_graphic() && w[1] != b'/') else {
+            break;
+        };
+        let at = from + off;
+        if b.len() - at < CUT_BYTES / 4 {
+            break;
+        }
+        cuts.push(at);
+        from = at + CUT_BYTES;
+    }
+    cuts
 }
 
 /// One piece of a prompt: a special token or the text between two.
@@ -52,7 +112,9 @@ impl PromptEncoder {
         // GROUT_SERVER_SEGMENT_ENCODE=0 encodes whole prompts (A/B switch).
         let on = std::env::var("GROUT_SERVER_SEGMENT_ENCODE").map_or(true, |v| v != "0");
         let specials = (ok && on).then(|| added.iter().map(|(&id, t)| (t.content.clone(), id)).collect());
-        Self { tok, specials, cache: Mutex::new(HashMap::new()) }
+        // GROUT_SERVER_PARALLEL_ENCODE=0: long segments in one piece.
+        let cut_lines = known_pretokenizer(&tok) && std::env::var("GROUT_SERVER_PARALLEL_ENCODE").map_or(true, |v| v != "0");
+        Self { tok, specials, cache: Mutex::new(HashMap::new()), cut_lines }
     }
 
     /// Whether prompts are encoded segment-wise (else whole).
@@ -108,13 +170,28 @@ impl PromptEncoder {
                 })
                 .collect()
         };
-        let fresh: Vec<(String, Arc<Vec<u32>>)> = missing
+        // Every missing segment, long ones cut at line starts, encoded in
+        // parallel (a new 20K-token tool result: ~40 ms -> a few ms).
+        let jobs: Vec<(usize, &str)> = missing
+            .iter()
+            .enumerate()
+            .flat_map(|(k, s)| {
+                let cuts = if self.cut_lines { line_cuts(s) } else { Vec::new() };
+                let bounds: Vec<usize> = std::iter::once(0).chain(cuts).chain(std::iter::once(s.len())).collect();
+                bounds.windows(2).map(move |w| (k, &s[w[0]..w[1]])).collect::<Vec<_>>()
+            })
+            .collect();
+        let parts: Vec<(usize, Vec<u32>)> = jobs
             .par_iter()
-            .map(|s| -> Result<_> {
-                let ids = self.tok.encode(*s, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec();
-                Ok((s.to_string(), Arc::new(ids)))
+            .map(|&(k, piece)| -> Result<_> {
+                Ok((k, self.tok.encode(piece, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec()))
             })
             .collect::<Result<_>>()?;
+        let mut fresh: Vec<Vec<u32>> = vec![Vec::new(); missing.len()];
+        for (k, ids) in parts {
+            fresh[k].extend_from_slice(&ids);
+        }
+        let fresh = missing.iter().zip(fresh).map(|(s, ids)| (s.to_string(), Arc::new(ids)));
         cache.extend(fresh);
         let mut ids = Vec::with_capacity(text.len() / 2);
         let mut next = HashMap::with_capacity(pieces.len());
@@ -181,6 +258,81 @@ mod tests {
         // tokens back to back.
         for s in ["abc<|end_mess", "<|end_message|><|end_message|>x", "<|", "|>", "", "a<|end_message|>"] {
             assert_eq!(enc.encode(s).unwrap(), enc.encode_full(s).unwrap(), "{s:?}");
+        }
+    }
+
+    /// Cutting at `line_cuts` points and encoding the pieces gives the
+    /// whole text's ids, over this repository's sources and docs (code,
+    /// markdown, JSON-ish, indentation, `//` comments, punctuation runs
+    /// before newlines) and a few constructed edge cases.
+    #[test]
+    fn line_cuts_keep_the_encoding() {
+        let Some(tok) = tokenizer() else {
+            eprintln!("skipping: tokenizer not found");
+            return;
+        };
+        assert!(known_pretokenizer(&tok), "the Inkling tokenizer's pre-tokenizer should be the known one");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut corpus = String::new();
+        for dir in ["src", "src/inkling", "src/server", "scripts", "tests"] {
+            let mut files: Vec<_> = std::fs::read_dir(root.join(dir)).unwrap().map(|e| e.unwrap().path()).collect();
+            files.sort();
+            for f in files {
+                if let Ok(t) = std::fs::read_to_string(&f) {
+                    corpus.push_str(&t);
+                }
+            }
+        }
+        let edge = "a;\n/b\n}\n  x\n\n\ty\r\nz \n\n#q\n'\u{e9}t\u{e9}\n...\n\n\n)\n";
+        for (name, text, every) in [("corpus", corpus.as_str(), false), ("edge", &edge.repeat(4000), false), ("corpus, every line", corpus.as_str(), true)] {
+            // `every`: cut at every eligible line start, not every ~16 KiB.
+            let cuts: Vec<usize> = if every {
+                let b = text.as_bytes();
+                (1..b.len()).filter(|&i| b[i - 1] == b'\n' && b[i].is_ascii_graphic() && b[i] != b'/').collect()
+            } else {
+                line_cuts(text)
+            };
+            assert!(cuts.len() > 4, "{name}: only {} cuts", cuts.len());
+            let whole = tok.encode(text, false).unwrap().get_ids().to_vec();
+            let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(text.len())).collect();
+            let pieces: Vec<u32> = bounds
+                .windows(2)
+                .flat_map(|w| tok.encode(&text[w[0]..w[1]], false).unwrap().get_ids().to_vec())
+                .collect();
+            assert_eq!(pieces.len(), whole.len(), "{name}");
+            assert!(pieces == whole, "{name}: piecewise ids differ");
+            eprintln!("{name}: {} bytes, {} cuts, {} ids", text.len(), cuts.len(), whole.len());
+        }
+        // The encoder itself, cold, on a long segment.
+        let enc = PromptEncoder::new(tok.clone());
+        let prompt = format!("<|message_tool|>read<|content_text|>{corpus}<|end_message|>");
+        let t0 = std::time::Instant::now();
+        let fast = enc.encode(&prompt).unwrap();
+        let t1 = std::time::Instant::now();
+        let full = enc.encode_full(&prompt).unwrap();
+        eprintln!("cold encode {:.1} ms, whole {:.1} ms", (t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(fast, full);
+    }
+
+    #[test]
+    #[ignore = "timing probe"]
+    fn encode_timing_probe() {
+        let Some(tok) = tokenizer() else { return };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = std::fs::read_to_string(root.join("src/inkling/engine.rs")).unwrap();
+        for kb in [8usize, 20, 60, 200] {
+            let mut text = src[..kb * 1024].to_string();
+            while !text.is_char_boundary(text.len()) { text.pop(); }
+            for rep in 0..3 {
+                let enc = PromptEncoder::new(tok.clone());
+                let prompt = format!("<|message_tool|>read<|content_text|>{rep}{text}<|end_message|>");
+                let t0 = std::time::Instant::now();
+                let a = enc.encode(&prompt).unwrap();
+                let t1 = std::time::Instant::now();
+                let b = enc.encode_full(&prompt).unwrap();
+                eprintln!("{kb} KB rep {rep}: cut {} pieces {:.2} ms, whole {:.2} ms", line_cuts(&text).len() + 1, (t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3);
+                assert_eq!(a, b);
+            }
         }
     }
 

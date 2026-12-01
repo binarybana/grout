@@ -47,6 +47,8 @@ pub struct SpecialTokens {
     /// Tokens that end generation besides the EOS: other roles' headers and
     /// `<|endoftext|>` (the model starting a turn that is not its own).
     pub other_stops: Vec<u32>,
+    /// `<|message_system|>`, when the tokenizer has it.
+    pub message_system: Option<u32>,
 }
 
 impl SpecialTokens {
@@ -67,7 +69,25 @@ impl SpecialTokens {
                 .iter()
                 .filter_map(|s| opt(s))
                 .collect(),
+            message_system: opt("<|message_system|>"),
         })
+    }
+
+    /// Length of the prompt's leading run of system messages (system
+    /// prompt, tool declarations, effort), which every session of an agent
+    /// client shares; 0 when the prompt doesn't start with one.
+    pub fn system_prefix_len(&self, ids: &[u32]) -> usize {
+        let Some(sys) = self.message_system else {
+            return 0;
+        };
+        let mut i = 0;
+        while ids.get(i) == Some(&sys) {
+            match ids[i..].iter().position(|&t| t == self.end_message) {
+                Some(j) => i += j + 1,
+                None => break,
+            }
+        }
+        i
     }
 
     /// Whether generation should stop after `id` (it is not part of the reply).
@@ -424,6 +444,22 @@ mod tests {
             c.add(d);
         }
         (c, p)
+    }
+
+    #[test]
+    fn system_prefix_len_stops_at_first_other_message() {
+        let Some(tok) = tokenizer() else { return };
+        let sp = SpecialTokens::from_tokenizer(&tok).unwrap();
+        let enc = |t: &str| tok.encode(t, false).unwrap().get_ids().to_vec();
+        let sys = "<|message_system|>tool_declare<|content_xml|>[]<|end_message|>\
+            <|message_system|><|content_text|>You are a coding agent.<|end_message|>\
+            <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
+        let ids = enc(&format!("{sys}<|message_user|><|content_text|>Hi<|end_message|>"));
+        assert_eq!(sp.system_prefix_len(&ids), enc(sys).len());
+        assert_eq!(sp.system_prefix_len(&enc("<|message_user|><|content_text|>Hi<|end_message|>")), 0);
+        // An unterminated system message: the prefix ends before it.
+        let open = enc("<|message_system|><|content_text|>A<|end_message|><|message_system|><|content_text|>B");
+        assert_eq!(sp.system_prefix_len(&open), enc("<|message_system|><|content_text|>A<|end_message|>").len());
     }
 
     #[test]

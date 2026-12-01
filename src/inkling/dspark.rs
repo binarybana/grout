@@ -938,8 +938,10 @@ impl InklingEngine {
                     .map_err(|e| anyhow!("position H2D failed: {e:?}"))?;
             }
         }
-        // The host values must outlive the async copies.
-        self.sync()
+        // No sync: copies from pageable memory are staged before the call
+        // returns, so the host values may change right away, and the
+        // kernels that read them are ordered after them on the stream.
+        Ok(())
     }
 
     /// `mix_rmsnorm` of tap-mix row `r` into f16 `out`.
@@ -1649,18 +1651,15 @@ impl InklingEngine {
         let (mut rng, inv_temp) = self.selection_rng();
         self.upload_selection(inv_temp, rand::Rng::r#gen(&mut rng))?;
         let t0 = Instant::now();
-        let cached = self.resume(ids)?;
+        let (cached, last_feed) = self.prefill_prompt(ids)?;
         let fed = ids.len() - cached;
-        let ta = Instant::now();
-        self.feed(&ids[cached..])?;
         let tb = Instant::now();
-        self.take_snapshot()?;
         let mut anchor = self.next_token()?;
         if std::env::var("GROUT_PROMPT_TIMING").is_ok_and(|v| v == "1") {
             eprintln!(
-                "prompt timing: {fed} fed at {cached}: resume {:.2} ms, feed {:.2} ms, snapshot+next {:.2} ms",
-                (ta - t0).as_secs_f64() * 1e3,
-                (tb - ta).as_secs_f64() * 1e3,
+                "prompt timing: {fed} fed at {cached}{}: resume+feed+snapshot {:.2} ms, next {:.2} ms",
+                if last_feed > cached { format!(" (prefix snapshot at {last_feed})") } else { String::new() },
+                (tb - t0).as_secs_f64() * 1e3,
                 tb.elapsed().as_secs_f64() * 1e3
             );
         }
@@ -1681,7 +1680,7 @@ impl InklingEngine {
         let mut block = Vec::with_capacity(VERIFY_ROWS);
         let mut stopped = !on_token(anchor);
         // Taps row of the last prompt token within the last prefill chunk.
-        let mut frnn_row = (fed - 1) % self.t_max;
+        let mut frnn_row = (ids.len() - last_feed - 1) % self.t_max;
         let (mut rounds, mut accepted) = (0usize, 0usize);
         let (mut ng_rounds, mut ng_accepted) = (0usize, 0usize);
         let mut st = super::engine::SpecStats::default();
@@ -1900,8 +1899,8 @@ impl InklingEngine {
             self.note_kv_write(p + rows);
             self.run_phase(Phase::Verify, rows)?;
             lap(3);
-            let mut both = self.read_u32(&self.b.ids, rows)?;
-            both.extend(self.read_u32(&self.b.vids, rows)?);
+            let (ids_t, vids_t) = (self.b.ids.clone(), self.b.vids.clone());
+            let mut both = self.read_u32_pair(&ids_t, &vids_t, rows)?;
             lap(0);
             let (drafts, target) = both.split_at_mut(rows);
             if let Some(r) = &self.spec_reference {

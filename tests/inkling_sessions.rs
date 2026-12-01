@@ -382,3 +382,69 @@ fn feed_with_draft_context_matches_synced_feed() -> Result<()> {
     eprintln!("{} tokens, {} rounds, {} accepted: identical", fast.1.len(), fast.2, fast.3);
     Ok(())
 }
+
+/// A pinned snapshot at the end of the shared prefix (`set_prefix_mark`,
+/// the server's system messages + tools): after a long session with
+/// several turns (rings wrapped far past the mark, more snapshots and ring
+/// backups than the limits keep), a new session sharing only the prefix
+/// resumes at the mark and generates exactly what the same session does
+/// from a reset engine (same feed split): tokens, speculative rounds and
+/// accepted drafts, so the restored target and draft state are exact.
+#[test]
+#[ignore = "needs a GPU, the Inkling-2-Mini checkpoint and mtp.safetensors"]
+fn session_prefix_snapshot_starts_new_sessions_warm() -> Result<()> {
+    // SAFETY: run with --test-threads 1.
+    unsafe { std::env::set_var("GROUT_INKLING_SPEC_K", "7") };
+    let mut engine = InklingEngine::load(&model(), 8192, 512)?;
+    engine.load_mtp()?;
+    engine.set_deterministic(true);
+    let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/inkling/dspark.rs"))?;
+    let ids = engine.encode(&text)?;
+    let mark = 1500;
+    let session = |at: usize| -> Vec<u32> { ids[..mark].iter().chain(&ids[at..at + 400]).copied().collect() };
+    // As the server does: the prefix mark before, eager ring backups
+    // (on the side stream) after every generation.
+    let generate = |engine: &mut InklingEngine, prompt: &[u32], n: usize| {
+        engine.set_prefix_mark(Some(mark));
+        let out = engine.generate_ids(prompt, n);
+        engine.eager_backup();
+        out
+    };
+    // Session A: a first turn, then turns appending reply + tool result.
+    let mut hist = session(2000);
+    let mut o = generate(&mut engine, &hist, 64)?;
+    assert_eq!(o.cached_tokens, 0);
+    for t in 0..6 {
+        let before = hist.len();
+        hist.extend_from_slice(&o.token_ids);
+        hist.extend_from_slice(&ids[3000 + t * 200..3200 + t * 200]);
+        o = generate(&mut engine, &hist, 300)?;
+        anyhow::ensure!(o.cached_tokens >= before, "session A turn {t} cached {} < {before}", o.cached_tokens);
+    }
+    anyhow::ensure!(hist.len() > mark + 2500, "session A too short ({} tokens) for the rings to wrap", hist.len());
+    // Session B: the same prefix, then something else.
+    let b = session(6000);
+    let warm = generate(&mut engine, &b, 160)?;
+    assert_eq!(warm.cached_tokens, mark, "new session did not resume at the prefix snapshot");
+    engine.reset()?;
+    let cold = generate(&mut engine, &b, 160)?;
+    assert_eq!(cold.cached_tokens, 0);
+    unsafe { std::env::remove_var("GROUT_INKLING_SPEC_K") };
+    assert!(warm.spec_rounds > 0, "no speculative rounds");
+    assert_eq!(
+        (&warm.token_ids, warm.spec_rounds, warm.spec_accepted),
+        (&cold.token_ids, cold.spec_rounds, cold.spec_accepted),
+        "warm start differs from a cold one"
+    );
+    // A third session right after: the pinned snapshot is still there.
+    let c = session(7000);
+    let o3 = generate(&mut engine, &c, 16)?;
+    assert_eq!(o3.cached_tokens, mark);
+    eprintln!(
+        "session B resumed at {mark}: {} tokens, {} rounds, {} accepted, same as cold",
+        warm.token_ids.len(),
+        warm.spec_rounds,
+        warm.spec_accepted
+    );
+    Ok(())
+}

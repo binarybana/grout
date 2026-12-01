@@ -1783,12 +1783,15 @@ no snapshot at the end of the shared system prompt + tools, 1.7K tokens).
 Not done / leads (each < 3% of an agent session here):
 - Snapshot at the end of the shared prefix (system prompt + tool
   declarations) so new sessions / sub-agents start warm (1.7K tokens for
-  pi; more with big AGENTS.md files).
+  pi; more with big AGENTS.md files). Done in round 3 ("grout-server
+  latency polish").
 - Free exact retries: snapshot at `len - 1` (one extra t=1 forward per
   request, ~8 ms at 200K) would make a retry ~free instead of re-feeding
   the last turn.
 - Backups could be taken eagerly on a side stream right after the
-  snapshot (hides the ~7 ms copy); not measurable here.
+  snapshot (hides the ~7 ms copy); not measurable here. Done in round 3,
+  at the end of the reply instead (right after the snapshot it delays the
+  generation's readbacks).
 - Round host syncs (`upload_spec` sync + two pageable D2H readbacks): GPU
   idle ~50-100 us per 9-12 ms round.
 - Jump-forward of tool-call scaffolding: DSpark already drafts it at high
@@ -1796,6 +1799,103 @@ Not done / leads (each < 3% of an agent session here):
 - Gumbel-coupled drafting vs Leviathan rejection at T=1: the Gumbel-max
   coupling's match probability is within a few % of 1 - TV on small worked
   examples, so not pursued.
+
+## grout-server latency polish (2026-11-30 round 3, `grout-latency`, agent J)
+
+Scope: end-to-end latency of grout-server for agent loops (pi, T=1) and
+chat; engine scheduling, snapshots, server code. All changes lossless (no
+kernel or numerics change; outputs identical to a replay of the same feed
+split), on by default, each with an env switch.
+
+Done:
+- **Pinned shared-prefix snapshot** (`GROUT_SERVER_PREFIX_SNAPSHOT`,
+  `InklingEngine::set_prefix_mark`): the server marks where a prompt's
+  leading system messages (system prompt, `tool_declare`, effort) end
+  (`SpecialTokens::system_prefix_len`); when a prefill crosses the mark
+  from >= 512 tokens before it (`PREFIX_MARK_MIN`), it stops there for a
+  snapshot flagged `pinned`: outside the `MAX_SNAPSHOTS` count and the
+  ring-backup limit, kept until a prompt diverges before it. A new session
+  of the same client (a second `pi -p`, a sub-agent) then resumes at the
+  mark instead of position 0. Replay (system prompt 4787 tokens, 3 short
+  sessions per server, ABBA): turn-0 TTFT of sessions 2-3 0.40 s -> 0.05 s
+  (70 tokens fed); the first session's first prefill costs one extra
+  chunk, 0.44 / 0.45 -> 0.50 / 0.51 s TTFT. pi end to end (1729-token
+  prefix): the second session feeds 43 tokens at 1729 (36 ms) instead of
+  1772 from 0. Test `session_prefix_snapshot_starts_new_sessions_warm`
+  (long session past several wraps, then a new session: same tokens,
+  rounds and accepted drafts as from a reset engine, deterministic MTP).
+- **Eager ring backups** (`GROUT_INKLING_EAGER_BACKUP`,
+  `InklingEngine::eager_backup`, called by the server worker after the
+  reply's `Done`): the newest and the pinned snapshot's sliding-ring rows
+  (~165 MiB) are copied to pinned host memory on a side stream while the
+  client works; when the next prefill wraps the rings past them,
+  `backup_snapshot` promotes the copy (the main stream waits on its event)
+  instead of stopping for a ~5-7 ms copy. Greedy `--deterministic` replay to
+  60K, identical prompts in all 4 servers (off / on / on / off), ms per
+  prompt: 2684-token append 245.9 / 245.6 -> 241.0 / 240.6, 4209: 404.3 /
+  405.1 -> 398.7 / 398.7, 4031: 420.1 / 418.9 -> 415.5 / 415.3, 2412: 286.4
+  / 285.6 -> 280.9 / 281.3, 22275: 2519.9 / 2520.3 -> 2514.3 / 2516.7;
+  appends that don't wrap unchanged. A first version copied right after
+  the prompt's snapshot: that put 3.2 ms on every TTFT (the first
+  readback, `next_token`, queued behind the 165 MiB D2H on the one D2H
+  copy engine), so the copy now waits for the end of the reply. Up to one
+  more ~165 MiB pinned buffer (plus the pinned snapshot's, smaller when
+  the prefix is under the window); the first calls allocate them (tens of
+  ms after the reply, off the critical path).
+- **Parallel exact encoding of long segments**
+  (`GROUT_SERVER_PARALLEL_ENCODE`, `encoder.rs` `line_cuts`): new prompt
+  segments are cut every ~4 KiB at a line start whose first character is
+  ASCII graphic and not `/` and the pieces encoded in parallel. For this
+  pre-tokenizer no pre-token crosses such a point (argument in the code;
+  enabled only when the tokenizer's Split regex is exactly the known one);
+  test: piecewise == whole over the repo's sources (also cut at every
+  eligible line) and edge strings. Isolated: 20 KB 3.8 -> 1.5 ms, 60 KB
+  12 -> 3.5 ms, 2 MB 469 -> 71 ms. In the replay servers (run under
+  gpu-run, see below) per-request encode times were noisy (no clear win).
+- **One sync for a round's readbacks** (`read_u32_pair`, pinned) and no
+  sync in `upload_spec` (pageable H2D copies are staged before the call
+  returns). nsys of spec decode (`inkling_bench --spec --temp 1`): the GPU
+  idles 0.56-0.86% of decode, so this is the ceiling of the whole
+  host-gap lead; `inkling_bench --spec --forced` ABAB (t/s, rename /
+  json / free): base 448.0 / 436.8 / 275.9 and 442.1 / 432.7 / 266.4, new
+  449.7 / 436.9 / 276.3 and 439.5 / 435.6 / 267.0: within noise.
+
+End to end (`scripts/agent_replay.sh` agent-t1 to ~200K + chat-t1, base
+vsnvzuxl vs this change, ABBA, one server each): agent prefill t/s seen by
+the client base 7481 / 7224, new 7149 / 7333; decode 329 / 284 vs 298 /
+287 t/s; chat TTFT median 44 / 51 vs 50 / 39 ms: all within T=1 run
+noise, as expected (the replay is one session, so the prefix snapshot
+never fires, and eager backups save ~5 ms on ~20 turns).
+
+Lead 1 (short user turns enqueue at ~13 us a launch in the server vs ~7
+in the bench): not a server effect.
+- `perf` on the engine thread over a chat replay: it is 100% busy (CUDA
+  spin-waits in sync, 85% in libcuda), no migrations; `sched_getcpu`
+  around every feed: always a P-core (0-15), in every run.
+- P-core affinity for the engine thread, ABBA on chat-t1 (2 + 2 servers):
+  no difference; 19-42-token turns at ~20K enqueue in 12.5-31.5 ms of
+  21-43 ms in both arms, with no migration in either.
+- gpu-run runs its command at nice 5, other agents' builds at nice 0, so
+  server timings measured under gpu-run carry host contention (the
+  engine's enqueue, the rayon encode pieces); `run.sh` doesn't. Most warm
+  chat turns were GPU-bound (enqueue 12-20 ms of 21-32 ms total).
+- The first chat turns in a new tree paid cuTile JIT (38 tokens at 0:
+  1.4 s; 32 tokens at 19.7K, the short-chunk int8 attention path: 0.25 s);
+  the server records them in the prewarm manifest, so later starts don't.
+  The warmup ladder runs at position 0 and can't reach the >= 8K paths.
+
+Not done / leads (each < 1% of an agent session here):
+- Snapshot at `len - 1` for free exact retries: needs an extra 1-token
+  forward per request (~5-8 ms on every turn) or a kernel writing the
+  conv state one token back; retries are rare. Not done.
+- Device-side acceptance / commit (round N+1's commit and draft queued
+  behind verify N): bounded by the 0.6-0.9% GPU idle measured above.
+- CUDA graphs for short prefill chunks: only pays when the host is
+  loaded (<= 5-10 ms a short turn); the launch structure depends on depth
+  (segments, splits, short-attn threshold), so graphs need keys beyond
+  the length.
+- The end-of-reply eager commit of the last round (`commit` is eager, a
+  few ms before `Done`): could use the commit graph.
 
 ## Deterministic mode (2026-11-29)
 

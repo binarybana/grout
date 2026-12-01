@@ -259,6 +259,9 @@ Inkling-only environment variables:
 | `GROUT_INKLING_MERGE_CW` | `32` | Channels per `attention_far_merge` CTA (`32`, `64`, `128`); same results |
 | `GROUT_INKLING_SPEC_K` | unset | `0`..`7`: verify that many drafts every round instead of the draft policy (`7` = whole block, `0` = plain steps) |
 | `GROUT_INKLING_DETERMINISTIC` | unset | `1`: as `--deterministic` (for tests and benches) |
+| `GROUT_SERVER_PREFIX_SNAPSHOT` | on | `grout-server`: a pinned snapshot at the end of a prompt's leading system messages (system prompt + tool declarations), so a new session of the same agent (or a sub-agent) resumes there instead of re-prefilling them; splits the first such prefill (>= 512 tokens) there; `0` off |
+| `GROUT_INKLING_EAGER_BACKUP` | on | Copy the newest (and the pinned) snapshot's sliding-ring rows to pinned host memory on a side stream when a generation ends, so the next prompt's prefill doesn't stop for the ~7 ms copy when it wraps the rings past them; `0`: copy only when needed, on the main stream |
+| `GROUT_SERVER_PARALLEL_ENCODE` | on | `grout-server`: encode long new prompt segments in ~4 KiB pieces cut at line starts in parallel (exact for the Inkling pre-tokenizer; checked against the tokenizer's config at start); `0` encodes each segment whole |
 
 ### Speculative decoding (DSpark, on by default)
 

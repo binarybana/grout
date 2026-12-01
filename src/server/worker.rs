@@ -14,6 +14,9 @@ use tokio::sync::mpsc;
 
 pub struct Job {
     pub ids: Vec<u32>,
+    /// Where the prompt's shared prefix (leading system messages) ends,
+    /// for the engine's pinned prefix snapshot (`set_prefix_mark`).
+    pub prefix_mark: Option<usize>,
     pub max_new_tokens: usize,
     /// `None` is greedy. Greedy and plain temperature use the DSpark drafter
     /// when loaded.
@@ -230,6 +233,8 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
     let deterministic = engine.deterministic();
     engine.set_sampling(job.sampling.map(|sp| SamplingParams { seed: sp.seed.or(deterministic.then_some(0)), ..sp }));
     log_divergence(engine, &job.ids);
+    // (Without the prefix cache every job starts from a reset: nothing to pin.)
+    engine.set_prefix_mark(job.prefix_mark.filter(|_| prefix_cache));
     let mut on_token = |t: u32| {
         // A closed channel means the client disconnected: stop generating.
         events.send(Event::Token(t)).is_ok() && !special.is_stop(t)
@@ -250,6 +255,9 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
                 queue_elapsed,
                 spec: (out.spec.tokens() > 0).then_some(out.spec),
             }));
+            // While the client works on the reply: back up the snapshots
+            // the next prompt's prefill would otherwise stop to copy.
+            engine.eager_backup();
         }
         Err(e) => {
             eprintln!("grout-server: generation failed: {e:#}");
