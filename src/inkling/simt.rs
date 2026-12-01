@@ -899,12 +899,16 @@ pub fn guess_at() -> u32 {
 }
 
 /// `GROUT_INKLING_GUESS_VERIFY`: the expert guess prefetch also for verify
-/// rounds of up to this many rows (default 4; 0: decode only). 2026-11-30
+/// rounds of up to this many rows (default 8; 0: decode only). 2026-11-30
 /// at 2.6K: r2 6.06 -> 5.98 ms, r4 7.52 -> 7.45, r8 unchanged (8 rows),
 /// 16 experts in all (`GROUT_INKLING_GUESS_N=16`) slower at every size.
+/// With the streaming tensor-core verify MoE (round 3, ms at 2.6K / 65K /
+/// 200K): none -> up to 4 rows r2 6.37 / 7.52 / 8.96 -> 6.22 / 7.30 / 8.79;
+/// up to 8 rows r5 -0.09, r6 -0.10, r8 -0.12 to -0.14 at every depth; 16
+/// rows +0.2 (so 8).
 pub fn guess_verify_rows() -> usize {
     static G: OnceLock<usize> = OnceLock::new();
-    *G.get_or_init(|| std::env::var("GROUT_INKLING_GUESS_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+    *G.get_or_init(|| std::env::var("GROUT_INKLING_GUESS_VERIFY").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
 }
 
 /// `GROUT_INKLING_GUESS_N`: experts a verify round's guess prefetches in

@@ -25,9 +25,10 @@ use cutile::cuda_core::Function;
 /// - `gate`: the message gate's down projection one rank row per CTA for
 ///   2-4 rows, and `msg_gate_apply_rows_n` (4 rows per CTA, gate weights
 ///   read once per 4 rows),
-/// - `moe`: expert-deduplicated SIMT expert GEMVs (`moe_dedup_up` /
-///   `moe_dedup_down`) for the NVFP4 layers of verifies up to
-///   [`DEDUP_SIMT_MAX_ROWS`] rows,
+/// - `moe`: expert-deduplicated NVFP4 expert kernels for verify blocks: the
+///   streaming tensor-core GEMMs ([`moe_mma2`], [`moe_mma2_choice`]) for 2-16
+///   rows, or with those off the SIMT GEMVs (`moe_dedup_up` /
+///   `moe_dedup_down`) up to [`DEDUP_SIMT_MAX_ROWS`] rows,
 /// - `branch`: the decode graph's concurrent branches (k / v chains,
 ///   message gates) in the verify graphs too,
 ///
@@ -86,6 +87,14 @@ impl VerifyMode {
 /// expert re-stream its rows). MXFP8 stays on the per-assignment GEMVs (SIMT
 /// dedup was within 5% of them at every size).
 pub const DEDUP_SIMT_MAX_ROWS: usize = 5;
+
+/// [`DEDUP_SIMT_MAX_ROWS`], overridable with `GROUT_INKLING_MOE_SIMT_MAX`.
+pub fn dedup_simt_max_rows() -> usize {
+    static M: OnceLock<usize> = OnceLock::new();
+    *M.get_or_init(|| {
+        std::env::var("GROUT_INKLING_MOE_SIMT_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DEDUP_SIMT_MAX_ROWS)
+    })
+}
 
 pub fn verify_mode() -> VerifyMode {
     static MODE: OnceLock<VerifyMode> = OnceLock::new();
@@ -165,6 +174,8 @@ struct Kernels {
     /// Tensor-core NVFP4 dedup kernels: up, down for one / two 8-token
     /// n-tiles.
     mma_moe: [[Arc<Function>; 2]; 2],
+    /// Streaming tensor-core dedup kernels: [n-tiles 1, 2][NB 3, 6][up, down].
+    mma2: Vec<[Arc<Function>; 2]>,
 }
 
 fn kernels() -> Result<&'static Kernels> {
@@ -188,6 +199,10 @@ fn kernels() -> Result<&'static Kernels> {
                     [f("moe_up_nvfp4_dedup_mma_n1")?, f("moe_down_nvfp4_dedup_mma_n1")?],
                     [f("moe_up_nvfp4_dedup_mma_n2")?, f("moe_down_nvfp4_dedup_mma_n2")?],
                 ],
+                mma2: ["n1b3", "n1b6", "n2b3", "n2b6"]
+                    .iter()
+                    .map(|v| Ok([f(&format!("moe_up_nvfp4_dedup_mma2_{v}"))?, f(&format!("moe_down_nvfp4_dedup_mma2_{v}"))?]))
+                    .collect::<Result<_>>()?,
             })
         };
         load().map_err(|e| format!("{e:#}"))
@@ -465,5 +480,92 @@ pub unsafe fn moe_mma_down(
         launch(ctx, &ks.mma_moe[ni][1], (na, (hidden / 16) as u32, 1), 2 * 32, pdl, |b| {
             b.push_args((out, act, idx, w, s, g, na, tk, ntu, hidden as u32, inter as u32));
         })
+    }
+}
+
+/// Streaming tensor-core dedup GEMMs for the NVFP4 verify MoE
+/// (`GROUT_INKLING_MOE_MMA2`, [`moe_mma2`]): `None` for a verify of `rows`
+/// rows that keeps the older kernels, else (loads in flight index: 0 = 3, 1
+/// = 6 double spans per lane; up warps; down warps). Value: unset = on from
+/// 2 rows (6 double spans up to 8 rows, 3 beyond, 4 warps per CTA); `off` /
+/// `0`; or `<nb 3|6|auto>[,<up warps>,<down warps>[,<min rows>]]`.
+///
+/// Measured (RTX 5090, `inkling_verify_bench` round cost at 2.6K, ms, older
+/// kernels -> these): r2 6.36 -> 6.22, r3 6.96 -> 6.64, r4 7.71 -> 7.24, r5
+/// 8.60 -> 7.93, r6 9.30 -> 8.29, r8 10.18 -> 9.04, r16 13.59 -> 11.25.
+pub fn moe_mma2_choice(rows: usize) -> Option<(usize, u32, u32)> {
+    static C: OnceLock<Option<(Option<usize>, u32, u32, usize)>> = OnceLock::new();
+    let c = C.get_or_init(|| {
+        if super::simt::ptx().is_none() || !verify_mode().moe {
+            return None;
+        }
+        let v = std::env::var("GROUT_INKLING_MOE_MMA2").unwrap_or_default();
+        let v = v.trim();
+        if v == "off" || v == "0" {
+            return None;
+        }
+        let p: Vec<&str> = if v.is_empty() { vec![] } else { v.split(',').map(str::trim).collect() };
+        let nb = match p.first().copied().unwrap_or("auto") {
+            "3" => Some(0),
+            "6" => Some(1),
+            "auto" | "1" | "on" => None,
+            o => {
+                eprintln!("inkling: GROUT_INKLING_MOE_MMA2: nb {o:?} is not 3, 6 or auto");
+                return None;
+            }
+        };
+        let num = |i: usize, def: usize| p.get(i).and_then(|s| s.parse().ok()).unwrap_or(def);
+        Some((nb, num(1, 4) as u32, num(2, 4) as u32, num(3, 2)))
+    });
+    c.filter(|c| rows >= c.3 && rows <= 16).map(|c| (c.0.unwrap_or(if rows <= 8 { 1 } else { 0 }), c.1, c.2))
+}
+
+/// The NVFP4 gate/up (`is_up`) or down GEMM of every distinct expert of a
+/// verify block on the streaming tensor-core kernels
+/// (`moe_*_nvfp4_dedup_mma2_*`): regions as [`moe_dedup_up`] /
+/// [`moe_dedup_down`]; exact products, f32 sums in the MMA's order.
+///
+/// # Safety
+/// As [`moe_dedup_up`].
+pub unsafe fn moe_mma2(
+    ctx: &ExecutionContext,
+    nb: usize,
+    warps: u32,
+    is_up: bool,
+    ex: super::simt_gemv::ExpertPtrs,
+    out: u64,
+    input: u64,
+    idx: u64,
+    n_assign: usize,
+    top_k: usize,
+    nt: usize,
+    hidden: usize,
+    inter: usize,
+    gate_cap: f32,
+    up_cap: f32,
+    pdl: bool,
+) -> Result<()> {
+    use super::simt_gemv::{ExpertPtrs, launch};
+    let ks = kernels()?;
+    let ExpertPtrs::Nvfp4 { w, s, g } = ex else { anyhow::bail!("moe_mma2: NVFP4 experts only") };
+    ensure!(n_assign / top_k <= 16 && nt <= 16 && hidden % 128 == 0 && inter % 128 == 0, "moe_mma2 shape");
+    let ni = usize::from(n_assign / top_k > 8);
+    let f = &ks.mma2[ni * 2 + nb];
+    let rc = 16 * warps as usize;
+    let (na, tk, ntu) = (n_assign as u32, top_k as u32, nt as u32);
+    if is_up {
+        ensure!((2 * inter) % rc == 0, "moe_mma2 up rows");
+        unsafe {
+            launch(ctx, &f[0], (na, (2 * inter / rc) as u32, 1), warps * 32, pdl, |b| {
+                b.push_args((out, input, idx, w, s, g, na, tk, ntu, (2 * inter) as u32, hidden as u32, gate_cap, up_cap));
+            })
+        }
+    } else {
+        ensure!(hidden % rc == 0, "moe_mma2 down rows");
+        unsafe {
+            launch(ctx, &f[1], (na, (hidden / rc) as u32, 1), warps * 32, pdl, |b| {
+                b.push_args((out, input, idx, w, s, g, na, tk, ntu, hidden as u32, inter as u32));
+            })
+        }
     }
 }

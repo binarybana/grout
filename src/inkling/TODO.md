@@ -27,6 +27,10 @@ Speed (details in the plan table under "Decode and verify breakdown"):
   `attn_fused_kernel`), find why the grid-barrier message gate loses, and
   fuse `moe_finish` into the next visit's `mix_norm`.
 - More graph branches: the three global-visit input norms (8 visits).
+- Verify-round MoE (2026-11-30 round 3, "Verify-round MoE: streaming
+  tensor-core dedup kernels" below): `moe_*_nvfp4_dedup_mma2` for 2-16 rows
+  at ~1.4-1.6 TB/s (was 1.0-1.5); round cost -0.1 to -0.7 ms at 2-5 rows,
+  -1.0 to -1.3 at 6-8, -2.4 to -2.8 at 16. Left: MXFP8 at 16 rows.
 - Verify (done 2026-11-29, `GROUT_INKLING_SIMT_VERIFY`, see "Speculative
   verify cost" under History): a 2-row round 9.8 -> 6.3 ms, 8 rows 12.3 ->
   10.7, 16 rows 18.0 -> 14.6 at 2.6K. Left: NVFP4 MoE at 8-16 rows, the
@@ -787,6 +791,176 @@ Left (largest first):
 - A frequency-restricted draft vocabulary would cut the base logits and
   Markov passes, but the tokenizer's ids are not frequency ordered (" the"
   is 149876): it needs a measured frequency table.
+
+## Verify-round MoE: streaming tensor-core dedup kernels (2026-11-30 round 3, `grout-verifymoe`)
+
+Goal: the NVFP4 expert GEMVs of a verify round (each distinct expert of
+the block read once for all rows routed to it) at DRAM bandwidth for 2-16
+rows.
+
+Measured first (2.6K, nsys with PDL, per MoE visit from the router's end
+to the down kernel's end; 44 NVFP4 visits a round) and the real number of
+distinct experts per visit (README text; counted by a debugging kernel):
+
+| rows | distinct experts | bytes | MoE window | effective | kernels |
+|---|--:|--:|--:|--:|---|
+| 2 | 11.7 | 52 MB | 34 us | 1.54 TB/s | SIMT dedup |
+| 4 | 18.7 | 84 MB | 61 us | 1.38 TB/s | SIMT dedup |
+| 8 | 27.7 | 124 MB | 112 us | 1.11 TB/s | tile dedup (cuTile MMA) |
+| 16 | 38.5 | 172 MB | 170 us | 1.01 TB/s | tile dedup |
+
+(At 65K the same text gives 12.6 / 22.5 / 33.7 / 47.8 distinct.) The
+ceiling, measured with a plain CUDA read kernel over the same expert
+blocks (two launches per layer like up + down, no L2 reuse,
+`target/prof/stream/stream.cu` in the workspace): 1.55 TB/s at 12 experts,
+1.59 at 19, 1.65 at 55; one contiguous 573 MB read 1.69 TB/s. So 2 rows
+were already at the ceiling (the verify guess prefetch helps), 4 rows 10%
+under, 8-16 rows 30-40% under.
+
+New microbenchmark `examples/inkling_moe_verify_bench.rs`: one layer's up +
+down on 128 random experts (0.57 GB, so DRAM-resident), routing modelled
+on verify blocks (`KEEP` / `REUSE`, the defaults give about the distinct
+counts above), the last iterations' experts excluded so nothing comes from
+L2. Variants `simt`, `mma` (the round-2 tensor-core kernels), `mma2:..`.
+
+What went in: **`moe_{up,down}_nvfp4_dedup_mma2_*`** (`oxide-kernels/src/
+moe_mma.rs`, host `simt_verify::moe_mma2`, `GROUT_INKLING_MOE_MMA2`, default
+on for 2-16 rows). The round-2 tensor-core arithmetic (e2m1 nibble -> f16
+times 2^-14, times the e4m3 block scale times 64 in f16, both exact;
+`mma.sync.m16n8k16` with the k index permuted so a lane's weights and
+activations are contiguous), laid out for streaming instead of one 16-row
+tile per small CTA with a K split:
+- each warp owns one 16-row m-tile over the whole of K (no shared-memory
+  reduction), a CTA 4 m-tiles (64 rows) of one expert;
+- a lane loads 16 contiguous weight bytes per row (rows g and g + 8) per
+  128-value "double span" (`ld.global.nc.L1::no_allocate.v4`, two scale
+  blocks, one u16 of scales), `NB` double spans in flight (6 up to 8 rows,
+  3 for 16), refilled after each batch;
+- down: the dedup and the first weight batch before `griddepcontrol.wait`
+  (the ids are two launches back), as the SIMT kernel;
+- 8 tokens per n-tile, 1 n-tile up to 8 rows, 2 for 16.
+Not bit-identical to decode (exact products, f32 sums in the MMA's order),
+like the tile kernels it replaces at 6-16 rows; at 2-5 rows it replaces the
+SIMT kernels, which were. Test: `inkling_simt_verify`
+`verify_dedup_moe_matches_per_assignment` (up within 2e-3 of the f16
+outputs' peak, down within 1e-5, at 2-16 rows incl. an expert with all 16).
+
+Microbenchmark (us per layer up + down, routing as in the table):
+
+| rows | SIMT dedup | round-2 MMA | mma2 (nb 6, 4 warps) | mma2 GB/s |
+|---|--:|--:|--:|--:|
+| 2 | 34.2 | 46.6 | 33.1 | 1405 |
+| 4 | 53.4 | 64.6 | 41.7 | 1531 |
+| 6 | 80.6 | 78.7 | 50.2 | 1563 |
+| 8 | 105.0 | 90.9 | 57.5 (nb 3) | 1590 |
+| 16 | 202.2 | 140.1 | 85.3 (nb 3) | 1589 |
+
+Round cost (`inkling_verify_bench`, CHUNK=2048, ms, medians of 30, base =
+untouched vsnvzuxl build, ABBA: base, new, new, base; pairs within 0.05):
+
+| depth | | r1 | r2 | r3 | r4 | r5 | r6 | r8 | r16 |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| 2.6K | base | 3.96 | 6.36 | 6.96 | 7.73 | 8.60 | 9.32 | 10.19 | 13.62 |
+| | new | 3.96 | 6.21 | 6.63 | 7.25 | 7.92 | 8.28 | 9.04 | 11.23 |
+| | delta | +0.00 | -0.15 | -0.32 | -0.48 | -0.67 | -1.04 | -1.15 | -2.38 |
+| 65K | base | 4.64 | 7.42 | 8.25 | 8.83 | 9.54 | 10.98 | 11.85 | 16.39 |
+| | new | 4.64 | 7.30 | 8.17 | 8.65 | 9.19 | 9.80 | 10.60 | 13.64 |
+| | delta | -0.00 | -0.12 | -0.08 | -0.18 | -0.35 | -1.18 | -1.25 | -2.74 |
+| 200K | base | 6.04 | 8.93 | 9.66 | 10.47 | 11.39 | 13.07 | 14.11 | 18.72 |
+| | new | 6.04 | 8.79 | 9.65 | 10.34 | 11.05 | 11.92 | 12.84 | 15.93 |
+| | delta | +0.00 | -0.14 | -0.01 | -0.13 | -0.34 | -1.15 | -1.27 | -2.79 |
+
+The gain at 3-4 rows shrinks with depth (r3: -0.32 at 2.6K, -0.08 at 65K,
+0 at 200K; r4 -0.48 / -0.18 / -0.13), while 6-16 rows gain as much or more
+at depth. Not profiled; the likely cause is the verify guess prefetch
+(rounds of <= 4 rows): at depth the attention before the MoE is longer, so
+the guessed experts are in L2 by the time the up GEMV runs and the old
+SIMT kernels' latency is hidden there too. Raising the guess to rounds of up
+to 8 rows (`GROUT_INKLING_GUESS_VERIFY` 4 -> 8, now the default) gives r5
+-0.09, r6 -0.10, r8 -0.12 to -0.14 ms at every depth (16 rows: +0.2, so
+not 16); the guess at 2-4 rows is still worth 0.15-0.2 ms with mma2 (off:
+r2 6.22 -> 6.37 at 2.6K, 8.79 -> 8.96 at 200K).
+
+KL (wikitext 4K vs fp32, verify mode = 8-row blocks, same binary with
+`GROUT_INKLING_MOE_MMA2=off` as base): 1.466e-3 -> 1.493e-3 (0-1K 1.440 ->
+1.475, 1K-4K 1.475 -> 1.499), top-1 98.19 -> 98.39%; paired per-position
+difference +2.7e-5 +- 3.4e-5 (SE): unchanged within noise.
+
+End to end, `scripts/agent_replay.sh` agent-t1 (T=1, to ~205K), base
+(untouched vsnvzuxl) and this change (final build, guess up to 8 rows)
+alternating in one GPU hold, B A A B B A:
+
+| run | decode t/s | DSpark rounds | tok/round | ms/round | n-gram ms/round | k1-7 |
+|---|--:|--:|--:|--:|--:|---|
+| base 1 | 308.4 | 10623 | 2.89 | 9.67 | 16.40 | 261/3090/4228/1515/80/320/1129 |
+| new 1 | 318.3 | 8558 | 2.86 | 9.36 | 14.10 | 207/1898/3333/1600/208/394/918 |
+| new 2 | 299.6 | 8600 | 2.73 | 9.37 | 14.39 | 101/1899/3590/1642/353/277/738 |
+| base 2 | 310.3 | 8859 | 2.91 | 9.77 | 16.71 | 297/2556/3311/1432/70/337/856 |
+| base 3 | 304.0 | 7895 | 2.85 | 9.78 | 17.03 | 245/2149/3276/1197/48/335/645 |
+| new 3 | 340.4 | 11003 | 3.09 | 9.48 | 14.07 | 85/1978/4114/2311/449/489/1577 |
+
+The round cost falls 3.6% (9.74 -> 9.40 ms) although the policy now picks
+longer windows more often (k = 5 drafts 48-80 -> 208-449 rounds), n-gram
+rounds 15% (16.7 -> 14.2 ms). Decode t/s: base 307.6 mean, new 319.4
+(+3.8%), but T=1 replies differ run to run (tokens per round 2.73-3.09) and
+new 3 had 3 turns hit the 4096-token limit (degenerate repeats; base 1 one):
+without new 3, 307.6 -> 309.0. The rate is within the noise of 3 + 3 runs;
+the per-round cost is the reliable number.
+
+`inkling_bench --spec --forced --tasks json,free,rename -n 384 -r 2
+--warmup 1 --ngram off,l16` (greedy, teacher-forced, B A A B; build before
+the guess change; rename and json/off rows lost to a log truncation), t/s:
+json l16 435.5 / 429.9 -> 472.2 / 471.7 (+9%), free off 265.2 / 271.3 ->
+266.3 / 264.5 (-1%, noise ~2%), free l16 260.5 / 254.6 -> 265.3 / 265.2
+(+3%).
+
+Tests (final build, incl. the re-baked `FIXED_MS`): `inkling_simt_verify` 2 (new mma2 checks at 2-16 rows,
+2 / 4 / 8 warps, both loads-in-flight settings), `inkling_simt` 9,
+`inkling_mtp` 5 (greedy: 2 of 4 prompts diverge at near-ties 0.027 / 0.132
+logits; sampling 13/18 identical, gaps <= 0.17), `inkling_rejection` 2,
+`inkling_sessions` 7, `inkling_prefix_cache` 2: all pass.
+
+`FIXED_MS` (`draft_policy.rs`, deterministic mode) re-baked from the final
+build (2 runs, within 0.02 ms): 2.6K r1-r8 / r16 3.95 6.20 6.63 7.24 7.82
+8.17 8.55 8.90 / 11.25; 140K 5.40 7.93 8.71 9.32 9.96 10.60 11.04 11.51 /
+14.47 (was 5.43 8.31 9.07 9.72 10.73 12.26 12.56 13.19 / 17.49).
+
+Tried and dropped (all bit-identical to decode, all in the microbenchmark,
+none beat the one-row SIMT dedup kernels; sources in the workspace's jj
+evolution of this change, commit 633c2b40):
+- Register blocking (`moe_rb`): a lane group takes R adjacent rows x TG
+  tokens, sharing activation conversions across rows and weight decodes
+  across tokens. 98-255 registers; every R / TG / loads-in-flight variant
+  was 5-30% slower than SIMT at 2-8 rows (r2t4n1 at 4 warps -10% at 16).
+  The one-row kernels were not L1/activation bound after all.
+- The same with an L2 prefetch of the CTA's rows first: slower still.
+- A fused persistent up + down kernel (global work queue of (expert, row
+  block) items, down items wait on a per-expert counter of finished up
+  items, so there is no kernel boundary): 1.2-2.6x slower at 340-2720 CTAs
+  (an atomic + two barriers per small item; too few loads in flight).
+- Shared-memory staging with `cp.async.bulk` + mbarrier (each CTA copies its
+  whole row block, then computes from shared memory): 30-35% slower.
+- Tile dedup kernel tunables (in-graph): `GROUT_INKLING_MOE_DEDUP_BR=64` /
+  `32`, `BK=64` all slower; `GROUT_INKLING_MOE_LATENCY=3` -0.05 / -0.27 ms at
+  r8 / r16 (moot now). SIMT dedup for 6-16 rows (`GROUT_INKLING_MOE_SIMT_MAX`,
+  new knob): r8 +0.5 ms, r16 +2.4 ms vs tile.
+- An ncu run over a graph-replayed verify bench took the GPU lock for 20
+  minutes (every kernel serialized): use the microbenchmark instead.
+
+Left:
+- MXFP8 layers (4 visits, per-assignment SIMT GEMVs): at bandwidth up to 8
+  rows thanks to L2 sharing; at 16 rows ~252 us a visit vs ~200 for a
+  dedup kernel (~0.2 ms per 16-row round). An mma2-style MXFP8 kernel needs
+  the e8m0 block scale applied per 32-value block (two MMAs into a zero
+  accumulator, then an f32 FMA, like the Q8_0 MMA GEMM).
+- Native block-scaled MMA (`mma.sync ... kind::mxf8f6f4 / mxf4nvf4
+  .block_scale`, 1-2 PFLOP/s on sm_120a per agent L's MathDx probe) would
+  skip the f16 conversion, but needs FP8 / FP4 activations (lossy, breaks
+  verify ~ decode). Not needed: mma2 is DRAM-bound (~1.55-1.6 TB/s), not
+  conversion-bound.
+- The up kernel cannot load weights before the router finishes (~3 us a
+  visit of wait -> ids -> first bytes); the guess prefetch covers part of it
+  at <= 4 rows.
 
 ## Ideas
 
