@@ -80,15 +80,17 @@ pub const PLAIN_REFRESH_NEAR: f64 = 0.85;
 /// linearly in depth (clamped at the ends). Medians of
 /// `inkling_verify_bench` (README text, int8 KV, captured graphs, CHUNK=2048;
 /// RTX 5090, 2026-11-30 round 2: draft-confidence windows, so every DSpark
-/// round drafts the whole block; int8 draft global cache). Only ratios matter
+/// round drafts the whole block; int8 draft global cache; re-baked in round
+/// 3 with the streaming tensor-core verify MoE and the verify guess prefetch
+/// up to 8 rows: 6-8 row rounds -1.2 to -1.7 ms, 16 rows -2.3 to -3.7). Only ratios matter
 /// to the picks (a rate is compared with other rates at the same depth), and
 /// they barely move with depth.
 pub const FIXED_DEPTHS: [f64; 4] = [2600.0, 16000.0, 58000.0, 140000.0];
 pub const FIXED_MS: [[f64; SIZES]; 4] = [
-    [3.96, 6.46, 7.03, 7.78, 8.63, 9.32, 9.75, 10.16, 13.57],
-    [4.14, 6.81, 7.54, 8.15, 8.74, 9.78, 10.29, 10.60, 14.51],
-    [4.57, 7.24, 7.99, 8.73, 9.76, 11.25, 11.73, 12.41, 16.63],
-    [5.43, 8.31, 9.07, 9.72, 10.73, 12.26, 12.56, 13.19, 17.49],
+    [3.95, 6.20, 6.63, 7.24, 7.82, 8.17, 8.55, 8.90, 11.25],
+    [4.08, 6.49, 6.97, 7.45, 8.16, 8.73, 9.38, 9.95, 12.57],
+    [4.57, 7.10, 7.75, 8.32, 8.81, 9.32, 9.70, 9.97, 12.98],
+    [5.40, 7.93, 8.71, 9.32, 9.96, 10.60, 11.04, 11.51, 14.47],
 ];
 
 /// Draft-confidence windows: the draft head's own confidence in each draft

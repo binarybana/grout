@@ -4322,7 +4322,35 @@ impl InklingEngine {
         let ExpertWeights::Nvfp4 { w13, s13, g13, w2, s2, g2 } = ex else {
             return Ok(false);
         };
-        if t >= super::simt_verify::moe_mma_min_rows() {
+        if let Some((nb, wu, wd)) = super::simt_verify::moe_mma2_choice(t) {
+            // Streaming tensor-core dedup GEMMs.
+            use super::simt_gemv::ExpertPtrs;
+            let up = ExpertPtrs::Nvfp4 { w: dptr(&**w13), s: dptr(&**s13), g: dptr(&**g13) };
+            let down = ExpertPtrs::Nvfp4 { w: dptr(&**w2), s: dptr(&**s2), g: dptr(&**g2) };
+            let (idx, act) = (dptr(&*self.b.topk_idx_flat), dptr(&*self.b.moe.h));
+            let (gc, uc) = (tc.mlp_gate_softcap, tc.mlp_up_softcap);
+            unsafe {
+                super::simt_verify::moe_mma2(ctx, nb, wu, true, up, act, dptr(&*self.b.xin), idx, n_assign, TOP_K, nt, HIDDEN, INTERMEDIATE, gc, uc, pdl_on())?;
+                super::simt_verify::moe_mma2(
+                    ctx,
+                    nb,
+                    wd,
+                    false,
+                    down,
+                    dptr(&*self.b.expert_out),
+                    act,
+                    idx,
+                    n_assign,
+                    TOP_K,
+                    nt,
+                    HIDDEN,
+                    INTERMEDIATE,
+                    0.0,
+                    0.0,
+                    pdl_on(),
+                )?;
+            }
+        } else if t >= super::simt_verify::moe_mma_min_rows() {
             // Tensor-core dedup GEMMs (16 weight rows x 8 tokens per MMA).
             use super::simt_gemv::ExpertPtrs;
             let up = ExpertPtrs::Nvfp4 { w: dptr(&**w13), s: dptr(&**s13), g: dptr(&**g13) };
@@ -4348,7 +4376,7 @@ impl InklingEngine {
                     ctx, down, dptr(&*self.b.expert_out), act, idx, n_assign, TOP_K, nt, HIDDEN, INTERMEDIATE, pdl_on(),
                 )?;
             }
-        } else if super::simt_verify::verify_mode().moe && t <= super::simt_verify::DEDUP_SIMT_MAX_ROWS {
+        } else if super::simt_verify::verify_mode().moe && t <= super::simt_verify::dedup_simt_max_rows() {
             // SIMT dedup GEMVs: each distinct expert read once, per token
             // the decode GEMV's arithmetic.
             use super::simt_gemv::ExpertPtrs;
