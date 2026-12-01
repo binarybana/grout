@@ -2436,7 +2436,7 @@ impl InklingEngine {
             }
         }
         // 16-row tiles only for verify: prefill chunks stay on one path
-        // (cuBLAS past 8 rows), so a resumed prompt's tail rounds like a
+        // (q8d / cuBLAS past 8 rows), so a resumed prompt's tail rounds like a
         // fresh prefill's.
         if n <= Q8_ROWS || (verify && n <= 2 * Q8_ROWS) {
             let nr = if n <= Q8_ROWS { Q8_ROWS } else { 2 * Q8_ROWS };
@@ -2445,6 +2445,12 @@ impl InklingEngine {
                 "Q8_0 rows GEMM for {n} rows at x row {x_row0}, out row {out_row0}"
             );
             return self.gemm_q8_rows_n(ctx, w, x, x_row0 / nr, out, out_row0 / nr, nr);
+        }
+        // Short prefill chunks: the dequant-free tensor-core kernel (same
+        // f16 weights as q8_dequant, only the f32 summation order differs).
+        if !verify && let Some(kern) = super::simt_dense::q8d_choice(m, k, n) {
+            let (o, xp, wq, ws) = (dptr(out), dptr(x), dptr(&*w.q), dptr(&*w.s));
+            return unsafe { super::simt_dense::gemm_q8d(ctx, kern, o, xp, wq, ws, m, k, n, x_row0, out_row0, pdl_on()) };
         }
         let wdq = &self
             .b

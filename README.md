@@ -254,6 +254,7 @@ Inkling-only environment variables:
 | `GROUT_MTP_CONF` | unset | `trace`: one `mtp-conf` stderr line per DSpark round (drafts' probabilities and margins, accepted count) |
 | `GROUT_MTP_TIMING` | unset | `1` prints host-side time per speculative round phase |
 | `GROUT_INKLING_SHORT_ATTN` | `128` with embedded PTX | Prefill chunks of 22 to this many tokens at 8K+ tokens of context run the int8 global layers' attention on the decode / verify flash-decode kernel (int8 codes read directly) instead of the segmented dequantize + tensor-core path; `0` off |
+| `GROUT_INKLING_Q8D` | `64` with embedded PTX | Prefill chunks of 9 to this many tokens (max 64) run the Q8_0 dense projections on `gemm_q8d_mma` (weights dequantized in registers exactly as `q8_dequant`, f16 tensor-core MMAs, f32 accumulate) instead of `q8_dequant` + cuBLAS; `0` / `off` restores the old path (`GROUT_INKLING_Q8D_W4=1`: all on the 4-warp variant, a summation-order control for numerics checks) |
 | `GROUT_INKLING_PREFILL_ATTN_MIN` | `22` | Chunks shorter than this (max 22) run every attention layer on the split-K decode / verify kernels |
 | `GROUT_INKLING_MSG_MIN_CTAS` | `340` | Prefill `msg_gate_apply` on chunks under 1024 tokens: fewer token blocks per CTA until the grid has this many CTAs (`0`: always 8); same results |
 | `GROUT_INKLING_MERGE_CW` | `32` | Channels per `attention_far_merge` CTA (`32`, `64`, `128`); same results |
