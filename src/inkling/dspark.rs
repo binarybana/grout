@@ -62,7 +62,7 @@ use super::dspark_kernels::{
     f32_to_f16_amax, markov_conf, markov_logits_argmax, markov_step, rows_to_q8, mix_rmsnorm, silu_mul,
 };
 use super::engine::{
-    ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph, dptr, hint_free, kerr,
+    ARGMAX_NP, FwdMode, InklingEngine, InklingOutput, Q8_ROWS, RawGraph, dptr, hint_free, kerr, pdl_on,
 };
 use super::kernels::{embed_norm, q8_dequant};
 use super::weights::{self, DTensor, MtpWeights, borrow};
@@ -270,6 +270,10 @@ pub struct Dspark {
     conf: DTensor<f32>,
     /// Compute the draft confidences (`markov_conf` per Markov step).
     conf_on: bool,
+    /// `markov_logits_k` per-CTA partials and its finish counter
+    /// (`GROUT_INKLING_SIMT_DRAFT=markov`).
+    mk_part: DTensor<f32>,
+    mk_cnt: DTensor<i32>,
     // Context K/V staging, `t_max` rows.
     ctx16: DTensor<f16>,
     ctxkv: DTensor<f32>,
@@ -284,6 +288,18 @@ struct DraftKv8 {
     ks: DTensor<f16>,
     v: DTensor<i8>,
     vs: DTensor<f16>,
+}
+
+/// `GROUT_INKLING_DRAFT_Q8`: the draft block's dense layers (q/k/v, o,
+/// gate/up, down) as Q8_0 instead of f16, on the verify Q8_0 kernels (half
+/// the bytes; changes drafts, never outputs). Default on with the PTX; `0`
+/// keeps f16 + cuBLAS.
+pub(super) fn draft_q8() -> bool {
+    static Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *Q.get_or_init(|| {
+        std::env::var("GROUT_INKLING_DRAFT_Q8").map_or(true, |v| v != "0")
+            && super::simt_verify::verify_mode().q8
+    })
 }
 
 /// Whether the draft's global layer keeps an int8 KV cache
@@ -355,7 +371,22 @@ impl InklingEngine {
             "mtp sliding_window_size must be positive"
         );
         let t0 = Instant::now();
-        let w = weights::load_mtp(&self.model_dir().to_path_buf(), &self.cfg, &self.stream)?;
+        let mut w = weights::load_mtp(&self.model_dir().to_path_buf(), &self.cfg, &self.stream)?;
+        if draft_q8() {
+            // Q8_0 block projections, rounded on the device; the f16 ones go.
+            for lw in &mut w.layers {
+                let q = |t: &Option<DTensor<f16>>| -> Result<weights::Q8Weight> {
+                    let t = t.as_ref().context("draft f16 weights")?;
+                    let (rows, cols) = (t.shape()[0] as usize, t.shape()[1] as usize);
+                    let qt = Arc::new(api::zeros::<i8>(&[rows, cols]).sync_on(&self.stream).map_err(|e| anyhow!("alloc: {e:?}"))?);
+                    let st = Arc::new(api::zeros::<f16>(&[rows, cols / 32]).sync_on(&self.stream).map_err(|e| anyhow!("alloc: {e:?}"))?);
+                    self.eager(|ctx| unsafe { super::simt_draft::q8_from_f16(ctx, dptr(&qt), dptr(&st), dptr(t), rows * cols / 32) })?;
+                    Ok(weights::Q8Weight { q: qt, s: st, rows, cols })
+                };
+                lw.q8 = Some([q(&lw.wqkv)?, q(&lw.o_proj)?, q(&lw.gate_up)?, q(&lw.down)?]);
+                (lw.wqkv, lw.o_proj, lw.gate_up, lw.down) = (None, None, None, None);
+            }
+        }
         let stream = self.stream.clone();
         let zeros_f32 = |shape: &[usize]| -> Result<DTensor<f32>> {
             Ok(Arc::new(
@@ -505,6 +536,8 @@ impl InklingEngine {
             mp_i: zeros_i32(&[1, nb])?,
             mp_c: zeros_f32(&[4, nb])?,
             conf: zeros_f32(&[16])?,
+            mk_part: zeros_f32(&[super::simt_draft::MARKOV_PART * super::simt_draft::markov_blocks(vocab)])?,
+            mk_cnt: zeros_i32(&[1])?,
             conf_on: std::env::var("GROUT_MTP_CONF").is_ok_and(|v| v != "0")
                 || self.draft_policy.conf != super::draft_policy::ConfWindow::Off,
             ctx16: zeros_f16(&[t_max, HIDDEN])?,
@@ -692,6 +725,10 @@ impl InklingEngine {
         let staging = t_max * (h * 2 + 2 * kvd * 4)
             + (Q_ROWS.max(self.t_max) * (NUM_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM * 2) as u64;
         let scratch = fold_scratch_bytes(vocab as usize);
+        // Q8_0 block projections (34 bytes per 32 values) instead of the
+        // file's 16-bit ones.
+        let block = (QKV_COLS * HIDDEN + HIDDEN * Q_DIM + 3 * MTP_INTERMEDIATE * HIDDEN) as u64 * MTP_LAYERS as u64;
+        let file = if draft_q8() { file - block * 2 + block / 32 * 34 } else { file };
         Ok((file + folded + rope + ctx_kv + staging + (128 << 20), scratch))
     }
 
@@ -960,6 +997,28 @@ impl InklingEngine {
     ) -> Result<()> {
         let d = self.dsp()?;
         let a = d.alpha[r];
+        if super::simt_draft::draft_mode().norm {
+            let t_max = self.b.taps.shape()[1] as usize;
+            return unsafe {
+                super::simt_draft::mix_norm(
+                    ctx,
+                    dptr(out),
+                    dptr(&*self.b.taps),
+                    dptr(w),
+                    a,
+                    dptr(&*self.b.spec),
+                    row_idx,
+                    src_row0,
+                    src_step,
+                    t_max,
+                    out.shape()[1] as usize,
+                    out_chunk0 * CH,
+                    rows,
+                    d.eps,
+                    pdl_on(),
+                )
+            };
+        }
         unsafe {
             mix_rmsnorm(
                 out,
@@ -1154,7 +1213,26 @@ impl InklingEngine {
         }
         .map_err(kerr("fill_mask"))?;
 
+        let simt_norm = super::simt_draft::draft_mode().norm;
         let add_norm = |w: &Tensor<f16>, out: &Tensor<f16>, add: bool, chunk0: usize| -> Result<()> {
+            if simt_norm {
+                return unsafe {
+                    super::simt_draft::add_norm(
+                        ctx,
+                        dptr(&*d.x),
+                        dptr(&*d.dx),
+                        dptr(w),
+                        dptr(out),
+                        add,
+                        0,
+                        out.shape()[1] as usize,
+                        chunk0 * CH,
+                        MTP_BLOCK,
+                        eps,
+                        pdl_on(),
+                    )
+                };
+            }
             unsafe {
                 add_rms_norm(
                     &*d.x,
@@ -1178,7 +1256,12 @@ impl InklingEngine {
         let scale = 1.0 / (HEAD_DIM as f32).sqrt();
         for (l, lw) in d.w.layers.iter().enumerate() {
             add_norm(&lw.input_norm, &d.y16, l > 0, 0)?;
-            self.gemm(ctx, &lw.wqkv, QKV_COLS, HIDDEN, &d.y16, 0, MTP_BLOCK, dptr(&d.qkv))?;
+            let wq8 = lw.q8.as_ref();
+            if let Some(q) = wq8 {
+                self.dense(ctx, &q[0], &d.y16, 0, MTP_BLOCK, &d.qkv, 0, true)?;
+            } else {
+            self.gemm(ctx, lw.wqkv.as_ref().context("draft f16 weights")?, QKV_COLS, HIDDEN, &d.y16, 0, MTP_BLOCK, dptr(&d.qkv))?;
+            }
             let (kc, vc) = (&d.cache[l].0, &d.cache[l].1);
             let (ring, ring_tiles) = if d.ring[l] < self.max_seq {
                 (d.ring[l] as i32, (d.ring[l] / ATTN_BN) as i32)
@@ -1307,11 +1390,18 @@ impl InklingEngine {
                     .execute(ctx)
             }
             .map_err(kerr("draft_attn_merge"))?;
-            self.gemm(ctx, &lw.o_proj, HIDDEN, Q_DIM, &d.attn16, 0, MTP_BLOCK, dptr(&d.dx))?;
+            if let Some(q) = wq8 {
+                self.dense(ctx, &q[1], &d.attn16, 0, MTP_BLOCK, &d.dx, 0, true)?;
+            } else {
+            self.gemm(ctx, lw.o_proj.as_ref().context("draft f16 weights")?, HIDDEN, Q_DIM, &d.attn16, 0, MTP_BLOCK, dptr(&d.dx))?;
+            }
             add_norm(&lw.post_attn_norm, &d.y16, true, 0)?;
+            if let Some(q) = wq8 {
+                self.dense(ctx, &q[2], &d.y16, 0, MTP_BLOCK, &d.gu, 0, true)?;
+            } else {
             self.gemm(
                 ctx,
-                &lw.gate_up,
+                lw.gate_up.as_ref().context("draft f16 weights")?,
                 2 * MTP_INTERMEDIATE,
                 HIDDEN,
                 &d.y16,
@@ -1319,6 +1409,7 @@ impl InklingEngine {
                 MTP_BLOCK,
                 dptr(&d.gu),
             )?;
+            }
             unsafe {
                 silu_mul(&*d.act16, &*d.gu, (MTP_INTERMEDIATE / CH) as i32)
                     .generics(vec![CH.to_string()])
@@ -1326,9 +1417,12 @@ impl InklingEngine {
                     .execute(ctx)
             }
             .map_err(kerr("silu_mul"))?;
+            if let Some(q) = wq8 {
+                self.dense(ctx, &q[3], &d.act16, 0, MTP_BLOCK, &d.dx, 0, true)?;
+            } else {
             self.gemm(
                 ctx,
-                &lw.down,
+                lw.down.as_ref().context("draft f16 weights")?,
                 HIDDEN,
                 MTP_INTERMEDIATE,
                 &d.act16,
@@ -1336,6 +1430,7 @@ impl InklingEngine {
                 MTP_BLOCK,
                 dptr(&d.dx),
             )?;
+            }
         }
         // Final norm into the first half of `hcat`.
         add_norm(&d.w.norm, &d.hcat, true, 0)?;
@@ -1366,7 +1461,42 @@ impl InklingEngine {
                 borrow::<f32>(&self.stream, dptr(&d.bf), &[vocab])
             })
         };
+        let simt_markov = d.wq_on && super::simt_draft::draft_mode().markov;
+        let mk = super::simt_draft::MarkovArgs {
+            ids: dptr(&*self.b.ids),
+            conf: dptr(&*d.conf),
+            part: dptr(&*d.mk_part),
+            cnt: dptr(&*d.mk_cnt),
+            wq: dptr(&*d.wq.0),
+            wqs: dptr(&*d.wq.1),
+            latent: dptr(&*d.latent),
+            base: dptr(&*d.base8),
+            bf: dptr(&*d.bf),
+            spec: dptr(&*self.b.spec),
+            samp: dptr(&*self.b.samp),
+            vocab,
+            cap: tc.final_logit_softcapping,
+            gumbel: d.gumbel_draft,
+        };
         for i in 0..steps {
+            if simt_markov {
+                unsafe {
+                    super::simt_draft::markov_step(
+                        ctx,
+                        dptr(&*d.state),
+                        dptr(&*d.latent),
+                        dptr(&*d.rctx),
+                        dptr(&*d.w.rnn_bias),
+                        dptr(&*d.w.rnn_wa),
+                        dptr(&*d.w.markov_w1),
+                        dptr(&*self.b.ids),
+                        i,
+                        pdl_on(),
+                    )?;
+                    super::simt_draft::markov_logits(ctx, &mk, i, pdl_on())?;
+                }
+                continue;
+            }
             unsafe {
                 markov_step(
                     &*d.state,

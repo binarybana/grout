@@ -1064,19 +1064,23 @@ pub struct MtpLayerWeights {
     pub post_attn_norm: DTensor<f16>,
     /// Tap-mix norm for this layer's context K/V.
     pub dflare_norm: DTensor<f16>,
-    /// `[Q_DIM + 2 * KV_DIM, H]`: q | k | v.
-    pub wqkv: DTensor<f16>,
+    /// `[Q_DIM + 2 * KV_DIM, H]`: q | k | v (f16; `None` with `q8`).
+    pub wqkv: Option<DTensor<f16>>,
     /// `[2 * KV_DIM, H]`: k_ctx | v_ctx.
     pub wkv_ctx: DTensor<f16>,
     /// `[H, Q_DIM]`.
-    pub o_proj: DTensor<f16>,
+    pub o_proj: Option<DTensor<f16>>,
     pub q_norm: DTensor<f16>,
     pub k_norm: DTensor<f16>,
     pub k_norm_ctx: DTensor<f16>,
     /// `[2 * MTP_INTERMEDIATE, H]`: gate rows, then up rows.
-    pub gate_up: DTensor<f16>,
+    pub gate_up: Option<DTensor<f16>>,
     /// `[H, MTP_INTERMEDIATE]`.
-    pub down: DTensor<f16>,
+    pub down: Option<DTensor<f16>>,
+    /// Q8_0 `[wqkv, o_proj, gate_up, down]` instead of the f16 ones
+    /// (`GROUT_INKLING_DRAFT_Q8`, set by `InklingEngine::load_mtp`): the
+    /// draft block runs them on the verify Q8_0 kernels.
+    pub q8: Option<[Q8Weight; 4]>,
 }
 
 /// The DSpark draft head. The embedding and LM head are the target's.
@@ -1153,18 +1157,27 @@ pub fn load_mtp(model_dir: &Path, cfg: &InklingConfig, stream: &Arc<Stream>) -> 
             to_f16_vec(ck.expect_shape(&format!("{lp}.mlp.gate_proj.weight"), &[i, h])?)?,
             to_f16_vec(ck.expect_shape(&format!("{lp}.mlp.up_proj.weight"), &[i, h])?)?,
         ]);
+        let o_name = format!("{a}.o_proj.weight");
+        let d_name = format!("{lp}.mlp.down_proj.weight");
+        let (wqkv, o_proj, gate_up, down) = (
+            Some(up.upload(wqkv, &[Q_DIM + 2 * KV_DIM, h])?),
+            Some(up.f16(&ck, &o_name, &[h, Q_DIM])?),
+            Some(up.upload(gate_up, &[2 * i, h])?),
+            Some(up.f16(&ck, &d_name, &[h, i])?),
+        );
         layers.push(MtpLayerWeights {
             input_norm: up.f16(&ck, &format!("{lp}.input_layernorm.weight"), &[h])?,
             post_attn_norm: up.f16(&ck, &format!("{lp}.post_attention_layernorm.weight"), &[h])?,
             dflare_norm: up.f16(&ck, &format!("{lp}.dflare_norm.weight"), &[h])?,
-            wqkv: up.upload(wqkv, &[Q_DIM + 2 * KV_DIM, h])?,
+            wqkv,
             wkv_ctx: up.upload(wkv_ctx, &[2 * KV_DIM, h])?,
-            o_proj: up.f16(&ck, &format!("{a}.o_proj.weight"), &[h, Q_DIM])?,
+            o_proj,
             q_norm: up.f16(&ck, &format!("{a}.q_norm.weight"), &[HEAD_DIM])?,
             k_norm: up.f16(&ck, &format!("{a}.k_norm.weight"), &[HEAD_DIM])?,
             k_norm_ctx: up.f16(&ck, &format!("{a}.k_norm_ctx.weight"), &[HEAD_DIM])?,
-            gate_up: up.upload(gate_up, &[2 * i, h])?,
-            down: up.f16(&ck, &format!("{lp}.mlp.down_proj.weight"), &[h, i])?,
+            gate_up,
+            down,
+            q8: None,
         });
     }
     let m = "markov_head";
