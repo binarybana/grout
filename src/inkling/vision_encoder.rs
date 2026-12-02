@@ -321,6 +321,27 @@ impl VisionEncoder {
         self.encode_inner(prepared, false, &mut sink)
     }
 
+    /// Uploads `rows` rows of f32 (`rows * TEXT_HIDDEN` values) as a device
+    /// tensor `[rows, TEXT_HIDDEN]`, allocating on the encoder's stream.
+    /// This is the form the engine's image injection consumes.
+    pub fn tensor_from_host(&mut self, host: Vec<f32>, rows: usize) -> Result<Arc<Tensor<f32>>> {
+        use cutile::api;
+        debug_assert_eq!(host.len(), rows * TEXT_HIDDEN);
+        let dev = api::copy_host_vec_to_device(&Arc::new(host))
+            .reshape(&[rows, TEXT_HIDDEN])
+            .sync_on(&self.stream)
+            .map_err(|e| anyhow::anyhow!("pooler output H2D failed: {e:?}"))?;
+        Ok(Arc::new(dev))
+    }
+
+    /// Like [`Self::encode`], but returns the pooler output as a device
+    /// tensor `[num_tokens, TEXT_HIDDEN]`. This is the form the engine's
+    /// image injection consumes.
+    pub fn encode_device(&mut self, prepared: &PreparedImage) -> Result<Arc<Tensor<f32>>> {
+        let host = self.encode(prepared)?;
+        self.tensor_from_host(host, prepared.num_tokens())
+    }
+
     /// Like `encode`, but also returns the per-stage intermediates:
     /// `embeddings` (pre-pre_LN stream), `pre_ln`, `layers[NN]` (output of
     /// each encoder layer) and `pooler_output`. Used by the (ignored) golden

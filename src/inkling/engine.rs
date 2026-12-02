@@ -798,6 +798,54 @@ pub(super) struct FwdMode {
     pub verify: bool,
 }
 
+/// An image's LM-token rows: positions are indices into the next prompt's
+/// ids (session-absolute, since `history` is the session's token stream).
+/// `embeds` holds `len` rows of `HIDDEN` f32 values (the vision pooler
+/// output), injected into slot 0 of the residual stream during prefill.
+#[derive(Clone)]
+pub struct ImageSpan {
+    /// First token position of this image in the prompt (session-absolute).
+    pub start: usize,
+    /// Number of LM tokens (patches) of this image.
+    pub len: usize,
+    /// Hash of the image (`vision::hash_image`), for the prefix-cache cut.
+    pub hash: u64,
+    /// `[len, HIDDEN]` f32 pooler output rows.
+    pub embeds: DTensor<f32>,
+}
+
+/// The longest common prefix of `ids` and `hist` such that no image token is
+/// resumed across a change: the cut lands at the start of the leftmost
+/// committed image (position `start`) that does not appear in the new request
+/// with the same `(start, len, hash)`.
+///
+/// `hist_imgs` is the `committed_images` list of `history` (ascending by
+/// position, in feed order); `req_imgs` the spans of the new prompt.
+pub(super) fn image_aware_lcp(
+    hist: &[u32],
+    hist_imgs: &[(usize, usize, u64)],
+    ids: &[u32],
+    req_imgs: &[(usize, usize, u64)],
+) -> usize {
+    let mut lcp = hist.iter().zip(ids).take_while(|(a, b)| a == b).count();
+    let mut cut: Option<usize> = None;
+    for &(start, len, hash) in hist_imgs {
+        if start >= lcp {
+            continue;
+        }
+        let matches = req_imgs
+            .iter()
+            .any(|&(s, l, h)| s == start && l == len && h == hash);
+        if !matches && cut.is_none_or(|c| start < c) {
+            cut = Some(start);
+        }
+    }
+    if let Some(c) = cut {
+        lcp = lcp.min(c);
+    }
+    lcp
+}
+
 /// Device-side expert plan and the quantized activation planes of the
 /// prefill MoE path, in padded per-expert row order (see `kernels::moe_plan`).
 struct MoePlanes {
@@ -1194,6 +1242,13 @@ pub struct InklingEngine {
     pub(super) spec_host: Vec<i32>,
     /// The tokens in the caches (`history.len() == pos` between calls).
     pub(super) history: Vec<u32>,
+    /// The images of the next prompt (set with `set_images`): injected into
+    /// slot 0 during prefill, recorded into `committed_images` after the
+    /// feed, then dropped.
+    pub(super) pending_images: Vec<ImageSpan>,
+    /// Images already in the caches (`history`), with positions: the prefix
+    /// cache consults this to avoid resuming across a different image.
+    pub(super) committed_images: Vec<(usize, usize, u64)>,
     /// The block of the last speculative verify; `commit(n)` moves its
     /// first `n` tokens into `history`.
     pub(super) pending_verify: Vec<u32>,
@@ -1764,6 +1819,8 @@ impl InklingEngine {
             draft_policy: Default::default(),
             spec_host: vec![0; 8],
             history: Vec::new(),
+            pending_images: Vec::new(),
+            committed_images: Vec::new(),
             pending_verify: Vec::new(),
             ngram: Default::default(),
             ngram_min: ngram_from_env("GROUT_INKLING_NGRAM", None)?,
@@ -1891,6 +1948,8 @@ impl InklingEngine {
         self.parity = 0;
         self.history.clear();
         self.pending_verify.clear();
+        self.pending_images.clear();
+        self.committed_images.clear();
         for s in std::mem::take(&mut self.snapshots) {
             self.recycle(s);
         }
@@ -1984,10 +2043,66 @@ impl InklingEngine {
         self.prefix_mark = mark;
     }
 
+    /// Sets the images for the next prompt. Positions are indices into the
+    /// next prompt's ids (session-absolute, since the prompt is a prefix of
+    /// the session plus new tokens); the spans are injected into the
+    /// residual stream during prefill, recorded into `committed_images`,
+    /// then dropped when `prefill_prompt` returns.
+    pub fn set_images(&mut self, spans: Vec<ImageSpan>) {
+        self.pending_images = spans;
+    }
+
+    /// Overwrites slot 0 rows for the rows of this chunk that lie inside an
+    /// image span: the vision pooler output rows replace the raw
+    /// image-token rows embed_norm wrote. Spans are cut at the chunk
+    /// boundary by absolute position.
+    fn inject_images(&self, t: usize) -> Result<()> {
+        if self.pending_images.is_empty() {
+            return Ok(());
+        }
+        let first = self.pos;
+        let last = first + t;
+        for span in &self.pending_images {
+            let start = span.start.max(first);
+            let len = (span.start + span.len).min(last).saturating_sub(start);
+            if len == 0 {
+                continue;
+            }
+            let src = dptr(&span.embeds) + ((start - span.start) * HIDDEN * 4) as u64;
+            let dst = dptr(&self.b.st) + ((start - first) * HIDDEN * 4) as u64;
+            unsafe {
+                memcpy_dtod_async::<u8>(dst, src, len * HIDDEN * 4, &self.stream)
+                    .map_err(|e| anyhow!("image embeds D2D failed: {e:?}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// `resume`, then feeds `ids` past the cached tokens, stopping at the
     /// prefix mark (if any) for a pinned snapshot, and snapshots the end.
     /// Returns (cached tokens, where the last `feed` started).
+    ///
+    /// The request's image spans are cleared when this returns: recorded into
+    /// `committed_images` on success (their tokens are in `history`), dropped
+    /// either way.
     pub(super) fn prefill_prompt(&mut self, ids: &[u32]) -> Result<(usize, usize)> {
+        let result = self.prefill_prompt_inner(ids);
+        let mut done = std::mem::take(&mut self.pending_images);
+        if result.is_ok() {
+            let pos = self.pos;
+            for span in &done {
+                let key = (span.start, span.len, span.hash);
+                if span.start < pos && !self.committed_images.contains(&key) {
+                    self.committed_images.push(key);
+                }
+            }
+        }
+        done.clear();
+        result
+    }
+
+    /// The body of [`Self::prefill_prompt`] (the caller records/clears spans).
+    fn prefill_prompt_inner(&mut self, ids: &[u32]) -> Result<(usize, usize)> {
         let cached = self.resume(ids)?;
         let mut start = cached;
         if let Some(m) = self.prefix_mark.take()
@@ -2271,7 +2386,8 @@ impl InklingEngine {
     /// restoring), or starts over when there is none.
     pub(super) fn resume(&mut self, ids: &[u32]) -> Result<usize> {
         ensure!(!ids.is_empty(), "prompt needs at least one token");
-        let lcp = self.history.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        let req_imgs: Vec<(usize, usize, u64)> = self.pending_images.iter().map(|s| (s.start, s.len, s.hash)).collect();
+        let lcp = image_aware_lcp(&self.history, &self.committed_images, ids, &req_imgs);
         if lcp == self.history.len() && lcp < ids.len() {
             return Ok(lcp);
         }
@@ -2298,6 +2414,7 @@ impl InklingEngine {
         self.parity = parity;
         self.history.truncate(pos);
         self.pending_verify.clear();
+        self.committed_images.retain(|&(start, len, _)| start + len <= pos);
         Ok(pos)
     }
 
@@ -4761,6 +4878,13 @@ impl InklingEngine {
         }
         .map_err(kerr("embed_norm"))?;
 
+        // Image rows: the vision pooler output replaces the raw image-token
+        // rows embed_norm just wrote (raw image tokens have no embedding).
+        // Never in verify mode (verify never contains image tokens).
+        if !mode.verify {
+            self.inject_images(t)?;
+        }
+
         let mut dump = |slot: usize| -> Result<()> {
             if let Some(d) = hidden_dump.as_deref_mut() {
                 d.push(self.read_slot(slot, t)?);
@@ -5554,6 +5678,76 @@ mod tests {
         assert_eq!(HIDDEN % CHUNK, 0);
         assert_eq!(weights::KV_DYN_COLS, 32);
     }
+
+    #[test]
+    fn image_aware_lcp_keeps_matching_image() {
+        // Same image at the same position: resume over it.
+        let hist = vec![1, 2, 200054, 200054, 200054, 3];
+        let hist_imgs = vec![(2, 3, 7)];
+        let ids = vec![1, 2, 200054, 200054, 200054, 4];
+        let req_imgs = vec![(2, 3, 7)];
+        assert_eq!(image_aware_lcp(&hist, &hist_imgs, &ids, &req_imgs), 5);
+    }
+
+    #[test]
+    fn image_aware_lcp_cuts_on_different_image_hash() {
+        // Same shape and position, different image: never resume over it.
+        let hist = vec![1, 2, 200054, 200054, 200054, 3];
+        let hist_imgs = vec![(2, 3, 7)];
+        let ids = vec![1, 2, 200054, 200054, 200054, 4];
+        let req_imgs = vec![(2, 3, 8)];
+        assert_eq!(image_aware_lcp(&hist, &hist_imgs, &ids, &req_imgs), 2);
+    }
+
+    #[test]
+    fn image_aware_lcp_cuts_on_offset_image() {
+        // The request's image is at a different position: the cached one
+        // is not the image this prompt wants.
+        let hist = vec![1, 2, 200054, 200054, 3];
+        let hist_imgs = vec![(2, 2, 7)];
+        let ids = vec![1, 2, 3, 200054, 200054, 4];
+        // ids diverges at 2: lcp by tokens is 2 already.
+        let req_imgs = vec![(3, 2, 7)];
+        assert_eq!(image_aware_lcp(&hist, &hist_imgs, &ids, &req_imgs), 2);
+    }
+
+    #[test]
+    fn image_aware_lcp_ignores_image_after_the_cut() {
+        // The request diverges before any image: no cut needed.
+        let hist = vec![1, 2, 3, 200054, 200054, 5];
+        let hist_imgs = vec![(3, 2, 7)];
+        let ids = vec![1, 9, 3, 200054, 200054, 4];
+        let req_imgs = vec![(3, 2, 8)];
+        assert_eq!(image_aware_lcp(&hist, &hist_imgs, &ids, &req_imgs), 1);
+    }
+
+    #[test]
+    fn image_aware_lcp_cuts_mid_image() {
+        // Token ids are identical inside an image, so the plain LCP can
+        // land mid-image; the image-aware cut lands at its start.
+        let hist = vec![1, 2, 200054, 200054, 200054, 200054, 9];
+        let hist_imgs = vec![(2, 4, 7)];
+        let ids = vec![1, 2, 200054, 200054, 200054, 200054, 8];
+        let req_imgs = vec![(2, 4, 7)];
+        // ids actually matches through 5 but the image is fine; the cut
+        // only lands here if the image differs.
+        assert_eq!(image_aware_lcp(&hist, &hist_imgs, &ids, &req_imgs), 6);
+
+        let req_imgs = vec![(2, 4, 8)];
+        assert_eq!(image_aware_lcp(&hist, &hist_imgs, &ids, &req_imgs), 2);
+    }
+
+    #[test]
+    fn image_aware_lcp_leftmost_mismatch_wins() {
+        // Two committed images inside the prefix; the later one matches but
+        // the earlier one doesn't.
+        let hist = vec![1, 200054, 200054, 2, 200054, 200054, 3];
+        let hist_imgs = vec![(1, 2, 7), (4, 2, 7)];
+        let ids = vec![1, 200054, 200054, 2, 200054, 200054, 4];
+        let req_imgs = vec![(4, 2, 7)];
+        assert_eq!(image_aware_lcp(&hist, &hist_imgs, &ids, &req_imgs), 1);
+    }
+
 
     /// Exact truncated softmax for `pick`'s parameters, by brute force.
     fn exact(sp: SamplingParams, logits: &[f32]) -> Vec<f64> {
