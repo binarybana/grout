@@ -170,3 +170,109 @@ fn fmha_prefill_causal_mapped_non_causal() -> Result<()> {
     }
     Ok(())
 }
+
+// ── Phase 3b golden test (ignored) ──────────────────────────────────────────
+//
+// Loads the real encoder and encodes the three golden images from
+// ~/.cache/grout/vision_ref/, comparing each stage against the float32
+// reference dump. Prints a table of rel-L2 error and min per-row cosine.
+
+use grout::inkling::vision::prepare_image;
+use grout::inkling::vision_encoder::VisionEncoder;
+use safetensors::SafeTensors;
+use std::path::Path;
+
+fn safetensors_get_f32(st: &SafeTensors, key: &str) -> Vec<f32> {
+    let tensors = st.tensors();
+    let (_, view) = tensors
+        .iter()
+        .find(|(k, _)| k == key)
+        .unwrap_or_else(|| panic!("golden key missing: {key}"));
+    let view = view.clone();
+    let shape = view.shape();
+    let n: usize = shape.iter().product();
+    let dtype = view.dtype();
+    let raw = view.data();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        assert_eq!(dtype, safetensors::Dtype::F32, "golden dtype must be F32");
+        let bytes = &raw[i * 4..(i + 1) * 4];
+        out.push(f32::from_le_bytes(bytes.try_into().unwrap()));
+    }
+    let _ = shape;
+    out
+}
+
+fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
+    let mut diff = 0.0f64;
+    let mut norm = 0.0f64;
+    for (g, w) in got.iter().zip(want) {
+        diff += (*g as f64 - *w as f64).powi(2);
+        norm += (*w as f64).powi(2);
+    }
+    diff.sqrt() / norm.sqrt().max(1e-12)
+}
+
+fn min_row_cosine(got: &[f32], want: &[f32], rows: usize, hidden: usize) -> f64 {
+    let mut min = f64::INFINITY;
+    for r in 0..rows {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for i in 0..hidden {
+            let a = got[r * hidden + i] as f64;
+            let b = want[r * hidden + i] as f64;
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+        }
+        let c = dot / (na.sqrt() * nb.sqrt()).max(1e-30);
+        min = min.min(c);
+    }
+    min
+}
+
+#[test]
+#[ignore = "needs the full checkpoint + GPU; run explicitly"]
+fn encode_golden() -> Result<()> {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let model_dir = Path::new(manifest).join("../hf_models/inkling_2_mini");
+    let cache = Path::new(&std::env::var("HOME").expect("HOME")).join(".cache/grout/vision_ref");
+    let mut encoder = VisionEncoder::load(&model_dir, 256)?;
+
+    for name in ["small", "alpha", "medium"] {
+        let bytes = std::fs::read(cache.join(format!("{name}.png")))?;
+        let prepared = prepare_image(&bytes, 256)?;
+        let dump = encoder.encode_with_dump(&prepared)?;
+
+        let gf = std::fs::File::open(cache.join(format!("{name}.safetensors")))?;
+        let mmap = unsafe { memmap2::MmapOptions::new().map(&gf)? };
+        let st = SafeTensors::deserialize(&mmap)?;
+
+        let n = prepared.num_tokens();
+        let s = prepared.seq_len();
+        let hidden = 1024usize;
+        let text_hidden = 2304usize;
+
+        let golden_embed = safetensors_get_f32(&st, "embeddings");
+        let golden_pre = safetensors_get_f32(&st, "pre_ln");
+        let golden_pooler = safetensors_get_f32(&st, "pooler_output");
+
+        eprintln!("\n=== {name}: rows={} cols={} N={} S={}", prepared.rows, prepared.cols, n, s);
+        eprintln!("  embeddings: rel-L2 {:.3e}  min row cos {:.6}", rel_l2(&dump.embeddings, &golden_embed), min_row_cosine(&dump.embeddings, &golden_embed, s, hidden));
+        eprintln!("  pre_ln:     rel-L2 {:.3e}  min row cos {:.6}", rel_l2(&dump.pre_ln, &golden_pre), min_row_cosine(&dump.pre_ln, &golden_pre, s, hidden));
+        for (i, layer) in dump.layers.iter().enumerate() {
+            let golden = safetensors_get_f32(&st, &format!("layer_{i:02}"));
+            eprintln!("  layer_{i:02}: rel-L2 {:.3e}  min row cos {:.6}", rel_l2(layer, &golden), min_row_cosine(layer, &golden, s, hidden));
+        }
+        eprintln!("  pooler:     rel-L2 {:.3e}  min row cos {:.6}", rel_l2(&dump.pooler_output, &golden_pooler), min_row_cosine(&dump.pooler_output, &golden_pooler, n, text_hidden));
+
+        // gates (PLAN §4.3)
+        let l2_pooler = rel_l2(&dump.pooler_output, &golden_pooler);
+        let cos_pooler = min_row_cosine(&dump.pooler_output, &golden_pooler, n, text_hidden);
+        eprintln!("  -> gates: pooler cosine >= 0.999 ({cos_pooler:.6}), rel-L2 < 3e-2 ({l2_pooler:.3e})");
+        assert!(cos_pooler >= 0.999, "pooler min cosine {cos_pooler:.6} < 0.999");
+        assert!(l2_pooler < 3e-2, "pooler rel-L2 {l2_pooler:.3e} >= 3e-2");
+    }
+    Ok(())
+}

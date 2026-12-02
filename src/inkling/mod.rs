@@ -32,5 +32,7 @@ pub mod simt_verify;
 mod upload;
 pub mod weights;
 pub mod vision;
+pub mod vision_kernels;
+pub mod vision_encoder;
 
 pub use engine::InklingEngine;
