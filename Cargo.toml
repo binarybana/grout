@@ -20,6 +20,8 @@ memmap2 = "0.9.10"
 rand = "0.8.5"
 rayon = "1.11.0"
 safetensors = "0.7.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+base64 = "0.22"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order"] }
 tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
