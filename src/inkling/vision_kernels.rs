@@ -8,7 +8,7 @@
 //!   read.
 
 #[cutile::module]
-pub mod kernels {
+pub mod vision_kernels {
     use cutile::core::*;
 
     /// `out[0] = base[0]; out[i] = x[i] + base[i]` for i ≥ 1.
@@ -301,7 +301,11 @@ pub mod kernels {
     }
 }
 
-pub use kernels::{
+pub use vision_kernels::{
     vision_add_rows_f32, vision_layernorm_inplace_f32, vision_layernorm_f16, vision_rope_f16,
     vision_residual_scale_add_f32, vision_bias_gelu_f16, vision_f32_to_f16,
 };
+
+// Also re-exported for the JIT prewarm: it maps module name -> (AST provider,
+// source hash). These must match the `pub mod vision_kernels` above exactly.
+pub use vision_kernels::{_SOURCE_HASH, __module_ast_self};

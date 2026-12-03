@@ -45,15 +45,22 @@ use std::time::Instant;
 
 /// The kernel modules a manifest entry may name: (module name, AST provider,
 /// source hash). An entry for any other module is skipped.
-fn modules() -> [(&'static str, ModuleAstFn, &'static str); 4] {
+///
+/// The module name is the `mod` identifier in `#[cutile::module] pub mod ...`,
+/// so each kernel module needs its own unique name — e.g. the vision encoder's
+/// module must not share a name with the root `kernels` module or the manifest
+/// entries for one would record/prewarm against the other.
+fn modules() -> [(&'static str, ModuleAstFn, &'static str); 5] {
     use crate::inkling::dspark_kernels::dspark_kernels as dk;
     use crate::inkling::kernels::inkling_kernels as ik;
+    use crate::inkling::vision_kernels::vision_kernels as vk;
     use crate::kernels::kernels as qk;
     use cutile::kernels::creation as ck;
     [
         ("inkling_kernels", ik::__module_ast_self, ik::_SOURCE_HASH),
         ("dspark_kernels", dk::__module_ast_self, dk::_SOURCE_HASH),
         ("kernels", qk::__module_ast_self, qk::_SOURCE_HASH),
+        ("vision_kernels", vk::__module_ast_self, vk::_SOURCE_HASH),
         ("creation", ck::__module_ast_self, ck::_SOURCE_HASH),
     ]
 }
@@ -511,5 +518,31 @@ impl std::fmt::Display for Report {
             "{} kernels on {} threads in {:.2}s ({} stale skipped, {} failed)",
             self.compiled, self.threads, self.elapsed_s, self.skipped, self.failed
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_module_has_a_unique_name_and_the_vision_module_is_registered() {
+        // The manifest keys entries by the `mod` identifier in
+        // `#[cutile::module] pub mod ...`. Two kernel modules sharing one
+        // name make every entry for the "wrong" module record/prewarm
+        // against the wrong AST — the vision kernels once shared the root
+        // "kernels" module name, recording vision_* entries under "kernels"
+        // and failing every startup with "Undefined function".
+        let mods = modules();
+        let mut names: Vec<&str> = mods.iter().map(|m| m.0).collect();
+        names.sort_unstable();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(before, names.len(), "kernel modules must have unique names: {:?}", names);
+
+        assert!(
+            mods.iter().any(|m| m.0 == "vision_kernels"),
+            "vision_kernels must be registered in the prewarm table"
+        );
     }
 }

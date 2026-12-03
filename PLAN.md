@@ -483,7 +483,7 @@ with `./run.sh --image` and adds to the model entry in pi's `models.json`:
 "inputLimits": { "images": { "resize": { "maxWidth": 1280, "maxHeight": 1280 } } }
 ```
 Then they run, for example,
-`pi -p "@~/.cache/grout/vision_ref/medium.png What does this image say?"`,
+`pi -p "@~/.cache/grout/vision_ref/medium.png" "What does this image say?"`,
 plus a session where the agent uses `read` on a PNG. That one tests images
 coming from tool results: pi sends them as a separate user message after the
 tool result. A second turn in the same session should reuse the prefix
