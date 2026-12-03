@@ -4,9 +4,11 @@
 
 use crate::inkling::InklingEngine;
 use crate::inkling::dspark::MtpMode;
-use crate::inkling::engine::{KvDtype, SamplingParams, SpecStats};
+use crate::inkling::engine::{ImageSpan, KvDtype, SamplingParams, SpecStats};
+use crate::inkling::vision_encoder::VisionEncoder;
+use crate::server::image::{ImagePlan, max_image_tokens};
 use crate::server::parse::SpecialTokens;
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
@@ -24,6 +26,9 @@ pub struct Job {
     pub events: mpsc::UnboundedSender<Event>,
     /// When the job was queued (for the host-time log line).
     pub queued: std::time::Instant,
+    /// Images to encode and inject (positions into the job's ids). Empty
+    /// for text-only jobs; the HTTP thread prepared them host-side.
+    pub images: Vec<ImagePlan>,
 }
 
 #[derive(Debug)]
@@ -59,6 +64,8 @@ pub struct WorkerConfig {
     pub deterministic: bool,
     /// Walk the prefill-length ladder at startup (see `load`).
     pub prefill_warmup: bool,
+    /// Load the vision encoder so images can be encoded on the engine thread.
+    pub image: bool,
 }
 
 /// Starts the engine thread and waits for the model to load and warm up.
@@ -68,10 +75,10 @@ pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Send
     std::thread::Builder::new()
         .name("inkling-engine".into())
         .spawn(move || {
-            let mut engine = match load(&cfg) {
-                Ok(e) => {
+            let (mut engine, mut encoder) = match load(&cfg) {
+                Ok(v) => {
                     let _ = ready_tx.send(Ok(()));
-                    e
+                    v
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
@@ -80,7 +87,7 @@ pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Send
             };
             let mut jit_seen = cutile::tile_kernel::jit_compile_count();
             for job in job_rx {
-                run_job(&mut engine, &special, cfg.prefix_cache, job);
+                run_job(&mut engine, &mut encoder, &special, cfg.prefix_cache, job);
                 // Kernels first compiled by a request (shapes the warmup
                 // doesn't reach, e.g. prefill attention far from position 0)
                 // go into the prewarm manifest now: the server is usually
@@ -100,7 +107,22 @@ pub fn spawn(cfg: WorkerConfig, special: SpecialTokens) -> Result<std_mpsc::Send
     Ok(job_tx)
 }
 
-fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
+fn load(cfg: &WorkerConfig) -> Result<(InklingEngine, Option<VisionEncoder>)> {
+    // The encoder loads first: its memory is visible to the engine's
+    // allocation, and the language engine sizes its KV caches around what's
+    // left.
+    let mut encoder = None;
+    if cfg.image {
+        let free_before = crate::inkling::dspark::device_free().ok().map(|b| b as f64 / (1u64 << 30) as f64);
+        let enc = VisionEncoder::load(&cfg.model_dir, max_image_tokens())
+            .context("failed to load the vision encoder (--image)")?;
+        let free_after = crate::inkling::dspark::device_free().ok().map(|b| b as f64 / (1u64 << 30) as f64);
+        match (free_before, free_after) {
+            (Some(a), Some(b)) => eprintln!("grout-server: vision encoder loaded ({:.2} GiB of device memory used)", a - b),
+            _ => eprintln!("grout-server: vision encoder loaded"),
+        }
+        encoder = Some(enc);
+    }
     // `InklingEngine::load` starts the JIT prewarm (kernels the last run
     // recorded, compiled on a pool while the weights load); the warmup below
     // waits for it so it finds them in cuTile's cache.
@@ -166,7 +188,7 @@ fn load(cfg: &WorkerConfig) -> Result<InklingEngine> {
     }
     let free = crate::inkling::dspark::device_free().map_or(f64::NAN, |b| b as f64 / (1u64 << 30) as f64);
     eprintln!("grout-server: warm in {:.1}s ({free:.2} GiB of device memory free)", t0.elapsed().as_secs_f64());
-    Ok(engine)
+    Ok((engine, encoder))
 }
 
 /// Per-step warmup timing and JIT counters, printed when `GROUT_WARMUP_LOG=1`.
@@ -217,7 +239,7 @@ impl WarmupLog {
     }
 }
 
-fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bool, job: Job) {
+fn run_job(engine: &mut InklingEngine, encoder: &mut Option<VisionEncoder>, special: &SpecialTokens, prefix_cache: bool, job: Job) {
     let events = job.events;
     let queue_elapsed = job.queued.elapsed();
     if events.is_closed() {
@@ -232,6 +254,26 @@ fn run_job(engine: &mut InklingEngine, special: &SpecialTokens, prefix_cache: bo
     // Deterministic mode: an unseeded request is seed 0, not OS entropy.
     let deterministic = engine.deterministic();
     engine.set_sampling(job.sampling.map(|sp| SamplingParams { seed: sp.seed.or(deterministic.then_some(0)), ..sp }));
+    // Inject the images: encode each one on this thread and record the
+    // spans (positions into job.ids, which are expanded already). A
+    // failure is a request error, never a panic.
+    let mut image_spans = Vec::with_capacity(job.images.len());
+    if !job.images.is_empty() {
+        let Some(enc) = encoder.as_mut() else {
+            let _ = events.send(Event::Error("images in a --no-image job (server bug)".into()));
+            return;
+        };
+        for plan in &job.images {
+            match enc.encode_device(&plan.prepared) {
+                Ok(embeds) => image_spans.push(ImageSpan { start: plan.start, len: plan.len(), hash: plan.prepared.hash, embeds }),
+                Err(e) => {
+                    let _ = events.send(Event::Error(format!("image encoding failed: {e:#}")));
+                    return;
+                }
+            }
+        }
+    }
+    engine.set_images(image_spans);
     log_divergence(engine, &job.ids);
     // (Without the prefix cache every job starts from a reset: nothing to pin.)
     engine.set_prefix_mark(job.prefix_mark.filter(|_| prefix_cache));

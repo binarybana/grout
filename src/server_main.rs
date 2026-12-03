@@ -112,6 +112,14 @@ struct Args {
     /// Log every rendered prompt and raw model output.
     #[arg(long, default_value_t = false)]
     verbose: bool,
+
+    /// Accept image input: the template renders one placeholder per image
+    /// part (`image_url`, `input_image`, `image`), the server expands it
+    /// into the image's LM tokens and encodes the image on the engine thread.
+    /// Only `data:<mime>;base64,` URLs are supported. The vision encoder is
+    /// loaded before the language engine so its memory is accounted for.
+    #[arg(long, default_value_t = false)]
+    image: bool,
 }
 
 #[tokio::main]
@@ -146,6 +154,7 @@ async fn main() -> Result<()> {
             prefix_cache: !args.no_prefix_cache,
             deterministic: args.deterministic,
             prefill_warmup: !args.skip_prefill_warmup,
+            image: args.image,
         },
         special.clone(),
     )?;
@@ -161,6 +170,7 @@ async fn main() -> Result<()> {
         default_effort,
         default_sampling,
         verbose: args.verbose,
+        image_on: args.image,
     });
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("failed to bind {addr}"))?;

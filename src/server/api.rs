@@ -69,8 +69,10 @@ impl ChatRequest {
 
     /// The template context: normalized `messages`, `tools`,
     /// `add_generation_prompt` and template kwargs. `default_effort` applies
-    /// when the request sets none.
-    pub fn template_context(&self, default_effort: Option<&Json>) -> Result<Map<String, Json>, BadRequest> {
+    /// when the request sets none. With `image_on`, image content parts are
+    /// kept (the template renders one ` content` placeholder per part; the
+    /// server expands that into the image's LM tokens).
+    pub fn template_context(&self, default_effort: Option<&Json>, image_on: bool) -> Result<Map<String, Json>, BadRequest> {
         if self.n.is_some_and(|n| n != 1) {
             return Err(bad("only n=1 is supported"));
         }
@@ -78,7 +80,7 @@ impl ChatRequest {
             return Err(bad("messages must not be empty"));
         }
         let mut ctx = self.chat_template_kwargs.clone().unwrap_or_default();
-        let messages = self.messages.iter().map(normalize_message).collect::<Result<Vec<_>, _>>()?;
+        let messages = self.messages.iter().map(|m| normalize_message(m, image_on)).collect::<Result<Vec<_>, _>>()?;
         ctx.insert("messages".into(), Json::Array(messages));
         let tools_off = matches!(&self.tool_choice, Some(Json::String(s)) if s == "none");
         if let Some(tools) = self.tools.as_ref().filter(|t| !t.is_empty() && !tools_off) {
@@ -96,8 +98,8 @@ impl ChatRequest {
 /// - `developer` is a system message;
 /// - assistant `reasoning` (another server convention) is `reasoning_content`;
 /// - tool-call `arguments` arrive as JSON strings; the template needs objects;
-/// - images are rejected (the engine is text-only).
-fn normalize_message(m: &Json) -> Result<Json, BadRequest> {
+/// - image content parts are rejected unless the server runs with `--image`.
+fn normalize_message(m: &Json, image_on: bool) -> Result<Json, BadRequest> {
     let Some(obj) = m.as_object() else {
         return Err(bad("each message must be an object"));
     };
@@ -113,9 +115,17 @@ fn normalize_message(m: &Json) -> Result<Json, BadRequest> {
     if let Some(Json::Array(parts)) = obj.get("content") {
         for p in parts {
             let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+            if matches!(ty, "image" | "input_image" | "image_url") && image_on {
+                continue; // The template emits one placeholder per image part.
+            }
             if !matches!(ty, "text" | "input_text") {
+                let hint = if matches!(ty, "image" | "input_image" | "image_url") {
+                    "; start grout-server with --image"
+                } else {
+                    ""
+                };
                 return Err(bad(format!(
-                    "content part type `{ty}` is not supported (grout's Inkling engine is text-only)"
+                    "content part type `{ty}` is not supported (grout's Inkling engine is text-only{hint})"
                 )));
             }
         }
@@ -220,7 +230,7 @@ mod tests {
                 req["chat_template_kwargs"] = Json::Object(kw.clone());
             }
             let req: ChatRequest = serde_json::from_value(req).unwrap();
-            let text = tmpl.render(&req.template_context(None).unwrap()).unwrap();
+            let text = tmpl.render(&req.template_context(None, false).unwrap()).unwrap();
             assert_eq!(text, case["expected"].as_str().unwrap(), "case {name}");
             let ids = tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
             let want: Vec<u32> = serde_json::from_value(case["expected_ids"].clone()).unwrap();
@@ -241,7 +251,7 @@ mod tests {
             "tools": [{"type": "function", "function": {"name": "f"}}],
         }))
         .unwrap();
-        let ctx = req.template_context(None).unwrap();
+        let ctx = req.template_context(None, false).unwrap();
         assert_eq!(ctx["messages"][0]["role"], "system");
         assert_eq!(ctx["messages"][1]["reasoning_content"], "r");
         assert_eq!(ctx["messages"][1]["tool_calls"][0]["function"]["arguments"], json!({"b": 1}));
@@ -252,6 +262,11 @@ mod tests {
             "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]
         }))
         .unwrap();
-        assert!(img.template_context(None).is_err());
+        assert!(img.template_context(None, false).is_err());
+        let err = img.template_context(None, false).unwrap_err().to_string();
+        assert!(err.contains("--image"), "{err}");
+        // With --image on, the part is kept.
+        let ctx = img.template_context(None, true).unwrap();
+        assert_eq!(ctx["messages"][0]["content"][0]["type"], "image_url");
     }
 }

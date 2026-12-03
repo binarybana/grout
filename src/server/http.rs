@@ -4,6 +4,7 @@
 use crate::inkling::engine::SamplingParams;
 use crate::server::api::{BadRequest, ChatRequest, Usage, error_body, now_secs};
 use crate::server::encoder::PromptEncoder;
+use crate::server::image::{self, ImagePlan};
 use crate::server::parse::{Collected, Delta, OutputParser, SpecialTokens};
 use crate::server::template::ChatTemplate;
 use crate::server::worker::{Event, Job, Stats};
@@ -36,6 +37,9 @@ pub struct AppState {
     /// that set only a temperature.
     pub default_sampling: SamplingParams,
     pub verbose: bool,
+    /// Whether image input is enabled (`--image`); when off, image content
+    /// parts are rejected with a helpful message.
+    pub image_on: bool,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -78,6 +82,9 @@ struct Prepared {
     max_new_tokens: usize,
     sampling: Option<SamplingParams>,
     host: HostTiming,
+    /// Per-image plans (CPU preprocessing done here; encoding happens on
+    /// the engine thread). Empty when the request carries no images.
+    images: Vec<ImagePlan>,
 }
 
 /// Host time spent on a request before the engine sees it.
@@ -96,16 +103,32 @@ struct HostTiming {
 #[allow(clippy::result_large_err)]
 fn prepare(st: &AppState, req: &ChatRequest) -> Result<Prepared, Response> {
     let t0 = std::time::Instant::now();
-    let ctx = req.template_context(st.default_effort.as_ref()).map_err(IntoResponse::into_response)?;
+    let ctx = req.template_context(st.default_effort.as_ref(), st.image_on).map_err(IntoResponse::into_response)?;
     let prompt = st
         .template
         .render(&ctx)
         .map_err(|e| error(StatusCode::BAD_REQUEST, &format!("{e:#}"), None))?;
     let t1 = std::time::Instant::now();
-    let ids = st
+    let mut ids = st
         .encoder
         .encode(&prompt)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("tokenization failed: {e:#}"), None))?;
+    // Image input: expand each placeholder into its image's LM tokens and
+    // record where it lands. The engine re-encodes each image on the GPU
+    // thread.
+    let mut images: Vec<ImagePlan> = Vec::new();
+    if st.image_on {
+        let bytes = image::collect_images(&req.messages).map_err(IntoResponse::into_response)?;
+        let mut prepared = Vec::with_capacity(bytes.len());
+        for b in &bytes {
+            prepared.push(image::prepare(b, image::max_image_tokens()).map_err(IntoResponse::into_response)?);
+        }
+        if !prepared.is_empty() {
+            let out = image::expand_images(ids, prepared).map_err(IntoResponse::into_response)?;
+            ids = out.ids;
+            images = out.images;
+        }
+    }
     let host = HostTiming {
         parse: 0.0,
         render: (t1 - t0).as_secs_f64(),
@@ -114,6 +137,9 @@ fn prepare(st: &AppState, req: &ChatRequest) -> Result<Prepared, Response> {
     };
     if st.verbose {
         eprintln!("grout-server: prompt ({} tokens): {prompt:?}", ids.len());
+        if !images.is_empty() {
+            eprintln!("grout-server: {} image(s), {} LM tokens", images.len(), images.iter().map(|i| i.len()).sum::<usize>());
+        }
     }
     if ids.len() >= st.max_seq {
         // Phrased so clients that auto-compact on overflow recognize it.
@@ -149,7 +175,7 @@ fn prepare(st: &AppState, req: &ChatRequest) -> Result<Prepared, Response> {
             seed: req.seed,
         }),
     };
-    Ok(Prepared { ids, max_new_tokens, sampling, host })
+    Ok(Prepared { ids, max_new_tokens, sampling, host, images })
 }
 
 #[allow(clippy::result_large_err)]
@@ -184,6 +210,7 @@ async fn chat_completions(State(st): State<Arc<AppState>>, body: axum::body::Byt
         prefix_mark,
         max_new_tokens,
         sampling: prepared.sampling,
+        images: prepared.images,
         events: ev_tx,
         queued: std::time::Instant::now(),
     };
