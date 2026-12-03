@@ -2390,6 +2390,27 @@ impl InklingEngine {
     /// rolls back to the newest snapshot at or before the first differing
     /// token (KV rows are position-indexed, so only the conv states need
     /// restoring), or starts over when there is none.
+    /// Device buffers that hold nothing between engine calls, as `(ptr,
+    /// bytes)`: the MoE output and hidden planes and the attention-side
+    /// projection buffers, written before they are read inside every
+    /// prefill / decode step (`expert_out` already doubles as the far
+    /// attention partials). Every public engine call ends synchronized, so
+    /// work on this thread between calls may use them as scratch (the vision
+    /// encoder, before a prefill) if it is finished before the next call.
+    pub fn idle_scratch(&self) -> Vec<(u64, usize)> {
+        let b = &self.b;
+        let bytes = |t: &DTensor<f32>| t.size() * 4;
+        let bytes16 = |t: &DTensor<f16>| t.size() * 2;
+        vec![
+            (dptr(&b.expert_out), bytes(&b.expert_out)),
+            (dptr(&b.moe.h), bytes16(&b.moe.h)),
+            (dptr(&b.qs), bytes(&b.qs)),
+            (dptr(&b.xin), bytes16(&b.xin)),
+            (dptr(&b.q16), bytes16(&b.q16)),
+            (dptr(&b.attn16), bytes16(&b.attn16)),
+        ]
+    }
+
     /// Where [`Self::resume`] would put the caches for `ids` with images
     /// `req_imgs` (`(start, len, hash)`), without changing anything: the
     /// prompt is fed from here, so only images ending past it need encoding.

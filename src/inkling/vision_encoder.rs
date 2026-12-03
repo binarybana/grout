@@ -276,85 +276,167 @@ fn host_copy_f32(t: &Tensor<f32>, stream: &Arc<Stream>) -> Result<Vec<f32>> {
         .map_err(|e| anyhow::anyhow!("D2H copy failed: {e:?}"))
 }
 
-/// Every per-image device buffer, allocated once for `max_tokens` (flat;
-/// see [`view`]) so an image request allocates nothing but its output.
+/// One per-image device buffer: `bytes` at `ptr`, borrowed from the engine's
+/// idle scratch or carved from the encoder's own allocation.
+#[derive(Clone, Copy)]
+struct Slot {
+    ptr: u64,
+    bytes: usize,
+}
+
+/// Every per-image device buffer, sized for `max_tokens` (each encode takes
+/// exact-shape views of them, see [`view`]).
 struct Scratch {
-    patches: Tensor<f16>, // [P, PATCH_LEN]
-    pos: Tensor<f32>,     // [S, HIDDEN]
-    cos: Tensor<f32>,     // [S, 32]
-    sin: Tensor<f32>,     // [S, 32]
-    x_a: Tensor<f32>,     // [S, HIDDEN]
-    x_b: Tensor<f32>,     // [S, HIDDEN]
-    y16: Tensor<f16>,     // [S, HIDDEN]
-    qkv: Tensor<f32>,     // [S, 3 * HIDDEN]
-    q16: Tensor<f16>,     // [S, HEADS, HEAD_DIM]
-    k16: Tensor<f16>,     // [HEADS, S, HEAD_DIM]
-    v16: Tensor<f16>,     // [HEADS, S, HEAD_DIM]
-    att: Tensor<f16>,     // [S, HEADS, HEAD_DIM]
-    o: Tensor<f32>,       // [S, HIDDEN]
-    h32: Tensor<f32>,     // [S, INTERMEDIATE]
-    h16: Tensor<f16>,     // [S, INTERMEDIATE]
-    z16: Tensor<f16>,     // [P, HIDDEN]
-    merger_h32: Tensor<f32>, // [N, MERGER_HIDDEN]
-    merger_h16: Tensor<f16>, // [N, MERGER_HIDDEN]
-    out: Tensor<f32>,     // [N, TEXT_HIDDEN]
+    ctx: Arc<Context>,
+    patches: Slot,    // [P, PATCH_LEN] f16
+    pos: Slot,        // [S, HIDDEN] f32
+    cos: Slot,        // [S, 32] f32
+    sin: Slot,        // [S, 32] f32
+    x_a: Slot,        // [S, HIDDEN] f32
+    x_b: Slot,        // [S, HIDDEN] f32
+    y16: Slot,        // [S, HIDDEN] f16
+    qkv: Slot,        // [S, 3 * HIDDEN] f32
+    q16: Slot,        // [S, HEADS, HEAD_DIM] f16
+    k16: Slot,        // [HEADS, S, HEAD_DIM] f16
+    v16: Slot,        // [HEADS, S, HEAD_DIM] f16
+    att: Slot,        // [S, HEADS, HEAD_DIM] f16
+    o: Slot,          // [S, HIDDEN] f32
+    h32: Slot,        // [S, INTERMEDIATE] f32
+    h16: Slot,        // [S, INTERMEDIATE] f16
+    z16: Slot,        // [P, HIDDEN] f16
+    merger_h32: Slot, // [N, MERGER_HIDDEN] f32
+    merger_h16: Slot, // [N, MERGER_HIDDEN] f16
+    out: Slot,        // [N, TEXT_HIDDEN] f32
+    /// The allocation holding the slots that did not fit in the borrowed
+    /// regions (none when they all fit).
+    _own: Option<Tensor<u8>>,
+    borrowed: usize,
+    owned: usize,
+}
+
+const SLOT_ALIGN: usize = 256;
+
+/// Bytes of each slot, in [`Scratch`] field order.
+fn slot_sizes(max_tokens: usize) -> [usize; 19] {
+    let n = max_tokens;
+    let p = n * super::vision::PATCHES_PER_TOKEN;
+    let s = p + 1;
+    [
+        p * PATCH_LEN * 2,
+        s * HIDDEN * 4,
+        s * 32 * 4,
+        s * 32 * 4,
+        s * HIDDEN * 4,
+        s * HIDDEN * 4,
+        s * HIDDEN * 2,
+        s * 3 * HIDDEN * 4,
+        s * HIDDEN * 2,
+        s * HIDDEN * 2,
+        s * HIDDEN * 2,
+        s * HIDDEN * 2,
+        s * HIDDEN * 4,
+        s * INTERMEDIATE * 4,
+        s * INTERMEDIATE * 2,
+        p * HIDDEN * 2,
+        n * MERGER_HIDDEN * 4,
+        n * MERGER_HIDDEN * 2,
+        n * TEXT_HIDDEN * 4,
+    ]
+}
+
+/// First-fit-decreasing placement of `sizes` into `regions` (`(ptr,
+/// bytes)`), each slot `SLOT_ALIGN`-aligned. `None`: no room left.
+fn place_slots(sizes: &[usize], regions: &[(u64, usize)]) -> Vec<Option<u64>> {
+    let mut used: Vec<usize> = vec![0; regions.len()];
+    let mut out = vec![None; sizes.len()];
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+    for i in order {
+        for (r, &(ptr, bytes)) in regions.iter().enumerate() {
+            // Align the absolute address, not just the offset.
+            let start = ((ptr as usize + used[r]).next_multiple_of(SLOT_ALIGN)) - ptr as usize;
+            if start + sizes[i] <= bytes {
+                out[i] = Some(ptr + start as u64);
+                used[r] = start + sizes[i];
+                break;
+            }
+        }
+    }
+    out
 }
 
 impl Scratch {
-    fn alloc(stream: &Arc<Stream>, max_tokens: usize) -> Result<Self> {
-        let n = max_tokens;
-        let p = n * super::vision::PATCHES_PER_TOKEN;
-        let s = p + 1;
-        let f32s = |len: usize| -> Result<Tensor<f32>> {
-            api::zeros::<f32>(&[len]).sync_on(stream).map_err(|e| anyhow::anyhow!("alloc {len} f32: {e:?}"))
+    /// Places the slots in `regions`, allocating one buffer for the rest.
+    fn new(stream: &Arc<Stream>, max_tokens: usize, regions: &[(u64, usize)]) -> Result<Self> {
+        let sizes = slot_sizes(max_tokens);
+        let mut placed = place_slots(&sizes, regions);
+        let borrowed: usize = sizes.iter().zip(&placed).filter(|(_, p)| p.is_some()).map(|(s, _)| s).sum();
+        let rest: Vec<usize> = sizes.iter().zip(&placed).map(|(&s, p)| if p.is_some() { 0 } else { s }).collect();
+        let owned_bytes: usize = rest.iter().map(|s| s.next_multiple_of(SLOT_ALIGN)).sum();
+        let own = if owned_bytes > 0 {
+            let t = api::zeros::<u8>(&[owned_bytes])
+                .sync_on(stream)
+                .map_err(|e| anyhow::anyhow!("alloc {owned_bytes} B of encoder scratch: {e:?}"))?;
+            let here = place_slots(&rest, &[(dptr(&t), owned_bytes)]);
+            for (p, h) in placed.iter_mut().zip(here) {
+                if p.is_none() {
+                    *p = h;
+                }
+            }
+            Some(t)
+        } else {
+            None
         };
-        let f16s = |len: usize| -> Result<Tensor<f16>> {
-            api::zeros::<f16>(&[len]).sync_on(stream).map_err(|e| anyhow::anyhow!("alloc {len} f16: {e:?}"))
-        };
+        let slot = |i: usize| Slot { ptr: placed[i].expect("every slot placed"), bytes: sizes[i] };
         Ok(Self {
-            patches: f16s(p * PATCH_LEN)?,
-            pos: f32s(s * HIDDEN)?,
-            cos: f32s(s * 32)?,
-            sin: f32s(s * 32)?,
-            x_a: f32s(s * HIDDEN)?,
-            x_b: f32s(s * HIDDEN)?,
-            y16: f16s(s * HIDDEN)?,
-            qkv: f32s(s * 3 * HIDDEN)?,
-            q16: f16s(s * HIDDEN)?,
-            k16: f16s(s * HIDDEN)?,
-            v16: f16s(s * HIDDEN)?,
-            att: f16s(s * HIDDEN)?,
-            o: f32s(s * HIDDEN)?,
-            h32: f32s(s * INTERMEDIATE)?,
-            h16: f16s(s * INTERMEDIATE)?,
-            z16: f16s(p * HIDDEN)?,
-            merger_h32: f32s(n * MERGER_HIDDEN)?,
-            merger_h16: f16s(n * MERGER_HIDDEN)?,
-            out: f32s(n * TEXT_HIDDEN)?,
+            ctx: stream.context().clone(),
+            patches: slot(0),
+            pos: slot(1),
+            cos: slot(2),
+            sin: slot(3),
+            x_a: slot(4),
+            x_b: slot(5),
+            y16: slot(6),
+            qkv: slot(7),
+            q16: slot(8),
+            k16: slot(9),
+            v16: slot(10),
+            att: slot(11),
+            o: slot(12),
+            h32: slot(13),
+            h16: slot(14),
+            z16: slot(15),
+            merger_h32: slot(16),
+            merger_h16: slot(17),
+            out: slot(18),
+            _own: own,
+            borrowed,
+            owned: owned_bytes,
         })
     }
-}
 
-/// A contiguous `shape` view of the start of `buf`.
-///
-/// SAFETY: `buf` must outlive every use of the view, and at most one view of
-/// a buffer may be live at a time (each encode makes one per buffer and
-/// synchronizes before returning).
-unsafe fn view<T: cutile::DType>(buf: &Tensor<T>, shape: &[usize]) -> Tensor<T> {
-    assert!(shape.iter().product::<usize>() <= buf.size(), "view {shape:?} exceeds its buffer");
-    let shape: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
-    let mut strides = vec![1i32; shape.len()];
-    for i in (0..shape.len().saturating_sub(1)).rev() {
-        strides[i] = strides[i + 1] * shape[i + 1];
+    /// A contiguous `shape` view of `slot`.
+    ///
+    /// SAFETY: the slot's memory must be valid and unused by anyone else for
+    /// every use of the view, and at most one view of a slot may be live at
+    /// a time (each encode makes one per slot and synchronizes before
+    /// returning).
+    unsafe fn view<T: cutile::DType>(&self, slot: Slot, shape: &[usize]) -> Tensor<T> {
+        assert!(shape.iter().product::<usize>() * size_of::<T>() <= slot.bytes, "view {shape:?} exceeds its slot");
+        let shape: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+        let mut strides = vec![1i32; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        unsafe { Tensor::borrow_raw_parts(slot.ptr, self.ctx.clone(), shape, strides) }
     }
-    unsafe { Tensor::borrow_raw_parts(dptr(buf), buf.context().clone(), shape, strides) }
 }
 
-/// Uploads `host` into the start of `buf` (async; the caller synchronizes
-/// before `host` is dropped).
-fn upload<T: cutile::DType>(stream: &Arc<Stream>, buf: &Tensor<T>, host: &[T]) -> Result<()> {
-    ensure!(host.len() <= buf.size(), "upload of {} exceeds its buffer", host.len());
-    unsafe { memcpy_htod_async(dptr(buf), host.as_ptr(), host.len(), stream) }
+/// Uploads `host` into `slot` (async; the caller synchronizes before `host`
+/// is dropped).
+fn upload<T: cutile::DType>(stream: &Arc<Stream>, slot: Slot, host: &[T]) -> Result<()> {
+    ensure!(host.len() * size_of::<T>() <= slot.bytes, "upload of {} exceeds its slot", host.len());
+    unsafe { memcpy_htod_async(slot.ptr, host.as_ptr(), host.len(), stream) }
         .map_err(|e| anyhow::anyhow!("H2D upload failed: {e:?}"))
 }
 
@@ -365,14 +447,17 @@ pub struct VisionEncoder {
     max_tokens: usize,
     eps: f32,
     weights: Weights,
-    scratch: Scratch,
+    /// Activation buffers; placed by [`Self::attach_scratch`], or by the
+    /// first encode in buffers of its own.
+    scratch: Option<Scratch>,
     // Zero bias for the merger's gelu (projector_bias = false).
     zero_bias_4k: Arc<Tensor<f16>>,
 }
 
 impl VisionEncoder {
-    /// Load vision weights for `model_dir` and allocate the scratch buffers.
-    /// `max_tokens` bounds the LM token count per image.
+    /// Load vision weights for `model_dir`. `max_tokens` bounds the LM token
+    /// count per image. The activation buffers come later: borrowed with
+    /// [`Self::attach_scratch`], else allocated by the first encode.
     pub fn load(model_dir: &Path, max_tokens: usize) -> Result<Self> {
         let device = Context::new(0).map_err(|e| anyhow::anyhow!("CUDA init failed: {e:?}"))?;
         let stream = device
@@ -380,7 +465,6 @@ impl VisionEncoder {
             .map_err(|e| anyhow::anyhow!("stream creation failed: {e:?}"))?;
 
         let weights = load_weights(model_dir, &stream)?;
-        let scratch = Scratch::alloc(&stream, max_tokens)?;
 
         let zero_bias_4k = Arc::new(
             api::zeros::<f16>(&[MERGER_HIDDEN])
@@ -393,9 +477,25 @@ impl VisionEncoder {
             max_tokens,
             eps: 1e-5,
             weights,
-            scratch,
+            scratch: None,
             zero_bias_4k,
         })
+    }
+
+    /// Places the activation buffers in `regions` (`(device ptr, bytes)`,
+    /// e.g. the language engine's idle prefill scratch), allocating one
+    /// buffer for what does not fit. Returns (bytes borrowed, bytes
+    /// allocated).
+    ///
+    /// # Safety
+    /// The regions must stay allocated for the encoder's life, and nothing
+    /// else may use them while an encode call runs (each call ends
+    /// synchronized). Their contents are clobbered.
+    pub unsafe fn attach_scratch(&mut self, regions: &[(u64, usize)]) -> Result<(usize, usize)> {
+        let sc = Scratch::new(&self.stream, self.max_tokens, regions)?;
+        let r = (sc.borrowed, sc.owned);
+        self.scratch = Some(sc);
+        Ok(r)
     }
 }
 
@@ -496,36 +596,41 @@ impl VisionEncoder {
             prepared.patches.len(),
             p * PATCH_LEN
         );
+        if self.scratch.is_none() {
+            // SAFETY: no borrowed regions.
+            unsafe { self.attach_scratch(&[])? };
+        }
         // SAFETY (every `view` below): views of `self.scratch`, one per
-        // buffer, all dead (or synchronized) before this returns.
-        let sc = &self.scratch;
+        // slot, all dead (or synchronized) before this returns; borrowed
+        // regions are ours during an encode (`attach_scratch`).
+        let sc = self.scratch.as_ref().expect("attached above");
 
         // --- Upload per-image host data -------------------------------------
         let pos_base_vec = pos_base(&self.weights.pos_table, &self.weights.cls, rows, cols);
         let (cos, sin) = rope_tables(rows, cols);
-        upload(&stream, &sc.patches, &prepared.patches)?;
-        upload(&stream, &sc.pos, &pos_base_vec)?;
-        upload(&stream, &sc.cos, &cos)?;
-        upload(&stream, &sc.sin, &sin)?;
+        upload(&stream, sc.patches, &prepared.patches)?;
+        upload(&stream, sc.pos, &pos_base_vec)?;
+        upload(&stream, sc.cos, &cos)?;
+        upload(&stream, sc.sin, &sin)?;
         // The host vectors must outlive the async copies.
         stream.synchronize().map_err(|e| anyhow::anyhow!("upload sync failed: {e:?}"))?;
         drop((pos_base_vec, cos, sin));
-        let patches = unsafe { view(&sc.patches, &[p, PATCH_LEN]) };
-        let pos_dev = unsafe { view(&sc.pos, &[s, HIDDEN]) };
-        let cos_dev = unsafe { view(&sc.cos, &[s, 32]) };
-        let sin_dev = unsafe { view(&sc.sin, &[s, 32]) };
+        let patches = unsafe { sc.view::<f16>(sc.patches, &[p, PATCH_LEN]) };
+        let pos_dev = unsafe { sc.view::<f32>(sc.pos, &[s, HIDDEN]) };
+        let cos_dev = unsafe { sc.view::<f32>(sc.cos, &[s, 32]) };
+        let sin_dev = unsafe { sc.view::<f32>(sc.sin, &[s, 32]) };
 
         // --- Buffers (exact per-image shapes over the scratch) --------------
-        let mut x_a = unsafe { view(&sc.x_a, &[s, HIDDEN]) };
-        let mut x_b = unsafe { view(&sc.x_b, &[s, HIDDEN]) };
-        let mut y16 = unsafe { view(&sc.y16, &[s, HIDDEN]) };
-        let qkv = unsafe { view(&sc.qkv, &[s, 48, 64]) };
-        let mut q16 = unsafe { view(&sc.q16, &[s, HEADS, HEAD_DIM]) };
-        let mut k16 = unsafe { view(&sc.k16, &[HEADS, s, HEAD_DIM]) };
-        let mut v16 = unsafe { view(&sc.v16, &[HEADS, s, HEAD_DIM]) };
-        let o = unsafe { view(&sc.o, &[s, HIDDEN]) };
-        let h32 = unsafe { view(&sc.h32, &[s, INTERMEDIATE]) };
-        let mut h16 = unsafe { view(&sc.h16, &[s, INTERMEDIATE]) };
+        let mut x_a = unsafe { sc.view::<f32>(sc.x_a, &[s, HIDDEN]) };
+        let mut x_b = unsafe { sc.view::<f32>(sc.x_b, &[s, HIDDEN]) };
+        let mut y16 = unsafe { sc.view::<f16>(sc.y16, &[s, HIDDEN]) };
+        let qkv = unsafe { sc.view::<f32>(sc.qkv, &[s, 48, 64]) };
+        let mut q16 = unsafe { sc.view::<f16>(sc.q16, &[s, HEADS, HEAD_DIM]) };
+        let mut k16 = unsafe { sc.view::<f16>(sc.k16, &[HEADS, s, HEAD_DIM]) };
+        let mut v16 = unsafe { sc.view::<f16>(sc.v16, &[HEADS, s, HEAD_DIM]) };
+        let o = unsafe { sc.view::<f32>(sc.o, &[s, HIDDEN]) };
+        let h32 = unsafe { sc.view::<f32>(sc.h32, &[s, INTERMEDIATE]) };
+        let mut h16 = unsafe { sc.view::<f16>(sc.h16, &[s, INTERMEDIATE]) };
 
         // --- Patch GEMM: x_a rows 1..=p = patch_w @ patches^T ----------------
         {
@@ -574,11 +679,11 @@ impl VisionEncoder {
             host_dump.push(("pre_ln".to_string(), data));
         }
 
-        let mut att = unsafe { view(&sc.att, &[s, HEADS, HEAD_DIM]) };
-        let mut z16 = unsafe { view(&sc.z16, &[p, HIDDEN]) };
-        let merger_h32 = unsafe { view(&sc.merger_h32, &[n_tokens, MERGER_HIDDEN]) };
-        let mut merger_h16 = unsafe { view(&sc.merger_h16, &[n_tokens, MERGER_HIDDEN]) };
-        let out = unsafe { view(&sc.out, &[n_tokens, TEXT_HIDDEN]) };
+        let mut att = unsafe { sc.view::<f16>(sc.att, &[s, HEADS, HEAD_DIM]) };
+        let mut z16 = unsafe { sc.view::<f16>(sc.z16, &[p, HIDDEN]) };
+        let merger_h32 = unsafe { sc.view::<f32>(sc.merger_h32, &[n_tokens, MERGER_HIDDEN]) };
+        let mut merger_h16 = unsafe { sc.view::<f16>(sc.merger_h16, &[n_tokens, MERGER_HIDDEN]) };
+        let out = unsafe { sc.view::<f32>(sc.out, &[n_tokens, TEXT_HIDDEN]) };
 
         let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
         let even_k: i32 = if s % FMHA_BN == 0 { 1 } else { 0 };
@@ -839,4 +944,36 @@ const FMHA_LAT: usize = 2;
 /// Raw device pointer for a tensor.
 fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
     t.device_pointer().cu_deviceptr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_place_aligned_without_overlap() {
+        let sizes = [1000, 300, 5000, 256, 700];
+        // Region 1 starts unaligned; region 2 is too small for the largest.
+        let regions = [(0x1_0010u64, 6000usize), (0x9_0000, 4000)];
+        let placed = place_slots(&sizes, &regions);
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (i, p) in placed.iter().enumerate() {
+            let p = p.expect("all fit");
+            assert_eq!(p % SLOT_ALIGN as u64, 0);
+            let r = regions.iter().find(|&&(b, n)| p >= b && p + sizes[i] as u64 <= b + n as u64);
+            assert!(r.is_some(), "slot {i} outside every region");
+            spans.push((p, p + sizes[i] as u64));
+        }
+        spans.sort();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "overlap: {spans:?}");
+        // Nothing fits in an empty region list; a too-big slot is left out.
+        assert!(place_slots(&sizes, &[]).iter().all(Option::is_none));
+        assert_eq!(place_slots(&[10_000], &regions), vec![None]);
+    }
+
+    #[test]
+    fn slot_sizes_at_the_default_cap() {
+        let total: usize = slot_sizes(1024).iter().sum();
+        assert!((290 << 20..310 << 20).contains(&total), "{total}");
+    }
 }

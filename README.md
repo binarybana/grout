@@ -269,7 +269,7 @@ Inkling-only environment variables:
 | `GROUT_SERVER_PREFIX_SNAPSHOT` | on | `grout-server`: a pinned snapshot at the end of a prompt's leading system messages (system prompt + tool declarations), so a new session of the same agent (or a sub-agent) resumes there instead of re-prefilling them; splits the first such prefill (>= 512 tokens) there; `0` off |
 | `GROUT_INKLING_EAGER_BACKUP` | on | Copy the newest (and the pinned) snapshot's sliding-ring rows to pinned host memory on a side stream when a generation ends, so the next prompt's prefill doesn't stop for the ~7 ms copy when it wraps the rings past them; `0`: copy only when needed, on the main stream |
 | `GROUT_SERVER_PARALLEL_ENCODE` | on | `grout-server`: encode long new prompt segments in ~4 KiB pieces cut at line starts in parallel (exact for the Inkling pre-tokenizer; checked against the tokenizer's config at start); `0` encodes each segment whole |
-| `GROUT_IMAGE_MAX_TOKENS` | `1024` | `grout-server --image`: most prompt tokens one image may take (one per 40x40 pixels); larger images are downscaled to fit. Also sizes the encoder's activation buffers at start |
+| `GROUT_IMAGE_MAX_TOKENS` | `1024` | `grout-server --image`: most prompt tokens one image may take (one per 40x40 pixels); larger images are downscaled to fit. Also sizes the encoder's activations (borrowed from the prefill scratch) |
 
 ### Speculative decoding (DSpark, on by default)
 
@@ -405,10 +405,12 @@ thanks to the sliding-window rings).
   a 400). Each image costs one prompt token per 40x40 pixels; larger images are
   downscaled to fit `GROUT_IMAGE_MAX_TOKENS` (default 1024 tokens, about
   1280x1280). The vision encoder (23-layer ViT + merger, `src/inkling/vision*.rs`)
-  runs on the engine thread before the prefill and takes about 0.9 GiB of device
-  memory (weights plus activations for the largest image), allocated before the
-  KV caches: near the memory limit that is about 55K fewer tokens of
-  `--max-seq-len` (about 45K with DSpark on). The prefix cache keys images by
+  runs on the engine thread before the prefill. Its weights take 0.6 GiB of device
+  memory, allocated before the KV caches: near the memory limit that is about
+  38K fewer tokens of `--max-seq-len` (about 30K with DSpark on). Its activations
+  (~300 MiB at the default cap) live in the engine's prefill scratch, idle
+  between requests; whatever does not fit there (a small `--prefill-chunk`) gets
+  its own allocation, logged at start. The prefix cache keys images by
   content: a follow-up turn neither decodes nor re-encodes the images it already
   holds, and a changed image re-prefills from before it. Without `--image`,
   requests with image parts are rejected with a 400.

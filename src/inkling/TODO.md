@@ -110,8 +110,7 @@ Features and capacity:
   ~1 s of tokenizer + CUDA init before the load.
 - Image input (`--image`, History "Image input"): http(s) image URLs
   (data URLs only today); the Hugging Face `{"type": "image", "image": url}`
-  part form; the encoder's ~0.3 GiB of activations could borrow the prefill
-  scratch instead (it runs before the prefill); a faster encoder (unfused
+  part form; a faster encoder (unfused
   f32 glue between cuBLAS GEMMs); the golden test prints the per-stage
   errors but asserts only the pooler gates; no engine-level regression test
   for a changed image without a snapshot (needs the full model).
@@ -1929,9 +1928,13 @@ golden files in `~/.cache/grout/vision_ref/`):
   S = 5 / 64 / 77 / 769.
 - `examples/inkling_image_check.rs --embeds-from`: teacher-forced against
   the reference embeddings, mean KL 1e-5, same top-1 at all 16 steps.
-- At the 1024-token cap (S = 4097) a prompt takes 0.13 s. The encoder holds
-  0.91 GiB (weights plus activations sized for the cap), allocated before
-  the KV caches.
+- At the 1024-token cap (S = 4097) a prompt takes 0.13 s. The encoder's
+  weights take 0.60 GiB, allocated before the KV caches. Its activations
+  (299 MiB at the cap) are placed in the engine's idle scratch
+  (`InklingEngine::idle_scratch`: `expert_out`, the MoE hidden plane, the
+  attention-side projection buffers; 0 MiB of own allocation at chunk 4096
+  and 2048). With `--deterministic`, text answers after image requests are
+  byte-identical to a text-only server at both chunk sizes.
 
 Bugs found in review (fixed):
 - `reset()` cleared the request's pending images. `resume` resets when a

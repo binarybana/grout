@@ -113,8 +113,10 @@ fn load(cfg: &WorkerConfig) -> Result<(InklingEngine, Option<VisionEncoder>)> {
     // left.
     let mut encoder = None;
     if cfg.image {
-        // `cuMemGetInfo` needs a current context on this thread (held for
-        // the measurement: the encoder retains the same primary context).
+        // Weights only here; the activations go in the engine's idle prefill
+        // scratch below. `cuMemGetInfo` needs a current context on this
+        // thread (held for the measurement: the encoder retains the same
+        // primary context).
         let ctx = cutile::cuda_core::Context::new(0).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
         let _ = ctx.bind_to_thread();
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
@@ -133,6 +135,18 @@ fn load(cfg: &WorkerConfig) -> Result<(InklingEngine, Option<VisionEncoder>)> {
     // waits for it so it finds them in cuTile's cache.
     let mut engine = InklingEngine::load_with_kv(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, cfg.kv_dtype)?;
     let mtp = engine.load_mtp_mode(cfg.mtp)?;
+    if let Some(enc) = encoder.as_mut() {
+        // SAFETY: the engine outlives the encoder (both live on this
+        // thread for the server's life), and images are encoded only
+        // between engine calls, which end synchronized (`run_job`).
+        let (borrowed, owned) = unsafe { enc.attach_scratch(&engine.idle_scratch())? };
+        let mib = |b: usize| b as f64 / (1u64 << 20) as f64;
+        eprintln!(
+            "grout-server: vision encoder activations: {:.0} MiB in the engine's prefill scratch, {:.0} MiB allocated",
+            mib(borrowed),
+            mib(owned)
+        );
+    }
     if cfg.deterministic {
         engine.set_deterministic(true);
     }
