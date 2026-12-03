@@ -1,4 +1,4 @@
-//! Vision-encoder non-causal attention test (PLAN phase 3a).
+//! Vision-encoder non-causal attention test and golden encoder test.
 //!
 //! Runs `fmha_prefill_causal_mapped` with CAUSAL=0 (the vision encoder's
 //! attention) on synthetic f16 Q/K/V and compares to a host f64 softmax
@@ -267,7 +267,7 @@ fn encode_golden() -> Result<()> {
         }
         eprintln!("  pooler:     rel-L2 {:.3e}  min row cos {:.6}", rel_l2(&dump.pooler_output, &golden_pooler), min_row_cosine(&dump.pooler_output, &golden_pooler, n, text_hidden));
 
-        // gates (PLAN §4.3)
+        // gates
         let l2_pooler = rel_l2(&dump.pooler_output, &golden_pooler);
         let cos_pooler = min_row_cosine(&dump.pooler_output, &golden_pooler, n, text_hidden);
         eprintln!("  -> gates: pooler cosine >= 0.999 ({cos_pooler:.6}), rel-L2 < 3e-2 ({l2_pooler:.3e})");

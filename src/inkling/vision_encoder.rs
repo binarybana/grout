@@ -1,7 +1,8 @@
-//! Host-side vision encoder for Inkling-2-Mini (PLAN §4.3).
+//! Host-side vision encoder for Inkling-2-Mini (spec: src/inkling/TODO.md, History "Image input").
 //!
 //! Loads the vision weights from a bf16 checkpoint, allocates the
-//! activation buffers once, and runs a single preprocessed image through:
+//! activation buffers once (sized for `max_tokens`; each image borrows
+//! exact-shape views of them), and runs a single preprocessed image through:
 //!
 //! ```text
 //! patches [P,1200] f16 --patch GEMM--> x[1..=P] f32
@@ -29,7 +30,7 @@ use cutile::api::{self, DeviceOpReshape};
 use cutile::core::{bf16, f16};
 use crate::kernels::fmha_prefill_causal_mapped;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext, value};
-use cutile::cuda_core::{Context, Stream};
+use cutile::cuda_core::{Context, Stream, memcpy_dtod_async, memcpy_htod_async};
 use cutile::tensor::{IntoPartition, PartitionMut, Reshape, Tensor, ToHostVec};
 use cutile::tile_kernel::TileKernel;
 use memmap2::{Mmap, MmapOptions};
@@ -275,6 +276,88 @@ fn host_copy_f32(t: &Tensor<f32>, stream: &Arc<Stream>) -> Result<Vec<f32>> {
         .map_err(|e| anyhow::anyhow!("D2H copy failed: {e:?}"))
 }
 
+/// Every per-image device buffer, allocated once for `max_tokens` (flat;
+/// see [`view`]) so an image request allocates nothing but its output.
+struct Scratch {
+    patches: Tensor<f16>, // [P, PATCH_LEN]
+    pos: Tensor<f32>,     // [S, HIDDEN]
+    cos: Tensor<f32>,     // [S, 32]
+    sin: Tensor<f32>,     // [S, 32]
+    x_a: Tensor<f32>,     // [S, HIDDEN]
+    x_b: Tensor<f32>,     // [S, HIDDEN]
+    y16: Tensor<f16>,     // [S, HIDDEN]
+    qkv: Tensor<f32>,     // [S, 3 * HIDDEN]
+    q16: Tensor<f16>,     // [S, HEADS, HEAD_DIM]
+    k16: Tensor<f16>,     // [HEADS, S, HEAD_DIM]
+    v16: Tensor<f16>,     // [HEADS, S, HEAD_DIM]
+    att: Tensor<f16>,     // [S, HEADS, HEAD_DIM]
+    o: Tensor<f32>,       // [S, HIDDEN]
+    h32: Tensor<f32>,     // [S, INTERMEDIATE]
+    h16: Tensor<f16>,     // [S, INTERMEDIATE]
+    z16: Tensor<f16>,     // [P, HIDDEN]
+    merger_h32: Tensor<f32>, // [N, MERGER_HIDDEN]
+    merger_h16: Tensor<f16>, // [N, MERGER_HIDDEN]
+    out: Tensor<f32>,     // [N, TEXT_HIDDEN]
+}
+
+impl Scratch {
+    fn alloc(stream: &Arc<Stream>, max_tokens: usize) -> Result<Self> {
+        let n = max_tokens;
+        let p = n * super::vision::PATCHES_PER_TOKEN;
+        let s = p + 1;
+        let f32s = |len: usize| -> Result<Tensor<f32>> {
+            api::zeros::<f32>(&[len]).sync_on(stream).map_err(|e| anyhow::anyhow!("alloc {len} f32: {e:?}"))
+        };
+        let f16s = |len: usize| -> Result<Tensor<f16>> {
+            api::zeros::<f16>(&[len]).sync_on(stream).map_err(|e| anyhow::anyhow!("alloc {len} f16: {e:?}"))
+        };
+        Ok(Self {
+            patches: f16s(p * PATCH_LEN)?,
+            pos: f32s(s * HIDDEN)?,
+            cos: f32s(s * 32)?,
+            sin: f32s(s * 32)?,
+            x_a: f32s(s * HIDDEN)?,
+            x_b: f32s(s * HIDDEN)?,
+            y16: f16s(s * HIDDEN)?,
+            qkv: f32s(s * 3 * HIDDEN)?,
+            q16: f16s(s * HIDDEN)?,
+            k16: f16s(s * HIDDEN)?,
+            v16: f16s(s * HIDDEN)?,
+            att: f16s(s * HIDDEN)?,
+            o: f32s(s * HIDDEN)?,
+            h32: f32s(s * INTERMEDIATE)?,
+            h16: f16s(s * INTERMEDIATE)?,
+            z16: f16s(p * HIDDEN)?,
+            merger_h32: f32s(n * MERGER_HIDDEN)?,
+            merger_h16: f16s(n * MERGER_HIDDEN)?,
+            out: f32s(n * TEXT_HIDDEN)?,
+        })
+    }
+}
+
+/// A contiguous `shape` view of the start of `buf`.
+///
+/// SAFETY: `buf` must outlive every use of the view, and at most one view of
+/// a buffer may be live at a time (each encode makes one per buffer and
+/// synchronizes before returning).
+unsafe fn view<T: cutile::DType>(buf: &Tensor<T>, shape: &[usize]) -> Tensor<T> {
+    assert!(shape.iter().product::<usize>() <= buf.size(), "view {shape:?} exceeds its buffer");
+    let shape: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
+    let mut strides = vec![1i32; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1] * shape[i + 1];
+    }
+    unsafe { Tensor::borrow_raw_parts(dptr(buf), buf.context().clone(), shape, strides) }
+}
+
+/// Uploads `host` into the start of `buf` (async; the caller synchronizes
+/// before `host` is dropped).
+fn upload<T: cutile::DType>(stream: &Arc<Stream>, buf: &Tensor<T>, host: &[T]) -> Result<()> {
+    ensure!(host.len() <= buf.size(), "upload of {} exceeds its buffer", host.len());
+    unsafe { memcpy_htod_async(dptr(buf), host.as_ptr(), host.len(), stream) }
+        .map_err(|e| anyhow::anyhow!("H2D upload failed: {e:?}"))
+}
+
 /// Host-side image preprocessing plus torch-free weight loading and the
 /// 23-layer GPU forward pass. Not reentrant.
 pub struct VisionEncoder {
@@ -282,6 +365,7 @@ pub struct VisionEncoder {
     max_tokens: usize,
     eps: f32,
     weights: Weights,
+    scratch: Scratch,
     // Zero bias for the merger's gelu (projector_bias = false).
     zero_bias_4k: Arc<Tensor<f16>>,
 }
@@ -296,6 +380,7 @@ impl VisionEncoder {
             .map_err(|e| anyhow::anyhow!("stream creation failed: {e:?}"))?;
 
         let weights = load_weights(model_dir, &stream)?;
+        let scratch = Scratch::alloc(&stream, max_tokens)?;
 
         let zero_bias_4k = Arc::new(
             api::zeros::<f16>(&[MERGER_HIDDEN])
@@ -308,6 +393,7 @@ impl VisionEncoder {
             max_tokens,
             eps: 1e-5,
             weights,
+            scratch,
             zero_bias_4k,
         })
     }
@@ -318,7 +404,8 @@ impl VisionEncoder {
     /// `[num_tokens, TEXT_HIDDEN]` f32 (flattened `[num_tokens * TEXT_HIDDEN]`).
     pub fn encode(&mut self, prepared: &PreparedImage) -> Result<Vec<f32>> {
         let mut sink = Vec::new();
-        self.encode_inner(prepared, false, &mut sink)
+        let out = self.encode_inner(prepared, false, &mut sink)?;
+        out.to_host_vec().sync_on(&self.stream).map_err(|e| anyhow::anyhow!("out D2H failed: {e:?}"))
     }
 
     /// Uploads `rows` rows of f32 (`rows * TEXT_HIDDEN` values) as a device
@@ -338,8 +425,18 @@ impl VisionEncoder {
     /// tensor `[num_tokens, TEXT_HIDDEN]`. This is the form the engine's
     /// image injection consumes.
     pub fn encode_device(&mut self, prepared: &PreparedImage) -> Result<Arc<Tensor<f32>>> {
-        let host = self.encode(prepared)?;
-        self.tensor_from_host(host, prepared.num_tokens())
+        let mut sink = Vec::new();
+        let out = self.encode_inner(prepared, false, &mut sink)?;
+        let n = prepared.num_tokens();
+        // Its own copy: the scratch output is overwritten by the next image.
+        let dev = api::zeros::<f32>(&[n, TEXT_HIDDEN])
+            .sync_on(&self.stream)
+            .map_err(|e| anyhow::anyhow!("alloc pooler output: {e:?}"))?;
+        unsafe { memcpy_dtod_async::<u8>(dptr(&dev), dptr(&out), n * TEXT_HIDDEN * 4, &self.stream) }
+            .map_err(|e| anyhow::anyhow!("pooler output D2D failed: {e:?}"))?;
+        // The engine reads it on its own stream.
+        self.stream.synchronize().map_err(|e| anyhow::anyhow!("encoder sync failed: {e:?}"))?;
+        Ok(Arc::new(dev))
     }
 
     /// Like `encode`, but also returns the per-stage intermediates:
@@ -348,7 +445,8 @@ impl VisionEncoder {
     /// test.
     pub fn encode_with_dump(&mut self, prepared: &PreparedImage) -> Result<VisionDump> {
         let mut sink = Vec::new();
-        let pooler_output = self.encode_inner(prepared, true, &mut sink)?;
+        let out = self.encode_inner(prepared, true, &mut sink)?;
+        let pooler_output = out.to_host_vec().sync_on(&self.stream).map_err(|e| anyhow::anyhow!("out D2H failed: {e:?}"))?;
         let mut embeddings = vec![];
         let mut pre_ln = vec![];
         let mut layers = Vec::new();
@@ -369,15 +467,16 @@ impl VisionEncoder {
         })
     }
 
-    /// The full encode pipeline. When `with_dump` is set, pushes the named
-    /// host-side stage tensors into `host_dump` (each a copy of the stream at
-    /// that point).
+    /// The full encode pipeline; returns a view of the scratch output
+    /// `[num_tokens, TEXT_HIDDEN]` (valid until the next encode). When
+    /// `with_dump` is set, pushes the named host-side stage tensors into
+    /// `host_dump` (each a copy of the stream at that point).
     fn encode_inner(
         &mut self,
         prepared: &PreparedImage,
         with_dump: bool,
         host_dump: &mut Vec<(String, Vec<f32>)>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Tensor<f32>> {
         let rows = prepared.rows;
         let cols = prepared.cols;
         let n_tokens = prepared.num_tokens();
@@ -391,48 +490,42 @@ impl VisionEncoder {
         let stream = self.stream.clone();
         let ctx = ExecutionContext::new(stream.clone());
 
+        ensure!(
+            prepared.patches.len() == p * PATCH_LEN,
+            "image has {} patch values, expected {}",
+            prepared.patches.len(),
+            p * PATCH_LEN
+        );
+        // SAFETY (every `view` below): views of `self.scratch`, one per
+        // buffer, all dead (or synchronized) before this returns.
+        let sc = &self.scratch;
+
         // --- Upload per-image host data -------------------------------------
-        let patches = api::copy_host_vec_to_device(&Arc::new(prepared.patches.clone()))
-            .reshape(&[p, PATCH_LEN])
-            .sync_on(&stream)
-            .map_err(|e| anyhow::anyhow!("patches H2D failed: {e:?}"))?;
         let pos_base_vec = pos_base(&self.weights.pos_table, &self.weights.cls, rows, cols);
-        let pos_dev = api::copy_host_vec_to_device(&Arc::new(pos_base_vec))
-            .reshape(&[s, HIDDEN])
-            .sync_on(&stream)
-            .map_err(|e| anyhow::anyhow!("pos_base H2D failed: {e:?}"))?;
         let (cos, sin) = rope_tables(rows, cols);
-        let cos_dev = api::copy_host_vec_to_device(&Arc::new(cos))
-            .reshape(&[s, 32])
-            .sync_on(&stream)
-            .map_err(|e| anyhow::anyhow!("cos H2D failed: {e:?}"))?;
-        let sin_dev = api::copy_host_vec_to_device(&Arc::new(sin))
-            .reshape(&[s, 32])
-            .sync_on(&stream)
-            .map_err(|e| anyhow::anyhow!("sin H2D failed: {e:?}"))?;
+        upload(&stream, &sc.patches, &prepared.patches)?;
+        upload(&stream, &sc.pos, &pos_base_vec)?;
+        upload(&stream, &sc.cos, &cos)?;
+        upload(&stream, &sc.sin, &sin)?;
+        // The host vectors must outlive the async copies.
+        stream.synchronize().map_err(|e| anyhow::anyhow!("upload sync failed: {e:?}"))?;
+        drop((pos_base_vec, cos, sin));
+        let patches = unsafe { view(&sc.patches, &[p, PATCH_LEN]) };
+        let pos_dev = unsafe { view(&sc.pos, &[s, HIDDEN]) };
+        let cos_dev = unsafe { view(&sc.cos, &[s, 32]) };
+        let sin_dev = unsafe { view(&sc.sin, &[s, 32]) };
 
-        // --- Buffers (exact per-image shapes) --------------------------------
-        let alloc_f32 = |shape: &[usize]| -> Result<Tensor<f32>> {
-            api::zeros::<f32>(shape)
-                .sync_on(&stream)
-                .map_err(|e| anyhow::anyhow!("alloc {shape:?}: {e:?}"))
-        };
-        let alloc_f16 = |shape: &[usize]| -> Result<Tensor<f16>> {
-            api::zeros::<f16>(shape)
-                .sync_on(&stream)
-                .map_err(|e| anyhow::anyhow!("alloc {shape:?}: {e:?}"))
-        };
-
-        let mut x_a = alloc_f32(&[s, HIDDEN])?;
-        let mut x_b = alloc_f32(&[s, HIDDEN])?;
-        let mut y16 = alloc_f16(&[s, HIDDEN])?;
-        let qkv = alloc_f32(&[s, 48, 64])?;
-        let mut q16 = alloc_f16(&[s, HEADS, HEAD_DIM])?;
-        let mut k16 = alloc_f16(&[HEADS, s, HEAD_DIM])?;
-        let mut v16 = alloc_f16(&[HEADS, s, HEAD_DIM])?;
-        let o = alloc_f32(&[s, HIDDEN])?;
-        let h32 = alloc_f32(&[s, INTERMEDIATE])?;
-        let mut h16 = alloc_f16(&[s, INTERMEDIATE])?;
+        // --- Buffers (exact per-image shapes over the scratch) --------------
+        let mut x_a = unsafe { view(&sc.x_a, &[s, HIDDEN]) };
+        let mut x_b = unsafe { view(&sc.x_b, &[s, HIDDEN]) };
+        let mut y16 = unsafe { view(&sc.y16, &[s, HIDDEN]) };
+        let qkv = unsafe { view(&sc.qkv, &[s, 48, 64]) };
+        let mut q16 = unsafe { view(&sc.q16, &[s, HEADS, HEAD_DIM]) };
+        let mut k16 = unsafe { view(&sc.k16, &[HEADS, s, HEAD_DIM]) };
+        let mut v16 = unsafe { view(&sc.v16, &[HEADS, s, HEAD_DIM]) };
+        let o = unsafe { view(&sc.o, &[s, HIDDEN]) };
+        let h32 = unsafe { view(&sc.h32, &[s, INTERMEDIATE]) };
+        let mut h16 = unsafe { view(&sc.h16, &[s, INTERMEDIATE]) };
 
         // --- Patch GEMM: x_a rows 1..=p = patch_w @ patches^T ----------------
         {
@@ -481,11 +574,11 @@ impl VisionEncoder {
             host_dump.push(("pre_ln".to_string(), data));
         }
 
-        let mut att = alloc_f16(&[s, HEADS, HEAD_DIM])?;
-        let mut z16 = alloc_f16(&[p, HIDDEN])?;
-        let merger_h32 = alloc_f32(&[n_tokens, MERGER_HIDDEN])?;
-        let mut merger_h16 = alloc_f16(&[n_tokens, MERGER_HIDDEN])?;
-        let out = alloc_f32(&[n_tokens, TEXT_HIDDEN])?;
+        let mut att = unsafe { view(&sc.att, &[s, HEADS, HEAD_DIM]) };
+        let mut z16 = unsafe { view(&sc.z16, &[p, HIDDEN]) };
+        let merger_h32 = unsafe { view(&sc.merger_h32, &[n_tokens, MERGER_HIDDEN]) };
+        let mut merger_h16 = unsafe { view(&sc.merger_h16, &[n_tokens, MERGER_HIDDEN]) };
+        let out = unsafe { view(&sc.out, &[n_tokens, TEXT_HIDDEN]) };
 
         let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
         let even_k: i32 = if s % FMHA_BN == 0 { 1 } else { 0 };
@@ -735,11 +828,7 @@ impl VisionEncoder {
             )?
         }
 
-        let host = out.to_host_vec().sync_on(&stream).map_err(|e| anyhow::anyhow!("out D2H failed: {e:?}"))?;
-        if with_dump {
-            host_dump.push(("pooler_output".to_string(), host.clone()));
-        }
-        Ok(host)
+        Ok(out)
     }
 }
 

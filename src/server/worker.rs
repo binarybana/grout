@@ -113,14 +113,19 @@ fn load(cfg: &WorkerConfig) -> Result<(InklingEngine, Option<VisionEncoder>)> {
     // left.
     let mut encoder = None;
     if cfg.image {
-        let free_before = crate::inkling::dspark::device_free().ok().map(|b| b as f64 / (1u64 << 30) as f64);
+        // `cuMemGetInfo` needs a current context on this thread (held for
+        // the measurement: the encoder retains the same primary context).
+        let ctx = cutile::cuda_core::Context::new(0).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
+        let _ = ctx.bind_to_thread();
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        let free_before = crate::inkling::dspark::device_free();
         let enc = VisionEncoder::load(&cfg.model_dir, max_image_tokens())
             .context("failed to load the vision encoder (--image)")?;
-        let free_after = crate::inkling::dspark::device_free().ok().map(|b| b as f64 / (1u64 << 30) as f64);
-        match (free_before, free_after) {
-            (Some(a), Some(b)) => eprintln!("grout-server: vision encoder loaded ({:.2} GiB of device memory used)", a - b),
-            _ => eprintln!("grout-server: vision encoder loaded"),
+        match (free_before, crate::inkling::dspark::device_free()) {
+            (Ok(a), Ok(b)) => eprintln!("grout-server: vision encoder loaded ({:.2} GiB of device memory)", gib(a) - gib(b)),
+            (a, b) => eprintln!("grout-server: vision encoder loaded (memory not measured: {:?} {:?})", a.err(), b.err()),
         }
+        drop(ctx);
         encoder = Some(enc);
     }
     // `InklingEngine::load` starts the JIT prewarm (kernels the last run
@@ -254,24 +259,34 @@ fn run_job(engine: &mut InklingEngine, encoder: &mut Option<VisionEncoder>, spec
     // Deterministic mode: an unseeded request is seed 0, not OS entropy.
     let deterministic = engine.deterministic();
     engine.set_sampling(job.sampling.map(|sp| SamplingParams { seed: sp.seed.or(deterministic.then_some(0)), ..sp }));
-    // Inject the images: encode each one on this thread and record the
-    // spans (positions into job.ids, which are expanded already). A
-    // failure is a request error, never a panic.
+    // Inject the images: decode and encode, on this thread, each one that
+    // ends past where the prefix cache resumes (the others are already in
+    // the caches), and record the spans (positions into job.ids, which are
+    // expanded already). A failure is a request error, never a panic.
     let mut image_spans = Vec::with_capacity(job.images.len());
     if !job.images.is_empty() {
         let Some(enc) = encoder.as_mut() else {
             let _ = events.send(Event::Error("images in a --no-image job (server bug)".into()));
             return;
         };
+        let keys: Vec<(usize, usize, u64)> = job.images.iter().map(|p| (p.start, p.len(), p.grid.hash)).collect();
+        let from = engine.resume_point(&job.ids, &keys);
         for plan in &job.images {
-            match enc.encode_device(&plan.prepared) {
-                Ok(embeds) => image_spans.push(ImageSpan { start: plan.start, len: plan.len(), hash: plan.prepared.hash, embeds }),
-                Err(e) => {
-                    let _ = events.send(Event::Error(format!("image encoding failed: {e:#}")));
-                    return;
+            let embeds = if plan.start + plan.len() > from {
+                match encode_image(enc, plan) {
+                    Ok(e) => Some(e),
+                    Err(e) => {
+                        let _ = events.send(Event::Error(format!("image encoding failed: {e:#}")));
+                        return;
+                    }
                 }
-            }
+            } else {
+                None
+            };
+            image_spans.push(ImageSpan { start: plan.start, len: plan.len(), hash: plan.grid.hash, embeds });
         }
+        let encoded = image_spans.iter().filter(|s| s.embeds.is_some()).count();
+        eprintln!("grout-server: {} image(s): {encoded} encoded, {} already cached", image_spans.len(), image_spans.len() - encoded);
     }
     engine.set_images(image_spans);
     log_divergence(engine, &job.ids);
@@ -308,6 +323,16 @@ fn run_job(engine: &mut InklingEngine, encoder: &mut Option<VisionEncoder>, spec
             let _ = events.send(Event::Error(format!("{e:#}")));
         }
     }
+}
+
+/// Decodes and preprocesses one image (with the cap its header was probed
+/// with) and runs the vision encoder on it.
+fn encode_image(enc: &mut VisionEncoder, plan: &ImagePlan) -> Result<std::sync::Arc<cutile::tensor::Tensor<f32>>> {
+    let prepared = crate::inkling::vision::prepare_image(&plan.bytes, max_image_tokens())?;
+    let got = (prepared.rows, prepared.cols, prepared.hash);
+    let want = (plan.grid.rows, plan.grid.cols, plan.grid.hash);
+    anyhow::ensure!(got == want, "decoded image grid {got:?} differs from its header probe {want:?}");
+    enc.encode_device(&prepared)
 }
 
 /// Logs where a prompt leaves the cached history before its end (the

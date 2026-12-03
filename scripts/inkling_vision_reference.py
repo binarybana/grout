@@ -19,7 +19,7 @@ under `~/.cache/grout/vision_ref/<name>.safetensors` with per-stage tensors
 embeddings, pre_ln, layer_00..layer_22, pooler_output).
 
 Also self-checks: a numpy re-implementation of the interpolation and rope
-positions (per PLAN §1.4) must equal the reference tensors.
+positions (per src/inkling/TODO.md, History "Image input") must equal the reference tensors.
 
 Usage:
     uv run scripts/inkling_vision_reference.py --model ../hf_models/inkling_2_mini
@@ -100,7 +100,7 @@ def make_images(out_dir: Path) -> dict[str, Path]:
 
 
 def numpy_interpolation(rows: int, cols: int):
-    """Per-patch bilinear taps from PLAN §1.4. Returns (indices int32[P,4], weights f32[P,4])."""
+    """Per-patch bilinear taps (align_corners=False, clamped). Returns (indices int32[P,4], weights f32[P,4])."""
     Hp, Wp = 2 * rows, 2 * cols
     taps_i, taps_w = [], []
     for tr in range(rows):

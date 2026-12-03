@@ -14,9 +14,9 @@
 //!   in the order above. Total rows `S = 4N + 1`.
 //! - `patches` holds the preprocessed f16 values: normalized to `2v/255 - 1`
 //!   on the 0..255 scale, with the pad value `-1` on that scale becoming
-//!   `2*(-1)/255 - 1 == -1.00784` (PLAN §1.3).
+//!   `2*(-1)/255 - 1 == -1.00784` (spec: src/inkling/TODO.md, History "Image input").
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use cutile::core::f16;
 
 /// 40 px per LM token; 20 px per patch; 2x2 patches per token.
@@ -63,6 +63,38 @@ fn hash_image(bytes: &[u8], rows: usize, cols: usize) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+/// An image's LM-token grid and hash, known from its header alone: what the
+/// prompt layout and the prefix cache need, without decoding the pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageGrid {
+    pub rows: usize,
+    pub cols: usize,
+    pub hash: u64,
+}
+
+impl ImageGrid {
+    pub fn num_tokens(&self) -> usize {
+        self.rows * self.cols
+    }
+}
+
+/// Reads the image header and returns the grid [`prepare_image`] would
+/// produce for the same `bytes` and `max_tokens`.
+pub fn probe_image(bytes: &[u8], max_tokens: usize) -> Result<ImageGrid> {
+    if bytes.is_empty() {
+        bail!("image bytes are empty");
+    }
+    let (w0, h0) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .context("failed to read image header")?
+        .into_dimensions()
+        .context("failed to read image dimensions")?;
+    ensure!(w0 > 0 && h0 > 0, "image has zero size ({w0}x{h0})");
+    let (w, h) = target_size(w0 as usize, h0 as usize, max_tokens);
+    let (rows, cols) = (h.div_ceil(TILE), w.div_ceil(TILE));
+    Ok(ImageGrid { rows, cols, hash: hash_image(bytes, rows, cols) })
 }
 
 /// Decode `bytes`, composite alpha onto the 8-px checkerboard, downscale if
@@ -179,10 +211,10 @@ fn target_size(w0: usize, h0: usize, cap: usize) -> (usize, usize) {
 
 /// Bilinear-resampled position-embedding base: `[S, D]` where row 0 is the
 /// class vector and rows `1..=P` are the per-patch position vectors from the
-/// 32x32 grid (PLAN §1.4). `pos_table` is the flattened `[1024, 1024]` f32
+/// 32x32 grid. `pos_table` is the flattened `[1024, 1024]` f32
 /// table (index `(htap*32 + wtap) * 1024 + d`); `cls` is the class vector
 /// (class_embedding + cls_position_embedding).
-/// Per-patch interpolation taps (PLAN §1.4): for patch-grid coords
+/// Per-patch interpolation taps: for patch-grid coords
 /// `(row, col)` on the `hp` x `wp` patch grid, returns the 4 `(index, weight)`
 /// pairs of the bilinear resample of the 32x32 table. Taps are ordered
 /// `(h0,w0), (h0,w1), (h1,w0), (h1,w1)` with weights `max(0, 1-|src-tap|)`.
@@ -288,6 +320,20 @@ mod tests {
         let data = std::fs::read(&tmp).unwrap();
         std::fs::remove_file(&tmp).ok();
         data
+    }
+
+    #[test]
+    fn probe_matches_prepare() {
+        // Fits as is, needs padding, and needs the downscale (90x50 tokens
+        // over a 64-token cap).
+        for (w, h, cap) in [(40, 40, 1024), (123, 57, 1024), (3600, 2000, 64)] {
+            let data = png_bytes(&image::RgbaImage::new(w, h));
+            let g = probe_image(&data, cap).unwrap();
+            let p = prepare_image(&data, cap).unwrap();
+            assert_eq!((g.rows, g.cols, g.hash), (p.rows, p.cols, p.hash), "{w}x{h} cap {cap}");
+            assert!(g.num_tokens() <= cap);
+        }
+        assert!(probe_image(b"not an image", 1024).is_err());
     }
 
     #[test]

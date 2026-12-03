@@ -1,20 +1,19 @@
-//! Image handling for the server: data-URL parsing, preprocessing and the
-//! expansion of the template's placeholder token into the image's LM tokens.
+//! Image handling for the server: data-URL parsing, the header probe and the
+//! expansion of the template's image placeholder into the image's LM tokens.
 //!
-//! The chat template emits ONE ` content` placeholder per image part; the
-//! engine expands it into `rows * cols` copies (one per LM token). The
-//! single-placeholder form is what the template renders and the golden
-//! image check does by hand, so unifying it here is easy:
-//! the expanded prompt is what the job feeds.
+//! The chat template emits one placeholder token ([`IMAGE_TOKEN`]) per image
+//! part; [`expand_images`] repeats it `rows * cols` times (one per LM token),
+//! and the job feeds the expanded ids. Only the image header is read here:
+//! the worker decodes and encodes an image only when the prefix cache does
+//! not already hold it.
 
 use base64::Engine;
 use serde_json::Value as Json;
 
-use crate::inkling::vision::{PreparedImage, prepare_image};
+use crate::inkling::vision::{ImageGrid, probe_image};
 use crate::server::api::BadRequest;
 
-/// The image placeholder token (` content`), the template's
-/// `<|content_image_use_200054|>` id.
+/// The image placeholder token id the chat template emits per image part.
 pub const IMAGE_TOKEN: u32 = 200054;
 
 /// Max LM tokens one image contributes by default; the image is
@@ -32,20 +31,20 @@ fn bad(msg: impl Into<String>) -> BadRequest {
     BadRequest(msg.into())
 }
 
-/// One image's plan for the job: the prepared image (CPU preprocessing,
-/// done on the HTTP thread) plus where its expanded tokens landed in the
-/// final ids.
+/// One image's plan for the job: where its expanded tokens landed in the
+/// final ids, its token grid, and the encoded file (decoded on the worker
+/// only if the prefix cache does not cover it).
 pub struct ImagePlan {
     /// Position of the first expanded image token in the final ids.
     pub start: usize,
-    /// The prepared image (rows/cols/hash + patches).
-    pub prepared: PreparedImage,
+    pub grid: ImageGrid,
+    pub bytes: Vec<u8>,
 }
 
 impl ImagePlan {
     /// Expanded length in LM tokens (rows * cols).
     pub fn len(&self) -> usize {
-        self.prepared.num_tokens()
+        self.grid.num_tokens()
     }
 }
 
@@ -119,17 +118,16 @@ pub fn collect_images(messages: &[Json]) -> Result<Vec<Vec<u8>>, BadRequest> {
     Ok(out)
 }
 
-/// Preprocesses one image (downscale to fit `max_tokens`, pad, normalize).
-/// The image is downscaled, so its token count can be smaller than the cap.
-pub fn prepare(bytes: &[u8], max_tokens: usize) -> Result<PreparedImage, BadRequest> {
-    prepare_image(bytes, max_tokens)
-        .map_err(|e| bad(format!("image could not be prepared: {e:#}")))
+/// Reads one image's header: its LM-token grid after the downscale to fit
+/// `max_tokens`, and its hash. Pixel data is not decoded here.
+pub fn probe(bytes: &[u8], max_tokens: usize) -> Result<ImageGrid, BadRequest> {
+    probe_image(bytes, max_tokens).map_err(|e| bad(format!("image could not be read: {e:#}")))
 }
 
-/// Expands each `content` placeholder into `rows * cols` copies (one LM
-/// token per LM token). The expanded ids and per-image plans are aligned:
-/// `plans[i]` is the image for the i-th placeholder.
-pub fn expand_images(ids: Vec<u32>, images: Vec<PreparedImage>) -> Result<ExpandedImages, BadRequest> {
+/// Expands each placeholder into `rows * cols` copies (one per LM token).
+/// The expanded ids and per-image plans are aligned: `images[i]` is the
+/// image for the i-th placeholder.
+pub fn expand_images(ids: Vec<u32>, images: Vec<(ImageGrid, Vec<u8>)>) -> Result<ExpandedImages, BadRequest> {
     let placeholders: Vec<usize> = ids.iter().enumerate().filter_map(|(i, &t)| (t == IMAGE_TOKEN).then_some(i)).collect();
     if placeholders.len() != images.len() {
         return Err(bad(format!(
@@ -138,14 +136,14 @@ pub fn expand_images(ids: Vec<u32>, images: Vec<PreparedImage>) -> Result<Expand
             images.len()
         )));
     }
-    let total: usize = images.iter().map(|i| i.num_tokens()).sum();
+    let total: usize = images.iter().map(|(g, _)| g.num_tokens()).sum();
     let mut expanded = Vec::with_capacity(ids.len().saturating_sub(placeholders.len()) + total);
     let mut plans = Vec::with_capacity(images.len());
     let mut prev = 0usize;
-    for (pos, img) in placeholders.iter().zip(images) {
+    for (pos, (grid, bytes)) in placeholders.iter().zip(images) {
         expanded.extend_from_slice(&ids[prev..*pos]);
-        let n = img.num_tokens();
-        plans.push(ImagePlan { start: expanded.len(), prepared: img });
+        let n = grid.num_tokens();
+        plans.push(ImagePlan { start: expanded.len(), grid, bytes });
         expanded.extend(std::iter::repeat(IMAGE_TOKEN).take(n));
         prev = *pos + 1;
     }
@@ -158,7 +156,6 @@ pub fn expand_images(ids: Vec<u32>, images: Vec<PreparedImage>) -> Result<Expand
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inkling::vision::PreparedImage as PI;
 
     fn png_payload() -> (String, Vec<u8>) {
         let bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -200,13 +197,8 @@ mod tests {
         assert!(collect_images(&bad).is_err());
     }
 
-    fn make_prepared(rows: usize, cols: usize) -> PI {
-        PI {
-            rows,
-            cols,
-            patches: vec![cutile::core::f16::from_f32(0.0); rows * cols * 4 * 1200],
-            hash: 42,
-        }
+    fn make_prepared(rows: usize, cols: usize) -> (ImageGrid, Vec<u8>) {
+        (ImageGrid { rows, cols, hash: 42 }, Vec::new())
     }
 
     #[test]

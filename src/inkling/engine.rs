@@ -810,8 +810,10 @@ pub struct ImageSpan {
     pub len: usize,
     /// Hash of the image (`vision::hash_image`), for the prefix-cache cut.
     pub hash: u64,
-    /// `[len, HIDDEN]` f32 pooler output rows.
-    pub embeds: DTensor<f32>,
+    /// `[len, HIDDEN]` f32 pooler output rows. `None` for an image the
+    /// caches already hold (see [`InklingEngine::resume_point`]): prefill
+    /// fails rather than feed raw placeholder rows if it is needed after all.
+    pub embeds: Option<DTensor<f32>>,
 }
 
 /// The longest common prefix of `ids` and `hist` such that no image token is
@@ -1948,7 +1950,8 @@ impl InklingEngine {
         self.parity = 0;
         self.history.clear();
         self.pending_verify.clear();
-        self.pending_images.clear();
+        // Not `pending_images`: they belong to the prompt being prefilled,
+        // and `resume` resets when no snapshot precedes a changed image.
         self.committed_images.clear();
         for s in std::mem::take(&mut self.snapshots) {
             self.recycle(s);
@@ -2068,7 +2071,10 @@ impl InklingEngine {
             if len == 0 {
                 continue;
             }
-            let src = dptr(&span.embeds) + ((start - span.start) * HIDDEN * 4) as u64;
+            let Some(embeds) = &span.embeds else {
+                bail!("image at {} is re-fed from {first} but was not encoded (resume_point mismatch)", span.start);
+            };
+            let src = dptr(embeds) + ((start - span.start) * HIDDEN * 4) as u64;
             let dst = dptr(&self.b.st) + ((start - first) * HIDDEN * 4) as u64;
             unsafe {
                 memcpy_dtod_async::<u8>(dst, src, len * HIDDEN * 4, &self.stream)
@@ -2384,6 +2390,19 @@ impl InklingEngine {
     /// rolls back to the newest snapshot at or before the first differing
     /// token (KV rows are position-indexed, so only the conv states need
     /// restoring), or starts over when there is none.
+    /// Where [`Self::resume`] would put the caches for `ids` with images
+    /// `req_imgs` (`(start, len, hash)`), without changing anything: the
+    /// prompt is fed from here, so only images ending past it need encoding.
+    pub fn resume_point(&self, ids: &[u32], req_imgs: &[(usize, usize, u64)]) -> usize {
+        let lcp = image_aware_lcp(&self.history, &self.committed_images, ids, req_imgs);
+        if lcp == self.history.len() && lcp < ids.len() {
+            return lcp;
+        }
+        let target = lcp.min(ids.len().saturating_sub(1));
+        // `resume` pops the snapshots past `target` and takes the last one.
+        self.snapshots.iter().rev().find(|s| s.pos <= target).map_or(0, |s| s.pos)
+    }
+
     pub(super) fn resume(&mut self, ids: &[u32]) -> Result<usize> {
         ensure!(!ids.is_empty(), "prompt needs at least one token");
         let req_imgs: Vec<(usize, usize, u64)> = self.pending_images.iter().map(|s| (s.start, s.len, s.hash)).collect();

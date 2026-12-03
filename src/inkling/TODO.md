@@ -108,6 +108,13 @@ Features and capacity:
   accuracy (KL 9-20x the dense run at 128K).
 - Startup leftovers: `load_mtp` (0.6 GB) still on the host path (~0.45 s),
   ~1 s of tokenizer + CUDA init before the load.
+- Image input (`--image`, History "Image input"): http(s) image URLs
+  (data URLs only today); the Hugging Face `{"type": "image", "image": url}`
+  part form; the encoder's ~0.3 GiB of activations could borrow the prefill
+  scratch instead (it runs before the prefill); a faster encoder (unfused
+  f32 glue between cuBLAS GEMMs); the golden test prints the per-stage
+  errors but asserts only the pooler gates; no engine-level regression test
+  for a changed image without a snapshot (needs the full model).
 
 Bugs and test hygiene:
 - `--mtp` decoding is not bit-reproducible run to run by default:
@@ -1881,6 +1888,68 @@ divergence there are expected with any rounding change.
 
 
 # History
+
+## Image input (`--image`, 2026-12-02)
+
+`grout-server --image` loads the vision tower (`src/inkling/vision.rs`
+preprocessing, `vision_encoder.rs` forward, `vision_kernels.rs` glue) and
+injects its output into the prefill. Implemented by inkling-2-mini itself
+from a phased plan (jj changes `vision phase 1` .. `phase 5 follow-up`),
+then reviewed and fixed.
+
+The model (transformers `models/inkling2/modeling_inkling2.py`
+`Inkling2Vision*`, `image_processing_inkling2.py`, `vision_utils.py`; the
+Python code wins over this summary):
+- 23-layer pre-LN ViT, D 1024, 16x64 heads, exact (erf) GELU MLP 4096,
+  LayerNorm eps 1e-5, layer scale `ls_1` / `ls_2` gamma, no final norm;
+  318M params, 0.6 GiB as f16. `pre_layernorm` replaces the stream.
+- Preprocessing: alpha composited on an 8-px checkerboard (204/153); pad to
+  multiples of 40 px with -1 on the 0..255 scale, then `2v/255 - 1`. One LM
+  token per 40x40 tile, raster order; its 4 20x20 patches are consecutive
+  (block-major: (0,0), (0,1), (1,0), (1,1)), each flattened (py, px, c).
+  The reference never resizes; grout downscales (CatmullRom) to fit
+  `GROUT_IMAGE_MAX_TOKENS`.
+- Row 0 is the class token (`class_embedding + cls_position_embedding`).
+  Patch positions: bilinear resample of the 32x32 learned grid
+  (align_corners=False, clamped). Rope: 2D axial, theta 10000, 32 pairs,
+  width pairs first, patches 1-indexed, class at (0, 0); q and k only.
+- Merger: drop the class row, view `[P, 1024]` as `[N, 4096]`,
+  `gelu(z @ proj_in^T) @ proj_out^T` -> `[N, 2304]`, no biases.
+- LM side: the template emits one placeholder (id 200054) per image; the
+  server repeats it N times. Those rows of the residual stream are replaced
+  by the image rows, which skip `embed_norm`. Positions stay 1D.
+
+Validation (`scripts/inkling_vision_reference.py`: CPU float32 reference
+with the real processor and `strict=True` loading of only `model.visual.*`;
+golden files in `~/.cache/grout/vision_ref/`):
+- `tests/inkling_vision.rs` `encode_golden` (ignored): pooler rel-L2
+  1.2e-3 / 1.06e-3 / 1.8e-3 on small / alpha / medium, min row cosine
+  >= 0.99994; per-layer rel-L2 <= 6.5e-4, growing smoothly (rounding).
+  `fmha_prefill_causal_mapped` with CAUSAL=0: max abs error <= 3.5e-4 at
+  S = 5 / 64 / 77 / 769.
+- `examples/inkling_image_check.rs --embeds-from`: teacher-forced against
+  the reference embeddings, mean KL 1e-5, same top-1 at all 16 steps.
+- At the 1024-token cap (S = 4097) a prompt takes 0.13 s. The encoder holds
+  0.91 GiB (weights plus activations sized for the cap), allocated before
+  the KV caches.
+
+Bugs found in review (fixed):
+- `reset()` cleared the request's pending images. `resume` resets when a
+  changed image has no snapshot before it, so the prompt was prefilled with
+  raw placeholder rows and the model described an imaginary image. Seen only
+  with two different images in one server process.
+- The cuBLAS handle cache held one stream per thread. The engine thread
+  alternates the encoder's stream and its own, so each image request leaked
+  two handles with their workspaces (128 MiB per request). Now per stream.
+- JIT prewarm: entries recorded under the root `kernels` module before the
+  vision module got its own name failed every start ("Undefined function")
+  and were never dropped, since the module's source hash didn't change.
+  `record` now drops entries that failed to compile in this process.
+- Every request re-decoded and re-encoded every image in its history. The
+  HTTP side now reads only image headers (grid and hash); the worker asks
+  `resume_point` where the prefill will start and decodes / encodes only
+  the images that end past it (`ImageSpan::embeds` is `None` otherwise, and
+  prefill fails rather than inject nothing if it was wrong).
 
 ## Long-context decode / verify attention (2026-11-30, `GROUT_INKLING_SIMT_ATTN`, `GROUT_INKLING_SPARSE`)
 

@@ -4,8 +4,8 @@
 //! - One f32 slot buffer `x` holds the `[S, D]` stream (row 0 = class token,
 //!   rows 1..=P = patches). Every kernel below reads/writes that buffer
 //!   through the same mapped-partition shape `[1, D]`, one tile per row.
-//! - `x` is always allocated with S_max rows; rows past the real S are never
-//!   read.
+//! - The encoder allocates its buffers once for the largest image and passes
+//!   each kernel exact-S views of them, so tensor shapes are the real ones.
 
 #[cutile::module]
 pub mod vision_kernels {

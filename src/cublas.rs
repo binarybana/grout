@@ -26,10 +26,14 @@ const BETA_F32_VAL: f32 = 0.0;
 const ALPHA_F16_VAL: f16 = f16::from_bits(0x3c00);
 const BETA_F16_VAL: f16 = f16::from_bits(0x0000);
 
+// Handles and scalars are kept per stream, not just for the last one: a
+// thread that alternates streams (the server's engine thread runs the vision
+// encoder on its own stream) would otherwise create a new handle, with its
+// workspace, on every switch and never free the old one (~64 MiB each).
 thread_local! {
-    static CUBLAS_HANDLE_CACHE: RefCell<Option<(StreamKey, CublasHandle)>> = const { RefCell::new(None) };
+    static CUBLAS_HANDLE_CACHE: RefCell<Vec<(StreamKey, CublasHandle)>> = const { RefCell::new(Vec::new()) };
     static CUBLAS_FAST_GEMM_OK: RefCell<Option<(StreamKey, bool)>> = const { RefCell::new(None) };
-    static CUBLAS_DEVICE_SCALARS: RefCell<Option<(StreamKey, DeviceGemmScalars)>> = const { RefCell::new(None) };
+    static CUBLAS_DEVICE_SCALARS: RefCell<Vec<(StreamKey, DeviceGemmScalars)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Copy)]
@@ -185,9 +189,7 @@ unsafe fn get_or_create_handle(
     let key: StreamKey = (device_id, stream as usize);
     CUBLAS_HANDLE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((cached_key, handle)) = *cache
-            && cached_key == key
-        {
+        if let Some(&(_, handle)) = cache.iter().find(|(k, _)| *k == key) {
             return Ok(handle as cublas_sys::cublasHandle_t);
         }
 
@@ -203,7 +205,7 @@ unsafe fn get_or_create_handle(
             .result()
             .map_err(|e| anyhow!("cublasSetPointerMode_v2 failed: {e:?}"))?;
         }
-        *cache = Some((key, handle as usize));
+        cache.push((key, handle as usize));
         Ok(handle)
     })
 }
@@ -237,9 +239,7 @@ unsafe fn get_or_create_device_scalars(
 ) -> Result<DeviceGemmScalars> {
     CUBLAS_DEVICE_SCALARS.with(|scalars| {
         let mut scalars = scalars.borrow_mut();
-        if let Some((cached_key, existing)) = *scalars
-            && cached_key == key
-        {
+        if let Some(&(_, existing)) = scalars.iter().find(|(k, _)| *k == key) {
             return Ok(existing);
         }
         let created = unsafe {
@@ -250,7 +250,7 @@ unsafe fn get_or_create_device_scalars(
                 beta_f16: alloc_device_scalar(stream, BETA_F16_VAL)?,
             }
         };
-        *scalars = Some((key, created));
+        scalars.push((key, created));
         Ok(created)
     })
 }

@@ -82,7 +82,7 @@ struct Prepared {
     max_new_tokens: usize,
     sampling: Option<SamplingParams>,
     host: HostTiming,
-    /// Per-image plans (CPU preprocessing done here; encoding happens on
+    /// Per-image plans (header probed here; decoding and encoding happen on
     /// the engine thread). Empty when the request carries no images.
     images: Vec<ImagePlan>,
 }
@@ -114,17 +114,18 @@ fn prepare(st: &AppState, req: &ChatRequest) -> Result<Prepared, Response> {
         .encode(&prompt)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("tokenization failed: {e:#}"), None))?;
     // Image input: expand each placeholder into its image's LM tokens and
-    // record where it lands. The engine re-encodes each image on the GPU
-    // thread.
+    // record where it lands. Only the headers are read here; the worker
+    // decodes and encodes the images the prefix cache does not cover.
     let mut images: Vec<ImagePlan> = Vec::new();
     if st.image_on {
         let bytes = image::collect_images(&req.messages).map_err(IntoResponse::into_response)?;
-        let mut prepared = Vec::with_capacity(bytes.len());
-        for b in &bytes {
-            prepared.push(image::prepare(b, image::max_image_tokens()).map_err(IntoResponse::into_response)?);
+        let mut probed = Vec::with_capacity(bytes.len());
+        for b in bytes {
+            let grid = image::probe(&b, image::max_image_tokens()).map_err(IntoResponse::into_response)?;
+            probed.push((grid, b));
         }
-        if !prepared.is_empty() {
-            let out = image::expand_images(ids, prepared).map_err(IntoResponse::into_response)?;
+        if !probed.is_empty() {
+            let out = image::expand_images(ids, probed).map_err(IntoResponse::into_response)?;
             ids = out.ids;
             images = out.images;
         }

@@ -322,9 +322,13 @@ pub fn record() -> Result<()> {
         entries.iter().filter_map(|e| serde_json::to_string(e).ok()).collect();
     let mut kept = std::collections::HashSet::new();
     let mut stale = 0;
+    let failed = FAILED.lock().unwrap().clone();
     for e in previous {
-        let valid = table.iter().any(|m| m.0 == e.module && m.2 == e.source_hash);
         let Ok(s) = serde_json::to_string(&e) else { continue };
+        // A failed entry this process compiled after all (it is in `seen`)
+        // stays.
+        let valid = table.iter().any(|m| m.0 == e.module && m.2 == e.source_hash)
+            && (!failed.contains(&s) || seen.contains(&s));
         stale += usize::from(!valid);
         if valid {
             kept.insert(s.clone());
@@ -395,6 +399,11 @@ pub struct Report {
 }
 
 static RUNNING: Mutex<Option<std::thread::JoinHandle<Result<Report>>>> = Mutex::new(None);
+/// Manifest entries (as serialized) that failed to compile in this
+/// process's prewarm, e.g. a function no longer in its module (a rename
+/// leaves the module's source hash unchanged). `record` drops them, so the
+/// next start doesn't report the same failure.
+static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STARTED: std::sync::Once = std::sync::Once::new();
 
 /// Starts compiling the manifest's kernels in the background, once per
@@ -494,6 +503,9 @@ fn run(device: std::sync::Arc<Context>, entries: Vec<Entry>) -> Result<Report> {
                     let Some((entry, ast)) = jobs.get(i) else { break };
                     if let Err(e) = entry.compile(&ctx, *ast) {
                         failed.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(s) = serde_json::to_string(entry) {
+                            FAILED.lock().unwrap().push(s);
+                        }
                         eprintln!("jit prewarm: {e:#}");
                     }
                 }

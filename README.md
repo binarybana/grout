@@ -269,6 +269,7 @@ Inkling-only environment variables:
 | `GROUT_SERVER_PREFIX_SNAPSHOT` | on | `grout-server`: a pinned snapshot at the end of a prompt's leading system messages (system prompt + tool declarations), so a new session of the same agent (or a sub-agent) resumes there instead of re-prefilling them; splits the first such prefill (>= 512 tokens) there; `0` off |
 | `GROUT_INKLING_EAGER_BACKUP` | on | Copy the newest (and the pinned) snapshot's sliding-ring rows to pinned host memory on a side stream when a generation ends, so the next prompt's prefill doesn't stop for the ~7 ms copy when it wraps the rings past them; `0`: copy only when needed, on the main stream |
 | `GROUT_SERVER_PARALLEL_ENCODE` | on | `grout-server`: encode long new prompt segments in ~4 KiB pieces cut at line starts in parallel (exact for the Inkling pre-tokenizer; checked against the tokenizer's config at start); `0` encodes each segment whole |
+| `GROUT_IMAGE_MAX_TOKENS` | `1024` | `grout-server --image`: most prompt tokens one image may take (one per 40x40 pixels); larger images are downscaled to fit. Also sizes the encoder's activation buffers at start |
 
 ### Speculative decoding (DSpark, on by default)
 
@@ -398,7 +399,19 @@ thanks to the sliding-window rings).
 - Reasoning streams as `reasoning_content` and is accepted back on assistant
   messages (also as `reasoning`). `reasoning_effort` (`none`..`max` or a number in
   `[0, 0.99]`), or `chat_template_kwargs`, sets the template's thinking effort.
-- `developer` messages are system messages. Image parts are rejected (the engine is text-only).
+- `developer` messages are system messages.
+- Images (`--image`): `image_url` / `input_image` / `image` content parts with a
+  `data:image/...;base64,` URL (PNG, JPEG, GIF first frame, WebP; http(s) URLs get
+  a 400). Each image costs one prompt token per 40x40 pixels; larger images are
+  downscaled to fit `GROUT_IMAGE_MAX_TOKENS` (default 1024 tokens, about
+  1280x1280). The vision encoder (23-layer ViT + merger, `src/inkling/vision*.rs`)
+  runs on the engine thread before the prefill and takes about 0.9 GiB of device
+  memory (weights plus activations for the largest image), allocated before the
+  KV caches: near the memory limit that is about 55K fewer tokens of
+  `--max-seq-len` (about 45K with DSpark on). The prefix cache keys images by
+  content: a follow-up turn neither decodes nor re-encodes the images it already
+  holds, and a changed image re-prefills from before it. Without `--image`,
+  requests with image parts are rejected with a 400.
 - Sampling: `temperature`, `top_p`, `top_k`, `max_tokens` / `max_completion_tokens`.
   Server-side defaults apply when a request sets none: `--temperature` (1.0, the
   checkpoint's generation_config) and so on. Greedy and plain-temperature requests
@@ -438,13 +451,14 @@ pi's thinking "off" disable thinking instead of leaving the template default (0.
   "models": [{
     "id": "inkling-2-mini", "name": "Inkling-2-Mini (local grout)",
     "reasoning": true, "thinkingLevelMap": { "off": "none" },
-    "input": ["text"], "contextWindow": 65536, "maxTokens": 16384,
+    "input": ["text", "image"], "contextWindow": 65536, "maxTokens": 16384,
     "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
   }]
 }
 ```
 
-Then `pi --model grout/inkling-2-mini --thinking low`.
+Then `pi --model grout/inkling-2-mini --thinking low`. `"image"` in `input` lets pi
+send images; start the server with `--image` for that, or use `["text"]`.
 
 ## Architecture
 

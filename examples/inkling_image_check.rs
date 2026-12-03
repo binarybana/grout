@@ -3,7 +3,7 @@
 //!
 //! Not run by the developer: needs the full model (host RAM for weights,
 //! GPU memory on the model) and the grout-server stopped (~4 GiB of VRAM is
-//! not enough for both). See PLAN.md, Phase 4.
+//! not enough for both). See src/inkling/TODO.md, History "Image input".
 //!
 //! ```text
 //! gpu-run -m vision-check -- systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 -- \
@@ -160,7 +160,7 @@ fn main() -> Result<()> {
         start: image_start,
         len: n_tokens,
         hash: prepared.hash,
-        embeds: embeds.clone(),
+        embeds: Some(embeds.clone()),
     }];
 
     // Standard greedy generation (the user path). Print the text.
@@ -185,7 +185,7 @@ fn main() -> Result<()> {
             start: image_start,
             len: n_tokens,
             hash: prepared.hash,
-            embeds: ref_embeds,
+            embeds: Some(ref_embeds),
         }];
 
         // Stop the teacher-forced comparison at the first eos, capped at 16 steps.
