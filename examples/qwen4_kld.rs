@@ -266,7 +266,9 @@ fn main() -> Result<()> {
     ensure!(t >= 2, "reference has {t} tokens");
     let max_seq = (t + 64).next_multiple_of(1024);
     let mut opts = f16_opts()?;
-    opts.mtp |= args.mode == Mode::Verify;
+    if args.mode == Mode::Verify {
+        opts.mtp = grout::qwen4::engine::MtpMode::On;
+    }
     let images = args
         .image
         .iter()

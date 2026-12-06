@@ -78,9 +78,11 @@ pub const PLAIN_REFRESH_NEAR: f64 = 0.85;
 /// `GROUT_QWEN4_SIMT_VERIFY=all`, 2026-12-06); deeper rows scaled by the
 /// plain decode ratio (Phase N tg at 32K / 128K). Without the cuda-oxide PTX
 /// (generic verify, k >= 1 about 8-9 ms) the table is optimistic for k >= 1:
-/// speed only. Re-bake when the verify or draft kernels change.
+/// speed only. Re-bake when the verify or draft kernels change. Re-baked
+/// 2026-12-06 (S2) for the 64K hot draft head + NVFP4 draft cache (was
+/// 3.30 / 4.41 / 5.46 / 6.26 with the full head).
 pub const FIXED_DEPTHS: [f64; 3] = [2000.0, 32000.0, 128000.0];
-pub const FIXED_MS: [[f64; SIZES]; 3] = [[3.30, 4.41, 5.46, 6.26], [3.62, 4.84, 5.99, 6.87], [3.73, 4.98, 6.17, 7.08]];
+pub const FIXED_MS: [[f64; SIZES]; 3] = [[3.27, 3.92, 4.91, 5.65], [3.59, 4.30, 5.39, 6.20], [3.70, 4.43, 5.55, 6.38]];
 
 #[derive(Debug, Clone)]
 pub struct DraftPolicy {

@@ -57,7 +57,7 @@ use tokenizers::Tokenizer;
 /// Default prefill chunk (rows of every activation buffer).
 #[path = "engine_mtp.rs"]
 mod engine_mtp;
-pub use engine_mtp::LoadOpts;
+pub use engine_mtp::{LoadOpts, MtpMode};
 #[path = "engine_verify.rs"]
 mod engine_verify;
 pub use engine_verify::VerifyTiming;
@@ -87,6 +87,9 @@ fn auto_cap(cfg: &Qwen4Config) -> usize {
     let env = std::env::var("GROUT_QWEN4_AUTO_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     cfg.text.max_position_embeddings.min(env).max(AUTO_STEP)
 }
+/// `MtpMode::Auto` with `--max-seq-len auto` drops the MTP layer when the
+/// largest context that fits with it is shorter than this.
+const MTP_AUTO_MIN: usize = MAX_SEQ;
 /// Smallest prefill chunk the fit check steps down to.
 const T_MIN: usize = 512;
 
@@ -519,7 +522,16 @@ impl Qwen4Engine {
         let mut w = weights::load(model_dir, &cfg, &stream)?;
         eprintln!("qwen4: weights loaded in {:.1}s ({:.2} GiB)", t0.elapsed().as_secs_f64(), gib(w.bytes));
         let embed_host = embed_to_host(&stream, &mut w)?;
-        let mtp_w = engine_mtp::load_weights(model_dir, &opts, &stream)?;
+        let want = opts.mtp;
+        let mut mtp_off_why: Option<String> = None;
+        let mut mtp_w = match engine_mtp::load_weights(model_dir, &opts, &stream) {
+            Ok(w) => w,
+            Err(e) if want == MtpMode::Auto => {
+                mtp_off_why = Some(format!("the MTP layer did not load: {e:#}"));
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let tokenizer = tokenizer.join().map_err(|_| anyhow!("tokenizer thread panicked"))??;
         let engram = EngramStore::open(model_dir, &cfg)?;
         // The vision tower and its activations are allocated before the fit
@@ -527,11 +539,51 @@ impl Qwen4Engine {
         // adds the M-RoPE table.
         let vision = engine_vision::load(model_dir, &stream, opts.vision_tokens)?;
 
-        // Fit check before allocating anything sized by max_seq.
+        // Fit check before allocating anything sized by max_seq. The MTP
+        // weights are loaded (`free` excludes them); its state (draft cache,
+        // rings, verify buffers) is in `need_bytes`. `Auto` keeps the MTP
+        // when the asked context fits with it (`auto`: the largest that
+        // does, at least `MTP_AUTO_MIN`), else drops it and fits without.
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
-        let free = crate::inkling::dspark::device_free()? as usize;
+        let mut free = crate::inkling::dspark::device_free()? as usize;
         let cap = auto_cap(&cfg);
-        let (max_seq, t_max) = fit(&cfg, &opts, max_seq, t_max, cap, free, reserve)?;
+        let mut opts = LoadOpts { mtp: if mtp_w.is_some() { MtpMode::On } else { MtpMode::Off }, ..opts };
+        let mut fitted = None;
+        if let Some(mw) = &mtp_w {
+            match fit(&cfg, &opts, max_seq, t_max, cap, free, reserve) {
+                Ok((ms, _)) if want == MtpMode::Auto && asked_seq == MAX_SEQ_AUTO && ms < MTP_AUTO_MIN.min(cap) => {
+                    mtp_off_why = Some(format!("with it `auto` would fit only {ms} tokens (< {MTP_AUTO_MIN})"));
+                }
+                Ok(f) => fitted = Some(f),
+                Err(e) if want == MtpMode::Auto => {
+                    mtp_off_why = Some(format!("{e:#} (the MTP layer holds {:.2} GiB + its state)", gib(mw.bytes)));
+                }
+                Err(e) => return Err(e.context("with the MTP draft layer (--mtp); --no-mtp decodes plainly")),
+            }
+        }
+        if fitted.is_none() {
+            if let Some(mw) = mtp_w.take() {
+                // Drop the MTP weights and wait for the device to get the
+                // memory back (stream-ordered frees land asynchronously).
+                let back = mw.bytes;
+                drop(mw);
+                for _ in 0..100 {
+                    stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
+                    let now = crate::inkling::dspark::device_free()? as usize;
+                    if now + (64 << 20) >= free + back {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                free = crate::inkling::dspark::device_free()? as usize;
+            }
+            opts.mtp = MtpMode::Off;
+            fitted = Some(fit(&cfg, &opts, max_seq, t_max, cap, free, reserve)?);
+        }
+        if let Some(why) = &mtp_off_why {
+            eprintln!("qwen4: speculative decoding off: {why}");
+        }
+        let (max_seq, t_max) = fitted.context("fit")?;
         let need = need_bytes(&cfg, &opts, max_seq, t_max);
         // Whether `GROUT_QWEN4_AUTO_CAP` (not memory) bounded `auto`.
         let capped = asked_seq == MAX_SEQ_AUTO
@@ -549,11 +601,17 @@ impl Qwen4Engine {
             if t_max < asked_t { format!(" (stepped down from {asked_t})") } else { String::new() },
             gib(need.total()),
             gib(need.state),
-            mtp_w.as_ref().map_or(String::new(), |m| format!(
-                "; MTP weights {:.2} (already loaded) + state {:.2}",
-                gib(m.bytes),
-                gib(engine_mtp::state_bytes(&opts, max_seq))
-            )),
+            match &mtp_w {
+                Some(m) => format!(
+                    "; MTP weights {:.2} (already loaded) + state {:.2} (draft cache {}{}, spec {:.2})",
+                    gib(m.bytes),
+                    gib(engine_mtp::state_bytes(&opts, max_seq)),
+                    opts.mtp_qsa,
+                    if opts.hot_vocab { ", hot head" } else { "" },
+                    gib(engine_spec::bytes(cfg.num_gdn(), cfg.num_qsa()))
+                ),
+                None => "; MTP off".to_string(),
+            },
             gib(free),
             gib(reserve)
         );
@@ -589,7 +647,7 @@ impl Qwen4Engine {
         let sampler = Sampler::new(&stream)?;
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
         let cu = stream.context();
-        let mtp = engine_mtp::new_state(&stream, mtp_w, &w, max_seq, opts.hot_vocab)?;
+        let mtp = engine_mtp::new_state(&stream, mtp_w, &w, max_seq, &opts)?;
         let spec = if mtp.is_some() { Some(engine_spec::new_spec(&stream, cfg.num_gdn(), cfg.num_qsa())?) } else { None };
         let snap = engine_snap::Snaps::new(&stream, opts.snapshots, engine_snap::snapshot_bytes(cfg.num_gdn(), cfg.num_qsa(), mtp.is_some()))?;
         let host = Host {
@@ -1424,8 +1482,8 @@ fn need_bytes(cfg: &Qwen4Config, opts: &LoadOpts, max_seq: usize, t_max: usize) 
             + StepBuf::bytes()
             + Sampler::bytes()
             + engine_mtp::state_bytes(opts, max_seq)
-            + if opts.mtp { engine_spec::bytes(cfg.num_gdn(), cfg.num_qsa()) } else { 0 }
-            + if opts.snapshots > 0 { engine_snap::snapshot_bytes(cfg.num_gdn(), cfg.num_qsa(), opts.mtp) } else { 0 }
+            + if opts.mtp_on() { engine_spec::bytes(cfg.num_gdn(), cfg.num_qsa()) } else { 0 }
+            + if opts.snapshots > 0 { engine_snap::snapshot_bytes(cfg.num_gdn(), cfg.num_qsa(), opts.mtp_on()) } else { 0 }
             + if opts.vision_tokens > 0 { QsaScratch::mrope_bytes(max_seq) } else { 0 },
     }
 }
@@ -1601,6 +1659,30 @@ mod tests {
         let small = need_bytes(&cfg, &LoadOpts { qsa: fmt, ..LoadOpts::default() }, 65_536, T_MAX).total() + reserve;
         let (ms, _) = fit(&cfg, &LoadOpts { qsa: fmt, ..LoadOpts::default() }, MAX_SEQ_AUTO, T_MAX, auto_cap(&cfg), small, reserve).unwrap();
         assert_eq!(ms, 65_536);
+    }
+
+    /// The MTP layer's state is in the fit: `auto` picks a shorter context
+    /// with it, a quantized draft cache gives some back, and the flags map
+    /// to the modes (a flag wins over `GROUT_QWEN4_MTP`, else auto).
+    #[test]
+    fn auto_fit_with_mtp() {
+        let cfg = Qwen4Config::parse(include_str!("testdata/config.json")).unwrap();
+        let (free, reserve, cap) = (6usize << 30, RESERVE_MB << 20, cfg.text.max_position_embeddings);
+        let off = LoadOpts::default();
+        let on = LoadOpts { mtp: MtpMode::On, ..LoadOpts::default() };
+        let on_f16 = LoadOpts { mtp_qsa: QsaFormat::F16, ..on };
+        let on_q = LoadOpts { mtp_qsa: QsaFormat::NVFP4_FP8, ..on };
+        let auto = |o: &LoadOpts| fit(&cfg, o, MAX_SEQ_AUTO, T_MAX, cap, free, reserve).unwrap().0;
+        let (a_off, a_f16, a_q) = (auto(&off), auto(&on_f16), auto(&on_q));
+        assert!(a_off > a_q && a_q > a_f16, "{a_off} {a_q} {a_f16}");
+        let per_token = |o: &LoadOpts| need_bytes(&cfg, o, 2 * AUTO_STEP, T_MAX).total() - need_bytes(&cfg, o, AUTO_STEP, T_MAX).total();
+        assert_eq!(per_token(&on_f16) - per_token(&off), AUTO_STEP * QsaFormat::F16.bytes_per_token());
+        assert_eq!(per_token(&on_q) - per_token(&off), AUTO_STEP * QsaFormat::NVFP4_FP8.bytes_per_token());
+        if std::env::var("GROUT_QWEN4_MTP").is_err() {
+            assert_eq!(LoadOpts::mtp_from_flags(false, false).unwrap(), MtpMode::Auto);
+        }
+        assert_eq!(LoadOpts::mtp_from_flags(true, false).unwrap(), MtpMode::On);
+        assert_eq!(LoadOpts::mtp_from_flags(false, true).unwrap(), MtpMode::Off);
     }
 
     /// Largest max_seq (multiple of 1024) passing `load_with`'s fit check

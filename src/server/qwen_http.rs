@@ -669,8 +669,8 @@ pub struct QwenServeConfig {
     /// Any name `map_effort` accepts.
     pub default_effort: Option<String>,
     pub overrides: SamplingOverrides,
-    /// MTP speculative decoding (`--mtp`).
-    pub mtp: bool,
+    /// MTP speculative decoding (`--mtp` / `--no-mtp`, default auto).
+    pub mtp: crate::qwen4::engine::MtpMode,
     /// Image input (`--image`): largest image in LM tokens, 0 = text only.
     pub vision_tokens: usize,
 }

@@ -30,20 +30,34 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Whether to load the MTP draft layer (`--mtp` / `--no-mtp`).
+pub use crate::inkling::dspark::MtpMode;
+
 /// Load options of [`Qwen4Engine::load_with`].
 #[derive(Clone, Copy, Debug)]
 pub struct LoadOpts {
     /// QSA K/V and pooled indexer-key formats (`--kv-dtype`,
     /// `--indexer-dtype`; `GROUT_QWEN4_KV`, `GROUT_QWEN4_INDEXER`). Default
-    /// f16 / f16.
+    /// nvfp4 / fp8.
     pub qsa: QsaFormat,
-    /// Load the MTP draft layer (`--mtp`; `GROUT_QWEN4_MTP=1`). Default off.
-    pub mtp: bool,
+    /// The MTP draft layer (speculative decoding): `Off`, `On` (load it or
+    /// fail), or `Auto` (load it when the checkpoint has it and it fits next
+    /// to the asked context; otherwise one "speculative decoding off" line
+    /// and plain decoding). The CLI, grout-server and qwen4_bench default to
+    /// `Auto` ([`LoadOpts::mtp_from_flags`]); library loads ([`Self::default`],
+    /// [`Self::from_env`] without `GROUT_QWEN4_MTP`) to `Off`.
+    pub mtp: MtpMode,
     /// Its routed experts' format (`GROUT_QWEN4_MTP_EXPERTS=q8|nvfp4`).
     pub mtp_experts: MtpExpertFmt,
-    /// Build the hot-vocabulary draft head and draft through it
-    /// (`GROUT_QWEN4_MTP_HOT=1`). Default off.
+    /// Build the hot-vocabulary draft head and draft through it (default
+    /// on; `GROUT_QWEN4_MTP_HOT=0` drafts through the full lm_head). The spec
+    /// loop falls back to the full head while the hot set misses more than
+    /// ~6% of the committed tokens (`HotCover`). Verify always uses the full
+    /// head, so this changes speed only.
     pub hot_vocab: bool,
+    /// The MTP layer's own QSA cache format (`GROUT_QWEN4_MTP_KV`,
+    /// `GROUT_QWEN4_MTP_INDEXER`, same values as the trunk's).
+    pub mtp_qsa: QsaFormat,
     /// Prefix snapshots kept (`engine_snap.rs`; `GROUT_QWEN4_SNAPSHOTS`):
     /// 0 = off; else one ~64 MiB device staging buffer (fit check) and up
     /// to this many ~64 MiB pinned host slots. Default 0 (grout-server: 6).
@@ -57,23 +71,74 @@ pub struct LoadOpts {
 impl LoadOpts {
     /// Every option from its environment variable (else the default).
     pub fn from_env() -> Result<Self> {
-        let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+        let d = Self::default();
         Ok(Self {
             qsa: QsaFormat::resolve(None, None)?,
-            mtp: on("GROUT_QWEN4_MTP"),
+            mtp: mtp_env()?.unwrap_or(MtpMode::Off),
             mtp_experts: MtpExpertFmt::from_env(),
-            hot_vocab: on("GROUT_QWEN4_MTP_HOT"),
+            hot_vocab: std::env::var("GROUT_QWEN4_MTP_HOT").map_or(d.hot_vocab, |v| v == "1"),
+            mtp_qsa: mtp_qsa_env(d.mtp_qsa)?,
             snapshots: super::engine_snap::snapshots_from_env(0),
             vision_tokens: 0,
         })
     }
+
+    /// The MTP mode of a `--mtp` / `--no-mtp` pair (the user-facing default):
+    /// a flag wins, then `GROUT_QWEN4_MTP`, else `Auto`.
+    pub fn mtp_from_flags(on: bool, off: bool) -> Result<MtpMode> {
+        Ok(match (on, off) {
+            (_, true) => MtpMode::Off,
+            (true, false) => MtpMode::On,
+            (false, false) => mtp_env()?.unwrap_or(MtpMode::Auto),
+        })
+    }
+
+    /// Whether the MTP layer is (to be) loaded.
+    pub fn mtp_on(&self) -> bool {
+        self.mtp != MtpMode::Off
+    }
 }
 
-/// Plain defaults, no environment: f16 / f16 QSA, no MTP (NVFP4 experts
-/// if turned on), no hot vocabulary.
+/// `GROUT_QWEN4_MTP=1|on|0|off|auto`.
+fn mtp_env() -> Result<Option<MtpMode>> {
+    match std::env::var("GROUT_QWEN4_MTP").as_deref() {
+        Err(_) | Ok("") => Ok(None),
+        Ok("1") | Ok("on") => Ok(Some(MtpMode::On)),
+        Ok("0") | Ok("off") => Ok(Some(MtpMode::Off)),
+        Ok("auto") => Ok(Some(MtpMode::Auto)),
+        Ok(v) => anyhow::bail!("GROUT_QWEN4_MTP={v:?}: expected 1, 0 or auto"),
+    }
+}
+
+/// The draft cache format: `GROUT_QWEN4_MTP_KV` / `GROUT_QWEN4_MTP_INDEXER`
+/// over `fallback`.
+fn mtp_qsa_env(fallback: QsaFormat) -> Result<QsaFormat> {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let (kv, own) = match env("GROUT_QWEN4_MTP_KV") {
+        Some(s) => QsaFormat::parse_kv(&s)?,
+        None => (fallback.kv, fallback.own),
+    };
+    let indexer_fp8 = match env("GROUT_QWEN4_MTP_INDEXER") {
+        Some(s) => QsaFormat::parse_indexer(&s)?,
+        None => fallback.indexer_fp8,
+    };
+    Ok(QsaFormat { kv, own, indexer_fp8 })
+}
+
+/// Library defaults, no environment: nvfp4 / fp8 QSA, no MTP (NVFP4
+/// experts, the default draft head and draft cache if turned on), no
+/// snapshots.
 impl Default for LoadOpts {
     fn default() -> Self {
-        Self { qsa: QsaFormat::default(), mtp: false, mtp_experts: MtpExpertFmt::Nvfp4, hot_vocab: false, snapshots: 0, vision_tokens: 0 }
+        Self {
+            qsa: QsaFormat::default(),
+            mtp: MtpMode::Off,
+            mtp_experts: MtpExpertFmt::Nvfp4,
+            hot_vocab: true,
+            mtp_qsa: mtp::MTP_QSA,
+            snapshots: 0,
+            vision_tokens: 0,
+        }
     }
 }
 
@@ -85,11 +150,14 @@ pub(super) struct MtpState {
     pub(super) pending: D<f32>,
     /// The cache stopped following the trunk (graph decode, partial probe).
     pub(super) stale: bool,
+    /// Drafting through the hot head is wanted (`mtp_set_hot`); the spec
+    /// loop may still fall back to the full head (`HotCover`).
+    pub(super) hot_wanted: bool,
 }
 
 /// Loads the MTP weights (before the fit check, so `free` excludes them).
 pub(super) fn load_weights(model_dir: &Path, opts: &LoadOpts, stream: &Arc<Stream>) -> Result<Option<MtpWeights>> {
-    if !opts.mtp {
+    if !opts.mtp_on() {
         return Ok(None);
     }
     let t0 = Instant::now();
@@ -106,14 +174,15 @@ pub(super) fn load_weights(model_dir: &Path, opts: &LoadOpts, stream: &Arc<Strea
 
 /// Device bytes of the MTP runtime at `max_seq` (fit check).
 pub(super) fn state_bytes(opts: &LoadOpts, max_seq: usize) -> usize {
-    if opts.mtp { Mtp::state_bytes(max_seq, opts.hot_vocab) + RESID * 4 } else { 0 }
+    if opts.mtp_on() { Mtp::state_bytes(max_seq, opts.hot_vocab, opts.mtp_qsa) + RESID * 4 } else { 0 }
 }
 
-pub(super) fn new_state(stream: &Arc<Stream>, w: Option<MtpWeights>, tw: &ModelWeights, max_seq: usize, hot: bool) -> Result<Option<MtpState>> {
+pub(super) fn new_state(stream: &Arc<Stream>, w: Option<MtpWeights>, tw: &ModelWeights, max_seq: usize, opts: &LoadOpts) -> Result<Option<MtpState>> {
     let Some(w) = w else { return Ok(None) };
-    let mtp = Mtp::new(stream, w, &tw.lm_head, max_seq, hot)?;
+    let mtp = Mtp::new(stream, w, &tw.lm_head, max_seq, opts.hot_vocab, opts.mtp_qsa)?;
     let pending = Alloc::new(stream).zeros(&[1, RESID])?;
-    Ok(Some(MtpState { mtp, pending, stale: false }))
+    let hot_wanted = mtp.hot_on();
+    Ok(Some(MtpState { mtp, pending, stale: false, hot_wanted }))
 }
 
 pub(super) fn io<'a>(b: &'a Buffers, sc: &'a Scratch, w: &'a ModelWeights) -> MtpIo<'a> {
@@ -207,10 +276,17 @@ impl Qwen4Engine {
         self.mtp.as_mut().map(|st| &mut st.mtp)
     }
 
+    /// Whether drafting through the hot-vocabulary head is wanted (built and
+    /// turned on; the spec loop may still fall back to the full head).
+    pub fn mtp_hot_wanted(&self) -> bool {
+        self.mtp.as_ref().is_some_and(|st| st.hot_wanted)
+    }
+
     /// Draft through the hot-vocabulary head (if built) or the full head.
     pub fn mtp_set_hot(&mut self, on: bool) {
         if let Some(st) = self.mtp.as_mut() {
             st.mtp.set_hot(on);
+            st.hot_wanted = on;
         }
     }
 

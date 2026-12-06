@@ -182,7 +182,7 @@ fn run(e: &mut Qwen4Engine, a: &Args, ids: &[u32], seed: Option<u64>, verbose: b
 
 fn main() -> Result<()> {
     let a = Args::parse();
-    let opts = LoadOpts { mtp: true, ..LoadOpts::from_env()? };
+    let opts = LoadOpts { mtp: grout::qwen4::engine::MtpMode::On, ..LoadOpts::from_env()? };
     let mut e = Qwen4Engine::load_with(&a.model, 4096, 1024, opts)?;
     let text = match a.prompt.as_str() {
         _ if a.question.is_some() => e.render_prompt(a.question.as_deref().unwrap_or_default(), "off"),

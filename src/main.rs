@@ -96,15 +96,16 @@ struct Args {
     /// DSpark draft head (`mtp.safetensors`), greedy or plain temperature
     /// sampling (exact rejection sampling); ignored with top-k / top-p /
     /// min-p. On by default when the file exists and fits in device memory.
-    /// Qwen4: loads the MTP draft layer (off by default; no spec loop yet).
+    /// Qwen4: require the MTP draft layer (speculative decoding, greedy and
+    /// sampled); on by default when it fits next to --max-seq-len.
     #[arg(long, overrides_with = "no_mtp")]
     mtp: bool,
 
-    /// Inkling only: plain decoding, without the DSpark draft head.
+    /// Plain decoding, without the draft head (Inkling: DSpark; Qwen4: MTP).
     #[arg(long, overrides_with = "mtp")]
     no_mtp: bool,
 
-    /// Inkling only: reproducible speculative decoding. The draft policy
+    /// Inkling and Qwen4: reproducible speculative decoding. The draft policy
     /// prices rounds from a fixed cost table instead of measured times, so
     /// the output depends only on the prompt, sampling settings, seed and
     /// --max-seq-len / --prefill-chunk; unseeded sampling uses seed 0. Also
@@ -210,11 +211,13 @@ fn run_inkling(args: &Args) -> Result<()> {
 fn run_qwen4(args: &Args) -> Result<()> {
     use grout::qwen4::engine::{MAX_SEQ, T_MAX};
     let max_seq = args.max_seq_len.unwrap_or(MAX_SEQ);
-    // Qwen4: MTP speculative decoding is off unless `--mtp`
-    // (`GROUT_QWEN4_MTP=1` also turns it on, `--no-mtp` wins).
-    let mut opts = grout::qwen4::engine::LoadOpts::from_env()?;
+    // Qwen4: MTP speculative decoding is on when the draft layer fits
+    // (`--mtp` requires it, `--no-mtp` turns it off; else
+    // `GROUT_QWEN4_MTP=1|0|auto`, default auto).
+    use grout::qwen4::engine::LoadOpts;
+    let mut opts = LoadOpts::from_env()?;
     opts.qsa = grout::qwen4::qsa::QsaFormat::resolve(args.kv_dtype.as_deref(), args.indexer_dtype.as_deref())?;
-    opts.mtp = (opts.mtp || args.mtp) && !args.no_mtp;
+    opts.mtp = LoadOpts::mtp_from_flags(args.mtp, args.no_mtp)?;
     let max_tokens = args.image_max_tokens.unwrap_or(grout::qwen4::engine::VISION_TOKENS_DEFAULT);
     let images = args
         .image

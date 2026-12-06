@@ -287,7 +287,7 @@ fn main() -> Result<()> {
         println!("  ref {name} (recomputed): {} ({:?} evaluable)", fmt3(a), n);
     }
 
-    let opts = LoadOpts { mtp: true, mtp_experts: MtpExpertFmt::from_env(), hot_vocab: true, ..LoadOpts::from_env()? };
+    let opts = LoadOpts { mtp: grout::qwen4::engine::MtpMode::On, mtp_experts: MtpExpertFmt::from_env(), hot_vocab: true, ..LoadOpts::from_env()? };
     let max_seq = (t + 64).next_multiple_of(1024);
     let mut e = Qwen4Engine::load_with(&args.model, max_seq, args.chunk, opts)?;
     e.mtp_set_hot(false);

@@ -51,8 +51,8 @@ pub struct QwenWorkerConfig {
     pub prefix_cache: bool,
     /// Prefill one length per kernel regime at startup.
     pub prefill_warmup: bool,
-    /// MTP speculative decoding (`--mtp`; loads the draft layer).
-    pub mtp: bool,
+    /// MTP speculative decoding (`--mtp` / `--no-mtp`, default auto).
+    pub mtp: crate::qwen4::engine::MtpMode,
     /// Image input: vision tower for images of up to this many LM tokens
     /// (`--image`; 0 = text only).
     pub vision_tokens: usize,
@@ -265,11 +265,16 @@ fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig, marks: &MarkIds) -> 
     engine.set_sampling(None);
     log.mark("sampled");
     if engine.spec_enabled() {
-        // Verify graphs per row count and the MTP draft / extend shapes.
-        for k in 0..=crate::qwen4::mtp::K_MAX {
-            // SAFETY: the engine thread, before any request.
-            unsafe { std::env::set_var("GROUT_QWEN4_SPEC_K", k.to_string()) };
-            engine.generate_spec_streaming(&ids, 6, |_| true)?;
+        // Verify graphs per row count and the MTP draft / extend shapes, for
+        // the full head (the hot head's fallback) and then the hot head.
+        let hot = engine.mtp_hot_wanted();
+        for h in [false, true].into_iter().filter(|&h| !h || hot) {
+            engine.mtp_set_hot(h);
+            for k in 0..=crate::qwen4::mtp::K_MAX {
+                // SAFETY: the engine thread, before any request.
+                unsafe { std::env::set_var("GROUT_QWEN4_SPEC_K", k.to_string()) };
+                engine.generate_spec_streaming(&ids, 6, |_| true)?;
+            }
         }
         unsafe { std::env::remove_var("GROUT_QWEN4_SPEC_K") };
         log.mark("spec");

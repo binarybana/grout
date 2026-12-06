@@ -76,7 +76,9 @@ struct Args {
     /// with `--prefill-chunk 2048`; `GROUT_INKLING_MTP_RESERVE_MIB` sets the
     /// device memory it keeps spare, default 768). Speculation applies to greedy and plain temperature requests
     /// (no top-k / top-p / min-p), sampled ones by exact rejection sampling,
-    /// and falls back to plain decoding where rounds don't pay.
+    /// and falls back to plain decoding where rounds don't pay. Qwen4: the
+    /// MTP draft layer, on by default when it fits next to --max-seq-len
+    /// (`auto` then picks the largest context that fits with it).
     #[arg(long, overrides_with = "no_mtp")]
     mtp: bool,
 
@@ -233,8 +235,8 @@ async fn run_qwen4(args: Args) -> Result<()> {
     if args.deterministic {
         eprintln!("grout-server: --deterministic: set GROUT_QWEN4_DETERMINISTIC=1 for Qwen4");
     }
-    // Qwen4 MTP speculative decoding is opt-in (`--mtp`) until checkpoint S.
-    let mtp = args.mtp && !args.no_mtp;
+    // Qwen4 MTP speculative decoding: on when it fits (checkpoint S).
+    let mtp = grout::qwen4::engine::LoadOpts::mtp_from_flags(args.mtp, args.no_mtp)?;
     let qsa_fmt = grout::qwen4::qsa::QsaFormat::resolve(args.kv_dtype.as_deref(), args.indexer_dtype.as_deref())?;
     serve(QwenServeConfig {
         addr: format!("{}:{}", args.host, args.port),

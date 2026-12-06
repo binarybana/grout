@@ -566,6 +566,7 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   - Token miss rate on the gate texts: 1.2% code, 7.8% wikitext. The local corpora (2 MB, 24.5K distinct
     tokens) are too small. The extra code/doc trees add little, and a 32K set cannot cover prose.
   - `hot_vocab.bits` uses tier 1 = corpora counts, tier 2 = extra trees, tier 3 = low ids. Off by default.
+    (S2: superseded, the 64K model-derived set + full-head fallback is now the default; see S2 below.)
   - Options: a larger set (64K is ~0.2 ms), model-derived counts (trunk argmax over a big corpus), or a
     full-head fallback when the hot confidence is low.
 - **Timing** (graph; eager is +2-8%): extend 1 row + draft(k), 5090, pos 1600, NVFP4.
@@ -706,7 +707,7 @@ prefill to the depth. pp has 2 ABBA rounds = 4 runs per arm; the cell is the med
   - Pinned f16 (fallback `QsaFormat::F16`, env still wins): `qwen4_kld` and `qwen4_numerics` (`f16_opts()`), the
     g2/g3 reference tests (`load_engine_fmt(.., true)`), and the qsa tests' f16 baselines.
   - Checked: qwen4_kld's coded dump is byte-identical to before the change.
-  - The MTP draft cache stays f16 (`mtp::MTP_QSA`).
+  - The MTP draft cache stays f16 (`mtp::MTP_QSA`). (S2: now NVFP4 + fp8, see S2 below.)
 - **512K needle (CLI greedy, `--max-seq-len 524288`, nvfp4 + fp8).** The haystack is 512,144 prompt tokens of real
   text: wikitext-2 test, then rust_long, then grout_code. Three access-code needles sit at token depths 25.7K /
   256K / 486K (5 / 50 / 95%), and the question comes at the end (`~/.cache/grout-q4/needle/`, `build.py`).
@@ -872,12 +873,12 @@ QSA t ≤ 4 is flat in rows on the GPU (55-65 µs per layer at 32K). The linear 
     `testdata/spec_prompts_llama.json` = llama.cpp's bench prompts), `examples/qwen4_spec_dist.rs` (chi-square
     draws, port of `inkling_spec_dist`), `qwen4_kld --mode verify`, `qwen4_bench --spec` (plain vs spec ABBA on real
     text at `-d` depths, `--classes code,prose,chat`; needs `--features benchmarks`).
-  - Flags: CLI `--mtp` now speculates (`--no-mtp`, `--deterministic`); server `--mtp` (off by default until
-    checkpoint S; warms the spec graphs at startup). Env: `GROUT_QWEN4_SPEC=0` (MTP loaded, no spec),
+  - Flags: CLI `--mtp` now speculates (`--no-mtp`, `--deterministic`); server `--mtp` (S2: on by default,
+    `--no-mtp` to opt out; warms the spec graphs at startup). Env: `GROUT_QWEN4_SPEC=0` (MTP loaded, no spec),
     `GROUT_QWEN4_SPEC_K=0..3` (fixed depth), `GROUT_QWEN4_SPEC_GRAPH=0` (eager), `GROUT_QWEN4_SPEC_ROWS=0`,
     `GROUT_QWEN4_MTP_SHARE=1` (index share drafts), `GROUT_QWEN4_SPEC_LOG=1` / `_TRACE=1`,
     `GROUT_QWEN4_DETERMINISTIC=1`.
-  - `scripts/qwen4_jit_seed.sh` starts the server with `--mtp`, so the seed (94 entries) holds the verify / draft /
+  - `scripts/qwen4_jit_seed.sh` starts the server with `--mtp`, so the seed (94 entries; S2: 90, MTP default) holds the verify / draft /
     extend shapes at k = 0..3: M2's qsa 4-row tiles at t <= 16 and `qwen4_sample_rows_kernels`.
 - **Round.** At position P with anchor x_P (MTP rows through P-1 done, draft d_1 in slot 0): draft steps 2..k (graph
   per (k, MTP parity)), sync, host engram gather, verify `[x_P, d_1..d_k]` = t = k+1 rows through the ring forward +
@@ -1271,3 +1272,99 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   - The server's plan (`plan_resume`, tokens only) can't see changed pixels: harmless (the engine's resume wins,
     the line is just logged).
   - Video (temporal patches > 1, timestamps) not done.
+
+### S2: MTP default, draft cache, draft head, policy (2026-12-06, workspace grout-q4-mtp2)
+
+- **MTP on by default** (CLI, grout-server, qwen4_bench): `MtpMode` Auto / `--mtp` (On) / `--no-mtp` (Off), as in
+  Inkling (`LoadOpts::mtp_from_flags`: a flag wins, then `GROUT_QWEN4_MTP=1|on|0|off|auto`, else Auto). The fit
+  check counts the MTP weights (loaded first, so `free` excludes them), draft cache, hot head and spec buffers
+  (`engine_spec::bytes`). Auto turns MTP off (drop the weights, wait for the memory to return, refit; logs
+  `qwen4: speculative decoding off: <why>`) when the fit fails or `auto` would be < 32768 (`MTP_AUTO_MIN`); On
+  returns the fit error with a `--no-mtp` hint. qwen4_bench: tg stays plain, pp includes the MTP rows; `--spec`
+  forces On. Test `auto_fit_with_mtp`. Server lines touched: `qwen_http.rs` ~647 (`mtp: MtpMode`),
+  `qwen_worker.rs` ~50 (same) and the warmup's spec loop (warms the full head, i.e. the fallback, then the hot head).
+- **Draft cache NVFP4 K/V + fp8 indexer** (`mtp::MTP_QSA`, 608 B/token vs 2112 f16; `GROUT_QWEN4_MTP_KV` /
+  `GROUT_QWEN4_MTP_INDEXER` override). k=3 on the 18 prompts, conditional acceptance at depths 1/2/3 (greedy spec ==
+  plain, so the variants are paired):
+
+  | draft cache (full head) | all | code | chat | prose |
+  |---|---|---|---|---|
+  | f16 | 0.748 / 0.516 / 0.294 | 0.928 / 0.628 / 0.368 | 0.757 / 0.513 / 0.272 | 0.611 / 0.397 / 0.194 |
+  | nvfp4 + fp8 | 0.751 / 0.517 / 0.298 | 0.935 / 0.632 / 0.385 | 0.756 / 0.526 / 0.262 | 0.616 / 0.382 / 0.188 |
+  | int8 + fp8 | 0.748 / 0.517 / 0.297 | | | |
+
+  No loss at d0 / 32K / 128K either (code, prose). Default: nvfp4 + fp8.
+- **Hot-vocab draft head, 64K, model-derived, with a full-head fallback** (default; `GROUT_QWEN4_MTP_HOT=0` = full
+  head). `examples/qwen4_gen_corpus.rs` samples the model's own replies (100 prompts: code templates x languages,
+  chat, prose, multilingual; 2 samples, T 1 / top-k 20 / top-p 0.95, thinking off / high alternating; 117K tokens);
+  `qwen4_hot_vocab --generated DIR --size N` ranks those counts first (tier 0), then the old tiers.
+  `GROUT_QWEN4_MTP_HOT_FILE` loads another set at runtime (multiple of 1024, <= 256K). Held-out miss rate on
+  generated text: old 32K set 9.1% (6-8% English), gen 64K 3.1% (code 0.8, chat 1.9, prose 2.6, CJK ~40%).
+  Fallback (`HotCover`, engine_spec.rs): EMA over 64 committed tokens of "not in the hot set"; full head above 6%,
+  hot again below 3% (`GROUT_QWEN4_MTP_HOT_FALLBACK=0` disables); draft / extend graph keys include the head.
+  Verify always uses the full head. k=3 conditional acceptance, all prompts (depth 1 loss vs full):
+
+  | head | depths 1/2/3 | d1 loss |
+  |---|---|---|
+  | full | 0.751 / 0.517 / 0.298 | |
+  | corpora 32K (old) | 0.702 / 0.497 / 0.287 | -4.9 |
+  | gen 48K | 0.732 / 0.507 / 0.284 | -1.9 |
+  | gen 64K | 0.739 / 0.515 / 0.287 | -1.2 (code -1.0, chat -1.2, prose -1.5) |
+  | gen 64K + fallback (final gate run) | 0.740 / 0.516 / 0.289 | -1.1 |
+
+  Multilingual (6 prompts, k=3, depth 1): full 0.658, hot64 + fallback 0.655, hot64 without fallback 0.384.
+  Policy speed (t/s, mean of 2; plain 320 / 284 / 282), nvfp4 draft cache:
+
+  | | full | hot 64K | hot 48K |
+  |---|---|---|---|
+  | code d0 / 4K / 32K | 462 / 418 / 396 | 487 / 445 / 436 | 479 / 426 / 433 |
+  | prose d0 / 4K / 32K | 384 / 361 / 345 | 409 / 368 / 354 | 406 / 375 / 352 |
+- **Policy retune.** Fixed-k round times with the new defaults (ms): k0 3.27, k1 3.92, k2 4.91, k3 5.65 (was
+  3.30 / 4.41 / 5.46 / 6.26); `FIXED_MS` re-baked. Follow-up: the policy still picks mostly k=1, while fixed k=2
+  reaches 510-530 t/s on code (policy ~487).
+- **Before / after** (ABBA, `qwen4_bench --spec -n 256 -r 2`, before = Gate S defaults: full head, f16 draft
+  cache, old FIXED_MS; t/s and speedup over plain):
+
+  | | before | after |
+  |---|---|---|
+  | code d0 | 445 (1.41x) | 485 (1.54x) |
+  | code 4K | 406 (1.45x) | 434 (1.58x) |
+  | code 32K | 402 (1.45x) | 436 (1.55x) |
+  | prose d0 | 381 (1.20x) | 403 (1.26x) |
+  | prose 4K | 361 (1.28x) | 373 (1.32x) |
+  | prose 32K | 345 (1.22x) | 349 (1.24x) |
+- **Server auto context** (`--max-seq-len auto`, GROUT_MEMLOG; on/off pairs measured back to back, because the
+  desktop's GPU use moves the starting free memory by a few hundred MiB between sessions):
+
+  | build | MTP off | MTP on | on / off | warmup (reserve 832 MiB) |
+  |---|---|---|---|---|
+  | before (Gate S: `--mtp` opt-in, f16 draft cache, full head) | 719,872 | 430,080 | 0.60 | +590-612 MiB, 377-388 MiB left |
+  | after (default on, nvfp4 draft cache, hot head; + snapshot staging 64 MiB) | 663,552 (`--no-mtp`) | 453,632 (default) | 0.68 | +612-622 MiB, 360-382 MiB left |
+
+  The after pair started with 261 MiB less free than the before pair; at the before pair's free memory the default
+  would reach ~490K. MTP costs 210K tokens of auto context (was 290K): weights 0.48 GiB + state 0.39 GiB at 454K
+  (draft cache 608 B/token, hot head 66 MB, spec buffers 0.32 GiB).
+- **JIT seed** regenerated (90 entries; the f16 draft-cache QSA variants are gone, the hot head's
+  `mtp_gather_q8` added); the server warmup now also warms the full-head (fallback) draft / extend graphs.
+  `qwen4_seed_is_current` passes.
+- **Gate S on the new defaults: all pass.** k=0 == plain 18/18; MTP greedy == plain 18/18 (policy nvfp4 KV,
+  k=3, policy f16 KV); rollback 0 mismatches (nvfp4 and f16); chi-square 18-prompt set T=1 117 tests, 6 < 0.05,
+  0 < 0.01, Bonferroni 1.0; chat 59 tests, 5 < 0.05, 0 < 0.01, Bonferroni 0.75 (identical to Gate S: sampling
+  is exact, so the drafter does not change the draws); same-seed plain == spec 50/50 through 8 tokens; g4 graph ==
+  eager (MTP off and on); CLI MTP off byte-identical: Gate S build (MTP off) == new `--no-mtp` == new default,
+  greedy and seeded T=1 (300 tokens); `tests/qwen4_snap.rs` 4/4 (incl. `sessions_mtp_on`); server smoke (default
+  MTP): two-turn resume (445 cached), T 0.7 chat, pi session with tool calls (fib.py, sum 986, prefix reused),
+  393-507 t/s.
+- Caveats: the acceptance prompts are in the same categories as the generation corpus (disjoint prompts, but
+  some optimism); CJK-heavy text runs on the full head (fallback), i.e. at the old speed.
+- **On V's vision (`qtmturps`), combined stack: all pass.**
+  - **Gate S quick set:** k=0 == plain 18/18; MTP greedy == plain 18/18, with acceptance identical to before the rebase (text M-RoPE is bit-neutral); rollback 0 mismatches; g4 with MTP off and on.
+  - **MTP-off byte-identical:** CLI greedy and seeded T=1 replies identical for qtmturps, new `--no-mtp` and new default.
+  - **Other tests:** lib tests (84), `tests/qwen4_snap.rs` 4/4, and `tests/qwen4_vision.rs` 2/2 with V's numbers (0 mismatches; split KL 2.365e-5).
+  - **Image KL with MTP loaded:** one and two images give CSVs byte-identical to V's; decode after an image KL 7.07e-3, top-1 96.1%.
+  - **Image-turn acceptance (default MTP):** 0.65-0.83 at depth 1, vs V's 0.65-0.86 with the f16 draft cache and full head. RoPE / M-RoPE is applied in `qsa_prep` / `qsa_pool` before quantization, for every KV format, so the NVFP4 draft cache follows the image positions.
+  - **Two-image CLI (default MTP):** 380 t/s.
+  - **V's server test** (9 turns, default MTP): ALL OK, MEMLOG growth +29 MiB over 8 requests.
+  - **Text server smoke:** two-turn resume (445 cached), T 0.7 chat and a pi session.
+  - **`--image --max-seq-len auto`:** MTP stays on at 240,640 tokens (`--no-mtp`: 416,768). Warmup (vision encoder + both spec heads) +622 MiB, 293 MiB left (reserve 832).
+  - **JIT seed:** regenerated (V's M-RoPE made 14 QSA entries stale; 90 entries, `qwen4_seed_is_current` passes). The seed script still starts the server without `--image`, so vision kernels are not seeded.

@@ -40,7 +40,8 @@ fn model_dir() -> PathBuf {
 
 fn load(mtp: bool) -> Result<Qwen4Engine> {
     let t0 = Instant::now();
-    let opts = LoadOpts { mtp, snapshots: 6, ..LoadOpts::from_env()? };
+    let mode = if mtp { grout::qwen4::engine::MtpMode::On } else { grout::qwen4::engine::MtpMode::Off };
+    let opts = LoadOpts { mtp: mode, snapshots: 6, ..LoadOpts::from_env()? };
     let mut e = Qwen4Engine::load_with(&model_dir(), 24_576, 2048, opts)?;
     e.set_deterministic(true);
     println!("engine loaded in {:.1}s (mtp {mtp}, QSA {})", t0.elapsed().as_secs_f64(), e.qsa_format());

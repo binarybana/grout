@@ -100,6 +100,16 @@ struct Args {
     #[arg(long)]
     deterministic: bool,
 
+    /// Require the MTP draft layer (on by default when it fits: prefill
+    /// then also writes the draft cache, as the CLI and server do; `tgN`
+    /// stays plain decoding, `--spec` speculates).
+    #[arg(long, overrides_with = "no_mtp")]
+    mtp: bool,
+
+    /// Without the MTP draft layer.
+    #[arg(long, overrides_with = "mtp")]
+    no_mtp: bool,
+
     /// Phase S: teacher-force a reference reply (not implemented yet).
     #[arg(long)]
     forced: bool,
@@ -312,7 +322,9 @@ fn main() -> Result<()> {
     };
     let needed = if args.spec { needed + 1024 } else { needed };
     let max_seq = args.max_seq_len.unwrap_or(needed.max(1024).next_multiple_of(1024));
-    let opts = LoadOpts { mtp: args.spec || LoadOpts::from_env()?.mtp, ..LoadOpts::from_env()? };
+    let mtp = if args.spec { grout::qwen4::engine::MtpMode::On } else { LoadOpts::mtp_from_flags(args.mtp, args.no_mtp)? };
+    anyhow::ensure!(!(args.spec && args.no_mtp), "--spec needs the MTP layer (drop --no-mtp)");
+    let opts = LoadOpts { mtp, ..LoadOpts::from_env()? };
     let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.prefill_chunk, opts)?;
     if args.spec {
         engine.set_presence_penalty(args.presence);

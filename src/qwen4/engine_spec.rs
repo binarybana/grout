@@ -209,8 +209,11 @@ pub(super) struct Spec {
     gate: Gate,
     /// MTP extend graphs by (rows, MTP cache parity, `b.x` index of `H`)
     /// and draft graphs by (depth, MTP cache parity, index share).
-    xgraphs: HashMap<(usize, usize, usize), RawGraph>,
-    dgraphs: HashMap<(usize, usize, bool), RawGraph>,
+    /// Keys end with the draft head (hot or full: `HotCover`).
+    xgraphs: HashMap<(usize, usize, usize, bool), RawGraph>,
+    dgraphs: HashMap<(usize, usize, bool, bool), RawGraph>,
+    /// Hot-head coverage of the committed tokens (draft-head choice).
+    pub(super) cover: HotCover,
     pub(super) policy: DraftPolicy,
 }
 
@@ -321,8 +324,52 @@ pub(super) fn new_spec(stream: &Arc<Stream>, num_gdn: usize, num_qsa: usize) -> 
         gate: Gate::new(stream)?,
         xgraphs: HashMap::new(),
         dgraphs: HashMap::new(),
+        cover: HotCover::default(),
         policy: DraftPolicy::default(),
     })
+}
+
+/// Picks the draft head when a hot-vocabulary head is built: the hot head
+/// can only draft tokens of its set, so the share of committed tokens
+/// outside it (an EMA over `COVER_WINDOW` tokens, kept across requests)
+/// bounds what it loses against the full head. Above `MISS_FULL` (text in
+/// another language or domain) the drafts go through the full head until
+/// the miss rate falls under `MISS_HOT` again. Depends only on the committed
+/// tokens (deterministic). `GROUT_QWEN4_MTP_HOT_FALLBACK=0` keeps the hot
+/// head. The verify always uses the full head, so this is speed only.
+#[derive(Debug, Clone)]
+pub(super) struct HotCover {
+    pub miss: f64,
+    pub full: bool,
+    on: bool,
+}
+
+const COVER_WINDOW: f64 = 64.0;
+const MISS_FULL: f64 = 0.06;
+const MISS_HOT: f64 = 0.03;
+
+impl Default for HotCover {
+    fn default() -> Self {
+        Self { miss: 0.0, full: false, on: std::env::var("GROUT_QWEN4_MTP_HOT_FALLBACK").map_or(true, |v| v != "0") }
+    }
+}
+
+impl HotCover {
+    /// After committed tokens `toks` (`hot(t)`: in the hot set); returns
+    /// whether to draft through the full head.
+    pub fn observe(&mut self, toks: &[u32], hot: impl Fn(u32) -> bool) -> bool {
+        for &t in toks {
+            self.miss += (f64::from(!hot(t)) - self.miss) / COVER_WINDOW;
+        }
+        if self.on {
+            if self.full && self.miss < MISS_HOT {
+                self.full = false;
+            } else if !self.full && self.miss > MISS_FULL {
+                self.full = true;
+            }
+        }
+        self.full
+    }
 }
 
 impl Spec {
@@ -630,6 +677,18 @@ impl Qwen4Engine {
         Ok((cur, drafts, t_draft))
     }
 
+    /// Draft-head choice after committed tokens (`HotCover`; only with a
+    /// hot head built and turned on at load).
+    fn hot_cover(&mut self, toks: &[u32]) {
+        let Self { mtp, spec, .. } = self;
+        let (Some(st), Some(sp)) = (mtp.as_mut(), spec.as_mut()) else { return };
+        if st.mtp.hot.is_none() || !st.hot_wanted {
+            return;
+        }
+        let full = sp.cover.observe(toks, |t| st.mtp.hot_contains(t));
+        st.mtp.set_hot(!full);
+    }
+
     /// Spins until draft slot `i` is written (`Mtp::poll_draft`), checking
     /// that the round's draft work has not finished without writing it.
     fn wait_draft(&self, i: usize) -> Result<u32> {
@@ -830,7 +889,7 @@ impl Qwen4Engine {
         }
         let m = &self.mtp.as_ref().context("no mtp")?.mtp;
         ensure!(m.len == pos0 && m.cache.len == pos0, "mtp: cache holds {} rows, extend at {pos0}", m.len);
-        let key = (n, m.cache.cur, 0);
+        let key = (n, m.cache.cur, 0, m.hot_on());
         if self.spec.as_ref().context("no spec state")?.xgraphs.contains_key(&key) {
             // The host side of `Mtp::extend` (the graph does the device side).
             let m = &mut self.mtp.as_mut().context("no mtp")?.mtp;
@@ -861,7 +920,8 @@ impl Qwen4Engine {
         if !spec_graph_on() {
             return eager(self, ctx);
         }
-        let key = (k, self.mtp.as_ref().context("no mtp")?.mtp.cache.cur, matches!(mode, IndexMode::Share));
+        let m = &self.mtp.as_ref().context("no mtp")?.mtp;
+        let key = (k, m.cache.cur, matches!(mode, IndexMode::Share), m.hot_on());
         if !self.spec.as_ref().context("no spec state")?.dgraphs.contains_key(&key) {
             let stream = self.stream.clone();
             let g = RawGraph::capture(&stream, |gctx| eager(self, gctx))?;
@@ -1015,6 +1075,7 @@ impl Qwen4Engine {
             // and stash their MTP rows.
             self.spec_commit(&tokens, emitted, &y[..emitted])?;
             self.stash_push(cur, emitted)?;
+            self.hot_cover(&y[..emitted]);
             st.observe(k, n);
             if let Some(s) = self.spec.as_mut() {
                 s.policy.observe_accept(k, n);
@@ -1044,5 +1105,28 @@ impl Qwen4Engine {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The full head takes over when the hot set misses too often and hands
+    /// back once the text is covered again.
+    #[test]
+    fn hot_cover_hysteresis() {
+        let mut c = HotCover { on: true, ..HotCover::default() };
+        let hot = |t: u32| t < 100;
+        assert!(!c.observe(&[1; 200], hot));
+        // 1 miss in 10: above MISS_FULL after enough tokens.
+        let mixed: Vec<u32> = (0..400).map(|i| if i % 10 == 0 { 500 } else { 1 }).collect();
+        assert!(c.observe(&mixed, hot), "{}", c.miss);
+        // 4% misses: between the thresholds, stays on the full head.
+        let some: Vec<u32> = (0..400).map(|i| if i % 25 == 0 { 500 } else { 1 }).collect();
+        assert!(c.observe(&some, hot), "{}", c.miss);
+        assert!(!c.observe(&[1; 200], hot), "{}", c.miss);
+        let mut off = HotCover { on: false, ..HotCover::default() };
+        assert!(!off.observe(&[500; 200], hot));
     }
 }

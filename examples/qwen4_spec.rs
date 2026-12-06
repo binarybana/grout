@@ -130,7 +130,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let prompts: Vec<(String, String)> =
         serde_json::from_str(&std::fs::read_to_string(&args.prompts).with_context(|| args.prompts.display().to_string())?)?;
-    let opts = LoadOpts { mtp: true, ..LoadOpts::from_env()? };
+    let opts = LoadOpts { mtp: grout::qwen4::engine::MtpMode::On, ..LoadOpts::from_env()? };
     let mut e = Qwen4Engine::load_with(&args.model, args.max_seq, 2048, opts)?;
     anyhow::ensure!(e.spec_enabled(), "speculative decoding is not available (MTP / spec state / sampling)");
     let sampling = |i: usize| {

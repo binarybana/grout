@@ -52,7 +52,7 @@ use super::config::{HC, HIDDEN, IDX_DIM, IDX_HEADS, IDX_PROJ_ROWS, MOE_INTER, NU
 use super::dense::{linear_f16, linear_q8};
 use super::hc::{HcScratch, hc_inject, hc_pre};
 use super::moe::{self, MoeScratch, moe_block};
-use super::qsa::{KvFormat, QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_attend_launch, qsa_core, qsa_prep_launch, qsa_select};
+use super::qsa::{QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_attend_launch, qsa_core, qsa_prep_launch, qsa_select};
 use super::sample::VOCAB_PAD;
 use super::simt::{self, SimtScratch};
 use super::weights::{Files, HcWeights, Loader, MoeWeights, Nvfp4Experts, QsaWeights};
@@ -78,8 +78,10 @@ use kernels::{
     nvfp4_amax, nvfp4_quant,
 };
 
-/// Rows of the hot-vocabulary draft head (§S.2).
-pub const HOT_VOCAB: usize = 32_768;
+/// Rows of the built-in hot-vocabulary draft head (§S.2; `hot_vocab.bits`):
+/// 64K tokens ranked by the model's own replies, then the corpora (TODO.md
+/// "S2: draft head"). The default draft head (`LoadOpts::hot_vocab`).
+pub const HOT_VOCAB: usize = 65_536;
 /// Deepest chained draft (steps 1..=K_MAX).
 pub const K_MAX: usize = 3;
 /// The hot-vocabulary token set: a bitmap over `VOCAB` (bit `i % 8` of byte
@@ -366,14 +368,28 @@ pub struct HotHead {
 }
 
 impl HotHead {
-    pub fn bytes() -> usize {
-        HOT_VOCAB * (HIDDEN + HIDDEN / Q8_BLOCK * 2) + nbytes::<i32>(HOT_VOCAB)
+    /// Device bytes of a head of `n` rows.
+    pub fn bytes(n: usize) -> usize {
+        n * (HIDDEN + HIDDEN / Q8_BLOCK * 2) + nbytes::<i32>(n)
     }
 }
 
-/// Token ids of the hot set, ascending.
+/// Token ids of the hot set, ascending: the bitmap `GROUT_QWEN4_MTP_HOT_FILE`
+/// (any number of bits set) if given, else the built-in `hot_vocab.bits`.
 pub fn hot_vocab_ids() -> Vec<u32> {
-    (0..VOCAB as u32).filter(|&i| HOT_VOCAB_BITS.get(i as usize / 8).is_some_and(|b| b >> (i % 8) & 1 == 1)).collect()
+    let file = std::env::var("GROUT_QWEN4_MTP_HOT_FILE").ok().filter(|v| !v.is_empty());
+    let bits = match file.as_deref().map(std::fs::read) {
+        Some(Ok(b)) => std::borrow::Cow::Owned(b),
+        Some(Err(e)) => panic!("GROUT_QWEN4_MTP_HOT_FILE: {e}"),
+        None => std::borrow::Cow::Borrowed(HOT_VOCAB_BITS),
+    };
+    (0..VOCAB as u32).filter(|&i| bits.get(i as usize / 8).is_some_and(|b| b >> (i % 8) & 1 == 1)).collect()
+}
+
+/// Rows of the hot head [`hot_vocab_ids`] builds.
+pub fn hot_vocab_len() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| hot_vocab_ids().len())
 }
 
 /// Argmax candidate slots (`VOCAB_PAD / 1024` = 243 blocks, padded).
@@ -389,10 +405,12 @@ pub struct Draft {
     pub conf: f32,
 }
 
-/// The MTP layer's QSA cache format: f16 K/V and indexer keys whatever the
-/// trunk's `--kv-dtype` (the draft cache is ~2 KiB/token; not validated
-/// quantized).
-const MTP_QSA: QsaFormat = QsaFormat { kv: KvFormat::F16, own: true, indexer_fp8: false };
+/// The MTP layer's default QSA cache format (`LoadOpts::mtp_qsa`;
+/// `GROUT_QWEN4_MTP_KV` / `GROUT_QWEN4_MTP_INDEXER` override it): NVFP4 K/V
+/// (the chunk's own rows from the exact copy) + fp8 pooled indexer keys,
+/// the trunk's default, whatever the trunk's `--kv-dtype`. 608 B/token vs
+/// 2112 for f16; acceptance unchanged (TODO.md "S2: draft cache").
+pub const MTP_QSA: QsaFormat = QsaFormat::NVFP4_FP8;
 
 pub struct Mtp {
     pub w: MtpWeights,
@@ -408,7 +426,7 @@ pub struct Mtp {
     /// Indexer query of the last extend row (index share) `[1, 512]` f16.
     last_iq: D<f16>,
     /// Full-vocab logits `[VOCAB_PAD]` (last head) and the hot head's
-    /// `[HOT_VOCAB]`.
+    /// `[hot rows]`.
     pub logits: D<f32>,
     pub hot_logits: D<f32>,
     pub hot: Option<HotHead>,
@@ -433,7 +451,7 @@ pub struct Mtp {
 }
 
 impl Mtp {
-    pub fn new(stream: &Arc<Stream>, w: MtpWeights, lm_head: &Q8Weight, max_seq: usize, hot: bool) -> Result<Self> {
+    pub fn new(stream: &Arc<Stream>, w: MtpWeights, lm_head: &Q8Weight, max_seq: usize, hot: bool, fmt: QsaFormat) -> Result<Self> {
         let mut a = Alloc::new(stream);
         let host = PinnedHostBuffer::<i32>::zeroed(stream.context(), 16).map_err(|e| anyhow!("pinned host alloc failed: {e:?}"))?;
         let logits = a.zeros::<f32>(&[VOCAB_PAD])?;
@@ -444,13 +462,13 @@ impl Mtp {
         let hot = if hot { Some(build_hot(stream, lm_head)?) } else { None };
         Ok(Self {
             w,
-            cache: QsaCache::new(stream, max_seq, MTP_QSA)?,
+            cache: QsaCache::new(stream, max_seq, fmt)?,
             tails: a.pair(&[4, IDX_DIM])?,
             hs: a.zeros(&[K_MAX + 1, RESID])?,
             sp: a.zeros(&[4 * SP_WORDS])?,
             last_iq: a.zeros(&[1, IDX_HEADS * IDX_DIM])?,
             logits,
-            hot_logits: a.zeros(&[HOT_VOCAB])?,
+            hot_logits: a.zeros(&[hot.as_ref().map_or(1, |h| h.ids.len())])?,
             use_hot: hot.is_some(),
             hot,
             cand_v: a.zeros(&[ARG_NBP])?,
@@ -469,12 +487,12 @@ impl Mtp {
     /// Device bytes the runtime allocates for `max_seq` (excluding the
     /// weights): the MTP QSA cache and the small buffers; `hot` adds the
     /// hot head (fit check).
-    pub fn state_bytes(max_seq: usize, hot: bool) -> usize {
-        QsaCache::bytes(max_seq, MTP_QSA)
-            + nbytes::<f32>(2 * 4 * IDX_DIM + (K_MAX + 1) * RESID + VOCAB_PAD + HOT_VOCAB + 2 * ARG_NBP + 8)
+    pub fn state_bytes(max_seq: usize, hot: bool, fmt: QsaFormat) -> usize {
+        QsaCache::bytes(max_seq, fmt)
+            + nbytes::<f32>(2 * 4 * IDX_DIM + (K_MAX + 1) * RESID + VOCAB_PAD + 2 * ARG_NBP + 8)
             + nbytes::<i32>(4 * SP_WORDS + ARG_NBP + 8)
             + nbytes::<f16>(IDX_HEADS * IDX_DIM)
-            + if hot { HotHead::bytes() } else { 0 }
+            + if hot { HotHead::bytes(hot_vocab_len()) + nbytes::<f32>(hot_vocab_len()) } else { nbytes::<f32>(1) }
     }
 
     pub fn reset(&mut self) {
@@ -489,6 +507,11 @@ impl Mtp {
 
     pub fn hot_on(&self) -> bool {
         self.use_hot
+    }
+
+    /// Whether `tok` is in the hot set (false without a hot head).
+    pub fn hot_contains(&self, tok: u32) -> bool {
+        self.hot.as_ref().is_some_and(|h| h.ids.binary_search(&tok).is_ok())
     }
 
     /// Uploads the extend rows' `StepParams` (`n` rows at `pos0`; host,
@@ -718,7 +741,7 @@ impl Mtp {
             hc_pre(ctx, &self.w.final_hc, &v, 1, io.hc, io.m, None)?;
         }
         let (logits, n, map) = match (&self.hot, self.use_hot) {
-            (Some(h), true) => (&self.hot_logits, HOT_VOCAB, Some(&h.map)),
+            (Some(h), true) => (&self.hot_logits, h.ids.len(), Some(&h.map)),
             _ => (&self.logits, VOCAB, None),
         };
         // SAFETY: the first `n` logits as `[1, n]`.
@@ -823,15 +846,16 @@ fn moe_q8(
 /// The hot head: lm_head rows of `hot_vocab_ids()` gathered on the device.
 fn build_hot(stream: &Arc<Stream>, lm_head: &Q8Weight) -> Result<HotHead> {
     let ids = hot_vocab_ids();
-    ensure!(ids.len() == HOT_VOCAB, "hot_vocab.bits holds {} tokens, expected {HOT_VOCAB}", ids.len());
+    let n = ids.len();
+    ensure!(n > 0 && n % 1024 == 0 && n <= ARG_NBP * ARG_BS, "hot vocabulary of {n} tokens (a multiple of 1024 up to {})", ARG_NBP * ARG_BS);
     let mut a = Alloc::new(stream);
-    let map = a.upload(ids.iter().map(|&i| i as i32).collect::<Vec<_>>(), &[HOT_VOCAB])?;
-    let q = a.zeros::<i8>(&[HOT_VOCAB, HIDDEN])?;
-    let s = a.zeros::<f16>(&[HOT_VOCAB, HIDDEN / Q8_BLOCK])?;
+    let map = a.upload(ids.iter().map(|&i| i as i32).collect::<Vec<_>>(), &[n])?;
+    let q = a.zeros::<i8>(&[n, HIDDEN])?;
+    let s = a.zeros::<f16>(&[n, HIDDEN / Q8_BLOCK])?;
     let ctx = ExecutionContext::new(stream.clone());
-    unsafe { mtp_gather_q8(&*q, &*s, &*lm_head.q, &*lm_head.s, &*map).grid((HOT_VOCAB as u32, 1, 1)).execute(&ctx) }
+    unsafe { mtp_gather_q8(&*q, &*s, &*lm_head.q, &*lm_head.s, &*map).grid((n as u32, 1, 1)).execute(&ctx) }
         .map_err(|e| anyhow!("kernel `mtp_gather_q8` failed: {e:?}"))?;
     stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
     drop(ctx);
-    Ok(HotHead { w: Q8Weight { q, s, rows: HOT_VOCAB, cols: HIDDEN }, map, ids })
+    Ok(HotHead { w: Q8Weight { q, s, rows: n, cols: HIDDEN }, map, ids })
 }

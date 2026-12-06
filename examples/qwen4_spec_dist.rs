@@ -63,7 +63,7 @@ fn main() -> Result<()> {
         // SAFETY: single-threaded here, before the engine reads it.
         unsafe { std::env::set_var("GROUT_QWEN4_SPEC_K", "3") };
     }
-    let opts = LoadOpts { mtp: true, ..LoadOpts::from_env()? };
+    let opts = LoadOpts { mtp: grout::qwen4::engine::MtpMode::On, ..LoadOpts::from_env()? };
     let mut e = Qwen4Engine::load_with(&a.model, 4096, 1024, opts)?;
     anyhow::ensure!(e.spec_enabled(), "speculative decoding is not available");
     e.set_presence_penalty(a.presence);
