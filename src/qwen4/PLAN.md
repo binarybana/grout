@@ -350,3 +350,35 @@ Host: engine RSS ~2-3 GB; engram FP8 20.5 GB on NVMe, page cache only (evictable
 - `src/server/worker.rs`, `src/server_main.rs`, `src/server/parse.rs`, `src/main.rs`: hard-wired to `InklingEngine`;
   `ServeEngine` trait, `qwen4_moe` arm, Qwen output parser.
 - `examples/inkling_kld.rs`, `scripts/inkling_kld_reference.py`: KL harness and ref format to clone.
+
+---
+
+## Interface changes
+
+Recorded by the P0 skeleton change (2026-12-05). The code in `src/qwen4/` is authoritative; these are the
+deviations from §4 as written above.
+1. **Activations are `&Tensor<T>`**, not `&D<T>`, in every block/dense signature. Callers holding `D<T>` pass `&d`
+   unchanged (deref coercion); bodies get what the cuTile launchers take. Weights in structs stay `D<T>`.
+2. **Allocation takes a stream; sizes are associated fns.** `XScratch::new(stream: &Arc<Stream>, t_max, max_seq) ->
+   Result<Self>` and `XScratch::bytes(t_max, max_seq)` (no `self`, so the engine's fit check runs before allocating).
+   States: `GdnState::{new(stream), bytes(), reset(stream)}`, `PleState::{new(stream), bytes(), reset(stream)}`,
+   `QsaCache::{new(stream, max_seq), bytes(max_seq), reset()}`. Use `qwen4::Alloc` (counts bytes; each `new`
+   debug-asserts its own `bytes`). Scratch *fields* are the owning workstream's to change; keep `new`/`bytes`.
+3. **Loader takes a stream**: `weights::load(dir, cfg, stream: &Arc<Stream>)`, `load_layer(dir, cfg, l, stream)`
+   (matches `inkling::upload::run`), plus `load_head(dir, cfg, stream) -> (embed, final_hc, lm_head)` for tests.
+4. **`dense` contract:** reads `x` rows `0..t`, writes `out` rows `0..t`; for `1 < t <= 16` rows up to
+   `t.next_multiple_of(16)` may get junk (out needs that many rows; `t_max` buffers do). `dense` owns the prefill
+   dequant scratch (`DEQUANT_ELEMS` f16, per device/stream like cuBLAS handles); the fit check adds
+   `dense::scratch_bytes()`.
+5. **Final mixer** is an `HcWeights` whose `down_inject` rows 256..264 are zero; `hc_pre(.., inj: None)`.
+6. **Experts:** Qwen4's own `weights::Nvfp4Experts` (`g13 [E, 2]`), not `inkling::weights::ExpertWeights`.
+7. **Engram `hist`** = `[tok[pos0-2], tok[pos0-1]]` oldest first, `EOS_TOKEN` where absent; `EngramStore` applies the
+   EOS lookback rule. `rows`/`gather` return no `Result` (as in §4).
+8. **Constants and fused-row offsets** live in `config.rs` (`GDN_*0`, `QSA_K0/V0`, `HC_INJ0`, `ROUTER_SHARED`, …);
+   `config::rope_inv_freq()` gives the host table, `QsaScratch::inv_freq` its device copy.
+9. **Visibility:** Inkling's cuTile launchers (`gemv_q8`, `gemm_q8_rows`, `q8_dequant`, `load_bf16_to_*`,
+   `quantize_rows_fp4`, `moe_count`, `moe_plan`, …) were already `pub` via `inkling::kernels`; no change needed.
+   Made `pub(crate)`: `inkling::upload` (module + items), `inkling::weights::borrow`, `inkling::engine::{pick, argmax}`.
+10. Stubs bail with `qwen4_todo!("<what> (<owner>)")`; `EngramStore::{rows, gather}` use `unimplemented!`.
+11. `main.rs`: `--prefill-chunk` is now optional (Inkling default still 4096; Qwen4 2048); `model_type == "qwen4_moe"`
+   runs `Qwen4Engine`.

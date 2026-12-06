@@ -29,7 +29,7 @@ pub mod simt_dense;
 pub mod simt_draft;
 pub mod simt_gemv;
 pub mod simt_verify;
-mod upload;
+pub(crate) mod upload;
 pub mod weights;
 pub mod vision;
 pub mod vision_kernels;

@@ -5643,7 +5643,7 @@ impl InklingEngine {
 
 /// Host-side sampling from softcapped logits: softmax at `temperature`, then
 /// top-k, top-p and min-p truncation (transformers' warper order).
-fn pick(sp: SamplingParams, logits: &[f32], rng: &mut impl Rng) -> u32 {
+pub(crate) fn pick(sp: SamplingParams, logits: &[f32], rng: &mut impl Rng) -> u32 {
     if sp.temperature <= 0.0 {
         return argmax(logits) as u32;
     }
@@ -5696,7 +5696,7 @@ fn pick(sp: SamplingParams, logits: &[f32], rng: &mut impl Rng) -> u32 {
     cand[probs.len() - 1].0 as u32
 }
 
-pub(super) fn argmax(xs: &[f32]) -> usize {
+pub(crate) fn argmax(xs: &[f32]) -> usize {
     let mut best = 0;
     for (i, &x) in xs.iter().enumerate() {
         if x > xs[best] {

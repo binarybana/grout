@@ -23,16 +23,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Launches a conversion reading the job's bytes from the scratch pointer.
-pub(super) type Convert = Box<dyn FnOnce(&ExecutionContext, u64) -> Result<()>>;
+pub(crate) type Convert = Box<dyn FnOnce(&ExecutionContext, u64) -> Result<()>>;
 
-pub(super) enum Dst {
+pub(crate) enum Dst {
     /// Copy the bytes to this device address.
     Device(u64),
     /// Copy into scratch, then convert.
     Convert(Convert),
 }
 
-pub(super) struct Job {
+pub(crate) struct Job {
     pub file: usize,
     pub off: u64,
     pub len: usize,
@@ -40,7 +40,7 @@ pub(super) struct Job {
 }
 
 #[derive(Default)]
-pub(super) struct Stats {
+pub(crate) struct Stats {
     pub bytes: u64,
     /// Reader time filling staging buffers (summed over readers), main-thread
     /// time waiting for the next filled buffer, launching conversions (incl.
@@ -55,10 +55,10 @@ pub(super) struct Stats {
 const ALIGN: usize = 4096;
 
 /// Bytes and summed thread time of page-cache (resident) and O_DIRECT reads.
-pub(super) static CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
-pub(super) static CACHED_NS: AtomicU64 = AtomicU64::new(0);
-pub(super) static DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
-pub(super) static DIRECT_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CACHED_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CACHED_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static DIRECT_NS: AtomicU64 = AtomicU64::new(0);
 const O_DIRECT: i32 = 0o40000;
 
 fn env_usize(name: &str, default: usize) -> usize {
@@ -188,7 +188,7 @@ fn fill(src: &Source, buf: &mut [u8], off: u64, piece: usize, mode: ReadMode) ->
 }
 
 /// Executes `jobs` (any order; run in file order) on `stream`, then syncs.
-pub(super) fn run(files: &[PathBuf], mut jobs: Vec<Job>, stream: &Arc<Stream>) -> Result<Stats> {
+pub(crate) fn run(files: &[PathBuf], mut jobs: Vec<Job>, stream: &Arc<Stream>) -> Result<Stats> {
     let t0 = Instant::now();
     for c in [&CACHED_BYTES, &CACHED_NS, &DIRECT_BYTES, &DIRECT_NS] {
         c.store(0, Ordering::Relaxed);

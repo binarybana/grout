@@ -4,10 +4,11 @@ use grout::inkling::InklingEngine;
 use grout::inkling::dspark::MtpMode;
 use grout::inkling::engine::SamplingParams;
 use grout::model::Qwen3Engine;
+use grout::qwen4::Qwen4Engine;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Qwen3 and Inkling-2-Mini inference engine on cutile-rs")]
+#[command(author, version, about = "Qwen3, Inkling-2-Mini and Qwen4 inference engine on cutile-rs")]
 struct Args {
     /// Checkpoint directory, or a Hugging Face repo id (e.g.
     /// thinkingmachines/Inkling-2-Mini) already in the HF cache.
@@ -43,15 +44,17 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     warmup_reps: usize,
 
-    /// Inkling only: thinking effort for the chat template (none, minimal,
-    /// low, medium, high, xhigh, max, or a number in [0, 0.99]).
+    /// Thinking effort for the chat template. Inkling: none, minimal, low,
+    /// medium, high, xhigh, max, or a number in [0, 0.99]. Qwen4: off, low,
+    /// high, xhigh.
     #[arg(long, default_value = "high")]
     reasoning_effort: String,
 
-    /// Inkling only: prefill chunk size (tokens per forward pass; also sizes
-    /// the activation buffers, about 2 GB at 4096).
-    #[arg(long, default_value_t = 4096)]
-    prefill_chunk: usize,
+    /// Inkling and Qwen4: prefill chunk size (tokens per forward pass; also
+    /// sizes the activation buffers, about 2 GB at 4096 for Inkling).
+    /// Default 4096 (Inkling), 2048 (Qwen4).
+    #[arg(long)]
+    prefill_chunk: Option<usize>,
 
     /// Inkling only: sampling temperature (with --sample).
     #[arg(long, default_value_t = 1.0)]
@@ -115,7 +118,7 @@ fn parse_reasoning_effort(raw: &str) -> Result<f32> {
 
 fn run_inkling(args: &Args) -> Result<()> {
     let max_seq = args.max_seq_len.unwrap_or(65536);
-    let mut engine = InklingEngine::load(&args.model, max_seq, args.prefill_chunk)?;
+    let mut engine = InklingEngine::load(&args.model, max_seq, args.prefill_chunk.unwrap_or(4096))?;
     engine.set_chat_template_enabled(!args.raw_prompt);
     engine.set_reasoning_effort(parse_reasoning_effort(&args.reasoning_effort)?)?;
     if args.deterministic {
@@ -177,14 +180,54 @@ fn run_inkling(args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn run_qwen4(args: &Args) -> Result<()> {
+    use grout::qwen4::engine::{MAX_SEQ, T_MAX};
+    let max_seq = args.max_seq_len.unwrap_or(MAX_SEQ);
+    let mut engine = Qwen4Engine::load(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_MAX))?;
+    if args.sample {
+        engine.set_sampling(Some(SamplingParams {
+            temperature: args.temperature,
+            top_k: args.top_k,
+            top_p: args.top_p,
+            min_p: args.min_p,
+            seed: args.seed,
+        }));
+    }
+    let prompt = if args.raw_prompt {
+        args.prompt.clone()
+    } else {
+        engine.render_prompt(&args.prompt, &args.reasoning_effort)
+    };
+    println!("Loaded Qwen4 from {}", engine.model_dir().display());
+    println!("Prompt: {}", args.prompt);
+    println!("Generating {} tokens...", args.max_new_tokens);
+    for _ in 0..args.warmup_reps {
+        let _ = engine.generate(&prompt, args.max_new_tokens.min(8))?;
+    }
+    let out = engine.generate(&prompt, args.max_new_tokens)?;
+    println!();
+    println!("{}", out.text);
+    println!(
+        "t/s: {:.2} prompt, {:.2} decode (prompt_tokens={}, generated_tokens={}, prompt_s={:.3}, decode_s={:.3})",
+        out.prompt_tps(),
+        out.decode_tps(),
+        out.prompt_tokens,
+        out.token_ids.len(),
+        out.prompt_elapsed.as_secs_f64(),
+        out.decode_elapsed.as_secs_f64(),
+    );
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = Args::parse();
     args.model = grout::hf_cache::resolve_model_arg(&args.model)?;
     match model_type(&args.model)?.as_str() {
         "inkling2_loop" => return run_inkling(&args),
+        "qwen4_moe" => return run_qwen4(&args),
         "qwen3" | "" => {}
-        other => bail!("unsupported model_type `{other}` (expected qwen3 or inkling2_loop)"),
+        other => bail!("unsupported model_type `{other}` (expected qwen3, inkling2_loop or qwen4_moe)"),
     }
     let mut engine = Qwen3Engine::load(&args.model, args.max_seq_len).await?;
     engine.set_sampling_enabled(args.sample);
