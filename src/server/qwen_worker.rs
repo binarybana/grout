@@ -121,7 +121,7 @@ pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<usize>>();
     std::thread::Builder::new().name("qwen4-engine".into()).spawn(move || {
         crate::qwen4::memlog::mark_start();
-        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, cfg.qsa_fmt).and_then(|e| {
+        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, crate::qwen4::engine::LoadOpts { qsa: cfg.qsa_fmt, ..crate::qwen4::engine::LoadOpts::default() }).and_then(|e| {
             let tok = Arc::new(e.tokenizer().clone());
             let sp = QwenSpecial::from_tokenizer(&tok)?;
             Ok((e, tok, sp))

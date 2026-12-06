@@ -292,6 +292,26 @@ impl QsaCache {
         self.max_seq
     }
 
+    /// This cache's storage with other indexer-key tails (`tails[0]` read,
+    /// `tails[1]` written) and length: chained MTP draft steps attend it
+    /// without moving the cache.
+    pub fn view(&self, tails: [D<f32>; 2], len: usize) -> Self {
+        Self {
+            fmt: self.fmt,
+            kv: self.kv.clone(),
+            kv8: self.kv8.clone(),
+            kv8s: self.kv8s.clone(),
+            kv4: self.kv4.clone(),
+            kv4s: self.kv4s.clone(),
+            pooled: self.pooled.clone(),
+            pooled8: self.pooled8.clone(),
+            ik_tail: tails,
+            cur: 0,
+            len,
+            max_seq: self.max_seq,
+        }
+    }
+
     /// Empties the cache (stale rows are never read past `len`).
     pub fn reset(&mut self) {
         self.cur = 0;
