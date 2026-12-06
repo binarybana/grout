@@ -41,7 +41,8 @@ struct Args {
     /// KV in int8 (4.8 GiB in f16). Past ~600K the 32 GB card runs out.
     /// Default 65536 (Inkling), 32768 (Qwen4: ~20 KiB per token of f16 KV;
     /// the load fails with a message when it doesn't fit). Qwen4 also takes
-    /// `auto`: the largest multiple of 16K that fits.
+    /// `auto`: the largest multiple of 16K that fits, at most 262144 for now
+    /// (`GROUT_QWEN4_AUTO_CAP` overrides; explicit lengths are not capped).
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 

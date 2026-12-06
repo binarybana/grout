@@ -22,7 +22,8 @@ struct Args {
     max_new_tokens: usize,
 
     /// Context length in tokens; Qwen4 also takes `auto` (the largest
-    /// multiple of 16K that fits).
+    /// multiple of 16K that fits, at most 262144 for now; env
+    /// `GROUT_QWEN4_AUTO_CAP` overrides).
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 

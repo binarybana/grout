@@ -57,9 +57,20 @@ pub const T_MAX: usize = 2048;
 /// Default context (PLAN §1: 32K default, verified to 64K).
 pub const MAX_SEQ: usize = 32_768;
 /// `max_seq` for [`Qwen4Engine::load`] meaning "the largest multiple of
-/// `AUTO_STEP` that fits" (`--max-seq-len auto`).
+/// `AUTO_STEP` that fits", at most `AUTO_CAP` (`--max-seq-len auto`).
 pub const MAX_SEQ_AUTO: usize = 0;
 const AUTO_STEP: usize = 16_384;
+/// Interim upper bound of `--max-seq-len auto` (env `GROUT_QWEN4_AUTO_CAP`):
+/// depths past 262K are not validated yet (TODO.md). Explicit lengths are
+/// only bounded by the fit check.
+const AUTO_CAP: usize = 262_144;
+
+/// `auto`'s cap: `max_position_embeddings`, at most `GROUT_QWEN4_AUTO_CAP`
+/// (default `AUTO_CAP`), at least `AUTO_STEP`.
+fn auto_cap(cfg: &Qwen4Config) -> usize {
+    let env = std::env::var("GROUT_QWEN4_AUTO_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(AUTO_CAP);
+    cfg.text.max_position_embeddings.min(env).max(AUTO_STEP)
+}
 /// Smallest prefill chunk the fit check steps down to.
 const T_MIN: usize = 512;
 
@@ -479,12 +490,21 @@ impl Qwen4Engine {
         // Fit check before allocating anything sized by max_seq.
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
         let free = crate::inkling::dspark::device_free()? as usize;
-        let cap = cfg.text.max_position_embeddings.max(AUTO_STEP);
+        let cap = auto_cap(&cfg);
         let (max_seq, t_max) = fit(&cfg, qsa_fmt, max_seq, t_max, cap, free, reserve)?;
         let need = need_bytes(&cfg, qsa_fmt, max_seq, t_max);
+        // Whether the cap (not memory) bounded `auto`.
+        let capped = asked_seq == MAX_SEQ_AUTO
+            && max_seq == cap
+            && cap < cfg.text.max_position_embeddings
+            && need_bytes(&cfg, qsa_fmt, cap + AUTO_STEP, t_max).total() + reserve <= free;
         eprintln!(
             "qwen4: fit: max_seq {max_seq}{}, chunk {t_max}{}: buffers {:.2} GiB (state+KV {:.2}; QSA {qsa_fmt}), free {:.2} GiB, reserve {:.2}",
-            if asked_seq == MAX_SEQ_AUTO { " (auto)" } else { "" },
+            match (asked_seq == MAX_SEQ_AUTO, capped) {
+                (true, true) => format!(" (auto, capped at {cap}: longer contexts unvalidated; GROUT_QWEN4_AUTO_CAP or an explicit --max-seq-len)"),
+                (true, false) => " (auto)".to_string(),
+                _ => String::new(),
+            },
             if t_max < asked_t { format!(" (stepped down from {asked_t})") } else { String::new() },
             gib(need.total()),
             gib(need.state),
@@ -1387,6 +1407,25 @@ mod tests {
         assert_eq!(cfg.num_gdn() + cfg.num_qsa(), LAYERS);
     }
 
+    /// `auto` stops at the interim cap however much memory is free;
+    /// explicit lengths past it still fit; the cap never exceeds
+    /// `max_position_embeddings`.
+    #[test]
+    fn auto_capped_explicit_not() {
+        let cfg = Qwen4Config::parse(include_str!("testdata/config.json")).unwrap();
+        let fmt = QsaFormat::resolve(Some("nvfp4"), Some("fp8")).unwrap();
+        let (free, reserve) = (64usize << 30, RESERVE_MB << 20);
+        assert_eq!(auto_cap(&cfg), AUTO_CAP.min(cfg.text.max_position_embeddings));
+        let (ms, tm) = fit(&cfg, fmt, MAX_SEQ_AUTO, T_MAX, auto_cap(&cfg), free, reserve).unwrap();
+        assert_eq!((ms, tm), (AUTO_CAP, T_MAX));
+        let (ms, _) = fit(&cfg, fmt, 524_288, T_MAX, auto_cap(&cfg), free, reserve).unwrap();
+        assert_eq!(ms, 524_288);
+        // Memory still bounds `auto` below the cap.
+        let small = need_bytes(&cfg, fmt, 65_536, T_MAX).total() + reserve;
+        let (ms, _) = fit(&cfg, fmt, MAX_SEQ_AUTO, T_MAX, auto_cap(&cfg), small, reserve).unwrap();
+        assert_eq!(ms, 65_536);
+    }
+
     /// Largest max_seq (multiple of 1024) passing `load_with`'s fit check
     /// per QSA format, and what `--max-seq-len auto` picks, for
     /// `QWEN4_FREE_GIB` = the "free" of a real load's log line (device free
@@ -1397,7 +1436,7 @@ mod tests {
         let cfg = Qwen4Config::parse(include_str!("testdata/config.json")).unwrap();
         let free = (std::env::var("QWEN4_FREE_GIB").map_or(8.0, |v| v.parse::<f64>().unwrap()) * (1u64 << 30) as f64) as usize;
         let reserve = RESERVE_MB << 20;
-        let cap = cfg.text.max_position_embeddings.max(AUTO_STEP);
+        let cap = auto_cap(&cfg);
         for (kv, ix) in [("f16", "f16"), ("int8", "f16"), ("nvfp4", "f16"), ("f16", "fp8"), ("nvfp4", "fp8")] {
             let fmt = QsaFormat::resolve(Some(kv), Some(ix)).unwrap();
             let fits = |m: usize| need_bytes(&cfg, fmt, m, T_MAX).total() + reserve <= free;

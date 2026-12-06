@@ -516,3 +516,10 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   for f16, nvfp4+fp8, int8:own+fp8, nvfp4 with PDL off; f16 KL dumps byte-identical to the pre-merge tip on wt2p codep
   wt2d coded wt16p code16p wt16d code16d (dumps compared for all but codep/wt16p, whose numbers match); PDL on == off
   byte-identical for f16 (coded, wt2p) and nvfp4 (coded). nvfp4 KL: wt2p 1.339e-2 (= B), coded 1.034e-2.
+- **Interim: `--max-seq-len auto` capped at 262144 (lead, 2026-12-06).** `AUTO_CAP` / `auto_cap()` in engine.rs, env
+  `GROUT_QWEN4_AUTO_CAP` overrides (bounded by max_position_embeddings 1M); explicit `--max-seq-len N` is only bounded
+  by the fit check. The fit log line says "(auto, capped at 262144: ...)" when the cap, not memory, bound it. Reason:
+  depths past 262K are unvalidated and the uncapped nvfp4+fp8 pick (736K) left 0.07 GiB free after warmup. At 5.07
+  GiB free `auto` is now f16 160K (memory-bound), int8 / nvfp4 / nvfp4+fp8 256K. Lift or move the cap after
+  long-context validation (needle + grout-vs-grout KL at 512K) and the user's KV-format / default-context decision
+  at checkpoint N. Test: `engine::tests::auto_capped_explicit_not`.
