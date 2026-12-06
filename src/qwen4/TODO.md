@@ -12,7 +12,7 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
 | D | HC + PLE + final mixer | `hc.rs`, `ple.rs`, `tests/qwen4_hc_ple.rs` | done (G1, G2) | modules `qwen4_hc_kernels`, `qwen4_ple_kernels` |
 | E | config / loader / engram / dense | `config.rs`, `weights.rs` (bodies), `engram.rs`, `dense.rs`, `tests/qwen4_engram.rs` | done: config, dense (G1), engram, loader | `tests/qwen4_{dense,engram,load}.rs`, `examples/qwen4_inspect.rs` |
 | F | Python reference | `scripts/qwen4_*reference.py` | running (`grout-q4-ref`) | op dumps, x_*_emu, 4K KL refs (emu, bf16) |
-| G | server (wave 2) | `src/server/qwen_*.rs` | not started | |
+| G | server (wave 2) | `src/server/qwen_{chat,parse,worker,http}.rs`, `run_qwen4.sh` | done (goldens, G6 with pi) | Findings: G |
 | lead | engine, integration | `mod.rs`, `engine.rs`, `weights.rs` structs | P2: full forward, CLI, KL harness | `tests/qwen4_engine.rs`, `examples/qwen4_kld.rs` |
 
 ## Gates
@@ -26,12 +26,13 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
 | G4a | KL vs emulated ref, 4K wikitext + code | wikitext only: 1.2e-2 grouped / 7.3e-3 GEMV (gate 1e-3) vs grout-vs-grout floor 7.9e-3; code ref pending |
 | G4b | KL at 16K (sparse regime), top-k agreement | – |
 | G5 | KL vs BF16 (report only) | 4K wikitext 5.1e-2, top-1 90.4% (grouped prefill) |
-| G6 | pi end-to-end | – |
+| G6 | pi end-to-end | done: thinking off/high bug-fix tasks (4-5 tool calls, pass), 24K and 49K-token read/summarize sessions (Findings: G) |
 
 ## Integration notes (lead)
 - Every Qwen4 `#[cutile::module]` is in `jit_prewarm::modules()` (gdn, hc, ple, qsa, moe, engine); add new ones.
 - Nice-to-have, not done: gather chunk N+1's engram rows on a rayon thread while the GPU runs chunk N.
-- `Qwen4Engine::generate_ids_streaming` always resets; append-only resume is Phase 3.
+- `Qwen4Engine::generate_ids_streaming` always resets; the server's worker does append-only resume itself (`feed` the
+  suffix, `next_token`, new `clear_generated()`), see Findings: G.
 
 ## Findings
 - **A (GDN), 2026-12-05.** `gdn_core` = `gdn_prep` (grid T×65: conv+silu+l2norm per 128-channel head, last column
@@ -162,3 +163,57 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
   prefill 6.4e-3 (PLAN prefill-vs-decode gate 2e-4 is also below the floor).
 - `config::rope_inv_freq` now computed in f32 like torch (B's finding); `rope_inv_freq_matches_torch` pins the bits.
 
+
+### G: Qwen4 server (2026-12-05, `grout-q4-srv`)
+- **Separate path** (decision (d)): `grout-server` reads `config.json` `model_type`; `qwen4_moe` runs
+  `server::qwen_http::serve`, everything else Inkling's unchanged path. Shared: `api::{StreamOptions, Usage,
+  error_body}`, `parse::{Delta, Detok, new_call_id}` (`Detok`/`new_call_id` made `pub(crate)`), `worker::{Event,
+  Stats}`. Inkling-visible changes: server Args `--max-seq-len/--prefill-chunk/--temperature/--top-p/--top-k/--min-p/
+  --model-name` became `Option` with the old defaults applied in the Inkling arm; new `--presence-penalty` (Qwen4).
+- **Encoder** `qwen_chat.rs`: line-for-line port of `encoding_qwen4.py` (segments with `special` flag; effort mapping
+  table; developer→system; `reasoning`→`reasoning_content`; preserve_thinking; tool-result reorder by call id;
+  outer-whitespace strip of historical content/reasoning; tool-call body one data segment; `json.dumps` port incl.
+  Python float repr). Data is tokenized by a second `Tokenizer` built from `tokenizer-compat/tokenizer.json` with
+  `added_tokens` emptied; scaffolding splits on the 33 added-token strings. Long data segments (≥ 256 B) are cached
+  from the previous prompt (render+encode of a 49K-token conversation: 1-6 ms). **All 23 chat goldens of
+  `scripts/qwen4_chat_reference.py` match segment/text/ids** (incl. anti_injection, conflict error, tools,
+  multi-turn preserve/no-preserve, tool round trip), plus the 8 raw-text cases (incl. `special_lookalike`, where the
+  compat tokenizer alone fails) — `cargo test --lib server::qwen` (no GPU; skips if the model dir is missing).
+- **Parser** `qwen_parse.rs`: switches on `<think>`/`</think>`/`<tool_call>`/`</tool_call>`/`<|im_end|>` ids;
+  starts in reasoning when the prompt ends in `<think>`. Tool calls: `ToolCallStart` once `<function=NAME>\n` is
+  complete, then one `ToolCallArgs` piece per completed `</parameter>` (`{"k": v`, `, "k": v`, closing `}`), so
+  arguments stream as valid-when-concatenated JSON. Values: JSON if they parse (reference `json.loads` fallback),
+  **except params the request's schema types `"string"`, kept verbatim** (deviation from the reference, so `"123"` stays
+  a string for clients that validate). Whitespace-only content before a call is dropped; markup-less calls surface
+  as content. Matches the 5 `parse` goldens.
+- **Sampling**: thinking T 1.0 / top_p 0.95 / top_k 20 (generation_config) / presence 0; effort off T 0.7 / top_p
+  0.8 / top_k 20 / presence 1.5; server flags override both modes, request fields override all; T 0 = greedy.
+  Effort names: off|none, low|minimal, high|medium, xhigh|max; `enable_thinking` top level (pi `thinkingFormat:
+  "qwen"`) or `chat_template_kwargs` {enable_thinking, reasoning_effort, preserve_thinking}; conflicts → 400 with the
+  reference message. `stop` strings on content (held-back partial matches; closing the channel stops the engine).
+- **Host sampler fix** (`inkling::engine::pick`, shared): with top-k it sorted every logit above max−40·T (~all of
+  Qwen4's 248K at T=1, ~8 ms/token: sampled decode 50 t/s vs greedy 86). Now `select_nth_unstable` to k first, then
+  sort k. Inkling unaffected unless a request sets top_k (`host_sampler_matches_exact_distribution` passes).
+- **Append-only resume** (`qwen_worker::plan`, unit-tested): prompt extends `cached_tokens` → feed the suffix; else
+  if it continues the previous prompt with a re-rendered last reply whose parse (trimmed reasoning, content, tool
+  calls as JSON) equals the generated one, splice the generated ids in (so non-canonical BPE / stripped whitespace
+  don't cost a re-prefill); else reset + full prefill (logged with the first differing tokens). In every pi session
+  the re-rendered replies tokenized identically (splice never needed); only pi's own context compaction re-prefilled.
+- **Warmup**: prewarm (Qwen4 modules already in `jit_prewarm::modules()`) + greedy/sampled + prefill ladder
+  {2,7,16,17,31,32,33,100,2100} (2100 reaches QSA's sparse regime). Cold: greedy 33 JIT / 8.9 s, new compiles only at
+  t = 2, 16, 32; warm start: listening in 12-16 s from process start, warmup ~1-3 s. No startup deadlock seen.
+- **G6 (pi, `compat.thinkingFormat: "qwen"`)** — all runs T=1/top_k 20 defaults, RTX 5090, eager:
+  | run | requests | prompt tokens (last) | result |
+  |---|---|---|---|
+  | bug fix, `--thinking off` | 5 (4 tool calls) | 1,949 | found `len(xs)-1`, edited, tests pass |
+  | bug fix, `--thinking high` | 4 (parallel bash+read, edit, bash) | 2,058 | pass; reasoning short (adaptive) |
+  | read 5 files + write NOTES.md, medium→high | 9 | 23,659 | accurate 48-line notes, 28 s total |
+  | read 9 files + NOTES.md, off, max_seq 131072 | 14 | 48,870 then pi compaction → 23,900 | accurate 98-line notes, 72 s |
+  Prefill 5.9-8.0K t/s on 1.5-8K-token suffixes (resumed: 1.6K-45K cached); decode 75-140 t/s at ≤ 2K context,
+  86-115 t/s at 18-49K (3,260-token NOTES.md write at 86 t/s, 49K context). `--max-seq-len 131072` passes the fit
+  check (3.86 GiB of buffers, 1.18 GiB free after warmup with the desktop's ~5.4 GiB).
+- Known issues: (1) no snapshots: any history edit (pi compaction, a different system prompt, preserve_thinking=false
+  dropping old reasoning) re-prefills everything (~7K t/s, so 3 s per 24K); (2) a stop-string reply leaves extra
+  tokens in the caches and the next turn re-prefills; (3) `tool_choice` other than "none" is not enforced; (4)
+  images/video/audio parts are rejected (text-only); (5) the `anti_injection` prompt is encoded as text (goldens) but
+  greedy output didn't echo it — model behaviour, not a server issue.

@@ -98,14 +98,14 @@ impl SpecialTokens {
 
 /// Incremental detokenizer: emits text once it no longer ends in a partial
 /// UTF-8 sequence (the prefix/read offset scheme from TGI).
-struct Detok {
+pub(crate) struct Detok {
     ids: Vec<u32>,
     prefix: usize,
     read: usize,
 }
 
 impl Detok {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { ids: Vec::new(), prefix: 0, read: 0 }
     }
 
@@ -113,7 +113,7 @@ impl Detok {
         tok.decode(ids, false).unwrap_or_default()
     }
 
-    fn push(&mut self, tok: &Tokenizer, id: u32) -> Option<String> {
+    pub(crate) fn push(&mut self, tok: &Tokenizer, id: u32) -> Option<String> {
         self.ids.push(id);
         let before = Self::decode(tok, &self.ids[self.prefix..self.read]);
         let now = Self::decode(tok, &self.ids[self.prefix..]);
@@ -128,7 +128,7 @@ impl Detok {
     }
 
     /// Whatever is still held back (possibly ending in U+FFFD), then resets.
-    fn flush(&mut self, tok: &Tokenizer) -> String {
+    pub(crate) fn flush(&mut self, tok: &Tokenizer) -> String {
         let before = Self::decode(tok, &self.ids[self.prefix..self.read]);
         let now = Self::decode(tok, &self.ids[self.prefix..]);
         *self = Self::new();
@@ -387,7 +387,7 @@ fn canonical_prefix(buf: &str) -> Prefix {
     Prefix::Matched { name, args_start: i }
 }
 
-fn new_call_id() -> String {
+pub(crate) fn new_call_id() -> String {
     let suffix: String = rand::thread_rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect();
     format!("call_{suffix}")
 }

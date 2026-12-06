@@ -362,6 +362,12 @@ impl Qwen4Engine {
         self.presence_penalty = p;
     }
 
+    /// Starts a new reply for the presence penalty, for callers that drive
+    /// `feed` / `next_token` themselves (the server's resuming decode loop).
+    pub fn clear_generated(&mut self) {
+        self.generated.clear();
+    }
+
     /// Empties every cache and recurrent state.
     pub fn reset(&mut self) -> Result<()> {
         for s in &mut self.gdn {
