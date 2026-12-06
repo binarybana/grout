@@ -211,18 +211,24 @@ pub fn gemv_q8_inject(
     inject: Option<(u64, u64, &Tensor<f32>)>,
     y: Option<&Tensor<f32>>,
 ) -> Result<()> {
+    let (xi, xo, inj) = match inject {
+        Some((xi, xo, inj)) => (xi, xo, dptr(inj)),
+        None => (0, 0, 0),
+    };
+    gemv_q8_inject_raw(ctx, w, dptr(x), xi, xo, inj, y.map_or(0, |t| dptr(t)))
+}
+
+/// [`gemv_q8_inject`] on raw device pointers (`x` one f16 row, `xi` / `xo`
+/// one `[RESID]` f32 row, `inj` one `[HC]` f32 row, `y` one f32 row; `0` =
+/// none): M2's exact verify rows (`GROUT_QWEN4_Q8V=t1`) run it per row.
+pub fn gemv_q8_inject_raw(ctx: &ExecutionContext, w: &Q8Weight, x: u64, xi: u64, xo: u64, inj: u64, yp: u64) -> Result<()> {
     ensure!(w.rows == HIDDEN, "gemv_q8_inject: {} rows (HIDDEN expected)", w.rows);
     let ks = kernels()?;
     let (f, lpr, warps) = if w.cols % 512 == 0 { (&ks.inject_l32, 32u32, 1u32) } else { (&ks.inject_l16, 16, 4) };
     ensure!(w.cols % (16 * lpr as usize) == 0, "gemv_q8_inject: K = {}", w.cols);
     let rows_per_cta = (warps * 32 / lpr) as usize;
-    let (xi, xo, inj) = match inject {
-        Some((xi, xo, inj)) => (xi, xo, dptr(inj)),
-        None => (0, 0, 0),
-    };
-    let yp = y.map_or(0, |t| dptr(t));
     let (m, k) = (w.rows as u32, w.cols as u32);
-    let args = (xo, xi, inj, yp, dptr(x), dptr(&w.q), dptr(&w.s), m, k);
+    let args = (xo, xi, inj, yp, x, dptr(&w.q), dptr(&w.s), m, k);
     unsafe { launch(ctx, f, (w.rows.div_ceil(rows_per_cta) as u32, 1, 1), warps * 32, |b| { b.push_args(args); }) }
 }
 

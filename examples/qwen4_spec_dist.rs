@@ -47,6 +47,12 @@ struct Args {
     paired: usize,
     #[arg(long)]
     out: PathBuf,
+    /// Prompt set (JSON `[[kind, text], ..]`, e.g.
+    /// `src/qwen4/testdata/spec_prompts.json`; chat-templated, thinking
+    /// off): runs every prompt (`--prompt` ignored), writing `OUT.pNN` per
+    /// prompt. A diverse set keeps one fragile prompt from deciding the gate.
+    #[arg(long)]
+    prompts: Option<PathBuf>,
 }
 
 const FREE: &str = "The old lighthouse keeper climbed the stairs one last time and";
@@ -61,15 +67,38 @@ fn main() -> Result<()> {
     let mut e = Qwen4Engine::load_with(&a.model, 4096, 1024, opts)?;
     anyhow::ensure!(e.spec_enabled(), "speculative decoding is not available");
     e.set_presence_penalty(a.presence);
-    let text = match a.prompt.as_str() {
-        "free" => FREE.to_string(),
-        "chat" => e.render_prompt("Tell me a story about a fox, in one paragraph.", "off"),
-        p => anyhow::bail!("unknown prompt {p}"),
+    let texts: Vec<(String, PathBuf)> = match &a.prompts {
+        Some(p) => {
+            let set: Vec<(String, String)> = serde_json::from_str(&std::fs::read_to_string(p)?)?;
+            set.iter()
+                .enumerate()
+                .map(|(i, (_, q))| {
+                    let mut o = a.out.clone().into_os_string();
+                    o.push(format!(".p{i:02}"));
+                    (e.render_prompt(q, "off"), PathBuf::from(o))
+                })
+                .collect()
+        }
+        None => vec![(
+            match a.prompt.as_str() {
+                "free" => FREE.to_string(),
+                "chat" => e.render_prompt("Tell me a story about a fox, in one paragraph.", "off"),
+                p => anyhow::bail!("unknown prompt {p}"),
+            },
+            a.out.clone(),
+        )],
     };
-    let ids = e.encode(&text)?;
+    for (text, out) in &texts {
+        one(&mut e, &a, text, out)?;
+    }
+    Ok(())
+}
+
+fn one(e: &mut Qwen4Engine, a: &Args, text: &str, out: &PathBuf) -> Result<()> {
+    let ids = e.encode(text)?;
     eprintln!("prompt {} tokens", ids.len());
     let sp = |seed: u64| SamplingParams { temperature: a.temp, top_k: a.top_k, top_p: a.top_p, min_p: 0.0, seed: Some(seed) };
-    let mut f = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
+    let mut f = std::io::BufWriter::new(std::fs::File::create(out)?);
     let (mut rounds, mut toks) = (0usize, 0usize);
     let mut run = |e: &mut Qwen4Engine, spec: bool, seed: u64| -> Result<Vec<u32>> {
         e.set_sampling(Some(sp(seed)));
@@ -87,11 +116,11 @@ fn main() -> Result<()> {
     for i in 0..a.n {
         for spec in [false, true] {
             let seed = (2 * i + usize::from(spec)) as u64;
-            let t = run(&mut e, spec, seed)?;
+            let t = run(e, spec, seed)?;
             let s: Vec<String> = t.iter().map(|x| x.to_string()).collect();
             writeln!(f, "{} {seed} {}", if spec { "spec" } else { "plain" }, s.join(" "))?;
             if !spec && i < a.paired {
-                let ts = run(&mut e, true, seed)?;
+                let ts = run(e, true, seed)?;
                 let same = t.iter().zip(&ts).take_while(|(x, y)| x == y).count();
                 for c in paired_same.iter_mut().take(same) {
                     *c += 1;

@@ -7,8 +7,9 @@
 //! tiles); else `q8_dequant`
 //! into a dequant scratch → cuBLAS f32-acc
 //! (`cublas::gemm_f16_f32out_raw`). `linear_f16`: `t == 1` → the lead's
-//! `engine::gemv_f16` (Phase N, `GROUT_QWEN4_GEMV_F16=0` reverts), else
-//! cuBLAS f32-acc.
+//! `engine::gemv_f16` (Phase N, `GROUT_QWEN4_GEMV_F16=0` reverts); `2..=16`
+//! rows with the exact verify rows (`simt_verify::exact_f16`) → `gemv_f16`
+//! once per row (bit-identical to decode); else cuBLAS f32-acc.
 //!
 //! Contract for callers: `x` rows `0..t` are read (`[>= t, K]` f16); `out`
 //! rows `0..t` are written (`[>= t, rows]` f32) and, for `1 < t <= 16`,
@@ -225,6 +226,21 @@ pub fn linear_f16(
     check(x, out, rows, k, t)?;
     if t == 1 && gemv_f16_on() && rows % 8 == 0 && k % 256 == 0 {
         return super::engine::gemv_f16(ctx, w, rows, x, out);
+    }
+    if t > 1 && t <= super::simt_verify::ROWS_MAX && gemv_f16_on() && rows % 8 == 0 && k % 256 == 0 && super::simt_verify::exact_f16() {
+        // Verify rows bit-identical to plain decode: the T = 1 kernel per row.
+        let ld = out.shape()[1] as usize;
+        for r in 0..t {
+            // SAFETY: one-row views of `x` / `out` (row `r < t`), which outlive them.
+            let (xv, ov) = unsafe {
+                (
+                    Tensor::<f16>::borrow_raw_parts(super::dptr(x) + (r * k * 2) as u64, x.context().clone(), vec![1, k as i32], vec![k as i32, 1]),
+                    Tensor::<f32>::borrow_raw_parts(super::dptr(out) + (r * ld * 4) as u64, out.context().clone(), vec![1, ld as i32], vec![ld as i32, 1]),
+                )
+            };
+            super::engine::gemv_f16(ctx, w, rows, &xv, &ov)?;
+        }
+        return Ok(());
     }
     unsafe { gemm_f16_f32out_raw(ctx, super::dptr(w), super::dptr(x), super::dptr(out), rows, t, k) }
 }

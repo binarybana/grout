@@ -295,6 +295,79 @@ fn q8_inject_rows_match_linear_plus_inject() -> Result<()> {
     Ok(())
 }
 
+/// The exact dense rows (`GROUT_QWEN4_Q8V=exact`): every row bit-identical
+/// to the T = 1 SIMT GEMV / inject GEMV of plain decode at each Qwen4 shape.
+#[test]
+fn exact_rows_bit_identical_to_one_token() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let mut rng = Rng::new(21);
+    let shapes = [
+        (GDN_PROJ_ROWS, HIDDEN),
+        (QSA_PROJ_ROWS, HIDDEN),
+        (HIDDEN, GDN_Z),
+        (2 * SHARED_INTER, HIDDEN),
+        (HIDDEN, SHARED_INTER),
+        (HC_DI_ROWS, RESID),
+        (RESID, HC_RANK),
+        (100_001, HIDDEN),
+    ];
+    let pdl = simt::flags().pdl;
+    for (m, k) in shapes {
+        let w = q8(&s, &rng.vec(m * k, 0.05), m, k)?;
+        let x = up(&s, f16s(&rng.vec(16 * k, 1.0)), &[16, k])?;
+        let (kern, warps) = simt::q8_choice(m, k);
+        let one = zeros::<f32>(&s, &[16, m])?;
+        let ctx = ExecutionContext::new(s.clone());
+        for q in 0..16 {
+            unsafe {
+                grout::inkling::simt_gemv::gemv_q8(&ctx, kern, dptr(&one), dptr(&x), dptr(&w.q), dptr(&w.s), m, k, q, q, warps, pdl)?
+            };
+        }
+        let want = d2h(&s, &one, 16 * m)?;
+        for t in [2usize, 3, 4, 16] {
+            let ldo = m + 64;
+            let got = zeros::<f32>(&s, &[16, ldo])?;
+            sv::gemv_q8_rows_exact(&ctx, &w, &x, t, &got, ldo)?;
+            let g = d2h(&s, &got, 16 * ldo)?;
+            for q in 0..t {
+                bits_eq(&format!("{m}x{k} t={t} row {q}"), &g[q * ldo..q * ldo + m], &want[q * m..(q + 1) * m]);
+            }
+            assert!(g[t * ldo..].iter().all(|&v| v == 0.0), "{m}x{k} t={t}: rows past t written");
+        }
+        eprintln!("exact rows {m}x{k} ({kern:?}, {warps} warps): bit-identical");
+    }
+    // K % 512 == 0 (l32) and not (l16).
+    for k in [GDN_Z, 2304] {
+        let m = HIDDEN;
+        let w = q8(&s, &rng.vec(m * k, 0.05), m, k)?;
+        let x = up(&s, f16s(&rng.vec(16 * k, 1.0)), &[16, k])?;
+        let xi = up(&s, rng.vec(16 * RESID, 3.0), &[16, RESID])?;
+        let inj = up(&s, rng.vec(16 * HC, 1.0), &[16, HC])?;
+        let (y1, xo1) = (zeros::<f32>(&s, &[16, m])?, zeros::<f32>(&s, &[16, RESID])?);
+        let ctx = ExecutionContext::new(s.clone());
+        for q in 0..16u64 {
+            simt::gemv_q8_inject_raw(
+                &ctx,
+                &w,
+                dptr(&x) + q * (k * 2) as u64,
+                dptr(&xi) + q * (RESID * 4) as u64,
+                dptr(&xo1) + q * (RESID * 4) as u64,
+                dptr(&inj) + q * (HC * 4) as u64,
+                dptr(&y1) + q * (m * 4) as u64,
+            )?;
+        }
+        let (wy, wx) = (d2h(&s, &y1, 16 * m)?, d2h(&s, &xo1, 16 * RESID)?);
+        for t in [2usize, 4, 16] {
+            let (y, xo) = (zeros::<f32>(&s, &[16, m])?, zeros::<f32>(&s, &[16, RESID])?);
+            sv::linear_q8_inject_rows_exact(&ctx, &w, &x, t, Some((dptr(&xi), dptr(&xo), &inj)), Some(&y))?;
+            bits_eq(&format!("inject K={k} t={t} y"), &d2h(&s, &y, t * m)?, &wy[..t * m]);
+            bits_eq(&format!("inject K={k} t={t} X'"), &d2h(&s, &xo, t * RESID)?, &wx[..t * RESID]);
+        }
+        eprintln!("exact inject K={k}: bit-identical");
+    }
+    Ok(())
+}
+
 #[test]
 fn lm_head_rows_match_tile() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
@@ -668,5 +741,65 @@ fn verify_chain_timings() -> Result<()> {
         eprintln!("| MoE + inject | {t} | {moe_t:.2} | {moe_v:.2} | {:.2} |", t as f64 * moe1);
     }
     eprintln!("(pdl {}; MoE: 2 weight sets rotated, random m rows -> ~8t distinct experts)", simt::flags().pdl);
+    Ok(())
+}
+
+/// µs per call of the exact rows kernels vs the fast choice
+/// (`q8_rows_choice`) and `t` x the T = 1 GEMV, graph-captured, weights
+/// rotated over copies larger than L2. Ignored (timing).
+#[test]
+#[ignore]
+fn exact_rows_timings() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let mut rng = Rng::new(5);
+    let pdl = simt::flags().pdl;
+    for (name, m, k) in [
+        ("GDN proj", GDN_PROJ_ROWS, HIDDEN),
+        ("QSA proj", QSA_PROJ_ROWS, HIDDEN),
+        ("out_proj", HIDDEN, GDN_Z),
+        ("shared gate_up", 2 * SHARED_INTER, HIDDEN),
+        ("lm_head", VOCAB, HIDDEN),
+    ] {
+        let copies = (256 << 20) / (m * k) + 1;
+        let w0 = q8(&s, &rng.vec(m * k, 0.05), m, k)?;
+        let ws: Vec<Q8Weight> = (0..copies.min(8))
+            .map(|_| Ok(Q8Weight { q: up(&s, d2h(&s, &w0.q, m * k)?, &[m, k])?, s: w0.s.clone(), rows: m, cols: k }))
+            .collect::<Result<_>>()?;
+        let x = up(&s, f16s(&rng.vec(16 * k, 1.0)), &[16, k])?;
+        let out = zeros::<f32>(&s, &[16, m])?;
+        let n = ws.len();
+        let (kern, warps) = simt::q8_choice(m, k);
+        let mut line = format!("{name} {m}x{k} (µs per call; T=1 {kern:?} {warps} warps):");
+        for t in [1usize, 2, 4, 8] {
+            let mut ex = String::new();
+            for xr in [1u32, 2, 4] {
+                ex += &format!(" | x{xr}");
+                for wp in [1u32, 2, 4, 8] {
+                    sv::set_exact_warps(wp);
+                    sv::set_exact_xr(xr);
+                    let us = time_graph(&s, n, |ctx| ws.iter().try_for_each(|w| sv::gemv_q8_rows_exact(ctx, w, &x, t, &out, m)))?;
+                    ex += &format!(" w{wp} {:.1}", us / n as f64);
+                }
+            }
+            sv::set_exact_warps(0);
+            sv::set_exact_xr(0);
+            let fast = if t > 1 {
+                let c = sv::q8_rows_choice(m, k, t);
+                if c == Q8RowsKernel::Tile {
+                    f64::NAN
+                } else {
+                    time_graph(&s, n, |ctx| ws.iter().try_for_each(|w| sv::linear_q8_rows(ctx, c, w, &x, t, &out)))?
+                }
+            } else {
+                time_graph(&s, n, |ctx| {
+                    ws.iter().try_for_each(|w| unsafe {
+                        grout::inkling::simt_gemv::gemv_q8(ctx, kern, dptr(&out), dptr(&x), dptr(&w.q), dptr(&w.s), m, k, 0, 0, warps, pdl)
+                    })
+                })?
+            };
+            line += &format!("\n  t={t} exact{ex} | q8_rows_choice {:.1}", fast / n as f64);
+        }
+        eprintln!("{line}");
+    }
     Ok(())
 }

@@ -983,3 +983,65 @@ QSA t ≤ 4 is flat in rows on the GPU (55-65 µs per layer at 32K). The linear 
      5.0-5.2 ms at t = 4 vs ~4.6 ms (1.42x a plain step) in M2's V(4) bench: head, sampler and ring overheads.
   4. Depth-2 acceptance gate (0.65) is above what the MTP layer gives on the reference itself.
   5. n-gram drafting is not ported.
+
+### M2: verify sampling correctness (2026-12-06, on `prxqvxsz`, workspace `grout-q4-verify`)
+
+**Root cause.** It is numerical drift, not a broken kernel, and the generic path has the same problem. Any
+verify-row summation order that differs from plain decode's (M2's MMA / FMA dense rows ~1e-7 relative; the cuTile
+chain ~2e-4) is amplified along the forward:
+- NVFP4 K/V rounding flips (first QSA layer: 1e-5 → 1e-3);
+- MoE routing near-ties (one-row jumps to 2-8e-2 rel-L2 of X; e.g. L33 MLP, row 2 of the fox prefix);
+- at the end, the top-p / top-k cutoffs, which drop or admit whole tokens.
+
+The fox prompt failed with M2's kernels and passed with the generic path by luck of the prefix. On a diverse prompt
+set **both fail** (see the before table).
+- Tools: `examples/qwen4_spec_drift.rs` (ring verify vs plain decode logits along a trajectory, `--plan t:c`
+  rollback emulation, TV under the dist filters) and `examples/qwen4_spec_layers.rs` (X after every half, decode
+  vs one multi-row chunk; `--router`, `--force-routing`, `--pre-rows`).
+- Fox branch-2 prefix (`11179 11129 430 279`, spec sequence = verify 4 commit 2, then row 1):
+  - M2 kernels: TV 0.289; the 38813 / 6797 top-2 swap by 0.5 logits.
+  - Generic: TV 0.016 here, but TV 0.159 at row 0 of the night-market prompt (p17), where M2's is the same.
+- Per family on real layers (`qwen4_spec_layers`):
+  - HC and MoE rows were bit-identical already.
+  - Dense Q8 rows (MMA / FMA) and `linear_f16` (cuTile / cuBLAS at t rows: QSA indexer, PLE key / value) were the
+    only non-identical pieces. With both made exact, X after all 80 halves and the logits are **bit-identical**
+    (rel-L2 0) to decode, and the ring verify too (`qwen4_spec_drift`: 24/24 fox rows, the rollback plan, p17).
+
+**Fix (default).**
+- Dense Q8 rows run the T = 1 GEMV's arithmetic. `q4v_gemv_q8_rows_*` and `q4v_gemv_q8_inject_rows_*` run
+  `row_dot` / `group_sum` per lane, 1/2/4 tokens per weight load (`_x{1,2,4}`), over the same LPR / NB as
+  `simt::q8_choice`; the CTA size and tokens per CTA are free (`exact_cfg` table). These cover `linear_q8` (2..16
+  rows), the out_proj / o_proj inject and the lm_head.
+- `dense::linear_f16` at 2..16 rows runs `engine::gemv_f16` once per row.
+- `GROUT_QWEN4_Q8V=fast` restores the old MMA / FMA choice; `t1` runs one T = 1 launch per row.
+- Test `exact_rows_bit_identical_to_one_token` checks every Qwen4 shape (incl. the lm_head) and the inject at
+  t = 2/3/4/16. `exact_rows_timings` (ignored) sweeps the tokens / warps per CTA.
+
+**After the fix** (nvfp4+fp8, k = 3 for the dist runs; default policy for the gate):
+
+| check | before (M2 kernels) | before (generic) | after |
+| --- | --- | --- | --- |
+| fox chat chi-square, T 0.7 / k20 / p0.8 / pres 1.5, 300 draws | p 2e-15 (pos 7), paired 67/100 | pass, paired 99/100 | p 0.48-0.97, paired **100/100** |
+| 18-prompt set (`--prompts spec_prompts.json`), 200 draws each, 59 position tests | 18 with p < 0.01, min p 3e-27 | 16 with p < 0.01, min p 7e-15 | **0** with p < 0.01 (5 below 0.05, 3.0 expected), min p 0.013, Bonferroni 0.75 |
+| paired same-seed plain == spec, 18 x 50 | 20-50 / 50 | 32-50 / 50 | **50/50 on all 18** |
+| MTP greedy == plain greedy (`qwen4_spec`, 18 x 256) | 1/18 | - | **18/18 identical** |
+| rollback (`--rollback 128`) | 0 mismatches | | 0 mismatches |
+| KL vs fp32 emu ref, f16 KV (KL tools pin it), 1024 pos from 2048, 4-row verify (code / wt2) | 6.58e-3 / 1.096e-2 (lead; generic 7.19e-3 / 8.86e-3) | | **7.512e-3 / 1.079e-2 = decode exactly** (decode 7.512e-3 / 1.079e-2) |
+
+- Cost, V(r) at d4096 (ms; fast in brackets): 1 row 3.47; 2 rows 3.93, 1.132x [1.133]; 4 rows 5.08, 1.463x
+  [1.414]; 8 rows 8.15, 2.35x [1.90]; 16 rows 14.7, 4.23x [3.05].
+- Spec speed (`qwen4_spec`, policy): code 1.44x, chat 1.32x, prose 1.19x geomean; verify 3.9 ms/round, mostly k = 1.
+- Where the 4-row extra goes (`exact_rows_timings`, µs at t = 4, exact vs fast):
+  - GDN proj 19.8 vs 18.4;
+  - QSA proj 16.4 vs 14.0;
+  - out_proj 7.5 vs 8.2;
+  - shared gate_up 3.1 vs 3.5;
+  - lm_head 311 vs 309.
+- At 8-16 rows (n-gram) exactness costs more: these kernels re-read weights per token group of 4.
+- The KL rows give the same numbers in verify and decode mode: they are the same computation now.
+
+**Open.**
+- V(4) 1.463 is just over the 1.45 target. A 4-token-per-lane variant of the GDN / QSA proj (x4 at more warps)
+  or an LPR-16 T=1 GEMV for those shapes (it would change decode's bits too) are the next options.
+- 8-16 rows: XR = 8 variants (register pressure) if n-gram lands.
+- jit_seed / prewarm: no new cuTile kernels (the exact kernels are cuda-oxide PTX; `gemv_f16` is decode's).

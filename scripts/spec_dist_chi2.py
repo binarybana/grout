@@ -74,6 +74,7 @@ def test(a, b, max_k=12):
 
 
 def main():
+    ps = []
     for path in sys.argv[1:]:
         plain, spec = [], []
         lines = [l.split() for l in open(path)]
@@ -89,8 +90,21 @@ def main():
         for k in range(ntok):
             x2, dof, p, rows = test([t[k] for t in plain], [t[k] for t in spec])
             print(f"  pos {k + 1}: chi2 {x2:6.1f} dof {dof:2d} p {p:.3f}  top plain/spec {rows[0][:3]} / {rows[1][:3]}")
+            if dof > 0:
+                ps.append((p, path, k + 1))
         x2, dof, p, _ = test([" ".join(t[:3]) for t in plain], [" ".join(t[:3]) for t in spec])
         print(f"  joint 1-3: chi2 {x2:6.1f} dof {dof:2d} p {p:.3f}")
+    if len(sys.argv) > 2 and ps:
+        # Several files (a prompt set): the per-position tests pooled. Under
+        # the null about n * a fall below a; Bonferroni bounds the minimum.
+        n = len(ps)
+        lo = min(ps)
+        below = {a: sum(p < a for p, _, _ in ps) for a in (0.05, 0.01, 0.001)}
+        print(
+            f"pooled: {n} tests, p<0.05 {below[0.05]} (expect {0.05 * n:.1f}), p<0.01 {below[0.01]} "
+            f"(expect {0.01 * n:.1f}), p<0.001 {below[0.001]}; min p {lo[0]:.2e} ({lo[1]} pos {lo[2]}), "
+            f"Bonferroni {min(1.0, lo[0] * n):.3f}"
+        )
 
 
 if __name__ == "__main__":

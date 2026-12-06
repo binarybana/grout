@@ -871,3 +871,212 @@ macro_rules! q8_rows_ld_variant {
 
 q8_rows_ld_variant!(q4v_q8_rows_ld_l32_nb3_r4, 32, 3, 4);
 q8_rows_ld_variant!(q4v_q8_rows_ld_l16_nb2_r8, 16, 2, 8);
+
+// ---- Exact dense rows: the T = 1 GEMV arithmetic, rows sharing weights ------
+
+/// `row_dot::<FMT_Q8, LPR, NB, true>` (`gemv.rs`) for `nr <= NR` activation
+/// rows at `x + q * xs` sharing each weight chunk's loads: per row the same
+/// operations in the same order as `row_dot` (so the same bits as the
+/// T = 1 GEMV), the weights read once.
+#[device]
+unsafe fn row_dot_q8_x<const LPR: u32, const NB: usize, const NR: usize>(
+    wrow: *const u8,
+    srow: *const u8,
+    x: *const u8,
+    xs: usize,
+    nr: usize,
+    sub: u32,
+    n_it: u32,
+) -> [f32; NR] {
+    let mut acc = [0.0f32; NR];
+    let mut base = 0u32;
+    let mut first = true;
+    while base < n_it {
+        let mut wv = [[0u32; 4]; NB];
+        let mut sv = [0u32; NB];
+        #[unroll]
+        for j in 0..NB {
+            let it = base + j as u32;
+            if it < n_it {
+                let c = (it * LPR + sub) as usize;
+                wv[j] = unsafe { ldg_nc_v4(wrow.add(c * 16)) };
+                sv[j] = unsafe { ldg_nc_u16(srow.add((c / 2) * 2)) };
+            }
+        }
+        if first {
+            unsafe {
+                pdl_wait();
+                pdl_launch();
+            }
+            first = false;
+        }
+        #[unroll]
+        for j in 0..NB {
+            let it = base + j as u32;
+            if it < n_it {
+                let c = (it * LPR + sub) as usize;
+                let w = wv[j];
+                let sc = f16_to_f32(sv[j]);
+                #[unroll]
+                for q in 0..NR {
+                    if q < nr {
+                        let xp = unsafe { x.add(q * xs + c * 32) };
+                        let xa = unsafe { ldg_v4(xp) };
+                        let xb = unsafe { ldg_v4(xp.add(16)) };
+                        let d = dot_i8x4(w[0], xa[0], xa[1], 0.0);
+                        let d = dot_i8x4(w[1], xa[2], xa[3], d);
+                        let d = dot_i8x4(w[2], xb[0], xb[1], d);
+                        let d = dot_i8x4(w[3], xb[2], xb[3], d);
+                        acc[q] = d.mul_add(sc, acc[q]);
+                    }
+                }
+            }
+        }
+        base += NB as u32;
+    }
+    acc
+}
+
+/// `gemv_q8_body` (`gemv.rs`) for tokens `XR * blockIdx.y ..` (`< nr`) of
+/// `x` (`[nr, k]` f16) into `out[q * ldo + r]`: each row bit-identical to
+/// plain decode's T = 1 GEMV of the same `LPR` / `NB` / block size, the
+/// weights read once per token group. Grid: `(ceil(m / rows_per_cta),
+/// ceil(nr / XR))`.
+#[inline(always)]
+unsafe fn gemv_q8_rows_body<const LPR: u32, const NB: usize, const XR: usize>(
+    out: *mut f32,
+    x: *const u16,
+    w: *const i8,
+    s: *const u16,
+    m: u32,
+    k: u32,
+    nr: u32,
+    ldo: u32,
+) {
+    let tid = thread::threadIdx_x();
+    let lane = tid % 32;
+    let rpw = 32 / LPR;
+    let q0 = thread::blockIdx_y() as usize * XR;
+    let n = (nr as usize - q0).min(XR);
+    let row = (thread::blockIdx_x() * (thread::blockDim_x() / 32) + tid / 32) * rpw + lane / LPR;
+    let r = if row < m { row } else { m - 1 };
+    let ku = k as usize;
+    let wrow = unsafe { (w as *const u8).add(r as usize * ku) };
+    let srow = unsafe { (s as *const u8).add(r as usize * (ku / 32) * 2) };
+    let xrow = unsafe { (x as *const u8).add(q0 * ku * 2) };
+    let acc = unsafe { row_dot_q8_x::<LPR, NB, XR>(wrow, srow, xrow, ku * 2, n, lane % LPR, k / (16 * LPR)) };
+    for q in 0..XR {
+        if q < n {
+            let v = group_sum::<LPR>(acc[q]);
+            if lane % LPR == 0 && row < m {
+                unsafe { *out.add((q0 + q) * ldo as usize + row as usize) = v };
+            }
+        }
+    }
+}
+
+macro_rules! q8_rows_exact {
+    ($name:ident, $lpr:literal, $nb:literal, $xr:literal) => {
+        #[kernel]
+        pub unsafe fn $name(out: *mut f32, x: *const u16, w: *const i8, s: *const u16, m: u32, k: u32, nr: u32, ldo: u32) {
+            unsafe { gemv_q8_rows_body::<$lpr, $nb, $xr>(out, x, w, s, m, k, nr, ldo) }
+        }
+    };
+}
+
+// The `simt::q8_choice` kernels: `gemv_q8_l32` (32, 6), `gemv_q8_l16_nb2`,
+// `gemv_q8_l32_nb3` (lm_head); `_x{1,2,4}` = tokens per CTA.
+q8_rows_exact!(q4v_gemv_q8_rows_l32_x1, 32, 6, 1);
+q8_rows_exact!(q4v_gemv_q8_rows_l32_x2, 32, 6, 2);
+q8_rows_exact!(q4v_gemv_q8_rows_l32_x4, 32, 6, 4);
+q8_rows_exact!(q4v_gemv_q8_rows_l16_nb2_x1, 16, 2, 1);
+q8_rows_exact!(q4v_gemv_q8_rows_l16_nb2_x2, 16, 2, 2);
+q8_rows_exact!(q4v_gemv_q8_rows_l16_nb2_x4, 16, 2, 4);
+q8_rows_exact!(q4v_gemv_q8_rows_l32_nb3_x1, 32, 3, 1);
+q8_rows_exact!(q4v_gemv_q8_rows_l32_nb3_x2, 32, 3, 2);
+q8_rows_exact!(q4v_gemv_q8_rows_l32_nb3_x4, 32, 3, 4);
+
+/// `gemv_q8_inject_body` (`qwen4.rs`) for tokens `XR * blockIdx.y ..`:
+/// `x` row `q`, residual rows `xi` / `xo` at `q * 4 * m`, `inj` row `q`,
+/// `y` row `q` (stride `m`). Bit-identical per row to
+/// `q4_gemv_q8_inject_*`.
+#[inline(always)]
+unsafe fn gemv_q8_inject_rows_body<const LPR: u32, const NB: usize, const XR: usize>(
+    xo: *mut f32,
+    xi: *const f32,
+    inj: *const f32,
+    y: *mut f32,
+    x: *const u16,
+    w: *const i8,
+    s: *const u16,
+    m: u32,
+    k: u32,
+    nr: u32,
+) {
+    let tid = thread::threadIdx_x();
+    let lane = tid % 32;
+    let rpw = 32 / LPR;
+    let q0 = thread::blockIdx_y() as usize * XR;
+    let n = (nr as usize - q0).min(XR);
+    let row = (thread::blockIdx_x() * (thread::blockDim_x() / 32) + tid / 32) * rpw + lane / LPR;
+    let r = if row < m { row } else { m - 1 };
+    let ku = k as usize;
+    let mu = m as usize;
+    let wrow = unsafe { (w as *const u8).add(r as usize * ku) };
+    let srow = unsafe { (s as *const u8).add(r as usize * (ku / 32) * 2) };
+    let xrow = unsafe { (x as *const u8).add(q0 * ku * 2) };
+    let sub = (lane % LPR) as usize;
+    let has_inj = sub < 4 && !inj.is_null();
+    // Inject weights and residual rows: written several launches back.
+    let mut iv = [0.0f32; XR];
+    let mut xv = [0.0f32; XR];
+    for q in 0..XR {
+        if q < n && has_inj {
+            let o = (q0 + q) * 4 * mu + sub * mu + r as usize;
+            iv[q] = unsafe { ldg_f32(inj.add((q0 + q) * 4 + sub)) };
+            xv[q] = unsafe { ldg_f32(xi.add(o)) };
+        }
+    }
+    let acc = unsafe { row_dot_q8_x::<LPR, NB, XR>(wrow, srow, xrow, ku * 2, n, lane % LPR, k / (16 * LPR)) };
+    for q in 0..XR {
+        if q < n {
+            let v = group_sum::<LPR>(acc[q]);
+            if row < m {
+                if sub == 0 && !y.is_null() {
+                    unsafe { *y.add((q0 + q) * mu + row as usize) = v };
+                }
+                if has_inj {
+                    let o = (q0 + q) * 4 * mu + sub * mu + r as usize;
+                    unsafe { *xo.add(o) = xv[q] + v * iv[q] };
+                }
+            }
+        }
+    }
+}
+
+macro_rules! q8_inject_rows_exact {
+    ($name:ident, $lpr:literal, $nb:literal, $xr:literal) => {
+        #[kernel]
+        pub unsafe fn $name(
+            xo: *mut f32,
+            xi: *const f32,
+            inj: *const f32,
+            y: *mut f32,
+            x: *const u16,
+            w: *const i8,
+            s: *const u16,
+            m: u32,
+            k: u32,
+            nr: u32,
+        ) {
+            unsafe { gemv_q8_inject_rows_body::<$lpr, $nb, $xr>(xo, xi, inj, y, x, w, s, m, k, nr) }
+        }
+    };
+}
+
+q8_inject_rows_exact!(q4v_gemv_q8_inject_rows_l32_x1, 32, 6, 1);
+q8_inject_rows_exact!(q4v_gemv_q8_inject_rows_l32_x2, 32, 6, 2);
+q8_inject_rows_exact!(q4v_gemv_q8_inject_rows_l32_x4, 32, 6, 4);
+q8_inject_rows_exact!(q4v_gemv_q8_inject_rows_l16_x1, 16, 4, 1);
+q8_inject_rows_exact!(q4v_gemv_q8_inject_rows_l16_x2, 16, 4, 2);
+q8_inject_rows_exact!(q4v_gemv_q8_inject_rows_l16_x4, 16, 4, 4);
