@@ -2,7 +2,7 @@
 
 Python ground truth for the Qwen4-35B-A3B port: what exists, where the files are, the exact semantics of each
 dumped tensor, and what the reference taught us. Scripts: `scripts/qwen4_reference.py` (streaming fp32 forward,
-op dumps, layerwise dumps, stock-transformers validation), `scripts/qwen4_kld_reference.py` (KL references),
+op dumps, layerwise dumps, stock-transformers validation, MTP draft dumps, NVFP4-KV / bf16-GDN-state emulation), `scripts/qwen4_kld_reference.py` (KL references),
 `scripts/qwen4_chat_reference.py` (tokenizer and chat goldens). Their docstrings repeat the formats.
 
 ## How the reference runs
@@ -39,7 +39,11 @@ op dumps, layerwise dumps, stock-transformers validation), `scripts/qwen4_kld_re
 | `x_wt1538_emu.safetensors` | layerwise X at sampled positions, same prompt as `ops_wt1538_emu` |
 | `x_*_4k_emu.safetensors` | layerwise X at 4K (from the KL runs) |
 | `../kld/qwen4_*_k256.safetensors` | KL references (`inkling_kld` format) |
-| `logs/` | every run's log; `run_p1.sh` is the batch that made the P1 files |
+| `mtp_{wt,code}1536_emu/` | MTP dumps (format below): 1536-token prompt + 64-token greedy rollout, emulated, BF16 MTP experts |
+| `mtp_{wt,code}1536_emu_x{nvfp4,q8}/` | same tokens and trunk, MTP experts quantized at load (NVFP4 / Q8_0); no `*_m16` |
+| `mtp_code3072_emu/` | MTP dumps on 3072 code tokens + 32 rollout: sparse QSA selection in the MTP layer |
+| `src_refs/` | SGLang / vLLM / llama.cpp source files the MTP and NVFP4-KV ports were checked against (fetched 2026-12-05) |
+| `logs/` | every run's log; `run_p1.sh` .. `run_p5.sh` are the batches (p4 = K.3/K.4 KL refs, p5 = MTP dumps) |
 
 ### Op dump format (`ops_*/`)
 
@@ -236,3 +240,150 @@ about 1e-2, and all of them together only 1.56e-2: the parts don't add. Any trun
 flips near-tie routings, and the flips set the KL. So no single part is "the" error, and a cheaper format for one
 part should be judged by whether it stays at about 1e-2. The lm_head is different: it sits after all routing, and
 Q8_0 there costs only 6.7e-5.
+
+## MTP (NEXTN) reference (PLAN_NEXT S.1)
+
+`class Mtp` in `scripts/qwen4_reference.py`, run with `--mtp-dump DIR [--rollout N] [--mtp-experts bf16|nvfp4|q8]`.
+transformers has no MTP. The forward is ported from SGLang `models/qwen4_exp_mtp.py`
+(`_fuse_residual_linear_shared` + `Qwen4ExpModel(is_nextn=True)`). vLLM `models/qwen4_exp/nvidia/mtp.py` and
+llama.cpp `graph_mtp` in `src/models/qwen4exp.cpp` compute the same thing (sources fetched 2026-12-05, copies in
+`qwen4_ref/src_refs/`):
+
+```
+e   = embed_tokens[x_{p+1}]                        shared embedding (f16 in grout)
+eh  = fc_embedding(rms(e) * (1 + pre_fc_norm_embedding))                       [2048]
+hn  = rms(H_p) * (1 + pre_fc_norm_hidden)          ONE RMS over all 8192 (not per stream)
+X0  = fc_hidden(hn.view(4, 2048)) + eh             fc_hidden per stream; eh added to every stream, weight 1
+H'  = decoder layer(X0)                            QSA + MoE, its own HC mixers / KV / indexer / 256 experts, no PLE
+logits = lm_head(mtp.hyper_connection_mixer(H'))   final mixer without inject; lm_head shared
+```
+- H_p is the trunk residual after layer 39, before the final mixer (8192 wide). SGLang calls it `hc_hidden_states`,
+  vLLM `multi_hidden`, llama.cpp `t_h_nextn`. Step k ≥ 2 feeds the previous step's H' (pre-mixer), not final.m.
+- The vLLM wording for the eh add is "a missing injection applies the block output to every stream with unit
+  weight". llama.cpp folds it into one `eh_proj = [fc_embedding | fc_hidden]` matmul over `[enorm(e); hnorm(h)_s]`.
+- The checkpoint names the MTP layer `mtp.layers.0.*`, with exactly the trunk QSA layer's names (transformers
+  `layer_type` "indexed_attention"). Its experts are BF16 3D tensors (`gate_up_proj [256,1024,2048]`,
+  `down_proj [256,2048,512]`) in both checkpoints. `mtp.hyper_connection_mixer` has no `block_inject_weight`.
+- Emulation: `--emulate q8` adds part `mtp` (fc_embedding, fc_hidden). The MTP layer's own q/k/v/o, HC, shared
+  expert and router weights match the trunk parts. `--mtp-experts nvfp4` quantizes at load with
+  `nvfp4_quantize_weight`, the recipe for grout's `quantize_nvfp4` kernel: per (expert, projection) with gate and
+  up separate, gs = amax/(6·448), s = e4m3(amax16/(6·gs)) with 0 → 1, and e2m1 RNE of w/(s·gs).
+
+### MTP KV population and positions (verified in source)
+- **vLLM / SGLang.** After every target forward (each prefill chunk, each verify), the drafter runs a "draft
+  extend" over the same rows:
+  - Inputs are shifted left by one. Row j pairs (H_j, x_{j+1}) at the target position j.
+  - The last row of a prompt chunk gets the next prompt token, and the end of the prompt gets the sampled token.
+  - This writes the MTP K/V and indexer keys for every position j.
+  - The last row's logits are draft d1. Draft step k ≥ 2 is (H'_{k-1}, d_{k-1}) at position p+k-1 and writes its
+    own K/V there.
+  - After verify, the next draft extend re-runs over the verify rows with target H. vLLM keeps the rejected rows
+    as padding so it can reuse the target's attention metadata (`target_dependent_ar/speculator.py`: "the output
+    hidden state at position P and the token id at P+1 are used to draft the token at P+2"). The rows overwrite
+    the draft-written slots, so rollback costs nothing.
+  - The reference does exactly this. `prefill` computes all rows j = (H_j, x_{j+1}) at position j, so step 1 from
+    start p is prefill row p (causal). `step` computes steps 2 and 3.
+- **llama.cpp** (`common_speculative_impl_draft_mtp::process`) pairs each target token with the previous row's h:
+  - Row (h_{q-1}, x_q) sits at position q, a +1 shift versus vLLM/SGLang.
+  - `pending_h` starts as zeros, so the first prompt token also gets an MTP row at position 0 with h = 0.
+  - Draft steps go at pos0 + i + 1.
+  - RoPE is relative, so the shift by itself changes nothing in the dense regime. It does change which positions
+    form QSA groups of 4 once selection is sparse (> 2051 tokens). The extra position-0 row is one more key that
+    every query sees.
+  - grout follows vLLM/SGLang.
+- **Index sharing** (vLLM `index_share_for_mtp_iteration`, `topk_positions_buffer`; SGLang
+  `should_reuse_mtp_sparse_indices`): draft steps ≥ 2 reuse the step-1 row's top-k blocks, and vLLM also reuses its
+  **position**. The attended set (`qsa_selected_tokens`) is therefore exactly row p's blocks plus its open-group
+  tail up to p. A shared draft row attends neither itself nor earlier draft rows, though its K/V is still written.
+  The dumps carry both modes: `exact` (indexer per step, causal over the MTP cache, earlier draft rows and itself)
+  and `share`.
+
+## Planned precision changes: NVFP4 K/V and bf16 GDN state (PLAN_NEXT K.3, K.4)
+
+Flags (both scripts): `--kv nvfp4|nvfp4:own [--kv-chunk 2048]` and `--gdn-state bf16|f32-recurrent`. The formats
+are documented in the `qwen4_reference.py` docstring.
+- `--kv nvfp4` round-trips K (post-RoPE) and V through vLLM's QAT NVFP4 store (`_store_qat_row`, bit-exact
+  rounding rule) for keys in earlier prefill chunks. Each query's own 2048-chunk is attended exact.
+  `nvfp4:own` quantizes every key, which is what vLLM does: it writes the cache and attends from it, own chunk
+  included. For decode-like rows (MTP draft steps), `nvfp4` means the row's own K/V is exact and every earlier key
+  is quantized.
+- `--gdn-state bf16` runs the delta rule token by token and rounds the state to bf16 after each token. That is
+  SGLang's `--mamba-ssm-dtype bfloat16` decode: the output comes from the f32 state, and then the state is
+  rounded. It is the worst case. Grout's chunked prefill would round only at chunk boundaries.
+  `f32-recurrent` is the control: the same loop without rounding.
+
+KL(emulated reference ‖ variant), every variant on top of radixark + `--emulate q8,f16`, fp32 compute. Files:
+`kld/qwen4_{wt2,code}_{4k,16k}_emu_{kvnvfp4,kvnvfp4own,gdnbf16}_k256` (inkling_kld format, usable directly as
+grout KL references for the variant).
+
+| corpus, tokens | variant | KL mean | median | p99 | top-1 | ppl (emu → variant) |
+|---|---|---:|---:|---:|---:|---|
+| wt2 4K | control: `--qsa-impl chunked` (the path every `--kv` run uses) | 0 | 0 | 0 | 100% | bitwise equal |
+| wt2 4K | control: `--gdn-state f32-recurrent` (fp32 reordering only) | 2.10e-3 | 1.2e-7 | 3.6e-2 | 98.76% | 6.239 → 6.239 |
+| wt2 4K | `--kv nvfp4` (rows 2048-4095 only: 1.28e-2, median 4.5e-3) | 6.42e-3 | 1.2e-6 | 8.4e-2 | 97.63% | → 6.245 |
+| wt2 4K | `--kv nvfp4:own` | 2.22e-2 | 7.07e-3 | 0.231 | 93.87% | → 6.254 |
+| wt2 4K | `--gdn-state bf16` | 1.48e-2 | 3.71e-3 | 0.180 | 95.17% | → 6.242 |
+| code 4K | control: `--gdn-state f32-recurrent` | 3.21e-4 | 1.2e-8 | 5.9e-3 | 99.51% | 3.642 → 3.640 |
+| code 4K | `--kv nvfp4` (rows 2048-4095: 1.22e-2) | 6.12e-3 | 1.5e-7 | 9.0e-2 | 97.58% | → 3.636 |
+| code 4K | `--kv nvfp4:own` | 1.86e-2 | 3.89e-3 | 0.158 | 94.39% | → 3.662 |
+| code 4K | `--gdn-state bf16` | 1.04e-2 | 1.94e-3 | 0.101 | 95.48% | → 3.658 |
+| wt2 16K | `--kv nvfp4` | 1.27e-2 | 2.35e-3 | 0.148 | 96.33% | 5.248 → 5.252 |
+| wt2 16K | `--kv nvfp4:own` | 2.13e-2 | 5.98e-3 | 0.235 | 94.65% | → 5.267 |
+| wt2 16K | `--gdn-state bf16` | 1.77e-2 | 4.49e-3 | 0.202 | 95.04% | → 5.244 |
+| code 16K | `--kv nvfp4` | 9.31e-3 | 6.3e-5 | 0.120 | 97.68% | 2.111 → 2.114 |
+| code 16K | `--kv nvfp4:own` | 1.56e-2 | 4.3e-4 | 0.183 | 96.50% | → 2.116 |
+| code 16K | `--gdn-state bf16` | 1.07e-2 | 3.0e-4 | 0.136 | 97.25% | → 2.111 |
+
+- **The floor.** Pure fp32 reordering (the recurrent instead of the chunked GDN rule) already costs 2.1e-3 /
+  3.2e-4 mean, with medians near 1e-7: a few near-tie routing flips (finding 1). Read every row above against
+  that floor and against grout's chunk-size control (7.9e-3, `NUMERICS.md`).
+- **NVFP4 K/V costs about as much as one Q8_0 dense part** (~1.2-1.6e-2 on the rows that see quantized keys),
+  i.e. about 1.5-2x the chunk control. Perplexity barely moves (+0.004 to +0.006). This is above the K.3 gate
+  (≤ +5e-4 vs f16 KV, ≤ chunk control) if that gate is read literally. Expect grout-vs-grout to show the same.
+- **Own chunk: do not quantize it.** `:own` costs 1.6-1.8x more than earlier-chunks-only, and it also hits the
+  first chunk (wt2 4K rows 0-2047: 0 → ~2e-2). So prefill should attend the current chunk's f16 K/V and
+  quantize only on the cache write. Decode reads its whole past from the cache, so per token it behaves like
+  `:own` minus the token itself. Gate grout decode KL against `..._kvnvfp4own_k256` and grout prefill KL (chunk
+  2048) against `..._kvnvfp4_k256`.
+- **bf16 GDN state** (worst case, rounded every token): 1.0-1.8e-2, the same size as NVFP4 K/V, and ppl moves by
+  0.00-0.016. That matches K.4's default of keeping f32. If bf16 is used only for spec slots or snapshots, the
+  state is rounded a few times rather than at every token, and the cost should approach the floor (not measured).
+
+### MTP results (emulated trunk, `qwen4_ref/mtp_*`)
+Prompt = the first 1536 tokens of the corpus, then a 64-token greedy rollout (stock `generate`, same emulation),
+T = 1600, 97 starts (32 in the prompt, 65 from the prompt end on). Acceptance is greedy and cumulative per depth,
+counted only where the history is the trunk's own greedy:
+
+| dump | depth-1, all 1600 rows (teacher forced) | exact: depth 1/2/3 | share: depth 1/2/3 | evaluable starts |
+|---|---:|---|---|---|
+| wt1536 (BF16 MTP experts) | 0.737 | 0.78 / 0.42 / 0.14 | 0.78 / 0.40 / 0.11 | 96 / 84 / 79 |
+| code1536 | 0.758 | 0.83 / 0.56 / 0.37 | 0.83 / 0.57 / 0.37 | 96 / 81 / 73 |
+| code1536, rollout starts only | 0.94 (rollout rows) | 0.94 / 0.60 / 0.37 | 0.94 / 0.60 / 0.39 | 64 / 63 / 62 |
+
+- Depth 1 matches Unsloth's ~0.89 on code (0.94 here on the rollout). Deeper steps fall off faster than Unsloth's
+  0.68 / 0.48-0.51 (llama.cpp, own prompts). The rollouts are short and repetitive (the wikitext one degenerates
+  into `283 283 ...`), so the sample is small.
+- With teacher hidden states (prefill rows p+1, p+2 instead of the chained H') the code rollout would accept
+  0.94 / 0.89 / 0.84. The chained H' is the weak link: given a correct d1, the step-2 draft equals the
+  teacher-H draft only 66% of the time.
+- Every engine chains on H' the same way (SGLang `hc_hidden_states`, vLLM `multi_hidden`, llama.cpp
+  `h_nextn`). The step path reproduces prefill row p to 1e-6 when given (H_p, x_{p+1}, prefix rows < p), so the
+  fall-off belongs to the model, not the port.
+- **exact vs share** (index sharing) give the same acceptance within noise. The drafts agree 92% at step 2 and 76%
+  at step 3 on wt, and these 1.6K prompts are in the dense QSA regime. `mtp_code3072_emu` covers the sparse
+  regime.
+- **Sparse regime** (`mtp_code3072_emu`: 3072 code tokens + a 32-token rollout, T = 3104, 65 starts). 1057
+  MTP prefill rows select a full 512 groups. At step 2 the exact and share modes attend different groups for 75%
+  of the starts. Acceptance: depth-1 over all rows 0.807; rollout starts exact 0.88 / 0.48 / 0.20, share
+  0.88 / 0.55 / 0.17 (31 / 30 evaluable). Index sharing shows no loss at this sample size.
+- **MTP expert format** (`_x{nvfp4,q8}`, same trunk and tokens, vs BF16 experts):
+  - Q8_0 is lossless: step-1 top-1 99.6-99.9%, KL ~2e-5, acceptance identical.
+  - NVFP4 at load: step-1 top-1 96-97%, KL 4.5-5.5e-3. Teacher-forced depth-1 acceptance moves -0.3 / +0.2
+    points, and the chained acceptance moves within the ±1-sample noise.
+  - So the S.1 "NVFP4 MTP experts unless acceptance drops > 2 points" holds at depth 1. Depth 2-3 need more
+    starts to resolve 2 points.
+- **Gate for grout (S.1).** Run the same tokens (`ids.json` or `meta.input_ids`), take the MTP rows from your
+  prefill, chain steps 2-3 from each start in `chain.starts`, and compare against `{mode}.drafts` /
+  `{mode}.topk_*`. Step 1 can be checked on all T rows against `prefill.argmax` / `top16_*`. Intermediates
+  (`fuse.*`, `attn.*`, `sel`, `mlp.*`, `X_out`, `final.m`) localise mismatches. Near-tie drafts will disagree
+  (finding 1). Compare the dumps' own margins: `topk_logprobs[...,0] - topk_logprobs[...,1]`.
