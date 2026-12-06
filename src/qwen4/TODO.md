@@ -908,12 +908,13 @@ QSA t ≤ 4 is flat in rows on the GPU (55-65 µs per layer at 32K). The linear 
     1.096e-2** (code / wt2), top-1 96.88 / 95.22%; generic verify 7.19e-3 / 8.86e-3; decode 7.51e-3 / 1.08e-2.
     Gate (<= decode x 1.1): pass (wt2 1.015x).
   - Acceptance, greedy, k = 3 (cumulative per depth): code **0.943/0.569/0.218** (conditional 0.943/0.603/0.383),
-    chat 0.743/0.368/0.116, prose 0.582/0.194/0.049. Gate 0.85/0.65: depth 1 passes on code, depth 2 does not (the
+    chat 0.743/0.368/0.116, prose 0.582/0.194/0.049. Gate 0.85/0.65: depth 1 passes on code; depth 2 is **unreachable** (gate S: noted, not required; the
     reference itself is 0.94/0.60/0.37 chained; M1's teacher-forced code numbers 0.844/0.568/0.342).
   - `--deterministic` (CLI, `--mtp --sample` T 0.7 top-k 20, 200 tokens, two processes): identical output.
   - MTP off: CLI output byte-identical to a `syloxylu` build (greedy and T = 1 top-k 20 seed 5, 300 tokens); g4
     graph == eager 0 / 256 mismatching steps with the MTP off and on (checked on the generic build).
-  - Chi-square (`qwen4_spec_dist`, k = 3, nvfp4+fp8, first 8 tokens, `scripts/spec_dist_chi2.py`):
+  - Chi-square (`qwen4_spec_dist`, k = 3, nvfp4+fp8, first 8 tokens, `scripts/spec_dist_chi2.py`; superseded as
+    the gate by the 18-prompt set, "Gate S" below):
     - T = 1 free prose, full vocab, 2000 + 2000 draws: p 0.52-0.94, joint p 0.48, **pass**; paired same-seed
       plain == spec 91/100 through 8 tokens. T = 1 + presence 1.5 (300 draws): pass, joint p 0.40.
     - Chat, T 0.7 / top-k 20 / top-p 0.8 / presence 1.5: **fails with M2's kernels** (positions 5-8 p < 1e-3,
@@ -1086,3 +1087,24 @@ set **both fail** (see the before table).
   us per round. Options: the hot vocabulary's rows pinned / prefetched, or V0 extended to layer 1's GDN part.
 - **Draft cost:** the full-vocab draft head is ~60% of an MTP step (0.41 vs 0.155 ms with M1's hot head, which
   cost 2-8 pt acceptance); the policy now mostly picks k = 1-2, so a cheaper head would pay directly.
+
+### Gate S (lead, 2026-12-06, combined stack `nvppknsp` -> `prxqvxsz` -> `nnwtsnoo` -> `rsnvpyst`)
+Run once on the combined stack (nvfp4+fp8 KV unless noted, RTX 5090, `~/.cache/grout-q4/spec/gateS/`).
+
+| gate | result |
+|---|---|
+| k = 0 == plain greedy, 18 prompts x 128 | **pass** 18/18 byte-identical |
+| MTP greedy == plain greedy, 18 x 256 | **pass** 18/18 byte-identical (policy; fixed k = 3; policy with f16 KV) |
+| Rollback (`--rollback 128`) | **pass** 0 / 2304 mismatches, nvfp4+fp8 and f16 |
+| Chi-square, **18-prompt set** (`qwen4_spec_dist --prompts src/qwen4/testdata/spec_prompts.json -n 200 --paired 50`, pooled `spec_dist_chi2.py`) | **pass**. T = 1: 117 tests, 6 below 0.05 (5.9 expected), 0 below 0.01, min p 0.032, Bonferroni 1.0. Chat T 0.7 / top-k 20 / top-p 0.8 / presence 1.5: 59 tests, 5 below 0.05 (3.0 expected), 0 below 0.01, min p 0.013, Bonferroni 0.75. Same-seed plain == spec 50/50 through 8 tokens on all 18 prompts, both settings |
+| KL verify <= decode x 1.1 (f16 KV, 1024 pos from 2048) | **pass**: verify 7.512e-3 / 1.079e-2 (code / wt2) = decode exactly |
+| g4 graph == eager | **pass** 0 / 256, MTP off and on |
+| MTP off byte-identical | **pass**: CLI output identical to a `syloxylu` build (greedy; T = 1 top-k 20 top-p 0.95 seed 5; 300 tokens) |
+| Speed >= 1.35x code, never < 1.0x prose (policy) | **pass**. `qwen4_bench --spec`: code 452.6 / 411.5 / 415.6 t/s (1.41 / 1.44 / 1.48x) and prose 387.1 / 362.7 / 349.2 (1.21 / 1.28 / 1.24x) at d0 / 4K / 32K vs plain 320 / 285 / 281. 18-prompt gate: code 1.52x, chat 1.38x, prose 1.27x geomean. llama.cpp prompts: code 464.5 t/s (1.48x), prose 398.7 (1.27x) vs llama.cpp's best MTP 305 / 239 |
+| Acceptance 0.85 / 0.65 at depths 1 / 2 | depth 1 **pass** on code (0.94); depth 2 **unreachable**: the reference MTP itself gives 0.60 chained (ours 0.57-0.60 on code), so it is noted, not gated |
+| Server `--mtp` smoke | **pass**: two-turn resume (374 cached), T 0.7 chat, pi session with tool calls (fib.py, sum 986, prefix cache reused); 378-439 t/s |
+
+- The chi-square gate is the 18-prompt set (pooled tests, Bonferroni); the single fox prompt is no longer the gate
+  (with near-deterministic early tokens one prefix decided it).
+- Since `nnwtsnoo` every verify row is bit-identical to plain decode, so MTP output equals plain output and the
+  policy's picks cannot change the text.
