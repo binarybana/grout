@@ -454,6 +454,14 @@ impl Qwen4Engine {
         Ok(tok)
     }
 
+    /// One decode step: feeds `token` and picks the next token (presence
+    /// penalty, greedy or sampling as `next_token`). Equivalent to
+    /// `feed(&[token])` then `next_token()`.
+    pub fn decode(&mut self, token: u32) -> Result<u32> {
+        self.feed(&[token])?;
+        self.next_token()
+    }
+
     /// Prefills `ids` from an empty cache, then decodes up to `max_new`
     /// tokens, calling `on_token` with each (return `false` to stop). Stops
     /// after a stop id (`generation_config.json` eos ids).
