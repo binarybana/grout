@@ -1,6 +1,6 @@
 # Grout
 
-Qwen3 and Inkling-2-Mini inference engine built on
+Qwen3, Inkling-2-Mini and Qwen4-35B-A3B inference engine built on
 [cuTile Rust](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs) 0.5.0
 (now developed in NVIDIA's `cuda-rust` repository).
 
@@ -461,6 +461,40 @@ pi's thinking "off" disable thinking instead of leaving the template default (0.
 
 Then `pi --model grout/inkling-2-mini --thinking low`. `"image"` in `input` lets pi
 send images; start the server with `--image` for that, or use `["text"]`.
+
+## Qwen4-35B-A3B
+
+Text-only Qwen4-35B-A3B (hybrid GDN / QSA attention, 256-expert MoE, hyper-connections,
+engram/PLE) from the RadixArk NVFP4 checkpoint: NVFP4 experts, BF16 dense weights converted
+to Q8_0 at load (20.17 GiB on the device). Status, gates and numbers: `src/qwen4/TODO.md`;
+next phases: `src/qwen4/PLAN_NEXT.md`.
+
+```bash
+cargo run --release --bin grout-download -- RadixArk/Qwen4-35B-A3B-NVFP4 \
+  --local-dir ../hf_models/qwen4_35b_a3b_nvfp4
+
+# CLI (greedy by default; --reasoning-effort off|low|high|xhigh)
+./target/release/grout --model ../hf_models/qwen4_35b_a3b_nvfp4 \
+  --prompt "Explain in two sentences why the sky is blue." --reasoning-effort off
+
+# OpenAI-compatible server (grout-server picks the Qwen4 path from config.json's
+# model_type), model id "qwen4-35b-a3b", 127.0.0.1:8080, 32K context by default
+./run_qwen4.sh
+MAX_SEQ_LEN=131072 ./run_qwen4.sh --reasoning-effort off
+```
+
+`run_qwen4.sh` defaults to `MODEL=../hf_models/qwen4_35b_a3b_nvfp4`; it also reads `PORT`,
+`HOST`, `MAX_SEQ_LEN`, `PREFILL_CHUNK`. Thinking is set per request with `reasoning_effort`,
+`enable_thinking` or `chat_template_kwargs`; for pi use
+`"compat": {"thinkingFormat": "qwen", "supportsReasoningEffort": true}`. Sampling defaults
+follow the model card (thinking T 1.0 / top-p 0.95 / top-k 20; off T 0.7 / top-p 0.8 /
+top-k 20 / presence 1.5).
+
+Current limits (RTX 5090, 2026-12-05): eager decode, no CUDA graphs or MTP yet (100-166 t/s
+CLI, 75-140 t/s server at short context, 86-115 t/s at 18-49K); prefill 5.9-8.0K t/s;
+f16 KV, context up to ~131K on a 32 GB card with a desktop running; text only; no prefix
+snapshots, so a history edit (e.g. pi compaction) re-prefills the whole prompt;
+`tool_choice` is not enforced.
 
 ## Architecture
 

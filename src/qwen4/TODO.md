@@ -1,6 +1,34 @@
 # Qwen4-35B-A3B: status
 
-Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the end). Architecture: `RESEARCH.md`.
+Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the end); next phases: `PLAN_NEXT.md`
+(approved 2026-12-05). Architecture: `RESEARCH.md`. Numerics / gate rationale: `NUMERICS.md`.
+
+## Milestone closed (2026-12-05, change `tlktosll`)
+
+Functional milestone (PLAN Phases 0-3) done: merge of the components (`lupvlxpn`), numerics (`swqnwkqu`) and the
+server (`lvukpmtm`). User decisions at CHECKPOINT A: gates re-based on the intrinsic routing floor (G3'/G4a'/G4b',
+PLAN §3); keep f16 `m`; MoE prefill default stays grouped W4A4, FP8-activation × FP4-weight grouped variant planned
+(PLAN_NEXT §P.2); PLAN_NEXT approved.
+- **Measured (RTX 5090, eager, no graphs/MTP):** weights 20.17 GiB, loaded in 5.5-7.2 s; CLI decode 100-166 t/s
+  (156 t/s on the closing smoke), CLI prompt 1.1-2.4K t/s on short prompts; server prefill 5.9-8.0K t/s on
+  1.5-8K-token suffixes, decode 75-140 t/s at ≤ 2K context and 86-115 t/s at 18-49K; 32K context = 1.87 GiB of
+  buffers; `--max-seq-len 131072` fits (3.86 GiB buffers, 1.18 GiB free after warmup with the desktop's ~5.4 GiB);
+  server listening 11-16 s after start with a warm JIT cache.
+- **Closing test run (`tlktosll`):** `cargo test --lib` 68 pass (server:: incl. Inkling golden template + Qwen4 chat/
+  parse goldens, qwen4::, inkling::); `tests/qwen4_{gdn,qsa,moe,hc_ple,dense,engram,load}.rs` and
+  `tests/inkling_kernels.rs` pass; ignored G2 tests (GDN L0/L2, QSA L3, MoE L0, HC L0/final/PLE L1), `full_load`,
+  `qwen4_engine.rs` `g2_halves_layers_0_4` and `g3_layerwise` pass with the real model + reference. Smoke: CLI greedy
+  coherent; one grout-server request each for Qwen4 (151 t/s) and Inkling (MTP 2.62 tok/fwd, 388 t/s).
+- **Known issues carried forward:**
+  1. No prefix snapshots: any history edit (pi compaction, a different system prompt, preserve_thinking=false) re-
+     prefills the whole prompt (~7K t/s); PLAN_NEXT §F.2. A stop-string reply also re-prefills the next turn.
+  2. QSA top-k selection is not forced in the numerics probe (`Probe::router` forces MoE only), so forced-routing
+     gates are exact only at ≤ 2K (dense QSA); G4b' forced KL waits for it.
+  3. `src/server/testdata/qwen4_chat_cases.json` is duplicated with the reference workspace (`grout-q4-ref`,
+     `xsrknmsk`, identical today): re-sync / dedupe when that change merges.
+  4. Grouped W4A4 MoE prefill is ~2.2× the reference's f16-`m` floor free-running (1.22e-2 at 4K, just over the 1.1e-2
+     gate; GEMV 1.2-1.3×). Accepted for now; fix = FP8-activation grouped variant (PLAN_NEXT §P.2).
+  5. Server: `tool_choice` other than "none" not enforced; text only; G4a code ref and G4b' 16K not run yet.
 
 ## Workstreams
 
@@ -12,26 +40,34 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
 | D | HC + PLE + final mixer | `hc.rs`, `ple.rs`, `tests/qwen4_hc_ple.rs` | done (G1, G2) | modules `qwen4_hc_kernels`, `qwen4_ple_kernels` |
 | E | config / loader / engram / dense | `config.rs`, `weights.rs` (bodies), `engram.rs`, `dense.rs`, `tests/qwen4_engram.rs` | done: config, dense (G1), engram, loader | `tests/qwen4_{dense,engram,load}.rs`, `examples/qwen4_inspect.rs` |
 | F | Python reference | `scripts/qwen4_*reference.py` | running (`grout-q4-ref`) | op dumps, x_*_emu, 4K KL refs (emu, bf16) |
-| G | server (wave 2) | `src/server/qwen_*.rs` | not started | |
-| lead | engine, integration | `mod.rs`, `engine.rs`, `weights.rs` structs | P2: full forward, CLI, KL harness | `tests/qwen4_engine.rs`, `examples/qwen4_kld.rs` |
+| G | server (wave 2) | `src/server/qwen_{chat,parse,worker,http}.rs`, `run_qwen4.sh` | done, merged (goldens, G6 with pi) | Findings: G |
+| N | numerics | `examples/qwen4_numerics.rs`, `scripts/qwen4_sensitivity.py`, `NUMERICS.md` | done, merged | floor is intrinsic |
+| lead | engine, integration | `mod.rs`, `engine.rs`, `weights.rs` structs | milestone closed | `tests/qwen4_engine.rs`, `examples/qwen4_kld.rs` |
 
 ## Gates
 
+Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the reference's (`qwen4_numerics --force-a ref`,
+2K wikitext, dense QSA). GEMV = MoE GEMV everywhere; grouped = default grouped W4A4 prefill.
+
 | gate | what | status |
 |---|---|---|
-| G0 | inventory matches RESEARCH §4; skeleton builds; engram probe recorded | done: inventory matches (E), probe p50 83-137 µs < 300 (E) |
-| G1 | per-workstream synthetic tests vs host reference | done (A-E) |
-| G2 | real layer weights + F's op dumps, layers 0, 1, 2, 3, 39 | done: GDN L0/L2 2.4-2.7e-4, HC L0 ≤ 3.4e-4, PLE L1 1.3e-6, final.m 2.5e-4, QSA L3 4.4e-4 (sel 99.993%), MoE L0 GEMV 1.4e-4 / grouped 3.2e-3 |
-| G3 | layerwise hidden states, 1.5K / 4K prompts | ≤ 5e-3 unattainable: L39 median 7-11e-2 vs ref, but grout-vs-grout (chunk 2048 vs 512) is 7-9e-2; within 2x of that floor (Findings, lead P2). Intrinsic (`NUMERICS.md`): with routing forced to the ref's, GEMV X L39 7.9e-4; proposed G3' ≤ 2e-3 forced |
-| G4a | KL vs emulated ref, 4K wikitext + code | wikitext only: 1.2e-2 grouped / 7.3e-3 GEMV (gate 1e-3) vs grout-vs-grout floor 7.9e-3; code ref pending. Ref's own f16-m floor 5.5e-3; forced routing: GEMV 1.7e-6, grouped 2.6e-4 (2K); proposed gates in `NUMERICS.md` §3 |
-| G4b | KL at 16K (sparse regime), top-k agreement | – |
+| G0 | inventory matches RESEARCH §4; skeleton builds; engram probe recorded | **pass**: inventory matches (E), probe p50 83-137 µs < 300 (E) |
+| G1 | per-workstream synthetic tests vs host reference | **pass** (A-E) |
+| G2 | real layer weights + F's op dumps, layers 0, 1, 2, 3, 39 | **pass**: GDN L0/L2 2.4-2.7e-4, HC L0 ≤ 3.4e-4, PLE L1 1.3e-6, final.m 2.5e-4, QSA L3 4.4e-4 (sel 99.993%), MoE L0 GEMV 1.4e-4 / grouped 3.2e-3 |
+| G3' | X median vs ref, forced: ≤ 2e-3 every layer (GEMV), ≤ 2e-2 (grouped); half gain ≤ 1.5 | **pass**: GEMV L39 7.9e-4 (forced per-half gains 1.04 attn / 1.08 MoE, measured B vs A); grouped L39 1.1e-2 |
+| G3 free | layerwise X free-running, 1.5K/4K, chunk 2048/512 + decode (report; ≤ 2× grout floor) | **pass**: L39 median 7.2e-2 vs ref, grout-vs-grout floor 8.9e-2, bound 1.8e-1 (`g3_layerwise`) |
+| G4a' | KL(ref ‖ grout), forced: ≤ 1e-5 GEMV / ≤ 5e-4 grouped; top-1 ≥ 99.9% / 99% | **pass**: GEMV 1.7e-6 (99.95%), grouped 2.6e-4 (99.3%) |
+| G4a' chunk / p-v-d | KL(A ‖ B), B forced to A: ≤ 1e-5 GEMV / ≤ 1e-3 grouped | chunking **pass**: GEMV 1.2e-6, grouped 4.6e-4; prefill vs decode under forcing not measured yet |
+| G4a free | `qwen4_kld` 4K: KL ≤ 2× ref m16 floor (≤ 1.1e-2 at 4K, ≤ 1.05e-2 at 2K), top-1 ≥ 96.5%; c2048‖c512 alongside | GEMV **pass** 7.3e-3 (4K), 6.5e-3 / 97.3% (2K); grouped default **over** 1.22e-2 (4K), 1.23e-2 / 96.9% (2K) = 2.2× floor, accepted (FP8 variant planned); floor c2048‖c512 7.9e-3 / 96.7% (4K); code ref pending |
+| G4b' | 16K: free KL ≤ 2× ref m16 floor at 16K, top-1 ≥ 96.5%; forced KL once QSA selection is forced; selection agreement ≥ 99.5% | not run (16K refs + 16K m16 floor needed; QSA forcing missing) |
 | G5 | KL vs BF16 (report only) | 4K wikitext 5.1e-2, top-1 90.4% (grouped prefill) |
-| G6 | pi end-to-end | – |
+| G6 | pi end-to-end | **pass**: thinking off/high bug-fix tasks (4-5 tool calls), 24K and 49K-token read/summarize sessions (Findings: G) |
 
 ## Integration notes (lead)
 - Every Qwen4 `#[cutile::module]` is in `jit_prewarm::modules()` (gdn, hc, ple, qsa, moe, engine); add new ones.
 - Nice-to-have, not done: gather chunk N+1's engram rows on a rayon thread while the GPU runs chunk N.
-- `Qwen4Engine::generate_ids_streaming` always resets; append-only resume is Phase 3.
+- `Qwen4Engine::generate_ids_streaming` always resets; the server's worker does append-only resume itself (`feed` the
+  suffix, `next_token`, new `clear_generated()`), see Findings: G.
 
 ## Findings
 - **A (GDN), 2026-12-05.** `gdn_core` = `gdn_prep` (grid T×65: conv+silu+l2norm per 128-channel head, last column
@@ -172,3 +208,57 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
   activations are the one smooth cost grout adds: 2.6e-4 with routing forced.
 - Tools: `scripts/qwen4_sensitivity.py` (the reference on the GPU, with variants) and `examples/qwen4_numerics.rs`
   (A/B runs, flip counts, forced routing through `Probe::router`). Proposed re-based gates are in `NUMERICS.md` §3.
+
+### G: Qwen4 server (2026-12-05, `grout-q4-srv`)
+- **Separate path** (decision (d)): `grout-server` reads `config.json` `model_type`; `qwen4_moe` runs
+  `server::qwen_http::serve`, everything else Inkling's unchanged path. Shared: `api::{StreamOptions, Usage,
+  error_body}`, `parse::{Delta, Detok, new_call_id}` (`Detok`/`new_call_id` made `pub(crate)`), `worker::{Event,
+  Stats}`. Inkling-visible changes: server Args `--max-seq-len/--prefill-chunk/--temperature/--top-p/--top-k/--min-p/
+  --model-name` became `Option` with the old defaults applied in the Inkling arm; new `--presence-penalty` (Qwen4).
+- **Encoder** `qwen_chat.rs`: line-for-line port of `encoding_qwen4.py` (segments with `special` flag; effort mapping
+  table; developer→system; `reasoning`→`reasoning_content`; preserve_thinking; tool-result reorder by call id;
+  outer-whitespace strip of historical content/reasoning; tool-call body one data segment; `json.dumps` port incl.
+  Python float repr). Data is tokenized by a second `Tokenizer` built from `tokenizer-compat/tokenizer.json` with
+  `added_tokens` emptied; scaffolding splits on the 33 added-token strings. Long data segments (≥ 256 B) are cached
+  from the previous prompt (render+encode of a 49K-token conversation: 1-6 ms). **All 23 chat goldens of
+  `scripts/qwen4_chat_reference.py` match segment/text/ids** (incl. anti_injection, conflict error, tools,
+  multi-turn preserve/no-preserve, tool round trip), plus the 8 raw-text cases (incl. `special_lookalike`, where the
+  compat tokenizer alone fails) — `cargo test --lib server::qwen` (no GPU; skips if the model dir is missing).
+- **Parser** `qwen_parse.rs`: switches on `<think>`/`</think>`/`<tool_call>`/`</tool_call>`/`<|im_end|>` ids;
+  starts in reasoning when the prompt ends in `<think>`. Tool calls: `ToolCallStart` once `<function=NAME>\n` is
+  complete, then one `ToolCallArgs` piece per completed `</parameter>` (`{"k": v`, `, "k": v`, closing `}`), so
+  arguments stream as valid-when-concatenated JSON. Values: JSON if they parse (reference `json.loads` fallback),
+  **except params the request's schema types `"string"`, kept verbatim** (deviation from the reference, so `"123"` stays
+  a string for clients that validate). Whitespace-only content before a call is dropped; markup-less calls surface
+  as content. Matches the 5 `parse` goldens.
+- **Sampling**: thinking T 1.0 / top_p 0.95 / top_k 20 (generation_config) / presence 0; effort off T 0.7 / top_p
+  0.8 / top_k 20 / presence 1.5; server flags override both modes, request fields override all; T 0 = greedy.
+  Effort names: off|none, low|minimal, high|medium, xhigh|max; `enable_thinking` top level (pi `thinkingFormat:
+  "qwen"`) or `chat_template_kwargs` {enable_thinking, reasoning_effort, preserve_thinking}; conflicts → 400 with the
+  reference message. `stop` strings on content (held-back partial matches; closing the channel stops the engine).
+- **Host sampler fix** (`inkling::engine::pick`, shared): with top-k it sorted every logit above max−40·T (~all of
+  Qwen4's 248K at T=1, ~8 ms/token: sampled decode 50 t/s vs greedy 86). Now `select_nth_unstable` to k first, then
+  sort k. Inkling unaffected unless a request sets top_k (`host_sampler_matches_exact_distribution` passes).
+- **Append-only resume** (`qwen_worker::plan`, unit-tested): prompt extends `cached_tokens` → feed the suffix; else
+  if it continues the previous prompt with a re-rendered last reply whose parse (trimmed reasoning, content, tool
+  calls as JSON) equals the generated one, splice the generated ids in (so non-canonical BPE / stripped whitespace
+  don't cost a re-prefill); else reset + full prefill (logged with the first differing tokens). In every pi session
+  the re-rendered replies tokenized identically (splice never needed); only pi's own context compaction re-prefilled.
+- **Warmup**: prewarm (Qwen4 modules already in `jit_prewarm::modules()`) + greedy/sampled + prefill ladder
+  {2,7,16,17,31,32,33,100,2100} (2100 reaches QSA's sparse regime). Cold: greedy 33 JIT / 8.9 s, new compiles only at
+  t = 2, 16, 32; warm start: listening in 12-16 s from process start, warmup ~1-3 s. No startup deadlock seen.
+- **G6 (pi, `compat.thinkingFormat: "qwen"`)** — all runs T=1/top_k 20 defaults, RTX 5090, eager:
+  | run | requests | prompt tokens (last) | result |
+  |---|---|---|---|
+  | bug fix, `--thinking off` | 5 (4 tool calls) | 1,949 | found `len(xs)-1`, edited, tests pass |
+  | bug fix, `--thinking high` | 4 (parallel bash+read, edit, bash) | 2,058 | pass; reasoning short (adaptive) |
+  | read 5 files + write NOTES.md, medium→high | 9 | 23,659 | accurate 48-line notes, 28 s total |
+  | read 9 files + NOTES.md, off, max_seq 131072 | 14 | 48,870 then pi compaction → 23,900 | accurate 98-line notes, 72 s |
+  Prefill 5.9-8.0K t/s on 1.5-8K-token suffixes (resumed: 1.6K-45K cached); decode 75-140 t/s at ≤ 2K context,
+  86-115 t/s at 18-49K (3,260-token NOTES.md write at 86 t/s, 49K context). `--max-seq-len 131072` passes the fit
+  check (3.86 GiB of buffers, 1.18 GiB free after warmup with the desktop's ~5.4 GiB).
+- Known issues: (1) no snapshots: any history edit (pi compaction, a different system prompt, preserve_thinking=false
+  dropping old reasoning) re-prefills everything (~7K t/s, so 3 s per 24K); (2) a stop-string reply leaves extra
+  tokens in the caches and the next turn re-prefills; (3) `tool_choice` other than "none" is not enforced; (4)
+  images/video/audio parts are rejected (text-only); (5) the `anti_injection` prompt is encoded as text (goldens) but
+  greedy output didn't echo it — model behaviour, not a server issue.

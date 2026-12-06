@@ -5658,10 +5658,14 @@ pub(crate) fn pick(sp: SamplingParams, logits: &[f32], rng: &mut impl Rng) -> u3
         .enumerate()
         .filter(|&(_, l)| l >= floor)
         .collect();
-    cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-    if sp.top_k > 0 {
+    // With top-k, select the k best before sorting: at T = 1 the floor
+    // keeps ~100K of Qwen4's 248K logits, and sorting them all cost ~8 ms
+    // per token.
+    if sp.top_k > 0 && cand.len() > sp.top_k {
+        cand.select_nth_unstable_by(sp.top_k - 1, |a, b| b.1.total_cmp(&a.1));
         cand.truncate(sp.top_k);
     }
+    cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     let mut probs: Vec<f64> = cand
         .iter()
         .map(|(_, l)| (((l - max) / sp.temperature) as f64).exp())

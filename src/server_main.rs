@@ -1,5 +1,7 @@
 //! `grout-server`: OpenAI-compatible chat-completions server for
-//! Inkling-2-Mini (streaming, tool calls, reasoning, prefix caching).
+//! Inkling-2-Mini and Qwen4-35B-A3B (streaming, tool calls, reasoning,
+//! prefix caching). The checkpoint's `model_type` picks the path:
+//! `qwen4_moe` runs `server::qwen_http`, anything else Inkling's.
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
@@ -15,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use tokenizers::Tokenizer;
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "OpenAI-compatible server for Inkling-2-Mini on cutile-rs")]
+#[command(author, version, about = "OpenAI-compatible server for Inkling-2-Mini and Qwen4 on cutile-rs")]
 struct Args {
     /// Checkpoint directory, or the repo id thinkingmachines/Inkling-2-Mini
     /// if it is in the Hugging Face cache (see `grout-download`).
@@ -29,15 +31,18 @@ struct Args {
     port: u16,
 
     /// Model id reported by /v1/models (requests may name any model).
-    #[arg(long, default_value = "inkling-2-mini")]
-    model_name: String,
+    /// Default: inkling-2-mini, or qwen4-35b-a3b for a Qwen4 checkpoint.
+    #[arg(long)]
+    model_name: Option<String>,
 
     /// Context length. Global-attention layers keep every position (16.5
     /// KiB per token with the int8 KV cache, 32 KiB with f16); sliding-window
     /// layers keep fixed rings (~0.8 GiB), so 131072 needs about 2.8 GiB of
     /// KV in int8 (4.8 GiB in f16). Past ~600K the 32 GB card runs out.
-    #[arg(long, default_value_t = 65536)]
-    max_seq_len: usize,
+    /// Default 65536 (Inkling), 32768 (Qwen4: ~20 KiB per token of f16 KV;
+    /// the load fails with a message when it doesn't fit).
+    #[arg(long)]
+    max_seq_len: Option<usize>,
 
     /// Global-attention KV cache format: int8 (codes plus an f16 scale per
     /// 64 values; about the accuracy of f16 on top of the Q8_0 weights) or
@@ -47,9 +52,9 @@ struct Args {
     kv_dtype: Option<KvDtype>,
 
     /// Prefill chunk size (tokens per forward pass; also sizes the activation
-    /// buffers, about 2 GB at 4096).
-    #[arg(long, default_value_t = 4096)]
-    prefill_chunk: usize,
+    /// buffers, about 2 GB at 4096). Default 4096 (Inkling), 2048 (Qwen4).
+    #[arg(long)]
+    prefill_chunk: Option<usize>,
 
     /// Require the DSpark draft head (`mtp.safetensors`): fail to start
     /// without it. By default it is loaded when the file exists and fits in
@@ -77,25 +82,35 @@ struct Args {
     deterministic: bool,
 
     /// Default sampling temperature when a request sets none (0 is greedy).
-    /// The checkpoint's generation_config.json uses 1.0.
-    #[arg(long, default_value_t = 1.0)]
-    temperature: f32,
+    /// The checkpoint's generation_config.json uses 1.0. Inkling default
+    /// 1.0; Qwen4 defaults per reasoning mode (thinking 1.0, off 0.7; the
+    /// flag overrides both).
+    #[arg(long)]
+    temperature: Option<f32>,
 
-    /// Default top-p when a request sets none.
-    #[arg(long, default_value_t = 1.0)]
-    top_p: f32,
+    /// Default top-p when a request sets none. Inkling default 1.0; Qwen4
+    /// 0.95 thinking / 0.8 off.
+    #[arg(long)]
+    top_p: Option<f32>,
 
-    /// Default top-k when a request sets none (0 disables).
-    #[arg(long, default_value_t = 0)]
-    top_k: usize,
+    /// Default top-k when a request sets none (0 disables). Inkling
+    /// default 0; Qwen4 20.
+    #[arg(long)]
+    top_k: Option<usize>,
 
     /// Default min-p when a request sets none (0 disables).
-    #[arg(long, default_value_t = 0.0)]
-    min_p: f32,
+    #[arg(long)]
+    min_p: Option<f32>,
+
+    /// Qwen4 only: default presence penalty when a request sets none
+    /// (Qwen4 default 0 thinking / 1.5 with reasoning off).
+    #[arg(long)]
+    presence_penalty: Option<f32>,
 
     /// Default thinking effort when a request sets none (none, minimal, low,
     /// medium, high, xhigh, max, or a number in [0, 0.99]). Unset leaves the
-    /// template's default (0.9).
+    /// template's default (Inkling 0.9; Qwen4 high, which takes off, low,
+    /// high, xhigh and maps the other names onto them).
     #[arg(long)]
     reasoning_effort: Option<String>,
 
@@ -126,6 +141,9 @@ struct Args {
 async fn main() -> Result<()> {
     let mut args = Args::parse();
     args.model = grout::hf_cache::resolve_model_arg(&args.model)?;
+    if model_type(&args.model)? == "qwen4_moe" {
+        return run_qwen4(args).await;
+    }
     let template = ChatTemplate::from_model_dir(&args.model)?;
     let tok_path = args.model.join("tokenizer.json");
     let tokenizer = Arc::new(
@@ -137,18 +155,21 @@ async fn main() -> Result<()> {
         Err(_) => serde_json::json!(e.trim()),
     });
     let default_sampling = SamplingParams {
-        temperature: args.temperature,
-        top_k: args.top_k,
-        top_p: args.top_p,
-        min_p: args.min_p,
+        temperature: args.temperature.unwrap_or(1.0),
+        top_k: args.top_k.unwrap_or(0),
+        top_p: args.top_p.unwrap_or(1.0),
+        min_p: args.min_p.unwrap_or(0.0),
         seed: None,
     };
+    let model_name = args.model_name.clone().unwrap_or_else(|| "inkling-2-mini".into());
+    let max_seq_len = args.max_seq_len.unwrap_or(65536);
+    let prefill_chunk = args.prefill_chunk.unwrap_or(4096);
 
     let jobs = worker::spawn(
         WorkerConfig {
             model_dir: args.model.clone(),
-            max_seq: args.max_seq_len,
-            prefill_chunk: args.prefill_chunk,
+            max_seq: max_seq_len,
+            prefill_chunk,
             kv_dtype: KvDtype::resolve(args.kv_dtype)?,
             mtp: MtpMode::from_flags(args.mtp, args.no_mtp),
             prefix_cache: !args.no_prefix_cache,
@@ -165,8 +186,8 @@ async fn main() -> Result<()> {
         tokenizer,
         template,
         special,
-        model_id: args.model_name.clone(),
-        max_seq: args.max_seq_len,
+        model_id: model_name.clone(),
+        max_seq: max_seq_len,
         default_effort,
         default_sampling,
         verbose: args.verbose,
@@ -174,11 +195,47 @@ async fn main() -> Result<()> {
     });
     let addr = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("failed to bind {addr}"))?;
-    eprintln!("grout-server: serving {} on http://{addr}/v1", args.model_name);
+    eprintln!("grout-server: serving {model_name} on http://{addr}/v1");
     axum::serve(listener, router(state))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
     Ok(())
+}
+
+fn model_type(model_dir: &std::path::Path) -> Result<String> {
+    let path = model_dir.join("config.json");
+    let text = std::fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))?;
+    Ok(v.get("model_type").and_then(|m| m.as_str()).unwrap_or("").to_string())
+}
+
+/// The Qwen4 server (`server::qwen_http`): text only, no draft head, f16 KV.
+async fn run_qwen4(args: Args) -> Result<()> {
+    use grout::qwen4::engine::{MAX_SEQ, T_MAX};
+    use grout::server::qwen_http::{QwenServeConfig, SamplingOverrides, serve};
+    anyhow::ensure!(!args.image, "--image is not supported for Qwen4 (text only)");
+    if args.mtp || args.kv_dtype.is_some() || args.deterministic {
+        eprintln!("grout-server: --mtp / --kv-dtype / --deterministic are Inkling options; ignored for Qwen4");
+    }
+    serve(QwenServeConfig {
+        addr: format!("{}:{}", args.host, args.port),
+        model_name: args.model_name.clone().unwrap_or_else(|| "qwen4-35b-a3b".into()),
+        max_seq: args.max_seq_len.unwrap_or(MAX_SEQ),
+        prefill_chunk: args.prefill_chunk.unwrap_or(T_MAX),
+        prefix_cache: !args.no_prefix_cache,
+        prefill_warmup: !args.skip_prefill_warmup,
+        verbose: args.verbose,
+        default_effort: args.reasoning_effort.clone(),
+        overrides: SamplingOverrides {
+            temperature: args.temperature,
+            top_p: args.top_p,
+            top_k: args.top_k,
+            min_p: args.min_p,
+            presence_penalty: args.presence_penalty,
+        },
+        model_dir: args.model,
+    })
+    .await
 }

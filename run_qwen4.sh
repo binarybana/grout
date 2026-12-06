@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Build and launch the OpenAI-compatible server for Qwen4-35B-A3B (RadixArk
+# NVFP4). grout-server picks the Qwen4 path from config.json's model_type.
+# Text only; eager decode (no CUDA graphs / MTP yet); f16 KV.
+#
+# Usage: ./run_qwen4.sh [extra grout-server args...]
+#   ./run_qwen4.sh                          # 127.0.0.1:8080, 32768-token context
+#   MAX_SEQ_LEN=65536 ./run_qwen4.sh        # longer context (the load checks it fits)
+#   ./run_qwen4.sh --reasoning-effort off   # non-thinking by default
+# Env: MODEL (default ../hf_models/qwen4_35b_a3b_nvfp4), PORT (default 8080),
+#      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 32768),
+#      PREFILL_CHUNK (default 2048).
+# Clients: point an OpenAI client at http://$HOST:$PORT/v1, model
+# "qwen4-35b-a3b". Thinking: reasoning_effort (off/low/high/xhigh, or
+# none/minimal/medium/max), enable_thinking, or chat_template_kwargs; for pi
+# use "compat": {"thinkingFormat": "qwen", "supportsReasoningEffort": true}.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+MODEL=${MODEL:-../hf_models/qwen4_35b_a3b_nvfp4}
+PORT=${PORT:-8080}
+HOST=${HOST:-127.0.0.1}
+MAX_SEQ_LEN=${MAX_SEQ_LEN:-32768}
+PREFILL_CHUNK=${PREFILL_CHUNK:-2048}
+
+if [ ! -f "$MODEL/config.json" ]; then
+    echo "model not found at $MODEL; download RadixArk/Qwen4-35B-A3B-NVFP4 with:" >&2
+    echo "  cargo run --release --bin grout-download -- RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir $MODEL" >&2
+    exit 1
+fi
+
+cargo build --release --bin grout-server
+
+# Take the shared GPU lock if it exists (other agents/benchmarks use it).
+LOCK=()
+if command -v flock >/dev/null && [ -e /tmp/gpu.lock ]; then
+    LOCK=(flock /tmp/gpu.lock)
+fi
+
+exec "${LOCK[@]}" ./target/release/grout-server --model "$MODEL" --host "$HOST" --port "$PORT" \
+    --max-seq-len "$MAX_SEQ_LEN" --prefill-chunk "$PREFILL_CHUNK" "$@"

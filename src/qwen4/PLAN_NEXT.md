@@ -1,15 +1,16 @@
 # Qwen4-35B-A3B: next phases (performance, speculation, context, features)
 
-Status 2026-12-05 (draft, not yet approved by the user). Follows `PLAN.md` Phases 0-3 (functional milestone: change
-`lupvlxpn` + server G + numerics). Replaces `PLAN.md` §1 "Later phases" (P4-P9). Inputs: `TODO.md` Findings,
+Status 2026-12-05: approved by the user 2026-12-05 (CHECKPOINT A; §1.1 settled on outcome (a)). Follows `PLAN.md` Phases 0-3 (functional milestone: change
+`lupvlxpn` + server G + numerics, merged in `tlktosll`). Replaces `PLAN.md` §3 "Later phases" (P4-P9). Inputs: `TODO.md` Findings,
 `RESEARCH.md` §5.8/§5.9/§9/§10/§12, Inkling history (`src/inkling/TODO.md`, memory notes). **Every speed and memory
-number below is an estimate** until the Phase N measurement step replaces it.
+number below is an estimate** until the Phase N measurement step replaces it, except the measured milestone numbers
+in §0 (CLI + server, 2026-12-05).
 
 ## 0. Baselines to beat and what transfers
 
 | system | decode | notes |
 |---|---|---|
-| grout today (eager, no graphs) | 100-166 t/s | ~1,050 launches/token (80 halves × 6 HC launches + GDN 5 + QSA ~8 + MoE ~8 + PLE/head); confirm with nsys |
+| grout today (eager, no graphs) | 100-166 t/s CLI; server 75-140 t/s at ≤ 2K context, 86-115 t/s at 18-49K | measured; prefill 5.9-8.0K t/s on 1.5-8K-token suffixes (server, G6 pi sessions); `--max-seq-len 131072` fits (3.86 GiB of buffers, 1.18 GiB free after warmup with the desktop's ~5.4 GiB). ~1,050 launches/token (80 halves × 6 HC launches + GDN 5 + QSA ~8 + MoE ~8 + PLE/head); confirm with nsys |
 | llama.cpp UD-Q4_K_XL, 5090 (Unsloth) | 174.9 code / 168.6 prose | MTP n-max 1: 224.0 / 205.3; n-max 3: 221.2 / 174.9 |
 | SGLang cookbook (NVFP4, NEXTN 3/4) | – | 16K total tokens, ~28.8 GiB VRAM, ~25 GiB host RAM resident for the PLE |
 | bandwidth floor (§N.0) | ~1.8-2.1 ms/token | 3.2 GB/token at 1.79 TB/s nominal / 1.5 TB/s practical ⇒ 480-560 t/s ceiling |
@@ -25,19 +26,21 @@ SGLang recipe flags:
 
 ## 1. Dependencies and global rules
 
-1. **Numerics decision (in progress) blocks fused-kernel signatures.**
-   - (a) The 7.9e-3 chunk-size floor is intrinsic (routing near-ties): keep f16 `m`; rebase KL gates on the floor (§1.3).
-   - (b) Higher-precision block inputs (bf16 or f32 `m`): every new GEMV/fused kernel takes `m` in that type (Inkling
-     SIMT GEMVs read f16; add a bf16 load path). Prefill cuBLAS becomes bf16×bf16 (dequant Q8→bf16, same speed). f32
-     `m` means TF32 or hi/lo prefill GEMMs (≈2x dense prefill); avoid unless KL demands it. Grouped FP4 MoE is
-     unaffected (quantizes its own activations) but see §P.2.
-   - **Rule:** Phase N kernels are written over `type Act` (f16 default). Decision must land before N.3; N.1-N.2 don't
-     depend on it.
+1. **Numerics decision: settled on (a) (user, CHECKPOINT A, 2026-12-05).**
+   - **(a) chosen:** the 7.9e-3 chunk-size floor is intrinsic (MoE routing near-ties, `NUMERICS.md`): keep f16 `m`;
+     KL gates re-based (`PLAN.md` §3 G3'/G4a'/G4b', §1.3 here).
+   - (b) rejected: higher-precision block inputs (bf16 or f32 `m`) would not lower KL vs the reference (bf16 is worse,
+     9.2e-3; a router fed f32 `m` gains nothing).
+   - `Act`-generic kernels (`type Act`, f16) are no longer required; harmless if a kernel already has them. N.3 is
+     unblocked.
+   - The one precision change still planned is the grouped MoE prefill's activations (§P.2).
 2. **Measurement.** New `benchmarks/src/bin/qwen4_bench.rs` (clone of `inkling_bench`: `-p/-n/-d`, `--spec`,
    `--forced <reply>`, `--temp`, `--sweep`). Every optimization gets a `GROUT_QWEN4_<X>=0` switch for ABBA in one
    build. nsys step span (per-kernel profiling with `GROUT_QWEN4_PDL=0`), Inkling `seg.py`/`kgrid.py`. Perf claims need
    ≥ 3 interleaved pairs vs the untouched baseline. Report tg128 at d0/4K/32K/128K and pp at 2K/16K/64K.
 3. **KL gates (every perf change; re-baseline on merge).**
+   - (0) Forced-routing correctness gates (`PLAN.md` G3'/G4a', `qwen4_numerics --force-a ref`) for any kernel or
+     numerics change; they see regressions far below the free-running floor.
    - (i) KL(emulated ref ‖ new) on 4K wikitext + 4K code + 16K refs, `--mode prefill|decode|verify`: ≤ baseline ×
      1.10, or ≤ baseline + 0.25 × floor. Medians as well as means.
    - (ii) KL(baseline grout ‖ new) ≤ the chunk-size control (c2048 vs c512) at the same length.
@@ -167,15 +170,19 @@ Acceptance ≥ 0.85/0.65 (depth 1/2, greedy, code); MTP greedy == plain greedy o
 MTP default-on (Auto/`--mtp`/`--no-mtp`), hot-vocab size, NVFP4 vs Q8 MTP experts.
 
 ## P. Prefill. Target ≥ 10K t/s pp2048 @ d0, ≥ 7K @ 32K, ≥ 3K @ 256K
+Measured at the milestone: 5.9-8.0K t/s on 1.5-8K-token suffixes resumed at 1.6-45K cached tokens (server).
 0. Profile first (`qwen4_bench -p 2048 -n 0 -d 65536` under nsys). Rough per-2048-chunk estimates: GDN sequential scan
    ~85 ms, grouped MoE ~32, dense cuBLAS ~25, HC glue ~17, QSA @ 30K ~21. llama.cpp pp on the 5090 unknown (B200
    pp4096 7533); measure once if the user approves the 36 GB GGUF download.
 1. **Chunked-WY GDN** (chunk 64, f16 hi/lo MMA, FLA-style WY/UT, state hand-off). 85 → ~10 ms/chunk; keep sequential
    scan as reference. Gate: G1 vs f64, chunk splits == one-shot within 1e-5, KL (ii) ≤ floor.
-2. **MoE precision vs speed:** (a) two-term W4A4 (fastest; grouped-vs-GEMV KL 1.19e-2 vs 6.4e-3); (b) W4A16: NVFP4
-   dequant to f16 in-tile, f16 MMA f32-acc (~103 GFLOP/layer/chunk ⇒ ~0.8 ms at ~125 TFLOP/s ≈ today); (c) W4A8 needs
-   MX-scaled weights → re-quant (Phase 9), not now. Decide by KL; if (b) ≤ 1.3x (a) in time, make it default. bf16
-   activations (§1.1b) make (b) W4A-bf16.
+2. **MoE precision vs speed** (user, 2026-12-05: default stays (a) grouped W4A4; (d) is planned). (a) two-term W4A4
+   (fastest; free-running KL 1.23e-2 at 2K ≈ 2.2× the reference's m16 floor, 2.6e-4 with routing forced; GEMV 1.2-1.3×);
+   **(d) FP8 (e4m3) activations × FP4 weights grouped** (sm_120 mixed `f8f6f4` MMA, ~2x activation bytes): target
+   ~1.3× the floor; check first how the NVFP4 e4m3/16 weight scales map onto the mixed-kind MMA's scale format (apply
+   outside the MMA if needed); becomes default if within the free-running gate at ≤ 1.3x (a)'s time. (b) W4A16 (NVFP4
+   dequant to f16 in-tile, f16 MMA f32-acc, ~0.8 ms/layer/chunk ≈ today) is the fallback if (d) can't use the weight
+   scales. (c) MX-scaled weights → re-quant (Phase 9), not now. Gates: G3'/G4a' grouped bounds, KL (i)/(ii).
 3. **HC prefill glue:** token-blocked norm+inject and act/mix (16 rows/CTA). ~17 → ~6 ms.
 4. **QSA:** indexer score GEMM on tensor cores with fp8 pooled keys; streaming score + top-k (never materialize
    `[rows, S/4]`); dense-FA fast path for ≤ 512 groups. At 1M, indexer scoring ≈ 1.4e15 FLOP (~10-20 s of a ~2 min fill).
@@ -198,7 +205,7 @@ frees 0.95 GiB. Alternative Q8_0 embed on GPU (−0.48 GiB, precision change).
 
 | config (desktop 5.8 GiB) | no MTP | MTP k≤3 |
 |---|---:|---:|
-| today (f16 KV, embed on GPU, chunk 2048) | ~147K | ~100K |
+| today (f16 KV, embed on GPU, chunk 2048) | ~147K (measured: 131,072 fits, 1.18 GiB free after warmup, desktop ~5.4 GiB) | ~100K |
 | + embed host, int8 KV | ~378K | ~280K |
 | + embed host, NVFP4 KV + fp8 pooled, chunk 2048 | ~670K | ~500K |
 | same, chunk 512 | ~820K | ~620K |
@@ -257,7 +264,7 @@ Stop strings and jump-forward; lm_head 6-bit/NVFP4 (−4-8% decode bytes; precis
 
 | agent | scope | files | publishes |
 |---|---|---|---|
-| lead | N.1 (StepParams, graphs, sampling, engram overlap), N.2 wiring, `qwen4_bench`, integration, K.5 fit check, embed→host | `engine.rs`, `mod.rs`, `benchmarks/src/bin/qwen4_bench.rs` | `StepParams` layout + `Act` alias, first change of the phase |
+| lead | N.1 (StepParams, graphs, sampling, engram overlap), N.2 wiring, `qwen4_bench`, integration, K.5 fit check, embed→host | `engine.rs`, `mod.rs`, `benchmarks/src/bin/qwen4_bench.rs` | `StepParams` layout (an `Act` alias is optional now), first change of the phase |
 | K oxide | N.3 fused kernels, N.4 SIMT GEMVs, N.5 router2/guess | `oxide-kernels/src/qwen4_*.rs`, `src/qwen4/simt.rs`, `tests/qwen4_simt.rs` | `simt::{hc_down, hc_up_mix, gdn_proj_prep, moe_down_inject, router}` |
 | A GDN | N.6 GDN decode, slot-ring state + position-indexed conv rings (for S), P.1 chunked-WY | `gdn.rs`, `tests/qwen4_gdn.rs` | `GdnState { slots, cur via StepParams }` |
 | B QSA/KV | K.3 NVFP4 K/V, fp8 pooled, N.6 QSA decode at depth, `ik_tail` ring | `qsa.rs`, `tests/qwen4_qsa.rs` | `KvFormat { F16, Int8, Nvfp4 }`, `QsaCache::bytes(max_seq, fmt)` |
@@ -290,8 +297,8 @@ video, batching revisit.
 | # | risk | mitigation |
 |---|---|---|
 | 1 | Engram round trip on the decode critical path; cold misses stall; page cache squeezed | G0/V0 overlap; measure miss rate in N.1; prefetch draft rows; GPU row cache last resort |
-| 2 | Numerics decision changes activation type mid-phase | `Act`-generic kernels; decision before N.3 |
-| 3 | KL floor (7.9e-3) hides small regressions | 16K refs, medians, chunk control, bit-identity for exact rewrites |
+| 2 | ~~Numerics decision changes activation type mid-phase~~ | retired 2026-12-05: f16 `m` kept (§1.1 (a)) |
+| 3 | KL floor (7.9e-3) hides small regressions | forced-routing gates (G3'/G4a'), 16K refs, medians, chunk control, bit-identity for exact rewrites |
 | 4 | `StepParams` refactor touches every kernel | graph == eager bit-identical over 256 steps, both QSA regimes |
 | 5 | MTP has no transformers reference | F ports SGLang MTP to fp32; acceptance sanity vs Unsloth |
 | 6 | Verify cost set by expert union (≈1.4-1.5x at r=4) | dedup kernels, adaptive k, hot-vocab draft head |

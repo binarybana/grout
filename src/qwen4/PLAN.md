@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B in grout: implementation plan
 
-Status 2026-12-05. Decisions (user, CHECKPOINT 0): (a) RadixArk NVFP4, (b) engram mmap in place, (c) download BF16 reference, (d) separate Qwen4 server path. Inputs: `RESEARCH.md` (architecture, tensors, memory) and `CODEBASE_MAP.md` (reuse, gaps). This file
+Status 2026-12-05: functional milestone (Phases 0-3) closed, see `TODO.md`. Decisions (user, CHECKPOINT 0): (a) RadixArk NVFP4, (b) engram mmap in place, (c) download BF16 reference, (d) separate Qwen4 server path. Decisions (user, CHECKPOINT A, 2026-12-05): (e) the KL floor is intrinsic (MoE routing near-ties, `NUMERICS.md`), so G3/G4a/G4b are re-based: strict correctness gates with the reference's MoE routing forced, plus free-running KL ≤ 2× the reference's own f16-`m` floor (§3); (f) keep f16 `m` (no higher-precision activations); (g) MoE prefill default stays grouped W4A4, an FP8-activation × FP4-weight grouped variant is planned (`PLAN_NEXT.md` §P.2); (h) `PLAN_NEXT.md` (approved) replaces the "Later phases" of §3. Inputs: `RESEARCH.md` (architecture, tensors, memory) and `CODEBASE_MAP.md` (reuse, gaps). This file
 adds scope, decisions, phases, interfaces and gates. When this plan and the Python reference disagree, the reference wins.
 
 ---
@@ -133,11 +133,25 @@ Conventions for every agent:
   the harness), host sampling (Inkling's `pick` moved, plus presence penalty).
 - `tests/qwen4_reference.rs` (ignored; `GROUT_QWEN4_MODEL`, `GROUT_QWEN4_REF`) and `examples/qwen4_kld.rs` (from
   `inkling_kld.rs`, same ref format).
-- **G3 (layerwise, 1.5K and 4K prompts):** per-layer per-token **median** rel-L2 of X vs emulated fp32 ref ≤ 5e-3 at
-  layer 39, growing smoothly (no single-layer step > 3x previous). Prefill at chunk 2048 and 512, decode of last 64.
-  No gating on max/aggregate (routing near-ties).
-- **G4a (4K wikitext + 4K code, `--mode prefill|decode`):** KL(emulated ‖ grout) mean ≤ 1e-3, top-1 ≥ 98.5%;
-  prefill vs decode KL ≤ 2e-4.
+- **Gates re-based at CHECKPOINT A (user, 2026-12-05).** The original G3 (X ≤ 5e-3 at L39) and G4a (KL ≤ 1e-3, top-1
+  ≥ 98.5%, prefill vs decode ≤ 2e-4) sit below the model's own floor: MoE top-8 routing is near-tied, so any f16-level
+  activation error flips experts and the flips spread through GDN/QSA (`NUMERICS.md` §1-2). Grout c2048 vs c512 alone
+  is KL 7.9e-3; the fp32 reference with only f16 block inputs ("m16") is 5.3e-3 (2K) / 5.5e-3 (4K). Correctness is
+  therefore gated with the reference's MoE routing forced (`examples/qwen4_numerics.rs --force-a ref`, `Probe::router`;
+  2K wikitext, dense QSA), and what users see is gated free-running against 2× the reference's m16 floor.
+  "GEMV" = MoE GEMV path everywhere (`GROUT_QWEN4_MOE_GROUPED_MIN=100000`); "grouped" = the default grouped W4A4 FP4
+  prefill (decode is always GEMV).
+- **G3' (layerwise, forced routing):** per-token median rel-L2 of X vs the emulated fp32 ref ≤ 2e-3 after every half of
+  every layer on the GEMV path, ≤ 2e-2 on the grouped path; no half with a gain > 1.5. Free-running layerwise X
+  (`tests/qwen4_engine.rs g3_layerwise`, 1.5K + 4K, chunk 2048 and 512, decode of the last 64) is reported, gated only
+  at ≤ 2× the grout-vs-grout floor.
+- **G4a' (KL, forced routing):** KL(ref ‖ grout) ≤ 1e-5 GEMV / ≤ 5e-4 grouped, top-1 ≥ 99.9% / 99%. Chunking and
+  prefill vs decode under forced routing (B forced to A's routing): KL(A ‖ B) ≤ 1e-5 GEMV / ≤ 1e-3 grouped.
+- **G4a free-running (`qwen4_kld`, 4K wikitext + 4K code, `--mode prefill|decode`):** KL(emulated ‖ grout) ≤ 2× the
+  reference's own m16 floor at that length (≤ 1.1e-2 at 4K, ≤ 1.05e-2 at 2K), top-1 ≥ 96.5%. Report KL(grout c2048 ‖
+  grout c512) alongside as the noise floor.
+- MoE prefill default stays grouped W4A4 even though it lands at ~2.2× the floor free-running (GEMV ~1.3×); an
+  FP8-activation × FP4-weight grouped variant is planned to bring it to ~1.3× (`PLAN_NEXT.md` §P.2).
 - Smoke: greedy on 5 prompts (prose, code, math, Chinese, thinking chat) coherent; T=1 sampling histograms over full
   vocab (Gumbel-bug lesson).
 - **USER CHECKPOINT A:** demo `grout --model … --prompt`, `qwen4_kld` table, per-component KL attribution from
@@ -148,14 +162,17 @@ Conventions for every agent:
   switch. Inkling regression: `cargo test --lib server::`, golden template test, one Inkling grout-server smoke.
 - **Lead:** append-only resume (keep state when ids extend `cached_tokens`, else reset + re-prefill); `max_seq` fit
   check; 64K needle test.
-- **G4b (16K wikitext/code, sparse regime, 4096 groups):** KL(emulated ‖ grout) ≤ 1.5e-3, top-1 ≥ 98%; top-k selection
-  agreement on dumped rows ≥ 99.5% of groups (rest exact or near ties).
+- **G4b' (16K wikitext/code, sparse regime, 4096 groups; re-based like G4a'):** free-running KL(emulated ‖ grout) ≤ 2×
+  the reference's m16 floor at 16K (`scripts/qwen4_sensitivity.py --variants base,m16` at that length), top-1 ≥ 96.5%,
+  grout c2048 ‖ c512 alongside. Forced-routing KL with G4a' bounds once the numerics probe also forces the QSA top-k
+  selection (not yet: at > 2K, QSA selection differences move with the MoE flips). Top-k selection agreement on dumped
+  rows ≥ 99.5% of groups (rest exact or near ties, incl. exact ties at 0).
 - **G5 (quality, report only):** KL(BF16 ref ‖ grout) and top-1 at 4K/16K, attributed to dense Q8_0, NVFP4 experts,
   FP8 table, kernels. (Unsloth UD-Q4_K_XL: 0.0375 / 93.2% by its own method; not directly comparable.)
 - **G6:** pi end-to-end: thinking on/off, two tool-call turns, a 30K-token agent session.
 - **USER CHECKPOINT B:** (i) perf with RadixArk, (ii) Phase 9 re-quant, order of Phases 4-8.
 
-### Later phases (each repeats G4a/G4b with ≤ +10% KL unless an explicit precision change)
+### Later phases — SUPERSEDED by `PLAN_NEXT.md` (approved 2026-12-05; kept for history)
 - **P4 decode perf:** fused HC glue (81 mixers/token dominate launches) + PDL; CUDA graphs split G0/G1 around the
   engram gather; device sampling; SIMT GEMVs (Q8_0 + NVFP4, reuse oxide `gemv.rs`). Target: beat llama.cpp 175 t/s
   (UD-Q4_K_XL, 5090). Bandwidth floor ≈ 1.8 ms/token.
