@@ -654,3 +654,44 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   vs 6.49e-3; free-running decode wt2d 1.079e-2 vs 9.02e-3, coded 3.54e-3 vs 4.35e-3, wt16d 1.055e-2 vs 1.066e-2,
   code16d 6.69e-3 vs 7.20e-3: mixed sign, inside A's chunk-size control (scan c2048 vs c512 1.26e-2 / 9.95e-3) =
   noise. jit_seed.json regenerated (65 entries).
+
+### Phase N perf gate (lead, 2026-12-06, quiet machine: no other agents)
+Baseline = `oyqmuzol` (pre-N: qwen4_bench, no graphs; `~/.cache/grout-q4/baseline/qwen4_bench`), new = `vzvmmxpm`
+(merged tip: StepParams, device sampling, G0/G1 graphs, K's SIMT/fusions, PDL, K.2/K.5, B's QSA, M1 (MTP off), A's WY).
+`qwen4_bench`, ABBA (B N N B), one `gpu-run` per process, RTX 5090 with ~2.3 GiB of desktop VRAM. Each cell is
+the mean of the arm's runs (individual runs in brackets); tg128 is 128 greedy decode steps after an untimed random
+prefill to the depth. pp has 2 ABBA rounds = 4 runs per arm; the cell is the median, the range in brackets.
+
+| test | KV | baseline t/s | new t/s | new/base | target |
+|---|---|---:|---:|---:|---|
+| tg128 d0 | f16 | 154.1 (151.0, 157.2) | **317.3** (311.1, 323.5) | 2.06x | >= 260 met |
+| tg128 @ 4K | f16 | 160.4 (161.3, 159.6) | **291.4** (291.0, 291.9) | 1.82x | |
+| tg128 @ 32K | f16 | 153.7 (152.6, 154.9) | **288.8** (285.8, 291.7, 289.5) | 1.88x | >= 230 met |
+| tg128 @ 128K | f16 | 136.7 (136.7, 136.8) | **280.0** (281.5, 278.5) | 2.05x | |
+| tg128 @ 128K | nvfp4 + fp8 idx | n/a (no formats pre-N) | 271.6 (271.8, 271.4) | | |
+| tg128 @ 256K | nvfp4 + fp8 idx | n/a (f16 does not fit) | 259.6 (259.3, 259.9) | | |
+| pp2048 | f16 | 6,750 (6,641-10,776) | 9,611 (7,974-13,999) | ~1.4x, noisy | |
+| pp16384 | f16 | 7,402 (6,612-10,257) | 9,510 (8,080-11,961) | ~1.3x, noisy | |
+| pp65536 | f16 | 8,783 (7,454-10,241) | 8,626 (7,992-10,429) | ~1.0x, noisy | |
+
+- **Decode clears both targets.** It is 1.8-2.1x the baseline and 1.65x llama.cpp's 175 t/s at d0. Decode is now
+  nearly flat in depth: 317 (d0), 289 (32K), 280 (128K f16), 260 (256K nvfp4+fp8). The spread between ABBA runs is
+  ≤ 4%.
+- **pp is not resolvable on this machine.** Random-token prefill reads the 19 GiB of engram tables through the mmap.
+  Every process start also streams 20 GiB of weights through the page cache, and the gpu-run scope caps the cache
+  at 19 GiB. IO pressure was ~40% "full" during the pp runs.
+  - Each arm drifts ±30% between rounds, in the same direction for both arms: e.g. baseline pp2048 was 10.8K in the
+    first run and 6.6-6.8K after.
+  - The medians favour the new build at 2K/16K (+42%/+28%, in line with A's WY/TB gain on the GDN core) and tie at
+    64K. The ranges overlap.
+  - A clean pp gate needs the engram rows cached or pinned (or a fixed-token stream) in both arms. Follow-up.
+- **Load average.** It was 1.3-10, all from the bench processes themselves (qwen4_bench ~680% CPU in JIT/engram
+  threads, btrfs endio kworkers from the mmap reads). Nothing else ran.
+- **Peak VRAM, tg128 @ 32K (new, f16).** 22,532 MiB process (nvidia-smi at 5 Hz). Weights 20,804 MiB (memlog), max_seq
+  33,792, buffers 1.97 GiB, 5.91 GiB free before buffers.
+- **Startup (new grout-server, default 32K, exec → listening).**
+  - Warm: 7.99 s, then 6.91 s. The weight read is 5.9-7.3 s; the 44 GB checkpoint never fits the page cache fully.
+  - Cold page cache (fadvise DONTNEED on every shard): 8.54 s.
+  - The first 8-token reply is done 0.07-0.08 s after listening. Warmup was 0.2-0.4 s: seed/manifest prewarm, ladder
+    skipped.
+- Logs: `~/.cache/grout-q4/perf/`.
