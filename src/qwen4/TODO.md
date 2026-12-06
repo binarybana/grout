@@ -284,3 +284,39 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   1.017e-2, code 3.43e-3 → 3.74e-3 (≤ ×1.10; medians 2.84e-3 → 3.00e-3, 6.4e-5 → 5.9e-5): the attend's key-tile
   split differs from the dense path below 2051 tokens (same keys, different online-softmax order).
 
+
+### K: cuda-oxide decode kernels (2026-12-05, change `wvyzvlrr`, workspace `grout-q4-oxide`)
+- **What (t == 1 only; prefill paths untouched):** `oxide-kernels/src/qwen4.rs` + host `src/qwen4/simt.rs`.
+  (1) Q8_0 dense GEMVs via Inkling's `gemv_q8_*` with a per-shape table (`simt::q8_choice`), wired into
+  `dense::linear_q8` at T=1; NVFP4 expert up (`q4_moe_up2_nvfp4`, plain SwiGLU, g13 stride 2) + Inkling down2.
+  (2) HC mixer in 2 launches: `q4_hc_down_k` (rms-norm + down_inject split-K over the 4 streams, grid (33, 4)) →
+  `q4_hc_up_mix_k` (sums parts, act/inject weights, up GEMV, mix). (3) Inject folded into the producers:
+  `q4_gemv_q8_inject_*` for GDN/QSA out_proj, `q4_moe_down_k`'s epilogue for MoE (lanes 0..4 write one stream each).
+  (4) MoE in 3 launches: `q4_router_k` (router GEMV + last-CTA softmax top-8 renorm, ties to the lower id),
+  `q4_moe_up_k` (8 routed NVFP4 rows + shared Q8 expert as rows 8-9), `q4_moe_down_k` (8 routed + shared down,
+  fixed-order combine `(y·16384·g2)·w`, `+ sh·σ(gate)`, inject). All PDL-aware: weights (and data ≥ 2 launches old:
+  router outputs, inject weights, residual) loaded before `griddepcontrol.wait`.
+- **Switches** (each default on when the oxide PTX is present; `0/off` disables, one build for ABBA):
+  `GROUT_QWEN4_SIMT_GEMV`, `_SIMT_MOE` (expert GEMVs on the unfused MoE path), `_FUSE_HC`, `_FUSE_INJECT`,
+  `_FUSE_MOE`, `_PDL`. All off = greedy text byte-identical to the baseline binary. Load log line `qwen4: cuda-oxide
+  kernels (embedded PTX): ...` confirms the PTX is the real one.
+- **Kernel gates (`tests/qwen4_simt.rs`, vs the tile chain):** gemv rel ≤ 2.1e-7 (9 shapes incl. lm_head-like
+  100001 rows); inject y/X' ≤ 1.6e-7; HC m within 1 f16 ulp (5.3e-4 of max), lo ≤ 7.5e-5, inj ≤ 1.1e-6 (3 cases incl.
+  final mixer, repeated for counter reset); experts ≤ 1e-5; fused MoE ids identical, logits/w ~2e-7, y ≤ 1.2e-5.
+- **Per-chain (graph captured, µs, tile → oxide):** HC mixer + inject 17.0 → 4.2; out_proj 2048×4096 + inject
+  8.0 → 4.3; MoE + inject 33.3 → 13.6 (router 3.0 / up 5.9 / down 4.8). Q8 GEMVs: gdn_proj 20.9 → 15.7, qsa_proj
+  15.5 → 11.7, hc_di 8.8 → 5.5, sh_gu 3.2 → 2.5, lm_head 335 → 300. `GROUT_QWEN4_MOE_DOWN_THREADS` 64/128/256 within
+  noise (128 kept).
+- **Full model:** nsys tg64 d0 (PDL off for nsys): 1,054 → **531 kernels/token**, kernel busy 5.25 → 3.38 ms/token.
+  ABBA (`qwen4_bench` tg128 -r 3, same build off/on, 4 interleaved rounds, host load ~22 from other agents so
+  absolute numbers sit below the lead's 156 baseline): d0 off 91/100/99/95 vs on 205/196/213/210 t/s; d4096 off
+  101/112/106/101 vs on 199/219/220/198 (**~2.1x**; eager decode is host-launch-bound, so halving launches pays
+  more than the GPU-time cut alone, 5.25 → 3.38 ms). Earlier `grout` CLI ABBA vs the untouched baseline binary:
+  112/148/136 → 258/248/222 t/s.
+- **KL (§1.3, 4K wt2, decode mode):** vs emu ref 6.258e-3 final build (6.314e-3 pre-restructure; base 6.428e-3; top-1 97.07 vs 96.80%; one max-KL outlier 1.02 at a near-tie, median 1.22e-3 vs 1.28e-3); vs base prefill
+  c2048: 1.210e-2 (final build; 1.219e-2 before the HC restructure) (base decode 1.256e-2; chunk control c512-vs-c2048 1.220e-2). Pass.
+- **Open:** (a) GDN proj+prep / QSA proj+indexer fusion not done (gdn.rs/qsa.rs in flux under A/B); the remaining
+  big T=1 items are gemv_q8 for GDN/QSA projections (~0.67 ms/token, bandwidth-bound already), lm_head 0.32 ms, QSA
+  prep+pool 0.22 ms, GDN prep/scan/out 0.24 ms. (b) N.5 router2 L2 guess not started. (c) Eager decode is host-bound
+  (~3.4 ms GPU vs 3.8 ms span at 531 launches): the win should grow under the lead's graphs. (d) The oxide path
+  is decode-only (t == 1, no probe); spec verify (t = 2..16) still uses tile chains.

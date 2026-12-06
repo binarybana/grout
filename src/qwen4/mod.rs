@@ -15,6 +15,7 @@
 //! - `qsa`     (B): Qwen Sparse Attention block, indexer, KV cache
 //! - `moe`     (C): softmax top-8 router, NVFP4 experts, shared expert
 //! - `engine`  (lead): `Qwen4Engine`, the forward loop, sampling hook
+//! - `simt`    (K): cuda-oxide decode kernels (SIMT GEMVs, HC / MoE / inject fusion)
 //!
 //! Shared conventions (PLAN §4): single sequence; a chunk covers positions
 //! `pos0..pos0 + t`, `t <= t_max` (2048); activation buffers have `t_max`
@@ -33,6 +34,7 @@ pub mod hc;
 pub mod moe;
 pub mod ple;
 pub mod qsa;
+pub mod simt;
 pub mod weights;
 
 pub use engine::Qwen4Engine;
