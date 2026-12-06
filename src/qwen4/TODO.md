@@ -22,8 +22,8 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
 | G0 | inventory matches RESEARCH §4; skeleton builds; engram probe recorded | done: inventory matches (E), probe p50 83-137 µs < 300 (E) |
 | G1 | per-workstream synthetic tests vs host reference | done (A-E) |
 | G2 | real layer weights + F's op dumps, layers 0, 1, 2, 3, 39 | done: GDN L0/L2 2.4-2.7e-4, HC L0 ≤ 3.4e-4, PLE L1 1.3e-6, final.m 2.5e-4, QSA L3 4.4e-4 (sel 99.993%), MoE L0 GEMV 1.4e-4 / grouped 3.2e-3 |
-| G3 | layerwise hidden states, 1.5K / 4K prompts | ≤ 5e-3 unattainable: L39 median 7-11e-2 vs ref, but grout-vs-grout (chunk 2048 vs 512) is 7-9e-2; within 2x of that floor (Findings, lead P2) |
-| G4a | KL vs emulated ref, 4K wikitext + code | wikitext only: 1.2e-2 grouped / 7.3e-3 GEMV (gate 1e-3) vs grout-vs-grout floor 7.9e-3; code ref pending |
+| G3 | layerwise hidden states, 1.5K / 4K prompts | ≤ 5e-3 unattainable: L39 median 7-11e-2 vs ref, but grout-vs-grout (chunk 2048 vs 512) is 7-9e-2; within 2x of that floor (Findings, lead P2). Intrinsic (`NUMERICS.md`): with routing forced to the ref's, GEMV X L39 7.9e-4; proposed G3' ≤ 2e-3 forced |
+| G4a | KL vs emulated ref, 4K wikitext + code | wikitext only: 1.2e-2 grouped / 7.3e-3 GEMV (gate 1e-3) vs grout-vs-grout floor 7.9e-3; code ref pending. Ref's own f16-m floor 5.5e-3; forced routing: GEMV 1.7e-6, grouped 2.6e-4 (2K); proposed gates in `NUMERICS.md` §3 |
 | G4b | KL at 16K (sparse regime), top-k agreement | – |
 | G5 | KL vs BF16 (report only) | 4K wikitext 5.1e-2, top-1 90.4% (grouped prefill) |
 | G6 | pi end-to-end | – |
@@ -162,3 +162,13 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
   prefill 6.4e-3 (PLAN prefill-vs-decode gate 2e-4 is also below the floor).
 - `config::rope_inv_freq` now computed in f32 like torch (B's finding); `rope_inv_freq_matches_torch` pins the bits.
 
+### Numerics: the KL floor is intrinsic (2026-12-05, `NUMERICS.md`)
+- The fp32 reference amplifies on its own. A 1e-4 kick on X after L0 gives KL 5.7e-3 at 2K, and f16 block
+  inputs alone give 5.3e-3 (5.5e-3 at 4K). With MoE ids forced to the unperturbed run's, both give ≤ 2e-7, and
+  the error does not grow. The amplifier is the near-tied router: the 8th/9th logit gap is < 1e-3 for 2-3% of
+  tokens per layer. Sequence mixing then spreads each flipped token's error to every later token.
+- In grout, forcing chunk 512's routing onto chunk 2048's takes KL(A ‖ B) from 8.5e-3 to 1.2e-6. Forced to the
+  reference's routing, the GEMV engine is at KL 1.7e-6 (top-1 99.95%), with X at L39 7.9e-4. The grouped FP4
+  activations are the one smooth cost grout adds: 2.6e-4 with routing forced.
+- Tools: `scripts/qwen4_sensitivity.py` (the reference on the GPU, with variants) and `examples/qwen4_numerics.rs`
+  (A/B runs, flip counts, forced routing through `Probe::router`). Proposed re-based gates are in `NUMERICS.md` §3.

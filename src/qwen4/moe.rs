@@ -335,8 +335,42 @@ pub fn moe_block_with(
     y: &Tensor<f32>,
     path: MoePath,
 ) -> Result<()> {
+    moe_block_inner(dense, ctx, w, m, t, sc, y, path, None)
+}
+
+/// `moe_block` with a hook between the router GEMM and the top-8 routing:
+/// `router_hook(&sc.logits)` may rewrite rows `< t` of the router logits
+/// (`[rows16, ROUTER_ROWS]` f32) on the stream (numerics studies:
+/// routing-flip counts, forced routing; `NUMERICS.md`).
+pub fn moe_block_hooked(
+    ctx: &ExecutionContext,
+    w: &MoeWeights,
+    m: &Tensor<f16>,
+    t: usize,
+    sc: &MoeScratch,
+    y: &Tensor<f32>,
+    router_hook: &mut dyn FnMut(&Tensor<f32>) -> Result<()>,
+) -> Result<()> {
+    moe_block_inner(&Dense, ctx, w, m, t, sc, y, MoePath::Auto, Some(router_hook))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_block_inner(
+    dense: &dyn DenseOps,
+    ctx: &ExecutionContext,
+    w: &MoeWeights,
+    m: &Tensor<f16>,
+    t: usize,
+    sc: &MoeScratch,
+    y: &Tensor<f32>,
+    path: MoePath,
+    router_hook: Option<&mut dyn FnMut(&Tensor<f32>) -> Result<()>>,
+) -> Result<()> {
     ensure!((1..=sc.t_max).contains(&t), "moe_block: t = {t} outside 1..={}", sc.t_max);
     dense.linear_f16(ctx, &w.router, ROUTER_ROWS, m, t, &sc.logits)?;
+    if let Some(h) = router_hook {
+        h(&sc.logits)?;
+    }
     route(ctx, sc, t)?;
     let grouped = match path {
         MoePath::Auto => t >= grouped_min(),

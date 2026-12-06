@@ -25,12 +25,12 @@
 //! replaced, X read back after every half) for layerwise checks against the
 //! reference dumps.
 
-use super::config::{EOS_TOKEN, HC, HIDDEN, LAYERS, PLE_LAYER, Qwen4Config, RESID, VOCAB};
+use super::config::{EOS_TOKEN, HC, HIDDEN, LAYERS, PLE_LAYER, Qwen4Config, RESID, ROUTER_ROWS, VOCAB};
 use super::dense::{self, DEQUANT_ELEMS, linear_q8, linear_q8_slice};
 use super::engram::{EngramStore, TOKEN_BYTES};
 use super::gdn::{GdnScratch, GdnState, gdn_block};
 use super::hc::{HcScratch, hc_inject, hc_pre};
-use super::moe::{MoeScratch, moe_block};
+use super::moe::{MoeScratch, moe_block, moe_block_hooked};
 use super::ple::{PleScratch, PleState, ple_block};
 use super::qsa::{QsaCache, QsaScratch, qsa_block};
 use super::weights::{self, Mixer, ModelWeights};
@@ -117,6 +117,12 @@ pub struct Probe<'a> {
     /// `(site, pos0, x)` with X (`t * RESID` f32): `None` after the
     /// embedding, `Some((l, half))` after each half.
     pub on_x: &'a mut dyn FnMut(Option<(usize, Half)>, usize, &[f32]) -> Result<()>,
+    /// `(layer, pos0, t, logits)`, called between the MoE router GEMM and the
+    /// top-8 routing with the router logits (`t * ROUTER_ROWS` f32, rows
+    /// `pos0..pos0 + t`; columns 0..256 routed, 256 the shared-expert gate).
+    /// Returning `true` uploads the (edited) logits back: routing-flip counts
+    /// and forced routing (`NUMERICS.md`).
+    pub router: Option<&'a mut dyn FnMut(usize, usize, usize, &mut [f32]) -> Result<bool>>,
 }
 
 /// Engine-owned activations (lead).
@@ -491,7 +497,19 @@ impl Qwen4Engine {
     /// the `[FEED_ROWS, VOCAB]` buffer). For the KL harness
     /// (`examples/qwen4_kld.rs`); slower than [`Self::feed`].
     pub fn feed_all_logits(&mut self, tokens: &[u32], on_rows: &mut dyn FnMut(usize, &[f32]) -> Result<()>) -> Result<()> {
+        self.feed_all_logits_probe(tokens, None, on_rows)
+    }
+
+    /// [`Self::feed_all_logits`] with `probe`'s hooks (`probe.layers` must
+    /// be `LAYERS`).
+    pub fn feed_all_logits_probe(
+        &mut self,
+        tokens: &[u32],
+        mut probe: Option<&mut Probe>,
+        on_rows: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<()> {
         ensure!(!tokens.is_empty(), "feed needs at least one token");
+        ensure!(probe.as_ref().is_none_or(|p| p.layers == LAYERS), "feed_all_logits_probe needs a full-depth probe");
         ensure!(self.pos() + tokens.len() <= self.max_seq, "context overflow");
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
         let mut host = PinnedHostBuffer::<f32>::zeroed(self.stream.context(), FEED_ROWS * VOCAB).map_err(pinned)?;
@@ -501,7 +519,7 @@ impl Qwen4Engine {
             self.upload_inputs(chunk)?;
             let ctx = ExecutionContext::new(self.stream.clone());
             let ran = (|| -> Result<()> {
-                let cur = self.forward_body(&ctx, pos0, t, None)?;
+                let cur = self.forward_body(&ctx, pos0, t, probe.as_deref_mut())?;
                 let (w, b, sc) = (&self.w, &self.b, &self.sc);
                 hc_pre(&ctx, &w.final_hc, &b.x[cur], t, &sc.hc, &b.m, None)?;
                 for r0 in (0..t).step_by(FEED_ROWS) {
@@ -627,7 +645,19 @@ impl Qwen4Engine {
                     (None, Half::Attn, Mixer::Qsa(qw)) => {
                         qsa_block(ctx, qw, &b.m, pos0, t, &mut qsa[cfg.kind_index(l)], &sc.qsa, &b.y)?
                     }
-                    (None, Half::Mlp, _) => moe_block(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y)?,
+                    (None, Half::Mlp, _) => match probe.as_deref_mut().and_then(|p| p.router.as_deref_mut()) {
+                        Some(hook) => {
+                            let mut h = |logits: &Tensor<f32>| -> Result<()> {
+                                let mut v = d2h(stream, logits, t * ROUTER_ROWS)?;
+                                if hook(l, pos0, t, &mut v)? {
+                                    h2d(stream, logits, &v, t * ROUTER_ROWS)?;
+                                }
+                                Ok(())
+                            };
+                            moe_block_hooked(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y, &mut h)?
+                        }
+                        None => moe_block(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y)?,
+                    },
                 }
                 hc_inject(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t)?;
                 cur ^= 1;

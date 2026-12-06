@@ -125,7 +125,7 @@ fn run_probe(
         Ok(())
     };
     e.reset()?;
-    let mut probe = Probe { layers, y_override, on_x: &mut on_x };
+    let mut probe = Probe { layers, y_override, on_x: &mut on_x, router: None };
     let pre = ids.len() - decode;
     for c in ids[..pre].chunks(chunk) {
         e.feed_probe(c, &mut probe)?;
