@@ -32,7 +32,8 @@ use anyhow::{Result, anyhow, ensure};
 use grout::qwen4::Qwen4Engine;
 use grout::qwen4::config::{HC, HIDDEN, LAYERS, RESID, VOCAB};
 use grout::inkling::engine::SamplingParams;
-use grout::qwen4::engine::{Half, Probe};
+use grout::qwen4::engine::{Half, LoadOpts, Probe};
+use grout::qwen4::qsa::QsaFormat;
 use safetensors::{Dtype, SafeTensors};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -96,9 +97,15 @@ fn row_stats(got: &[f32], want: &[f32], cols: usize) -> (f64, f64) {
     (e[e.len() / 2], e[e.len() - 1])
 }
 
-fn load_engine(max_seq: usize, t_max: usize) -> Result<Qwen4Engine> {
+/// The engine with the default QSA format (nvfp4 + fp8 unless the env sets
+/// one); `f16 = true` pins f16 / f16 (reference comparisons).
+fn load_engine_fmt(max_seq: usize, t_max: usize, f16: bool) -> Result<Qwen4Engine> {
     let t0 = Instant::now();
-    let e = Qwen4Engine::load(&model_dir(), max_seq, t_max)?;
+    let mut opts = LoadOpts::from_env()?;
+    if f16 {
+        opts.qsa = QsaFormat::resolve_or(None, None, QsaFormat::F16)?;
+    }
+    let e = Qwen4Engine::load_with(&model_dir(), max_seq, t_max, opts)?;
     println!("engine loaded in {:.1}s", t0.elapsed().as_secs_f64());
     Ok(e)
 }
@@ -169,7 +176,7 @@ fn g2_halves_layers_0_4() -> Result<()> {
         want.push(mid);
         want.push(xo.to_vec());
     }
-    let mut e = load_engine(4096, 2048)?;
+    let mut e = load_engine_fmt(4096, 2048, true)?;
     let mut worst = 0f64;
     for given_mlp in [false, true] {
         let mut ov = |l: usize, h: Half, pos0: usize, n: usize| -> Result<Option<Vec<f32>>> {
@@ -217,7 +224,7 @@ fn logit_check(label: &str, got: &[f32], want: &[f32]) -> (f64, bool, f64) {
 #[ignore]
 fn g3_layerwise() -> Result<()> {
     let refd = ref_dir();
-    let mut e = load_engine(8192, 2048)?;
+    let mut e = load_engine_fmt(8192, 2048, true)?;
     let mut ok = true;
     // PLAN G3 asks for ≤ 5e-3 at layer 39, but grout against itself with only
     // the prefill chunk changed (2048 vs 512: cuBLAS summation order, flipped
@@ -314,7 +321,7 @@ fn bits_hash(v: &[f32]) -> u64 {
 fn g4_graphs_match_eager() -> Result<()> {
     const START: usize = 1900;
     const STEPS: usize = 256;
-    let mut e = load_engine(4096, 2048)?;
+    let mut e = load_engine_fmt(4096, 2048, false)?;
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/qwen4/engine.rs"))?;
     let prompt: Vec<u32> = e.encode(&text)?.into_iter().take(START).collect();
     ensure!(prompt.len() == START, "prompt too short");

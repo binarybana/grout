@@ -15,6 +15,8 @@ struct Args {
     #[arg(long)]
     model: PathBuf,
 
+    /// The prompt, or `@PATH` to read it from a file (long prompts: one
+    /// argument is capped at 128 KiB).
     #[arg(long)]
     prompt: String,
 
@@ -22,19 +24,19 @@ struct Args {
     max_new_tokens: usize,
 
     /// Context length in tokens; Qwen4 also takes `auto` (the largest
-    /// multiple of 16K that fits, at most 262144 for now; env
-    /// `GROUT_QWEN4_AUTO_CAP` overrides).
+    /// multiple of 1024 that fits next to the reserve, up to 1M; env
+    /// `GROUT_QWEN4_AUTO_CAP` lowers the bound).
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
     /// Qwen4 QSA K/V cache: f16, int8 or nvfp4, optionally `:own` (the
     /// chunk's own rows also read back quantized). Default:
-    /// `GROUT_QWEN4_KV`, else f16.
+    /// `GROUT_QWEN4_KV`, else nvfp4.
     #[arg(long)]
     kv_dtype: Option<String>,
 
     /// Qwen4 pooled indexer keys: f16 or fp8 (e4m3). Default:
-    /// `GROUT_QWEN4_INDEXER`, else f16.
+    /// `GROUT_QWEN4_INDEXER`, else fp8.
     #[arg(long)]
     indexer_dtype: Option<String>,
 
@@ -164,7 +166,7 @@ fn run_inkling(args: &Args) -> Result<()> {
         }
     }
     println!("Loaded Inkling-2-Mini from {}", engine.model_dir().display());
-    println!("Prompt: {}", args.prompt);
+    println!("Prompt: {}", short_prompt(&args.prompt));
     println!("Generating {} tokens...", args.max_new_tokens);
     let warmup_tokens = args.max_new_tokens.min(8);
     for _ in 0..args.warmup_reps {
@@ -219,7 +221,7 @@ fn run_qwen4(args: &Args) -> Result<()> {
         engine.render_prompt(&args.prompt, &args.reasoning_effort)
     };
     println!("Loaded Qwen4 from {}", engine.model_dir().display());
-    println!("Prompt: {}", args.prompt);
+    println!("Prompt: {}", short_prompt(&args.prompt));
     println!("Generating {} tokens...", args.max_new_tokens);
     for _ in 0..args.warmup_reps {
         let _ = engine.generate(&prompt, args.max_new_tokens.min(8))?;
@@ -243,6 +245,9 @@ fn run_qwen4(args: &Args) -> Result<()> {
 async fn main() -> Result<()> {
     let mut args = Args::parse();
     args.model = grout::hf_cache::resolve_model_arg(&args.model)?;
+    if let Some(path) = args.prompt.strip_prefix('@') {
+        args.prompt = std::fs::read_to_string(path).with_context(|| format!("failed to read the prompt file {path}"))?;
+    }
     match model_type(&args.model)?.as_str() {
         "inkling2_loop" => return run_inkling(&args),
         "qwen4_moe" => return run_qwen4(&args),
@@ -256,7 +261,7 @@ async fn main() -> Result<()> {
     engine.set_profile_enabled(args.profile);
 
     println!("Loaded model from {}", engine.model_dir().display());
-    println!("Prompt: {}", args.prompt);
+    println!("Prompt: {}", short_prompt(&args.prompt));
     println!("Generating {} tokens...", args.max_new_tokens);
 
     // Warmup (discarded): the first generate() pays JIT compile + decode-graph
@@ -287,4 +292,15 @@ async fn main() -> Result<()> {
         println!("{report}");
     }
     Ok(())
+}
+
+/// The prompt for the log line: whole up to 400 characters, else its ends.
+fn short_prompt(p: &str) -> String {
+    let n = p.chars().count();
+    if n <= 400 {
+        return p.to_string();
+    }
+    let head: String = p.chars().take(200).collect();
+    let tail: String = p.chars().skip(n - 200).collect();
+    format!("{head} [... {} chars ...] {tail}", n - 400)
 }

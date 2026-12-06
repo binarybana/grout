@@ -39,10 +39,10 @@ struct Args {
     /// KiB per token with the int8 KV cache, 32 KiB with f16); sliding-window
     /// layers keep fixed rings (~0.8 GiB), so 131072 needs about 2.8 GiB of
     /// KV in int8 (4.8 GiB in f16). Past ~600K the 32 GB card runs out.
-    /// Default 65536 (Inkling), 32768 (Qwen4: ~20 KiB per token of f16 KV;
+    /// Default 65536 (Inkling), 32768 (Qwen4: ~6 KiB per token of nvfp4 KV;
     /// the load fails with a message when it doesn't fit). Qwen4 also takes
-    /// `auto`: the largest multiple of 16K that fits, at most 262144 for now
-    /// (`GROUT_QWEN4_AUTO_CAP` overrides; explicit lengths are not capped).
+    /// `auto`: the largest multiple of 1024 that fits next to the reserve,
+    /// up to 1M (`GROUT_QWEN4_AUTO_CAP` lowers the bound).
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
@@ -51,14 +51,15 @@ struct Args {
     /// weights) or f16; default `GROUT_INKLING_KV` if set, else int8;
     /// sliding-window rings are always f16. Qwen4 (QSA layers): f16, int8 or
     /// nvfp4, optionally `:own` (the chunk's own rows also read back
-    /// quantized); default `GROUT_QWEN4_KV` if set, else f16. Per token and
-    /// QSA layer f16 2 KiB, int8 ~1 KiB, nvfp4 576 B, so `--max-seq-len auto`
-    /// reaches ~2x (int8) / ~3x (nvfp4) the f16 context.
+    /// quantized); default `GROUT_QWEN4_KV` if set, else nvfp4. Per token and
+    /// QSA layer (K/V + indexer key) f16 2112 B, int8 1120 B, nvfp4 640 B,
+    /// nvfp4 + fp8 indexer 608 B (the default), so `--max-seq-len auto`
+    /// reaches ~2x (int8) / ~3.5x (nvfp4) the f16 context.
     #[arg(long)]
     kv_dtype: Option<String>,
 
     /// Qwen4 pooled indexer keys: f16 or fp8 (e4m3). Default
-    /// `GROUT_QWEN4_INDEXER` if set, else f16.
+    /// `GROUT_QWEN4_INDEXER` if set, else fp8.
     #[arg(long)]
     indexer_dtype: Option<String>,
 

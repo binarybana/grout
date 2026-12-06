@@ -265,7 +265,7 @@ struct ChunkOut {
 
 impl Gpu {
     fn new(s: &Arc<Stream>, d: &Data, t_max: usize, max_seq: usize) -> Result<Self> {
-        Self::with_fmt(s, d, t_max, max_seq, QsaFormat::default())
+        Self::with_fmt(s, d, t_max, max_seq, QsaFormat::F16)
     }
 
     fn with_fmt(s: &Arc<Stream>, d: &Data, t_max: usize, max_seq: usize, fmt: QsaFormat) -> Result<Self> {
@@ -869,7 +869,7 @@ fn g2_layer3_matches_reference() -> Result<()> {
     let Mixer::Qsa(w) = &lw.mixer else { anyhow::bail!("layer 3 is not QSA") };
     let t_max = 2048;
     let max_seq = n.next_multiple_of(1024);
-    let mut cache = QsaCache::new(&s, max_seq, QsaFormat::default())?;
+    let mut cache = QsaCache::new(&s, max_seq, QsaFormat::F16)?;
     let sc = QsaScratch::new(&s, t_max, max_seq)?;
     let y = up(&s, vec![0f32; t_max * HIDDEN], &[t_max, HIDDEN])?;
     let (mut y_all, mut sel_all, mut sparse_rows) = (vec![], vec![], vec![]);
@@ -1154,7 +1154,7 @@ fn quantized_kv_attention_matches_host() -> Result<()> {
         o.sel.extend(od.sel);
         Ok((g, o))
     };
-    let (_, base) = run(QsaFormat::default())?;
+    let (_, base) = run(QsaFormat::F16)?;
     for (kv, own) in [(KvFormat::Nvfp4, true), (KvFormat::Nvfp4, false), (KvFormat::Int8, true), (KvFormat::Int8, false)] {
         let (g, o) = run(fmt(kv, own, false))?;
         assert!(o.sel == base.sel, "{kv:?}: selection differs from the f16 cache's");
@@ -1241,7 +1241,7 @@ fn qsa_decode_depth_timings() -> Result<()> {
         let max_seq = depth + 64;
         // QSA_FMTS: ';'-separated "kv,indexer" pairs (default f16 and nvfp4:own+fp8).
         let fmts: Vec<QsaFormat> = std::env::var("QSA_FMTS").map_or_else(
-            |_| vec![QsaFormat::default(), fmt(KvFormat::Nvfp4, true, true)],
+            |_| vec![QsaFormat::F16, fmt(KvFormat::Nvfp4, true, true)],
             |v| {
                 v.split(';')
                     .map(|p| {

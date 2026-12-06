@@ -172,7 +172,7 @@ fn save_reference(args: &Args, out: &PathBuf) -> Result<()> {
         (Some(text), _) => {
             let text = std::fs::read_to_string(text)?;
             let max_seq = (args.tokens + 64).next_multiple_of(1024);
-            let engine = Qwen4Engine::load(&args.model, max_seq, args.chunk)?;
+            let engine = Qwen4Engine::load_with(&args.model, max_seq, args.chunk, f16_opts()?)?;
             let all = engine.encode(&text)?;
             ensure!(all.len() >= args.offset + args.tokens, "corpus has {} tokens", all.len());
             let ids = all[args.offset..args.offset + args.tokens].to_vec();
@@ -180,7 +180,7 @@ fn save_reference(args: &Args, out: &PathBuf) -> Result<()> {
         }
         (None, Some(r)) => {
             let ids = load_reference(r)?.ids;
-            (Qwen4Engine::load(&args.model, (ids.len() + 64).next_multiple_of(1024), args.chunk)?, ids)
+            (Qwen4Engine::load_with(&args.model, (ids.len() + 64).next_multiple_of(1024), args.chunk, f16_opts()?)?, ids)
         }
         (None, None) => anyhow::bail!("--save-ref needs --text-file or --ref"),
     };
@@ -236,6 +236,15 @@ fn save_reference(args: &Args, out: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Load options with the QSA format pinned to f16 / f16 (the KL gates'
+/// format) unless `GROUT_QWEN4_KV` / `GROUT_QWEN4_INDEXER` set one; the
+/// engine default is nvfp4 + fp8.
+fn f16_opts() -> Result<grout::qwen4::engine::LoadOpts> {
+    let mut o = grout::qwen4::engine::LoadOpts::from_env()?;
+    o.qsa = grout::qwen4::qsa::QsaFormat::resolve_or(None, None, grout::qwen4::qsa::QsaFormat::F16)?;
+    Ok(o)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(out) = &args.save_ref {
@@ -245,7 +254,7 @@ fn main() -> Result<()> {
     let t = r.ids.len();
     ensure!(t >= 2, "reference has {t} tokens");
     let max_seq = (t + 64).next_multiple_of(1024);
-    let mut engine = Qwen4Engine::load(&args.model, max_seq, args.chunk)?;
+    let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.chunk, f16_opts()?)?;
     engine.reset()?;
 
     let start = Instant::now();

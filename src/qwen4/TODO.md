@@ -695,3 +695,44 @@ prefill to the depth. pp has 2 ABBA rounds = 4 runs per arm; the cell is the med
   - The first 8-token reply is done 0.07-0.08 s after listening. Warmup was 0.2-0.4 s: seed/manifest prewarm, ladder
     skipped.
 - Logs: `~/.cache/grout-q4/perf/`.
+
+### Checkpoint N follow-up: KV default = NVFP4 + fp8 indexer, auto cap lifted (lead, 2026-12-06)
+- **Default.** `QsaFormat::default()` = `QsaFormat::NVFP4_FP8`: NVFP4 K/V, where the chunk's own rows are attended from
+  an exact f16 copy (not `:own`), plus fp8 pooled indexer keys. It applies to the CLI, grout-server (`--kv-dtype` /
+  `--indexer-dtype` now reach the Qwen4 engine; checked: the default server logs `QSA kv nvfp4, indexer fp8`, and
+  `--kv-dtype f16 --indexer-dtype f16` logs `QSA kv f16, indexer f16` and answers), qwen4_bench and qwen4_mtp.
+  - f16 and int8 stay selectable through the flags and `GROUT_QWEN4_KV` / `GROUT_QWEN4_INDEXER`.
+  - `QsaFormat::resolve_or(kv, ix, fallback)` keeps the env and explicit values and changes only the fallback.
+  - Pinned f16 (fallback `QsaFormat::F16`, env still wins): `qwen4_kld` and `qwen4_numerics` (`f16_opts()`), the
+    g2/g3 reference tests (`load_engine_fmt(.., true)`), and the qsa tests' f16 baselines.
+  - Checked: qwen4_kld's coded dump is byte-identical to before the change.
+  - The MTP draft cache stays f16 (`mtp::MTP_QSA`).
+- **512K needle (CLI greedy, `--max-seq-len 524288`, nvfp4 + fp8).** The haystack is 512,144 prompt tokens of real
+  text: wikitext-2 test, then rust_long, then grout_code. Three access-code needles sit at token depths 25.7K /
+  256K / 486K (5 / 50 / 95%), and the question comes at the end (`~/.cache/grout-q4/needle/`, `build.py`).
+  - Reply: `BLUE: 4817-CRANE / GREEN: 9052-OTTER / RED: 3366-MAPLE`, 3/3 exact.
+  - Prefill 4,684 t/s (load avg ~15 from other agents' builds), decode 220 t/s at 512K.
+  - The CLI now takes `--prompt @FILE`.
+- **64K grout-vs-grout** (ref `qwen4_wt2_64k_grout_f16_c2048_k256`, B's f16 tip), current tip, mean KL:
+
+  | config | mean KL |
+  |---|---:|
+  | f16 c2048 | 1.054e-2 |
+  | nvfp4 + fp8 c2048 | 1.431e-2 |
+  | f16 c512 (control) | 1.076e-2 |
+
+  nvfp4 + fp8 is +3.8e-3 over f16; B measured +3.2e-3, and the 4K/16K gaps vs the emu ref are +1.2e-3 / +2.9e-3. The
+  gap grows slowly with depth and is in line.
+- **Auto cap lifted.** `--max-seq-len auto` = the largest multiple of 1024 (`AUTO_STEP`, was 16K) that fits next to
+  the reserve, up to max_position_embeddings (1M).
+  - `GROUT_QWEN4_AUTO_CAP` lowers the bound. The fit line says `(auto: the largest that fits)` /
+    `(auto, capped at N by GROUT_QWEN4_AUTO_CAP)`. Test: `auto_fit_and_cap`.
+  - At 5.07 GiB free after the weights, with the 832 MiB reserve below: f16 143K, int8 270K, nvfp4 473K,
+    nvfp4 + fp8 498K. On this desktop (6.07 GiB free) the default picks 685,056.
+  - **Contexts past the 512K needle depth are untested.**
+- **RESERVE_MB 416 → 832.** At the first uncapped auto pick (756,736) the server OOMed in warmup (`qsa_prep`).
+  - GROUT_MEMLOG: warmup now grows +578 MiB (114 prewarmed kernels' modules plus decode-graph instantiation); the boot
+    measurement was 130 MiB before graphs, PDL, MTP and WY.
+  - At 832: auto 685,056, 385 MiB free after warmup, and a 94.8K-token request adds +2 MiB.
+- **Gates.** All qwen4 tests and lib (16 qwen4 incl. ignored), g4 graph == eager with the new default (MTP off and on),
+  and g2/g3 (pinned f16). jit_seed.json was regenerated (65 entries, default-format kernels).

@@ -161,13 +161,22 @@ pub struct QsaFormat {
     pub indexer_fp8: bool,
 }
 
+/// The default (checkpoint N, user decision 2026-12-06): NVFP4 K/V + fp8
+/// pooled indexer keys (`QsaFormat::NVFP4_FP8`); its KL cost over f16 is
+/// accepted (TODO.md "B: QSA KV formats").
 impl Default for QsaFormat {
     fn default() -> Self {
-        Self { kv: KvFormat::F16, own: true, indexer_fp8: false }
+        Self::NVFP4_FP8
     }
 }
 
 impl QsaFormat {
+    /// f16 K/V and f16 pooled indexer keys (exact; the KL gates' format).
+    pub const F16: Self = Self { kv: KvFormat::F16, own: true, indexer_fp8: false };
+    /// NVFP4 K/V (chunk's own rows from an exact copy) + fp8 pooled keys:
+    /// the default.
+    pub const NVFP4_FP8: Self = Self { kv: KvFormat::Nvfp4, own: false, indexer_fp8: true };
+
     /// `--kv-dtype` value: `f16`, `int8`, `nvfp4`, optionally `:own`.
     pub fn parse_kv(s: &str) -> Result<(KvFormat, bool)> {
         let (base, own) = match s.strip_suffix(":own") {
@@ -193,13 +202,24 @@ impl QsaFormat {
     }
 
     /// Explicit values if given, else `GROUT_QWEN4_KV` / `GROUT_QWEN4_INDEXER`,
-    /// else f16 / f16.
+    /// else the default (nvfp4 / fp8).
     pub fn resolve(kv: Option<&str>, indexer: Option<&str>) -> Result<Self> {
+        Self::resolve_or(kv, indexer, Self::default())
+    }
+
+    /// [`Self::resolve`] with another fallback for unset values (tools that
+    /// pin f16: `QsaFormat::F16`).
+    pub fn resolve_or(kv: Option<&str>, indexer: Option<&str>, fallback: Self) -> Result<Self> {
         let env = |k: &str| std::env::var(k).ok();
-        let kv_s = kv.map(str::to_string).or_else(|| env("GROUT_QWEN4_KV")).unwrap_or_else(|| "f16".into());
-        let ix_s = indexer.map(str::to_string).or_else(|| env("GROUT_QWEN4_INDEXER")).unwrap_or_else(|| "f16".into());
-        let (kv, own) = Self::parse_kv(&kv_s)?;
-        Ok(Self { kv, own, indexer_fp8: Self::parse_indexer(&ix_s)? })
+        let (kv, own) = match kv.map(str::to_string).or_else(|| env("GROUT_QWEN4_KV")) {
+            Some(s) => Self::parse_kv(&s)?,
+            None => (fallback.kv, fallback.own),
+        };
+        let indexer_fp8 = match indexer.map(str::to_string).or_else(|| env("GROUT_QWEN4_INDEXER")) {
+            Some(s) => Self::parse_indexer(&s)?,
+            None => fallback.indexer_fp8,
+        };
+        Ok(Self { kv, own, indexer_fp8 })
     }
 
     /// Bytes per token of one layer's cache (K/V + pooled indexer key).

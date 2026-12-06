@@ -323,6 +323,15 @@ fn summary(label: &str, v: &[(f64, bool)]) {
     );
 }
 
+/// Load options with the QSA format pinned to f16 / f16 (the KL gates'
+/// format) unless `GROUT_QWEN4_KV` / `GROUT_QWEN4_INDEXER` set one; the
+/// engine default is nvfp4 + fp8.
+fn f16_opts() -> Result<grout::qwen4::engine::LoadOpts> {
+    let mut o = grout::qwen4::engine::LoadOpts::from_env()?;
+    o.qsa = grout::qwen4::qsa::QsaFormat::resolve_or(None, None, grout::qwen4::qsa::QsaFormat::F16)?;
+    Ok(o)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let r = load_reference(&args.reference)?;
@@ -330,7 +339,7 @@ fn main() -> Result<()> {
     let ids = &r.ids[..t];
     let trace = args.trace.as_ref().map(|p| load_trace(p, t)).transpose()?;
     let t_max = args.chunk_a.max(args.chunk_b);
-    let mut e = Qwen4Engine::load(&args.model, (t + 64).next_multiple_of(1024), t_max)?;
+    let mut e = Qwen4Engine::load_with(&args.model, (t + 64).next_multiple_of(1024), t_max, f16_opts()?)?;
     let ref_routes = trace.as_ref().map(|tr| tr.routes.as_slice());
     let tgt_a = match args.force_a {
         Force::None => None,

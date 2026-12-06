@@ -565,6 +565,14 @@ round-to-nearest-even against the rounded scale (thresholds 0.25/0.75/1.25/1.75/
 "The model is trained with quantization-aware training for a native NVFP4 KV cache … about 3.6x smaller than BF16
 K/V; the QSA indexer cache uses FP8". This maps directly onto grout's block-scaled FP4 path.
 
+**grout's default (checkpoint N, user decision 2026-12-06): NVFP4 K/V + fp8 pooled indexer keys** (`QsaFormat::
+NVFP4_FP8`, 608 B per token per QSA layer; the current chunk's own rows are attended from an exact f16 copy). f16 and
+int8 stay selectable (`--kv-dtype f16|int8|nvfp4[:own]`, `--indexer-dtype f16|fp8`, `GROUT_QWEN4_KV` /
+`GROUT_QWEN4_INDEXER`); the KL tools (`qwen4_kld`, `qwen4_numerics`) and the reference-comparison tests pin f16. The
+MTP draft layer's cache stays f16. Its KL cost over f16 (wt2 4K +1.2e-3, 16K +2.9e-3, 64K grout-vs-grout +3.8e-3) is
+over the +5e-4 gate and accepted; a 512K needle test (3/3 needles at 5/50/95% depth in real text) passed. With it
+`--max-seq-len auto` reaches ~500K at 5 GiB free, 685K at 6 GiB (TODO.md).
+
 GPU weight footprints and KV headroom. Assumptions: 1 GiB reserved for CUDA context/cuBLAS, 1 GiB activations/scratch,
 62 MiB state, MTP KV included. Larger prefill chunks need more scratch.
 
