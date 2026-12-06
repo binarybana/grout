@@ -376,15 +376,32 @@ impl Qwen4Config {
     }
 }
 
-/// RoPE inverse frequencies for the 64 rotary dims, as HF computes them
-/// (`1 / theta^(2j/64)` in f32; RESEARCH §5.5, PLAN §4).
+/// RoPE inverse frequencies for the 64 rotary dims, as HF computes them:
+/// `1 / theta ** (arange(0, 64, 2).float() / 64)` entirely in f32 (RESEARCH
+/// §5.5, PLAN §4). Computing in f64 and casting differs by 1 ulp in 16 of the
+/// 32 entries (up to 2e-3 rad of angle at 64K); `rope_inv_freq_matches_torch`
+/// pins the bits.
 pub fn rope_inv_freq() -> [f32; ROPE_DIM / 2] {
-    std::array::from_fn(|j| (1.0 / ROPE_THETA.powf(2.0 * j as f64 / ROPE_DIM as f64)) as f32)
+    std::array::from_fn(|j| 1.0f32 / (ROPE_THETA as f32).powf((2 * j) as f32 / ROPE_DIM as f32))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// torch f32 bits of `1 / 1e7 ** (arange(0, 64, 2).float() / 64)`
+    /// (workstream B, checked with numpy f32 `power`).
+    #[test]
+    fn rope_inv_freq_matches_torch() {
+        const TORCH: [u32; 32] = [
+            0x3f800000, 0x3f1ab32b, 0x3ebaf81b, 0x3e61f835, 0x3e088d77, 0x3da50956, 0x3d47763f, 0x3cf11177, 0x3c91ad39,
+            0x3c301052, 0x3bd4ca15, 0x3b80967d, 0x3b1b690d, 0x3abbd3ed, 0x3a6301e2, 0x3a092e02, 0x39a5cb60, 0x394860c1,
+            0x38f22ce2, 0x3892587e, 0x3830df52, 0x37d5c441, 0x37812dab, 0x371c1fc4, 0x36bcb0c1, 0x36640cc6, 0x3609cf4a,
+            0x35a68e4c, 0x35494c57, 0x34f3499d, 0x3493048e, 0x3431af44,
+        ];
+        let got = rope_inv_freq().map(f32::to_bits);
+        assert_eq!(got, TORCH, "{got:x?}");
+    }
 
     #[test]
     fn real_config_validates() {

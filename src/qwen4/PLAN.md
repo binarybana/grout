@@ -382,3 +382,7 @@ deviations from §4 as written above.
 10. Stubs bail with `qwen4_todo!("<what> (<owner>)")`; `EngramStore::{rows, gather}` use `unimplemented!`.
 11. `main.rs`: `--prefill-chunk` is now optional (Inkling default still 4096; Qwen4 2048); `model_type == "qwen4_moe"`
    runs `Qwen4Engine`.
+12. (P2 integration) `engine::Probe` + `Qwen4Engine::feed_probe` (partial forwards for layerwise checks),
+   `Qwen4Engine::feed_all_logits(tokens, on_rows)` (Inkling's signature, no `Send` bound), `engine::lm_head_rows`,
+   `dense::linear_q8_slice` (weight-row slice into an output column block), `cublas::gemm_f16_f32out_ldbc_raw`
+   (explicit `ldc`). MoE kernels live in `moe_kernels.rs` (`moe::kernels::qwen4_moe_kernels`).

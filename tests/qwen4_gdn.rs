@@ -4,7 +4,7 @@
 //! gated norm) for T ∈ {1, 2, 63, 64, 65, 1000, 2048}, starting from zero and
 //! from a random carried state; chunk splitting bit-identical to one call;
 //! decay to zero (g → −∞) and beta ∈ {0, 1}. `gdn_block` end to end (with
-//! Q8_0 projections) once `dense::linear_q8` exists.
+//! Q8_0 projections through `dense::linear_q8`).
 //!
 //! G2 (`#[ignore]`, real weights + reference dumps): see `g2_layers_0_2`.
 //!
@@ -464,8 +464,7 @@ fn q8_weight(s: &Arc<Stream>, seed: u32, rows: usize, cols: usize, scale: f32) -
     Ok((qw, deq))
 }
 
-/// `gdn_block` end to end with Q8_0 projections (skips while
-/// `dense::linear_q8` is a stub).
+/// `gdn_block` end to end with Q8_0 projections (`dense::linear_q8`).
 #[test]
 fn g1_block_with_projections() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
@@ -488,13 +487,7 @@ fn g1_block_with_projections() -> Result<()> {
         let m: Vec<f32> = lcg(900 + k as u32, T_MAX * HIDDEN, 1.0).iter().map(|&x| f16::from_f32(x).to_f32()).collect();
         let md = up(&s, m.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>(), &[T_MAX, HIDDEN])?;
         let ctx = ExecutionContext::new(s.clone());
-        match gdn_block(&ctx, &w, &md, t, &mut rig.st, &rig.sc, &y) {
-            Err(e) if e.to_string().contains("unimplemented") => {
-                eprintln!("skipping: {e}");
-                return Ok(());
-            }
-            r => r?,
-        }
+        gdn_block(&ctx, &w, &md, t, &mut rig.st, &rig.sc, &y)?;
         s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         drop(ctx);
         // Host: proj = W·m (f64), core, y = Wo·round16(o16).
@@ -561,60 +554,21 @@ fn st_f32(v: &safetensors::tensor::TensorView<'_>) -> Vec<f32> {
     }
 }
 
-/// A checkpoint tensor by name, via `model.safetensors.index.json`.
-fn ckpt_tensor(dir: &std::path::Path, name: &str) -> Result<Vec<f32>> {
-    let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("model.safetensors.index.json"))?)?;
-    let shard = idx["weight_map"][name].as_str().ok_or_else(|| anyhow!("{name} not in the index"))?;
-    let f = std::fs::File::open(dir.join(shard))?;
-    // SAFETY: read-only map of a checkpoint nobody writes during the test.
-    let map = unsafe { memmap2::Mmap::map(&f)? };
-    let st = safetensors::SafeTensors::deserialize(&map)?;
-    Ok(st_f32(&st.tensor(name)?))
-}
-
-/// Q8_0 round trip of a row-major `[rows, cols]` weight (what grout stores
-/// and the emulated reference uses).
-fn q8_round(w: &[f32], cols: usize) -> Vec<f32> {
-    let (q, s) = grout::inkling::weights::quantize_q8_0(w, cols);
-    q.iter().enumerate().map(|(i, &c)| c as f32 * s[i / 32].to_f32()).collect()
-}
-
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    let mut acc = [0f32; 16];
-    for (x, y) in a.chunks_exact(16).zip(b.chunks_exact(16)) {
-        for i in 0..16 {
-            acc[i] += x[i] * y[i];
-        }
-    }
-    acc.iter().sum()
-}
-
-/// `out[t, r] = w[r, :] · x[t, :]` on the host (rayon, f32).
-fn host_linear(w: &[f32], rows: usize, x: &[f32], t: usize) -> Vec<f32> {
-    let k = x.len() / t;
-    let mut out = vec![0f32; t * rows];
-    out.par_chunks_mut(rows).enumerate().for_each(|(r, o)| {
-        let xr = &x[r * k..][..k];
-        for (i, v) in o.iter_mut().enumerate() {
-            *v = dot(&w[i * k..][..k], xr);
-        }
-    });
-    out
-}
-
-/// G2: real layer-0 and layer-2 GDN weights (Q8_0-rounded like grout) and
-/// the emulated reference's op dumps (`src/qwen4/REFERENCE.md` in the
-/// reference workspace): `f16(attn.m)` → y vs `attn.y_m16`, gate rel-L2 ≤
-/// 3e-3 and cosine ≥ 0.9999. The projections run on the host (test-local,
-/// f32) until `dense::linear_q8` lands; the device runs `gdn_core` as one
-/// prefill chunk of T − 64 rows plus 64 single-token decode steps.
+/// G2: real layer-0 and layer-2 GDN weights through the loader
+/// (`weights::load_layer`: Q8_0 projections, lag-major conv) and the emulated
+/// reference's op dumps (`src/qwen4/REFERENCE.md` in the reference
+/// workspace): `f16(attn.m)` → `gdn_block` (real `dense::linear_q8`) → y vs
+/// `attn.y_m16`, gate rel-L2 ≤ 3e-3 and cosine ≥ 0.9999. One prefill chunk
+/// of T − 64 rows plus 64 single-token decode steps.
 ///
-/// `GROUT_QWEN4_MODEL` = the RadixArk checkpoint dir (GDN weights are BF16
-/// there), `GROUT_QWEN4_REF` = an op-dump dir (`.../qwen4_ref/ops_wt1538_emu`)
-/// or its parent (then `ops_wt1538_emu` is used).
+/// `GROUT_QWEN4_MODEL` = the RadixArk checkpoint dir, `GROUT_QWEN4_REF` = an
+/// op-dump dir (`.../qwen4_ref/ops_wt1538_emu`) or its parent (then
+/// `ops_wt1538_emu` is used).
 #[test]
 #[ignore]
 fn g2_layers_0_2() -> Result<()> {
+    use grout::qwen4::config::Qwen4Config;
+    use grout::qwen4::weights::{Mixer, load_layer};
     let (Ok(model), Ok(refdir)) = (std::env::var("GROUT_QWEN4_MODEL"), std::env::var("GROUT_QWEN4_REF")) else {
         eprintln!("skipping: set GROUT_QWEN4_MODEL and GROUT_QWEN4_REF");
         return Ok(());
@@ -625,54 +579,38 @@ fn g2_layers_0_2() -> Result<()> {
     if !refdir.join("index.json").exists() {
         refdir = refdir.join("ops_wt1538_emu");
     }
+    let cfg = Qwen4Config::from_model_dir(&model)?;
     for l in [0usize, 2] {
-        let p = |n: &str| format!("model.language_model.layers.{l}.linear_attn.{n}");
-        let mut w_in = Vec::with_capacity(GDN_PROJ_ROWS * HIDDEN);
-        for n in ["in_proj_qkv.weight", "in_proj_z.weight", "in_proj_b.weight", "in_proj_a.weight"] {
-            w_in.extend(q8_round(&ckpt_tensor(&model, &p(n))?, HIDDEN));
-        }
-        assert_eq!(w_in.len(), GDN_PROJ_ROWS * HIDDEN);
-        let w_out = q8_round(&ckpt_tensor(&model, &p("out_proj.weight"))?, GDN_Z);
-        let conv = ckpt_tensor(&model, &p("conv1d.weight"))?; // [8192, 1, 4]
-        let mut lag = vec![0f32; 4 * GDN_QKV];
-        for c in 0..GDN_QKV {
-            for (l4, row) in lag.chunks_exact_mut(GDN_QKV).enumerate() {
-                row[c] = conv[c * 4 + 3 - l4];
-            }
-        }
-        let hw = HostW {
-            conv: lag,
-            a_log: ckpt_tensor(&model, &p("A_log"))?,
-            dt_bias: ckpt_tensor(&model, &p("dt_bias"))?,
-            norm: ckpt_tensor(&model, &p("norm.weight"))?,
-        };
-        let dw = DevW::new(&s, &hw)?;
+        let lw = load_layer(&model, &cfg, l, &s)?;
+        let Mixer::Gdn(w) = &lw.mixer else { anyhow::bail!("layer {l} is not GDN") };
 
         let f = std::fs::File::open(refdir.join(format!("L{l}.safetensors")))?;
         // SAFETY: read-only map of a finished dump.
         let map = unsafe { memmap2::Mmap::map(&f)? };
         let st = safetensors::SafeTensors::deserialize(&map)?;
-        let m: Vec<f32> = st_f32(&st.tensor("attn.m")?).iter().map(|&x| f16::from_f32(x).to_f32()).collect();
+        let m16: Vec<f16> = st_f32(&st.tensor("attn.m")?).iter().map(|&x| f16::from_f32(x)).collect();
         let y_ref: Vec<f64> = st_f32(&st.tensor("attn.y_m16")?).iter().map(|&x| x as f64).collect();
-        let t = m.len() / HIDDEN;
+        let t = m16.len() / HIDDEN;
         anyhow::ensure!(t <= T_MAX, "dump has {t} rows > {T_MAX}");
 
-        let t0 = Instant::now();
-        let proj = host_linear(&w_in, GDN_PROJ_ROWS, &m, t);
-        let host_s = t0.elapsed().as_secs_f64();
-        let pd = up(&s, proj, &[t, GDN_PROJ_ROWS])?;
+        let md = up(&s, m16, &[t, HIDDEN])?;
+        let yd = up(&s, vec![0f32; T_MAX * HIDDEN], &[T_MAX, HIDDEN])?;
         let mut rig = Rig::new(s.clone())?;
-        let mut o16 = Vec::with_capacity(t * GDN_Z);
+        let mut y = Vec::with_capacity(t * HIDDEN);
         let pre = t.saturating_sub(64);
         let mut r0 = 0;
+        let t0 = Instant::now();
         for n in std::iter::once(pre).chain(std::iter::repeat_n(1, t - pre)) {
-            // SAFETY: `pd` outlives the view.
-            let view = unsafe { rows_view(&pd, r0, n) };
-            rig.core(&dw, &view, n)?;
-            o16.extend(down16(&s, &rig.sc.o16)?[..n * GDN_Z].iter().map(|&x| x));
+            // SAFETY: `md` outlives the view.
+            let view = unsafe { rows_view(&md, r0, n) };
+            let ctx = ExecutionContext::new(s.clone());
+            gdn_block(&ctx, w, &view, n, &mut rig.st, &rig.sc, &yd)?;
+            s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+            drop(ctx);
+            y.extend_from_slice(&down(&s, &yd)?[..n * HIDDEN]);
             r0 += n;
         }
-        let y = host_linear(&w_out, HIDDEN, &o16, t);
+        let run_s = t0.elapsed().as_secs_f64();
         let e = rel_l2(&y, &y_ref);
         let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
         for (&a, &b) in y.iter().zip(&y_ref) {
@@ -685,7 +623,7 @@ fn g2_layers_0_2() -> Result<()> {
         let dec = rel_l2(&y[pre * HIDDEN..], &y_ref[pre * HIDDEN..]);
         rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!(
-            "L{l} T={t}: y rel-L2 {e:.2e} cos {cos:.7} | per-row median {:.2e} max {:.2e} | decode tail {dec:.2e} (host proj {host_s:.1}s)",
+            "L{l} T={t}: y rel-L2 {e:.2e} cos {cos:.7} | per-row median {:.2e} max {:.2e} | decode tail {dec:.2e} ({run_s:.1}s)",
             rows[t / 2],
             rows[t - 1]
         );

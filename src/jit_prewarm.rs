@@ -50,11 +50,17 @@ use std::time::Instant;
 /// so each kernel module needs its own unique name — e.g. the vision encoder's
 /// module must not share a name with the root `kernels` module or the manifest
 /// entries for one would record/prewarm against the other.
-fn modules() -> [(&'static str, ModuleAstFn, &'static str); 5] {
+fn modules() -> [(&'static str, ModuleAstFn, &'static str); 11] {
     use crate::inkling::dspark_kernels::dspark_kernels as dk;
     use crate::inkling::kernels::inkling_kernels as ik;
     use crate::inkling::vision_kernels::vision_kernels as vk;
     use crate::kernels::kernels as qk;
+    use crate::qwen4::gdn::qwen4_gdn_kernels as q4g;
+    use crate::qwen4::hc::qwen4_hc_kernels as q4h;
+    use crate::qwen4::ple::qwen4_ple_kernels as q4p;
+    use crate::qwen4::engine::qwen4_engine_kernels as q4e;
+    use crate::qwen4::moe::kernels::qwen4_moe_kernels as q4m;
+    use crate::qwen4::qsa::qwen4_qsa_kernels as q4q;
     use cutile::kernels::creation as ck;
     [
         ("inkling_kernels", ik::__module_ast_self, ik::_SOURCE_HASH),
@@ -62,6 +68,12 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 5] {
         ("kernels", qk::__module_ast_self, qk::_SOURCE_HASH),
         ("vision_kernels", vk::__module_ast_self, vk::_SOURCE_HASH),
         ("creation", ck::__module_ast_self, ck::_SOURCE_HASH),
+        ("qwen4_gdn_kernels", q4g::__module_ast_self, q4g::_SOURCE_HASH),
+        ("qwen4_hc_kernels", q4h::__module_ast_self, q4h::_SOURCE_HASH),
+        ("qwen4_ple_kernels", q4p::__module_ast_self, q4p::_SOURCE_HASH),
+        ("qwen4_qsa_kernels", q4q::__module_ast_self, q4q::_SOURCE_HASH),
+        ("qwen4_moe_kernels", q4m::__module_ast_self, q4m::_SOURCE_HASH),
+        ("qwen4_engine_kernels", q4e::__module_ast_self, q4e::_SOURCE_HASH),
     ]
 }
 

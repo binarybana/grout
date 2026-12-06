@@ -706,8 +706,30 @@ pub unsafe fn gemm_f16_f32out_ld_raw(
     k: usize,
     ldb: usize,
 ) -> Result<()> {
+    unsafe { gemm_f16_f32out_ldbc_raw(ctx, a_ptr, b_ptr, c_ptr, m, n, k, ldb, m) }
+}
+
+/// `gemm_f16_f32out_ld_raw` with an explicit output row stride `ldc >= m`
+/// (in elements), so `C` can be a column block of a wider row-major matrix
+/// (e.g. a vocab slice of a `[n, vocab]` logits buffer).
+///
+/// # Safety
+/// As `gemm_f16_f32out_ld_raw`, with `C` spanning `(n - 1) * ldc + m` f32.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_f16_f32out_ldbc_raw(
+    ctx: &cutile::cuda_async::device_operation::ExecutionContext,
+    a_ptr: u64,
+    b_ptr: u64,
+    c_ptr: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+    ldb: usize,
+    ldc: usize,
+) -> Result<()> {
     ensure!(m > 0 && n > 0 && k > 0, "gemm requires positive dims, got m={m}, n={n}, k={k}");
     ensure!(ldb >= k, "gemm ldb {ldb} < k {k}");
+    ensure!(ldc >= m && ldc <= i32::MAX as usize, "gemm ldc {ldc} < m {m}");
     ensure!(
         m <= i32::MAX as usize && n <= i32::MAX as usize && k <= i32::MAX as usize,
         "gemm dims too large for cuBLAS: m={m}, n={n}, k={k}"
@@ -734,7 +756,7 @@ pub unsafe fn gemm_f16_f32out_ld_raw(
             scalars.beta_f32 as usize as *const c_void,
             c_ptr as usize as *mut c_void,
             cublas_sys::cudaDataType_t::CUDA_R_32F,
-            m as i32,
+            ldc as i32,
             cublas_sys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
             cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
         )

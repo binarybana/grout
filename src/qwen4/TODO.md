@@ -6,30 +6,31 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
 
 | ws | area | files | status | notes |
 |---|---|---|---|---|
-| A | GDN | `gdn.rs`, `tests/qwen4_gdn.rs` | stub | |
-| B | QSA | `qsa.rs`, `tests/qwen4_qsa.rs` | stub | |
-| C | MoE | `moe.rs`, `tests/qwen4_moe.rs` | stub | |
-| D | HC + PLE + final mixer | `hc.rs`, `ple.rs`, `tests/qwen4_hc_ple.rs` | stub | |
-| E | config / loader / engram / dense | `config.rs`, `weights.rs` (bodies), `engram.rs`, `dense.rs`, `tests/qwen4_engram.rs` | config done; rest stub | |
-| F | Python reference | `scripts/qwen4_*reference.py` | not started | |
+| A | GDN | `gdn.rs`, `tests/qwen4_gdn.rs` | done (G1, G2) | module `qwen4_gdn_kernels` |
+| B | QSA | `qsa.rs`, `tests/qwen4_qsa.rs` | done (G1, G2 L3) | module `qwen4_qsa_kernels` |
+| C | MoE | `moe.rs`, `moe_kernels.rs`, `tests/qwen4_moe.rs` | done (G1, G2 L0) | module `qwen4_moe_kernels` |
+| D | HC + PLE + final mixer | `hc.rs`, `ple.rs`, `tests/qwen4_hc_ple.rs` | done (G1, G2) | modules `qwen4_hc_kernels`, `qwen4_ple_kernels` |
+| E | config / loader / engram / dense | `config.rs`, `weights.rs` (bodies), `engram.rs`, `dense.rs`, `tests/qwen4_engram.rs` | done: config, dense (G1), engram, loader | `tests/qwen4_{dense,engram,load}.rs`, `examples/qwen4_inspect.rs` |
+| F | Python reference | `scripts/qwen4_*reference.py` | running (`grout-q4-ref`) | op dumps, x_*_emu, 4K KL refs (emu, bf16) |
 | G | server (wave 2) | `src/server/qwen_*.rs` | not started | |
-| lead | engine, integration | `mod.rs`, `engine.rs`, `weights.rs` structs | skeleton done | `embed_rows` stub; jit_prewarm module list |
+| lead | engine, integration | `mod.rs`, `engine.rs`, `weights.rs` structs | P2: full forward, CLI, KL harness | `tests/qwen4_engine.rs`, `examples/qwen4_kld.rs` |
 
 ## Gates
 
 | gate | what | status |
 |---|---|---|
-| G0 | inventory matches RESEARCH §4; skeleton builds; engram probe recorded | skeleton builds (`cargo build --release`, `cargo test --no-run`); inventory, probe pending |
-| G1 | per-workstream synthetic tests vs host reference | – |
-| G2 | real layer weights + F's op dumps, layers 0, 1, 2, 3, 39 | – |
-| G3 | layerwise hidden states, 1.5K / 4K prompts | – |
-| G4a | KL vs emulated ref, 4K wikitext + code | – |
+| G0 | inventory matches RESEARCH §4; skeleton builds; engram probe recorded | done: inventory matches (E), probe p50 83-137 µs < 300 (E) |
+| G1 | per-workstream synthetic tests vs host reference | done (A-E) |
+| G2 | real layer weights + F's op dumps, layers 0, 1, 2, 3, 39 | done: GDN L0/L2 2.4-2.7e-4, HC L0 ≤ 3.4e-4, PLE L1 1.3e-6, final.m 2.5e-4, QSA L3 4.4e-4 (sel 99.993%), MoE L0 GEMV 1.4e-4 / grouped 3.2e-3 |
+| G3 | layerwise hidden states, 1.5K / 4K prompts | ≤ 5e-3 unattainable: L39 median 7-11e-2 vs ref, but grout-vs-grout (chunk 2048 vs 512) is 7-9e-2; within 2x of that floor (Findings, lead P2) |
+| G4a | KL vs emulated ref, 4K wikitext + code | wikitext only: 1.2e-2 grouped / 7.3e-3 GEMV (gate 1e-3) vs grout-vs-grout floor 7.9e-3; code ref pending |
 | G4b | KL at 16K (sparse regime), top-k agreement | – |
-| G5 | KL vs BF16 (report only) | – |
+| G5 | KL vs BF16 (report only) | 4K wikitext 5.1e-2, top-1 90.4% (grouped prefill) |
 | G6 | pi end-to-end | – |
 
 ## Integration notes (lead)
-- Register each Qwen4 `#[cutile::module]` (distinct names) in `jit_prewarm::modules()` when merging.
+- Every Qwen4 `#[cutile::module]` is in `jit_prewarm::modules()` (gdn, hc, ple, qsa, moe, engine); add new ones.
+- Nice-to-have, not done: gather chunk N+1's engram rows on a rayon thread while the GPU runs chunk N.
 - `Qwen4Engine::generate_ids_streaming` always resets; append-only resume is Phase 3.
 
 ## Findings
@@ -44,3 +45,120 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
   prefetching the next step's q/k/v in the loop was slower, 3.3). Pitfalls: a grid axis larger than a tensor's
   tile count trips the launch check (`pid.1 + c0` with runtime c0 = 0 avoids it); partition loads one row past a
   tensor's end fault (no padding on dim 0). G2 should switch to `gdn_block` once `linear_q8`/`load_layer` land.
+
+### D: HC + PLE + final mixer (2026-12-05, `grout-q4-hc`)
+- Formulas checked against transformers `Qwen4MoeTextGatedResidual` / `Qwen4MoeTextPLELayer`: inj from the *normed*
+  X, add-back on the un-normed X; final mixer = `use_combine=False`; PLE `sign(0) = 0` (σ(0) = 0.5), conv taps summed
+  oldest first. FP8 table value = e4m3 × f32 `weight_scale` (5.127e-3): `fp8 × scale == ple.emb` bit for bit on the
+  reference's `ple.rows` (shard `r / 1250028`, row `r % 1250028`). `ple_dequant` keeps raw e4m3 in f16 (exact) and the
+  scale is applied to the f32 projection outputs.
+- G1 (`tests/qwen4_hc_ple.rs`): m rel-L2 ≤ 3.3e-4, inj ≤ 6.4e-5, hc_inject update 1.5e-7, PLE update 1.8e-7; PLE
+  chunk splits (1+7+11+21, 40×1, 9+9+22, 8+2+30) bit-identical in x_out and history; HC rows independent (t rows ==
+  t one-row calls via `rows_view`). G2 (ignored, real weights + `ops_wt1538_emu`): L0 attn.m 2.5e-4 / mlp.m 3.4e-4
+  (cos ≥ 0.99999994), inj ≤ 7e-5, X_out through hc_inject exact, final.m 2.5e-4, L1 ple.out 2.3e-7 (512 tokens).
+- Cost: T=1 hc_pre glue 8.6 µs + gemv_q8 projections ≈ 21.6 µs, hc_inject 3.3 µs, all host-launch bound (~3 µs per
+  cuTile launch) → ~2 ms/token for 81 mixers before graphs. T=2048: glue 133 µs, inject 83 µs (~1.6 TB/s);
+  `ple_post` 17 µs (T=1) / 0.75 ms (T=2048).
+- P4: fuse hc_inject with the next mixer's hc_norm (−81 launches/token), act/mix into the down/up GEMV epilogues.
+- **E, 2026-12-05: `dense::linear_q8` / `linear_f16` done** (`tests/qwen4_dense.rs`, G1 vs host f64, Qwen4 shapes,
+  T ∈ {1,5,16,17,2048}, x rows ≥ t NaN-filled). linear_q8 rel-L2: t=1 (`gemv_q8`) ~1e-7; t>1 (`gemm_q8_rows` and
+  dequant→cuBLAS) ~2.2e-4, from the f16 rounding of `q*s` (Inkling's design; same on both t>1 paths). linear_f16
+  (cuBLAS f32-acc at every t; no f16 GEMV kernel exists) ≤ 3e-6. Dequant scratch: one `DEQUANT_ELEMS` f16 buffer per
+  (device, stream), allocated on first t>16 call, never freed. `out` must be `[>= t, rows]` with row stride = rows.
+- **E, 2026-12-05: inventory (`examples/qwen4_inspect.rs`, RadixArk NVFP4).** 124,267 tensors: the 123,903 text tensors
+  of RESEARCH §4 all present with the expected shapes and dtypes (every non-expert tensor BF16, incl. `A_log`,
+  `dt_bias`, norms; experts U8/F8_E4M3/F32 scalars; table F8_E4M3 `[1250028,128]` × 128; `weight_scale` F32 `[1]` =
+  0.005126953); nothing missing or extra; 31 `mtp.*` (BF16 fused experts) and 333 `model.visual.*` skipped. Engram
+  i64 constants == RESEARCH; hashed rows 0..160,003,086 of 160,003,584; max multiplier × vocab = 5.886e18 < 2^63.
+  - **gate/up `weight_scale_2` are equal for all 10,240 experts** (also `input_scale`); `g13 [E,2]` holds two equal
+    columns. weight_scale_2 range [4.5e-5, 1.0e-3].
+  - **bf16 → f16 is not bit-lossless but harmless:** router 5,151 / 21.0M values lossy, shared gate 43 / 82K, indexer
+    3,821 / 13.1M, PLE key 5,082 / 16.8M, value 2,042 / 4.2M, embed 210,734 / 509M. All lossy values are below the f16
+    normal range (|v| < 6.1e-5, f16 subnormal precision; a few flushed to 0); max abs error 3.0e-8 everywhere; no
+    overflow (max |v| 3.3 router, 1.2 indexer, 13.0 over all bf16 text tensors). `--all-dense` checks the rest.
+- **E, 2026-12-05: engram latency probe** (`qwen4_inspect --engram-probe 10000`; model-00005, 20 table shards; file
+  evicted with posix_fadvise(DONTNEED) first; load average ~18 from other agents' builds). Two runs:
+  | path | cold p50 | cold p90 | cold p99 | pages read per row | warm p50 |
+  |---|---:|---:|---:|---:|---:|
+  | pread | 83-84 µs | 125-128 | 486-702 | 1.1 | 0.6 µs |
+  | mmap, default readahead | 94-132 µs | 137-183 | 2,400-2,640 | 11.7-12.2 | 0.2 µs |
+  | mmap + MADV_RANDOM | 99-137 µs | 147-179 | 542-628 | 1.0 | 0.2 µs |
+  Parallel cold gather of a 2048-token prefill chunk (32,768 rows, MADV_RANDOM mmap): 8 threads 403-415 ms, 32
+  threads 137-143 ms (~235K rows/s); warm 1-3 ms. The shard files are not btrfs-compressed (filefrag: 0-2 encoded
+  extents per file), so the zstd risk is retired. **Cold p50 < 300 µs: read in place, no extraction.** EngramStore
+  maps with MADV_RANDOM (default mmap read-around reads ~12 pages per row and has a 2.5 ms p99).
+- **E, 2026-12-05: `EngramStore` done** (`tests/qwen4_engram.rs`, host only): row ids == golden ids from transformers'
+  own `Qwen4MoeTextNGramEmbedding` (identity table; `testdata/engram_rows.json`), == a literal port of
+  `_shift_right_ignore_eos` on 200 random EOS-heavy sequences incl. chunk splits via `hist`, == F's `L1.ple.rows` for
+  both op dumps (1538 / 3072 tokens); gathered bytes == independently parsed shard slices; dequantized gather == F's
+  `L1.ple.emb` exactly. EOS rule as implemented: `s1 = tok[t-1]`, `s2 = EOS if tok[t-1] == EOS else tok[t-2]` (the
+  token itself may be EOS). `gather` parallelizes over all 16 rows of every token (rayon).
+- **E, 2026-12-05: loader done** (`weights::{load, load_layer, load_head}`, `tests/qwen4_load.rs`). Every device tensor of
+  layers 0-3 (GDN, PLE, GDN, QSA) and of the head is bit-identical to a host conversion of the safetensors bytes
+  (`quantize_q8_0`, `f16::from_f32`, +1 folds, lag-major convs, fused rows incl. zero pad rows, interleaved shared
+  gate/up, NVFP4 expert assembly with interleaved w13/s13 rows, g13/g2). Full load (`--ignored full_load`): **7.2 s,
+  20.17 GiB of weights** (experts 16.88, dense Q8_0 1.74, lm_head 0.50, embed 0.95, f16 0.10, f32 0.006); VRAM
+  used 21.23 GiB in that run, of which ~1 GiB was the freed upload scratch kept by the stream-ordered pool: the loader
+  now trims the pool (`cuMemPoolTrimTo`), verified on `load_head` (1.475 GiB used for 1.46 GiB of weights). Host peak
+  RSS 0.7 GB. Stream: 22.07 GiB in 591 jobs (35 expert file runs read whole into the upload scratch, ≤ 512 MiB each,
+  then scattered by device copies; 2D copies interleave gate/up rows). Per layer `load_layer` ≈ 0.4-0.7 s.
+  - Experts: the RadixArk file layout groups each layer's per-expert tensors by kind (scalars, scales, weights) in a
+    few contiguous runs, so 61,440 expert tensors load as 35 reads. `g13[e, 0] == g13[e, 1]` for every expert.
+  - Small tensors (norms, convs, router + shared gate, indexer, A_log, dt_bias, g13/g2) are host-converted from the
+    mmap; the load fails if a host-converted bf16 value overflows f16 (none do).
+
+### B: QSA (2026-12-05, change `wzqrpllm`)
+- `qsa_core` (prep + pool → scores + top-k → attend) passes G1 (`tests/qwen4_qsa.rs`, 9 tests): f16 outputs vs host f64
+  rel-L2 4-6e-4; ≤ 2051 tokens == causal (forced top-k picks every group); top-k at 16K groups == host sort of the GPU
+  scores (ties, all-zero rows); chunked / T=1 decode caches bit-identical to one-shot, same `sel`; §12.3 closing query
+  skips its own zero-score group. `qsa_block` calls E's `linear_q8` / `linear_f16`; G2 test written, `#[ignore]`d.
+- Semantics (transformers `modeling_qwen4_moe.py`): RoPE = NeoX `rotate_half` on dims 0..64 (pairs i, i+32) for q, k,
+  indexer q and pooled keys (`mrope_interleaved` is the T/H/W frequency interleave, plain for text); pooled key =
+  k_layernorm(f32 mean of 4 raw ik) roped at the group's first position; `sel` = ascending group ids, tail not in sel.
+- Ties: `torch.topk` order is unspecified; grout picks the lowest ids. Scores are Σ relu ≥ 0 and exact 0 is common, so
+  rows just past 512 groups often have τ = 0 and an arbitrary set of zero-score groups in the reference: G4b's
+  "near tie" exemption must include exact ties at 0.
+- `config::rope_inv_freq` (f64 then cast) differs by 1 ulp from torch's float32 `1/1e7**(arange(0,64,2)/64)` in 16 of
+  32 entries (angle error up to 2e-3 rad at 64K). numpy f32 `power` matches torch; E: compute in f32 or hard-code.
+- Timings (`qsa_timings`, kernels only, 5090): prefill 2048 rows @0 0.80 ms (dense path), @30K 2.1 ms (scores+top-k
+  0.54, attend 1.48); decode T=1 @4K 0.05 ms, @32K 0.07 ms (≈ 6 launches; top-k chunk 2048 was 3x faster than 256).
+- Lead: register `qsa::qwen4_qsa_kernels` in `jit_prewarm::modules()` (done at P2 integration).
+
+### MoE (C, 2026-12-05)
+- Routing confirmed against transformers `Qwen4MoeTextTopKRouter`/`SparseMoeBlock`: fp32 softmax over 256, top-8,
+  renorm (`norm_topk_prob` default true; absent from config.json), no scale/bias; shared = `σ(gate·m) · MLP(m)`, added
+  after the routed sum. `route_top8` picks by logit (same order as probs), exact ties to the lower id, weights =
+  softmax over the 8 chosen logits (equal to renormalized probs; no 256-wide exp).
+- GEMV path (exact decode, f16 SwiGLU act): rel-L2 ~2e-4 vs host f64. Grouped two-term-FP4 path: ~1.5e-2 vs GEMV/host,
+  ≤1.1e-4 vs a host that emulates its rounding (so the 1.5e-2 is pure activation rounding: ~1% per FP4-rounded expert
+  input, twice). Default switch at t >= 32 (`GROUT_QWEN4_MOE_GROUPED_MIN`); watch G4a prefill-vs-decode KL.
+- cuTile: a `store_ptr_tko` scatter of a [64,128] f32 tile per CTA made `moe_down_fp4` 18x slower (3.4 ms/layer at
+  T=2048). Padded-order bf16 store + scalar-indexed row loads in `moe_combine_padded` instead (0.17 ms).
+- Timings (one layer, MoE kernels only, router/shared projections excluded): T=1 GEMV 25 us; T=16 GEMV 221 /
+  grouped 209 us; T=2048 grouped 0.79 ms (up_fp4 ~385 TFLOP/s), GEMV 24 ms. GEMV tiles: Inkling's 64x256 / 128x64 are
+  optimal (64x128 up is 4x slower). Scratch at t_max 2048: ~292 MB (expert outputs 134 MB, FP4 planes 95 MB).
+
+### Lead: P2 integration (2026-12-05, merge `lupvlxpn` of A/B/C/D/E)
+- Engine: `embed_rows` (cuTile, module `qwen4_engine_kernels`; X == reference `X_in` bit for bit), last-row lm_head
+  (`gemv_q8`), `feed_all_logits` (final mixer on every row, lm_head in 21 vocab slices of 12,352 rows through
+  `dense::linear_q8_slice` = dequant → cuBLAS into a column block, `cublas::gemm_f16_f32out_ldbc_raw`; == `logits()`
+  to KL 7e-8), presence penalty now applied for greedy too, `Probe` / `feed_probe` (layers `0..n`, per-half y override,
+  X read back after every half). Fit check unchanged (sums every `*Scratch::bytes`); 32K context: buffers 1.87 GiB,
+  5.3 GiB free after weights with the desktop's 5.4 GiB.
+- CLI: `grout --model …/qwen4_35b_a3b_nvfp4 --prompt …` coherent greedy text (France, prime-check code, Chinese, math
+  with thinking). Eager: ~1.1-2.4K t/s prompt on short prompts, 100-166 t/s decode (no graphs yet).
+- G2 through the engine (`tests/qwen4_engine.rs g2_halves_layers_0_4`, 1474 prefill + 64 decode): with the MoE
+  output taken from the reference, X after every half of layers 0-4 is at 1.4-2.8e-4 per-token median (attention
+  halves incl. PLE and QSA L3 are right); all-grout chained: the grouped FP4 MoE adds ~2e-3 at L0 (prefill rows;
+  decode rows 1.7e-4).
+- **Noise floor.** Same input, only the prefill chunk changed (2048 vs 512; GEMV MoE, so only cuBLAS shapes differ):
+  X diverges from 4e-5 at L0 to 7-9e-2 at L39 (×~1.2 per layer, no single-layer step), and KL(grout c2048 ‖ grout
+  c512) = 7.9e-3, top-1 96.7% on the 4K wikitext prompt. Runs are deterministic (same config: KL 1e-10). The f16
+  `m` turns 1e-7 differences into f16-ulp ones and MoE routing flips amplify them (REFERENCE finding 1). So KL vs the
+  emulated ref (7.3e-3 GEMV, 1.2e-2 grouped) sits at grout's own noise floor; PLAN's G3 (5e-3) and G4a (1e-3)
+  thresholds are below it. Decision for the user: re-base the gates on the floor, or raise activation precision
+  (f32 `m` / bf16 GEMM inputs) and re-measure.
+- MoE paths (C's open question): grouped FP4 prefill vs GEMV prefill, KL 1.19e-2 / top-1 95.5%; GEMV decode vs GEMV
+  prefill 6.4e-3 (PLAN prefill-vs-decode gate 2e-4 is also below the floor).
+- `config::rope_inv_freq` now computed in f32 like torch (B's finding); `rope_inv_freq_matches_torch` pins the bits.
+

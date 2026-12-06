@@ -18,10 +18,15 @@
 //! `X` ping-pongs between `b.x[0]` and `b.x[1]` (every op that changes it
 //! reads one and writes the other). The engram bytes are gathered on the
 //! host (`engram`, E) and copied up before the chunk runs. Logits are only
-//! computed for the chunk's last row; sampling is on the host.
+//! computed for the chunk's last row (`feed_all_logits`: every row, through
+//! a vocab-sliced lm_head); sampling is on the host.
+//!
+//! [`Probe`] runs a partial forward (layers `0..n`, block outputs optionally
+//! replaced, X read back after every half) for layerwise checks against the
+//! reference dumps.
 
-use super::config::{EOS_TOKEN, HC, HIDDEN, PLE_LAYER, Qwen4Config, RESID, VOCAB};
-use super::dense::{self, linear_q8};
+use super::config::{EOS_TOKEN, HC, HIDDEN, LAYERS, PLE_LAYER, Qwen4Config, RESID, VOCAB};
+use super::dense::{self, DEQUANT_ELEMS, linear_q8, linear_q8_slice};
 use super::engram::{EngramStore, TOKEN_BYTES};
 use super::gdn::{GdnScratch, GdnState, gdn_block};
 use super::hc::{HcScratch, hc_inject, hc_pre};
@@ -29,14 +34,14 @@ use super::moe::{MoeScratch, moe_block};
 use super::ple::{PleScratch, PleState, ple_block};
 use super::qsa::{QsaCache, QsaScratch, qsa_block};
 use super::weights::{self, Mixer, ModelWeights};
-use super::{Alloc, D, dptr, nbytes, rows_view};
+use super::{Alloc, D, Q8Weight, dptr, nbytes, rows_view};
 use crate::inkling::engine::SamplingParams;
-use crate::qwen4_todo;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cutile::core::f16;
-use cutile::cuda_async::device_operation::ExecutionContext;
+use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cutile::cuda_core::{Context, PinnedHostBuffer, Stream, memcpy_dtoh_async, memcpy_htod_async};
 use cutile::tensor::Tensor;
+use cutile::tile_kernel::TileKernel;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::collections::HashSet;
@@ -52,6 +57,67 @@ pub const MAX_SEQ: usize = 32_768;
 /// Device memory kept free after every engine buffer: cuBLAS workspaces,
 /// cuTile modules, driver slack. `GROUT_QWEN4_RESERVE_MB` overrides.
 const RESERVE_MB: usize = 768;
+
+#[cutile::module]
+pub mod qwen4_engine_kernels {
+    use cutile::core::*;
+
+    /// `x[t, s * nc + c] = f32(table[ids[t], c])` (CH-wide column chunk `c`)
+    /// for each of the 4 residual streams `s`. Grid: (T, nc = 2048 / CH).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn embed_rows<const CH: i32>(
+        x: &Tensor<f32, { [-1, -1] }>,
+        ids: &Tensor<i32, { [-1] }>,
+        table: &Tensor<f16, { [-1, -1] }>,
+        nc: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let c: i32 = pid.1;
+        let id_t: Tile<i32, { [1] }> = ids.partition(const_shape![1]).load([t]);
+        let tok: i32 = tile_to_scalar(id_t.reshape(const_shape![]));
+        let v16: Tile<f16, { [1, CH] }> = table.partition(const_shape![1, CH]).load([tok, c]);
+        let v: Tile<f32, { [1, CH] }> = convert_tile(v16);
+        let mut op = unsafe { x.partition_full_mut(const_shape![1, CH]) };
+        for s in 0i32..4i32 {
+            op.store(v, [t, s * nc + c]);
+        }
+    }
+}
+
+/// Column chunk of `embed_rows` (8 CTAs per token).
+const EMBED_CH: usize = 256;
+
+/// Rows per lm_head pass of [`Qwen4Engine::feed_all_logits`] (one
+/// `[FEED_ROWS, VOCAB]` f32 device + pinned host buffer, ~64 MB each).
+const FEED_ROWS: usize = 64;
+/// Vocab rows per lm_head slice: the largest that fits the dense dequant
+/// scratch (12,352; 21 slices).
+const VOCAB_SLICE: usize = DEQUANT_ELEMS / HIDDEN;
+
+/// Which half of a layer a [`Probe`] callback is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    /// HC pre → GDN / QSA (after the PLE at layer 1) → inject.
+    Attn,
+    /// HC pre → MoE → inject.
+    Mlp,
+}
+
+/// Hooks for a partial forward ([`Qwen4Engine::feed_probe`]): layerwise
+/// checks against reference dumps, numerics studies. Host syncs per half.
+pub struct Probe<'a> {
+    /// Layers to run (`0..layers`). Below `LAYERS` the final mixer and
+    /// lm_head are skipped (the logits are stale afterwards).
+    pub layers: usize,
+    /// `(layer, half, pos0, t)`, called after the half's HC mixer: `Some(y)`
+    /// (`t * HIDDEN` f32, rows `pos0..pos0 + t`) replaces the block's output
+    /// and the block does not run (its state does not advance).
+    pub y_override: &'a mut dyn FnMut(usize, Half, usize, usize) -> Result<Option<Vec<f32>>>,
+    /// `(site, pos0, x)` with X (`t * RESID` f32): `None` after the
+    /// embedding, `Some((l, half))` after each half.
+    pub on_x: &'a mut dyn FnMut(Option<(usize, Half)>, usize, &[f32]) -> Result<()>,
+}
 
 /// Engine-owned activations (lead).
 struct Buffers {
@@ -173,8 +239,8 @@ impl Qwen4Engine {
     /// chunks of up to `t_max` (rounded up to whole 16-row tiles).
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
-        // Qwen4 kernel modules must be listed in `jit_prewarm::modules()` to
-        // be prewarmed (lead, at integration).
+        // Prewarms every module in `jit_prewarm::modules()` (Qwen4's
+        // included) from the last run's manifest.
         crate::jit_prewarm::start();
         ensure!(t_max > 0 && max_seq > 0, "t_max and max_seq must be positive");
         let t_max = t_max.next_multiple_of(16);
@@ -334,7 +400,7 @@ impl Qwen4Engine {
             self.max_seq
         );
         for chunk in tokens.chunks(self.t_max) {
-            self.forward_chunk(chunk)?;
+            self.forward_chunk(chunk, None)?;
         }
         Ok(())
     }
@@ -356,22 +422,21 @@ impl Qwen4Engine {
         Ok(self.fetch_logits()?.to_vec())
     }
 
-    /// Picks the next token from the last fed token's logits: argmax, or
-    /// presence penalty + Inkling's host `pick` (temperature, top-k, top-p,
-    /// min-p) when sampling.
+    /// Picks the next token from the last fed token's logits: presence
+    /// penalty on the tokens generated so far in this call, then argmax, or
+    /// Inkling's host `pick` (temperature, top-k, top-p, min-p) when
+    /// sampling.
     pub fn next_token(&mut self) -> Result<u32> {
         self.fetch_logits()?;
         let logits = self.host.logits.as_mut_slice();
+        if self.presence_penalty != 0.0 {
+            for &id in &self.generated {
+                logits[id as usize] -= self.presence_penalty;
+            }
+        }
         let tok = match self.sampling {
             None => crate::inkling::engine::argmax(logits) as u32,
-            Some(sp) => {
-                if self.presence_penalty != 0.0 {
-                    for &id in &self.generated {
-                        logits[id as usize] -= self.presence_penalty;
-                    }
-                }
-                crate::inkling::engine::pick(sp, logits, &mut self.rng)
-            }
+            Some(sp) => crate::inkling::engine::pick(sp, logits, &mut self.rng),
         };
         self.generated.insert(tok);
         Ok(tok)
@@ -418,6 +483,67 @@ impl Qwen4Engine {
         self.generate_ids_streaming(&ids, max_new, |_| true)
     }
 
+    /// Feeds `tokens` (chunked by `t_max`) and calls `on_rows(pos, logits)`
+    /// with the logits of every fed token, up to `FEED_ROWS` rows at a time:
+    /// `logits` holds `n * VOCAB` values for positions `pos..pos + n`. The
+    /// final mixer runs on every row; lm_head runs per row block in
+    /// `VOCAB_SLICE`-row slices (dequant → cuBLAS into a column block of
+    /// the `[FEED_ROWS, VOCAB]` buffer). For the KL harness
+    /// (`examples/qwen4_kld.rs`); slower than [`Self::feed`].
+    pub fn feed_all_logits(&mut self, tokens: &[u32], on_rows: &mut dyn FnMut(usize, &[f32]) -> Result<()>) -> Result<()> {
+        ensure!(!tokens.is_empty(), "feed needs at least one token");
+        ensure!(self.pos() + tokens.len() <= self.max_seq, "context overflow");
+        let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
+        let mut host = PinnedHostBuffer::<f32>::zeroed(self.stream.context(), FEED_ROWS * VOCAB).map_err(pinned)?;
+        let dev = Alloc::new(&self.stream).zeros::<f32>(&[FEED_ROWS, VOCAB])?;
+        for chunk in tokens.chunks(self.t_max) {
+            let (pos0, t) = (self.pos(), chunk.len());
+            self.upload_inputs(chunk)?;
+            let ctx = ExecutionContext::new(self.stream.clone());
+            let ran = (|| -> Result<()> {
+                let cur = self.forward_body(&ctx, pos0, t, None)?;
+                let (w, b, sc) = (&self.w, &self.b, &self.sc);
+                hc_pre(&ctx, &w.final_hc, &b.x[cur], t, &sc.hc, &b.m, None)?;
+                for r0 in (0..t).step_by(FEED_ROWS) {
+                    let n = FEED_ROWS.min(t - r0);
+                    // SAFETY: `b.m` outlives the view.
+                    let m = unsafe { rows_view(&b.m, r0, n) };
+                    lm_head_rows(&ctx, &w.lm_head, &m, n, &dev)?;
+                    // SAFETY: pinned destination of FEED_ROWS * VOCAB f32;
+                    // synced before it is read.
+                    unsafe {
+                        memcpy_dtoh_async(host.as_mut_ptr(), dptr(&dev), n * VOCAB, &self.stream)
+                            .map_err(|e| anyhow!("logits D2H failed: {e:?}"))?;
+                    }
+                    self.sync()?;
+                    on_rows(pos0 + r0, &host.as_slice()[..n * VOCAB])?;
+                }
+                // Keep `logits()` valid: the last row's logits as `feed` leaves them.
+                let last = unsafe { rows_view(&b.m, t - 1, 1) };
+                linear_q8(&ctx, &w.lm_head, &last, 1, &b.logits)
+            })();
+            let synced = self.sync();
+            drop(ctx);
+            ran?;
+            synced?;
+            self.history.extend_from_slice(chunk);
+        }
+        Ok(())
+    }
+
+    /// Feeds `tokens` (chunked by `t_max`) through a partial forward with
+    /// `probe`'s hooks (see [`Probe`]). The caches advance as in `feed`, so
+    /// decode-style checks feed one token at a time after a prefill chunk.
+    pub fn feed_probe(&mut self, tokens: &[u32], probe: &mut Probe) -> Result<()> {
+        ensure!(!tokens.is_empty(), "feed needs at least one token");
+        ensure!(probe.layers <= LAYERS, "probe of {} layers", probe.layers);
+        ensure!(self.pos() + tokens.len() <= self.max_seq, "context overflow");
+        for chunk in tokens.chunks(self.t_max) {
+            self.forward_chunk(chunk, Some(probe))?;
+        }
+        Ok(())
+    }
+
     // ---- internals ----------------------------------------------------------
 
     fn sync(&self) -> Result<()> {
@@ -451,14 +577,16 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// One chunk at `pos()`: inputs, forward, sync. A fresh
-    /// `ExecutionContext` per chunk (a long-lived one accumulates leases).
-    fn forward_chunk(&mut self, tokens: &[u32]) -> Result<()> {
+    /// One chunk at `pos()`: inputs, forward (+ last-row logits unless a
+    /// partial probe), sync. A fresh `ExecutionContext` per chunk (a
+    /// long-lived one accumulates leases).
+    fn forward_chunk(&mut self, tokens: &[u32], probe: Option<&mut Probe>) -> Result<()> {
         let (pos0, t) = (self.pos(), tokens.len());
         ensure!(t > 0 && t <= self.t_max, "chunk of {t} tokens (t_max {})", self.t_max);
         self.upload_inputs(tokens)?;
         let ctx = ExecutionContext::new(self.stream.clone());
-        let ran = self.forward_body(&ctx, pos0, t);
+        let head = probe.as_ref().is_none_or(|p| p.layers == LAYERS);
+        let ran = self.forward_body(&ctx, pos0, t, probe).and_then(|cur| if head { self.head_last(&ctx, cur, t) } else { Ok(()) });
         let synced = self.sync();
         drop(ctx);
         ran?;
@@ -467,34 +595,54 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    /// The forward pass of one chunk (module docs), ending with the last
-    /// row's logits in `b.logits`.
-    fn forward_body(&mut self, ctx: &ExecutionContext, pos0: usize, t: usize) -> Result<()> {
-        let Self { cfg, w, engram, b, sc, gdn, qsa, ple, .. } = self;
+    /// The decoder layers of one chunk (module docs): embedding, then
+    /// `LAYERS` (or `probe.layers`) layers. Returns the index of the `b.x`
+    /// buffer holding the final X (H_mtp, P7).
+    fn forward_body(&mut self, ctx: &ExecutionContext, pos0: usize, t: usize, mut probe: Option<&mut Probe>) -> Result<usize> {
+        let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, .. } = self;
+        let layers = probe.as_ref().map_or(LAYERS, |p| p.layers);
         let mut cur = 0;
         embed_rows(ctx, &w.embed, &b.ids, t, &b.x[cur])?;
-        for (l, lw) in w.layers.iter().enumerate() {
+        if let Some(p) = probe.as_deref_mut() {
+            (p.on_x)(None, pos0, &d2h(stream, &b.x[cur], t * RESID)?)?;
+        }
+        for (l, lw) in w.layers.iter().enumerate().take(layers) {
             if l == PLE_LAYER {
                 let pw = lw.ple.as_ref().context("layer 1 has no PLE weights")?;
                 ple_block(ctx, pw, &b.x[cur], &b.x[cur ^ 1], &b.emb_fp8, engram.scale(), t, ple, &sc.ple)?;
                 cur ^= 1;
             }
-            // Attention half: GDN or QSA.
-            hc_pre(ctx, &lw.attn_hc, &b.x[cur], t, &sc.hc, &b.m, Some(&b.inj))?;
-            match &lw.mixer {
-                Mixer::Gdn(gw) => gdn_block(ctx, gw, &b.m, t, &mut gdn[cfg.kind_index(l)], &sc.gdn, &b.y)?,
-                Mixer::Qsa(qw) => qsa_block(ctx, qw, &b.m, pos0, t, &mut qsa[cfg.kind_index(l)], &sc.qsa, &b.y)?,
+            for half in [Half::Attn, Half::Mlp] {
+                let hw = if half == Half::Attn { &lw.attn_hc } else { &lw.mlp_hc };
+                hc_pre(ctx, hw, &b.x[cur], t, &sc.hc, &b.m, Some(&b.inj))?;
+                let given = match probe.as_deref_mut() {
+                    Some(p) => (p.y_override)(l, half, pos0, t)?,
+                    None => None,
+                };
+                match (given, half, &lw.mixer) {
+                    (Some(y), ..) => h2d(stream, &b.y, &y, t * HIDDEN)?,
+                    (None, Half::Attn, Mixer::Gdn(gw)) => {
+                        gdn_block(ctx, gw, &b.m, t, &mut gdn[cfg.kind_index(l)], &sc.gdn, &b.y)?
+                    }
+                    (None, Half::Attn, Mixer::Qsa(qw)) => {
+                        qsa_block(ctx, qw, &b.m, pos0, t, &mut qsa[cfg.kind_index(l)], &sc.qsa, &b.y)?
+                    }
+                    (None, Half::Mlp, _) => moe_block(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y)?,
+                }
+                hc_inject(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t)?;
+                cur ^= 1;
+                if let Some(p) = probe.as_deref_mut() {
+                    (p.on_x)(Some((l, half)), pos0, &d2h(stream, &b.x[cur], t * RESID)?)?;
+                }
             }
-            hc_inject(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t)?;
-            cur ^= 1;
-            // MLP half: MoE.
-            hc_pre(ctx, &lw.mlp_hc, &b.x[cur], t, &sc.hc, &b.m, Some(&b.inj))?;
-            moe_block(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y)?;
-            hc_inject(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t)?;
-            cur ^= 1;
         }
-        // `b.x[cur]` is H_mtp (P7). Final mixer (= the output norm) and
-        // lm_head on the last row only.
+        Ok(cur)
+    }
+
+    /// Final mixer (= the output norm) and lm_head on the chunk's last row
+    /// into `b.logits`.
+    fn head_last(&self, ctx: &ExecutionContext, cur: usize, t: usize) -> Result<()> {
+        let (w, b, sc) = (&self.w, &self.b, &self.sc);
         // SAFETY: the view lives inside this call; `b.x[cur]` outlives it.
         let last = unsafe { rows_view(&b.x[cur], t - 1, 1) };
         hc_pre(ctx, &w.final_hc, &last, 1, &sc.hc, &b.m, None)?;
@@ -516,9 +664,47 @@ impl Qwen4Engine {
 
 /// `x[r, s, :] = embed[ids[r], :]` (f16 → f32) for every stream `s < HC`,
 /// rows `r < t`. Owner: lead (P2).
-fn embed_rows(ctx: &ExecutionContext, embed: &Tensor<f16>, ids: &Tensor<i32>, t: usize, x: &Tensor<f32>) -> Result<()> {
-    let _ = (ctx, embed, ids, t, x);
-    qwen4_todo!("engine::embed_rows (lead)")
+pub fn embed_rows(ctx: &ExecutionContext, embed: &Tensor<f16>, ids: &Tensor<i32>, t: usize, x: &Tensor<f32>) -> Result<()> {
+    ensure!(t > 0 && t <= ids.shape()[0] as usize && t <= x.shape()[0] as usize, "embed_rows: t = {t}");
+    ensure!(x.shape()[1] as usize == RESID && embed.shape()[1] as usize == HIDDEN, "embed_rows shapes");
+    let nc = HIDDEN / EMBED_CH;
+    unsafe {
+        qwen4_engine_kernels::embed_rows(x, ids, embed, nc as i32)
+            .generics(vec![EMBED_CH.to_string()])
+            .grid((t as u32, nc as u32, 1))
+            .execute(ctx)
+    }
+    .map_err(|e| anyhow!("kernel `embed_rows` failed: {e:?}"))?;
+    Ok(())
+}
+
+/// Full-vocab logits of `t <= out rows` rows of the final mixer output `m`
+/// (`[>= t, HIDDEN]` f16) into `out` (`[>= t, VOCAB]` f32), in
+/// `VOCAB_SLICE`-row lm_head slices (dequant → cuBLAS, any `t`).
+pub fn lm_head_rows(ctx: &ExecutionContext, lm_head: &Q8Weight, m: &Tensor<f16>, t: usize, out: &Tensor<f32>) -> Result<()> {
+    for v0 in (0..lm_head.rows).step_by(VOCAB_SLICE) {
+        let n = VOCAB_SLICE.min(lm_head.rows - v0);
+        linear_q8_slice(ctx, lm_head, v0, n, m, t, out, v0)?;
+    }
+    Ok(())
+}
+
+/// `n` f32 of device `t` (from its start) to a host Vec; syncs `stream`.
+fn d2h(stream: &Arc<Stream>, t: &Tensor<f32>, n: usize) -> Result<Vec<f32>> {
+    let mut v = vec![0f32; n];
+    // SAFETY: `v` holds n f32 and outlives the copy (synced below).
+    unsafe { memcpy_dtoh_async(v.as_mut_ptr(), dptr(t), n, stream) }.map_err(|e| anyhow!("D2H failed: {e:?}"))?;
+    stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
+    Ok(v)
+}
+
+/// `host[..n]` into device `t` (from its start); syncs `stream` (pageable
+/// source).
+fn h2d(stream: &Arc<Stream>, t: &Tensor<f32>, host: &[f32], n: usize) -> Result<()> {
+    ensure!(host.len() >= n, "h2d: {} < {n} values", host.len());
+    // SAFETY: `host` outlives the copy (synced below); `t` holds >= n f32.
+    unsafe { memcpy_htod_async(dptr(t), host.as_ptr(), n, stream) }.map_err(|e| anyhow!("H2D failed: {e:?}"))?;
+    stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))
 }
 
 fn gib(bytes: usize) -> f64 {
