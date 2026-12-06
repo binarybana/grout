@@ -34,7 +34,7 @@ use super::moe::{MoeScratch, moe_block, moe_block_hooked};
 use super::ple::{PleScratch, PleState, ple_block};
 use super::qsa::{QsaCache, QsaScratch, qsa_block};
 use super::weights::{self, Mixer, ModelWeights};
-use super::{Alloc, D, Q8Weight, dptr, nbytes, rows_view};
+use super::{Alloc, D, Q8Weight, StepBuf, dptr, nbytes, rows_view};
 use crate::inkling::engine::SamplingParams;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cutile::core::f16;
@@ -226,6 +226,8 @@ pub struct Qwen4Engine {
     gdn: Vec<GdnState>,
     qsa: Vec<QsaCache>,
     ple: PleState,
+    /// `StepParams` on the device (written before every eager chunk).
+    step: StepBuf,
     host: Host,
     t_max: usize,
     max_seq: usize,
@@ -266,7 +268,10 @@ impl Qwen4Engine {
         let engram = EngramStore::open(model_dir, &cfg)?;
 
         // Fit check before allocating anything sized by max_seq.
-        let state = cfg.num_gdn() * GdnState::bytes() + cfg.num_qsa() * QsaCache::bytes(max_seq) + PleState::bytes();
+        let state = cfg.num_gdn() * GdnState::bytes()
+            + cfg.num_qsa() * QsaCache::bytes(max_seq)
+            + PleState::bytes()
+            + StepBuf::bytes();
         let need = Buffers::bytes(t_max) + Scratch::bytes(t_max, max_seq) + state;
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
         let free = crate::inkling::dspark::device_free()? as usize;
@@ -296,6 +301,7 @@ impl Qwen4Engine {
         let gdn = (0..cfg.num_gdn()).map(|_| GdnState::new(&stream)).collect::<Result<_>>()?;
         let qsa = (0..cfg.num_qsa()).map(|_| QsaCache::new(&stream, max_seq)).collect::<Result<_>>()?;
         let ple = PleState::new(&stream)?;
+        let step = StepBuf::new(&stream)?;
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
         let cu = stream.context();
         let host = Host {
@@ -315,6 +321,7 @@ impl Qwen4Engine {
             gdn,
             qsa,
             ple,
+            step,
             host,
             t_max,
             max_seq,
@@ -631,8 +638,10 @@ impl Qwen4Engine {
     /// `LAYERS` (or `probe.layers`) layers. Returns the index of the `b.x`
     /// buffer holding the final X (H_mtp, P7).
     fn forward_body(&mut self, ctx: &ExecutionContext, pos0: usize, t: usize, mut probe: Option<&mut Probe>) -> Result<usize> {
-        let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, .. } = self;
+        let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, step, .. } = self;
         let layers = probe.as_ref().map_or(LAYERS, |p| p.layers);
+        step.set_chunk(stream, pos0, t)?;
+        let sp = &*step.dev;
         let mut cur = 0;
         embed_rows(ctx, &w.embed, &b.ids, t, &b.x[cur])?;
         if let Some(p) = probe.as_deref_mut() {
@@ -641,7 +650,7 @@ impl Qwen4Engine {
         for (l, lw) in w.layers.iter().enumerate().take(layers) {
             if l == PLE_LAYER {
                 let pw = lw.ple.as_ref().context("layer 1 has no PLE weights")?;
-                ple_block(ctx, pw, &b.x[cur], &b.x[cur ^ 1], &b.emb_fp8, engram.scale(), t, ple, &sc.ple)?;
+                ple_block(ctx, pw, &b.x[cur], &b.x[cur ^ 1], &b.emb_fp8, engram.scale(), sp, t, ple, &sc.ple)?;
                 cur ^= 1;
             }
             for half in [Half::Attn, Half::Mlp] {
@@ -654,10 +663,10 @@ impl Qwen4Engine {
                 match (given, half, &lw.mixer) {
                     (Some(y), ..) => h2d(stream, &b.y, &y, t * HIDDEN)?,
                     (None, Half::Attn, Mixer::Gdn(gw)) => {
-                        gdn_block(ctx, gw, &b.m, t, &mut gdn[cfg.kind_index(l)], &sc.gdn, &b.y)?
+                        gdn_block(ctx, gw, &b.m, sp, t, &mut gdn[cfg.kind_index(l)], &sc.gdn, &b.y)?
                     }
                     (None, Half::Attn, Mixer::Qsa(qw)) => {
-                        qsa_block(ctx, qw, &b.m, pos0, t, &mut qsa[cfg.kind_index(l)], &sc.qsa, &b.y)?
+                        qsa_block(ctx, qw, &b.m, sp, pos0, t, &mut qsa[cfg.kind_index(l)], &sc.qsa, &b.y)?
                     }
                     (None, Half::Mlp, _) => match probe.as_deref_mut().and_then(|p| p.router.as_deref_mut()) {
                         Some(hook) => {

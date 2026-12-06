@@ -26,6 +26,7 @@ use grout::qwen4::config::{EOS_TOKEN, HC, HC_DI_ROWS, HC_RANK, HIDDEN, Qwen4Conf
 use grout::qwen4::engram::EngramStore;
 use grout::qwen4::weights::{load_head, load_layer};
 use grout::qwen4::hc::{HcScratch, hc_inject, hc_pre, hc_pre_with};
+use grout::qwen4::StepBuf;
 use grout::qwen4::ple::{PLE_HIST, PleScratch, PleState, ple_block, ple_block_with, ple_post};
 use grout::qwen4::weights::{HcWeights, PleWeights};
 use grout::qwen4::{D, Q8Weight, dptr, rows_view};
@@ -467,7 +468,8 @@ fn ple_block_matches_host() -> Result<()> {
         h2d(&s, &xi, &xh[r0 * RESID..(r0 + n) * RESID])?;
         h2d(&s, &e8, &fp8[r0 * HIDDEN..(r0 + n) * HIDDEN])?;
         let ctx = ExecutionContext::new(s.clone());
-        ple_block_with(&ctx, &w, &xi, &xo, &e8, scale, n, &mut st, &sc, proj)?;
+        let sp = StepBuf::temp(&s, 0, n)?;
+        ple_block_with(&ctx, &w, &xi, &xo, &e8, scale, &sp.dev, n, &mut st, &sc, proj)?;
         sync(&s)?;
         got.extend(d2h(&s, &xo, n * RESID)?);
         // The dequantized table rows are the raw e4m3 values, exactly.
@@ -486,7 +488,8 @@ fn ple_block_matches_host() -> Result<()> {
     h2d(&s, &xi, &xh[..29 * RESID])?;
     h2d(&s, &e8, &fp8[..29 * HIDDEN])?;
     let ctx = ExecutionContext::new(s.clone());
-    ple_block(&ctx, &w, &xi, &xo, &e8, scale, 29, &mut st, &sc)?;
+    let sp = StepBuf::temp(&s, 0, 29)?;
+    ple_block(&ctx, &w, &xi, &xo, &e8, scale, &sp.dev, 29, &mut st, &sc)?;
     sync(&s)?;
     let g2 = d2h(&s, &xo, 29 * RESID)?;
     let gd2: Vec<f64> = g2.iter().zip(&xh).map(|(&a, &b)| a as f64 - b as f64).collect();
@@ -519,7 +522,8 @@ fn run_post(s: &Arc<Stream>, w: &PleWeights, scale: f32, chunks: &[usize]) -> Re
         h2d(s, &sc.val, &val[r0 * HIDDEN..(r0 + n) * HIDDEN])?;
         h2d(s, &xi, &xh[r0 * RESID..(r0 + n) * RESID])?;
         let ctx = ExecutionContext::new(s.clone());
-        ple_post(&ctx, w, &xi, &xo, scale, n, &mut st, &sc)?;
+        let sp = StepBuf::temp(s, 0, n)?;
+        ple_post(&ctx, w, &xi, &xo, scale, &sp.dev, n, &mut st, &sc)?;
         sync(s)?;
         out.extend(d2h(s, &xo, n * RESID)?);
         r0 += n;
@@ -621,13 +625,15 @@ fn hc_timing() -> Result<()> {
         let iters = if t == 1 { 200 } else { 20 };
         for _ in 0..3 {
             let ctx = ExecutionContext::new(s.clone());
-            ple_post(&ctx, &pw, &x, &x2, 0.5, t, &mut st, &sc)?;
+            let sp = StepBuf::temp(&s, 0, t)?;
+            ple_post(&ctx, &pw, &x, &x2, 0.5, &sp.dev, t, &mut st, &sc)?;
         }
         sync(&s)?;
         let t0 = Instant::now();
         let ctx = ExecutionContext::new(s.clone());
         for _ in 0..iters {
-            ple_post(&ctx, &pw, &x, &x2, 0.5, t, &mut st, &sc)?;
+            let sp = StepBuf::temp(&s, 0, t)?;
+            ple_post(&ctx, &pw, &x, &x2, 0.5, &sp.dev, t, &mut st, &sc)?;
         }
         sync(&s)?;
         println!("T={t:5} {:32} {:8.1} us/call", "ple_post (gate + conv)", t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
@@ -854,7 +860,8 @@ fn g2_layer1_ple_vs_reference() -> Result<()> {
         h2d(&s, &xi, &x_in[r0 * RESID..(r0 + n) * RESID])?;
         h2d(&s, &e8, &fp8[r0 * HIDDEN..(r0 + n) * HIDDEN])?;
         let ctx = ExecutionContext::new(s.clone());
-        ple_block(&ctx, w, &xi, &xo, &e8, scale, n, &mut st, &sc)?;
+        let sp = StepBuf::temp(&s, 0, n)?;
+        ple_block(&ctx, w, &xi, &xo, &e8, scale, &sp.dev, n, &mut st, &sc)?;
         sync(&s)?;
         got.extend(d2h(&s, &xo, n * RESID)?);
     }

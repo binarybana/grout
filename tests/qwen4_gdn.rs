@@ -18,6 +18,7 @@ use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cutile::cuda_core::{Context, Stream};
 use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use grout::qwen4::config::{GDN_PROJ_ROWS, GDN_QKV, GDN_V_HEADS, GDN_Z, HIDDEN};
+use grout::qwen4::StepBuf;
 use grout::qwen4::gdn::{GdnCoreWeights, GdnScratch, GdnState, gdn_block, gdn_core};
 use grout::qwen4::weights::GdnWeights;
 use grout::qwen4::{Q8Weight, rows_view};
@@ -283,7 +284,8 @@ impl Rig {
 
     fn core(&mut self, w: &DevW, proj: &Tensor<f32>, t: usize) -> Result<()> {
         let ctx = ExecutionContext::new(self.s.clone());
-        gdn_core(&ctx, w.core(), proj, t, &mut self.st, &self.sc)?;
+        let sp = StepBuf::temp(&self.s, 0, t)?;
+        gdn_core(&ctx, w.core(), proj, &sp.dev, t, &mut self.st, &self.sc)?;
         self.s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         Ok(())
     }
@@ -487,7 +489,8 @@ fn g1_block_with_projections() -> Result<()> {
         let m: Vec<f32> = lcg(900 + k as u32, T_MAX * HIDDEN, 1.0).iter().map(|&x| f16::from_f32(x).to_f32()).collect();
         let md = up(&s, m.iter().map(|&x| f16::from_f32(x)).collect::<Vec<_>>(), &[T_MAX, HIDDEN])?;
         let ctx = ExecutionContext::new(s.clone());
-        gdn_block(&ctx, &w, &md, t, &mut rig.st, &rig.sc, &y)?;
+        let sp = StepBuf::temp(&s, 0, t)?;
+        gdn_block(&ctx, &w, &md, &sp.dev, t, &mut rig.st, &rig.sc, &y)?;
         s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         drop(ctx);
         // Host: proj = W·m (f64), core, y = Wo·round16(o16).
@@ -604,7 +607,8 @@ fn g2_layers_0_2() -> Result<()> {
             // SAFETY: `md` outlives the view.
             let view = unsafe { rows_view(&md, r0, n) };
             let ctx = ExecutionContext::new(s.clone());
-            gdn_block(&ctx, w, &view, n, &mut rig.st, &rig.sc, &yd)?;
+            let sp = StepBuf::temp(&s, 0, n)?;
+            gdn_block(&ctx, w, &view, &sp.dev, n, &mut rig.st, &rig.sc, &yd)?;
             s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
             drop(ctx);
             y.extend_from_slice(&down(&s, &yd)?[..n * HIDDEN]);

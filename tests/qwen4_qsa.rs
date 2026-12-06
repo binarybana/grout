@@ -18,6 +18,7 @@ use grout::qwen4::config::{
     HEAD_DIM, HIDDEN, IDX_DIM, IDX_HEADS, IDX_PROJ_ROWS, IDX_RATIO, IDX_TOPK, NUM_HEADS, NUM_KV_HEADS, QSA_K0,
     QSA_PROJ_ROWS, QSA_V0, rope_inv_freq,
 };
+use grout::qwen4::StepBuf;
 use grout::qwen4::qsa::{QsaCache, QsaNorms, QsaScratch, Selection, qsa_core, qsa_select, score_rows};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -286,7 +287,8 @@ impl Gpu {
         self.load_rows(d, pos0, t)?;
         let ctx = ExecutionContext::new(self.s.clone());
         let norms = QsaNorms { q: &self.norms[0], k: &self.norms[1], iq: &self.norms[2], ik: &self.norms[3] };
-        qsa_core(&ctx, &norms, pos0, t, &mut self.cache, &self.sc, mode)?;
+        let sp = StepBuf::temp(&self.s, pos0, t)?;
+        qsa_core(&ctx, &norms, &sp.dev, pos0, t, &mut self.cache, &self.sc, mode)?;
         self.s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         drop(ctx);
         let o = down(&self.s, &self.sc.o16)?[..t * QW].iter().map(|x| x.to_f32()).collect();
@@ -432,7 +434,8 @@ fn rope_at_large_positions() -> Result<()> {
     g.cache.len = pos0;
     let ctx = ExecutionContext::new(s.clone());
     let norms = QsaNorms { q: &g.norms[0], k: &g.norms[1], iq: &g.norms[2], ik: &g.norms[3] };
-    qsa_core(&ctx, &norms, pos0, t, &mut g.cache, &g.sc, Selection::Auto)?;
+    let sp = StepBuf::temp(&g.s, pos0, t)?;
+    qsa_core(&ctx, &norms, &sp.dev, pos0, t, &mut g.cache, &g.sc, Selection::Auto)?;
     s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
     drop(ctx);
     let invf = rope_inv_freq();
@@ -634,7 +637,8 @@ fn topk_at_16k_groups_matches_host_sort() -> Result<()> {
         g.sc.iq = up(&s, iq16.clone(), &[t, 512])?;
         let ctx = ExecutionContext::new(s.clone());
         let t0 = Instant::now();
-        qsa_select(&ctx, pos0, t, &g.cache, &g.sc)?;
+        let sp = StepBuf::temp(&g.s, pos0, t)?;
+        qsa_select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
         s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         eprintln!("case {case}: scores + top-k, 64 rows x 16K groups: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
         drop(ctx);
@@ -695,7 +699,8 @@ fn score_subblocks_match_single_block() -> Result<()> {
         g.cache.pooled = up(&s, pkm, &[max_seq / 4, 128])?;
         g.sc.iq = up(&s, iq.clone(), &[t, 512])?;
         let ctx = ExecutionContext::new(s.clone());
-        qsa_select(&ctx, pos0, t, &g.cache, &g.sc)?;
+        let sp = StepBuf::temp(&g.s, pos0, t)?;
+        qsa_select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
         s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         drop(ctx);
         sels.push(down(&s, &g.sc.sel)?);
@@ -747,7 +752,8 @@ fn qsa_timings() -> Result<()> {
             g.s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
             let t0 = Instant::now();
             let norms = QsaNorms { q: &g.norms[0], k: &g.norms[1], iq: &g.norms[2], ik: &g.norms[3] };
-            qsa_core(&ctx, &norms, pos0, t, &mut g.cache, &g.sc, Selection::Auto)?;
+            let sp = StepBuf::temp(&g.s, pos0, t)?;
+            qsa_core(&ctx, &norms, &sp.dev, pos0, t, &mut g.cache, &g.sc, Selection::Auto)?;
             g.s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
             best = best.min(t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -760,7 +766,8 @@ fn qsa_timings() -> Result<()> {
         let ctx = ExecutionContext::new(s.clone());
         let t0 = Instant::now();
         let norms = QsaNorms { q: &g.norms[0], k: &g.norms[1], iq: &g.norms[2], ik: &g.norms[3] };
-        qsa_core(&ctx, &norms, c * 2048, 2048, &mut g.cache, &g.sc, Selection::Auto)?;
+        let sp = StepBuf::temp(&s, c * 2048, 2048)?;
+        qsa_core(&ctx, &norms, &sp.dev, c * 2048, 2048, &mut g.cache, &g.sc, Selection::Auto)?;
         s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         fill.push(t0.elapsed().as_secs_f64() * 1e3);
     }
@@ -781,10 +788,11 @@ fn qsa_timings() -> Result<()> {
             g.s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
             let t0 = Instant::now();
             let norms = QsaNorms { q: &g.norms[0], k: &g.norms[1], iq: &g.norms[2], ik: &g.norms[3] };
+            let sp = StepBuf::temp(&g.s, pos0, t)?;
             match which {
-                0 => grout::qwen4::qsa::qsa_prep_launch(&ctx, &norms, pos0, t, &g.cache, &g.sc)?,
-                1 => qsa_select(&ctx, pos0, t, &g.cache, &g.sc)?,
-                _ => grout::qwen4::qsa::qsa_attend_launch(&ctx, pos0, t, &g.cache, &g.sc, false)?,
+                0 => grout::qwen4::qsa::qsa_prep_launch(&ctx, &norms, &sp.dev, pos0, t, &g.cache, &g.sc)?,
+                1 => qsa_select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?,
+                _ => grout::qwen4::qsa::qsa_attend_launch(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc, false)?,
             }
             g.s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
             best = best.min(t0.elapsed().as_secs_f64() * 1e3);
@@ -862,7 +870,8 @@ fn g2_layer3_matches_reference() -> Result<()> {
         }
         let md = up(&s, mh, &[t_max, HIDDEN])?;
         let ctx = ExecutionContext::new(s.clone());
-        qsa_block(&ctx, w, &md, pos0, t, &mut cache, &sc, &y)?;
+        let sp = StepBuf::temp(&s, pos0, t)?;
+        qsa_block(&ctx, w, &md, &sp.dev, pos0, t, &mut cache, &sc, &y)?;
         s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         drop(ctx);
         y_all.extend_from_slice(&down(&s, &y)?[..t * HIDDEN]);

@@ -244,6 +244,7 @@ pub fn qsa_block(
     ctx: &ExecutionContext,
     w: &QsaWeights,
     m: &Tensor<f16>,
+    sp: &Tensor<i32>,
     pos0: usize,
     t: usize,
     cache: &mut QsaCache,
@@ -253,16 +254,18 @@ pub fn qsa_block(
     ensure!(cache.len == pos0, "qsa: cache holds {} positions, chunk starts at {pos0}", cache.len);
     linear_q8(ctx, &w.proj, m, t, &sc.proj)?;
     linear_f16(ctx, &w.indexer, IDX_PROJ_ROWS, m, t, &sc.idx)?;
-    qsa_core(ctx, &QsaNorms::from(w), pos0, t, cache, sc, Selection::Auto)?;
+    qsa_core(ctx, &QsaNorms::from(w), sp, pos0, t, cache, sc, Selection::Auto)?;
     linear_q8(ctx, &w.o_proj, &sc.o16, t, y)
 }
 
 /// Everything between the projections: from `sc.proj` / `sc.idx` (rows
 /// `0..t`) to `sc.o16` (gated attention output, rows `0..t`), updating the
 /// cache (K/V, pooled keys, tail; then `len = pos0 + t`, `cur` flipped).
+#[allow(clippy::too_many_arguments)]
 pub fn qsa_core(
     ctx: &ExecutionContext,
     n: &QsaNorms,
+    sp: &Tensor<i32>,
     pos0: usize,
     t: usize,
     cache: &mut QsaCache,
@@ -274,12 +277,16 @@ pub fn qsa_core(
     ensure!(t >= 1 && t <= sc.t_max(), "qsa: chunk of {t} rows (t_max {})", sc.t_max());
     ensure!(pos0 + t <= max_seq, "qsa: positions up to {} exceed max_seq {max_seq}", pos0 + t);
     ensure!(sc.scores.shape()[1] as usize == max_seq.div_ceil(IDX_RATIO), "qsa: scratch built for another max_seq");
-    qsa_prep_launch(ctx, n, pos0, t, cache, sc)?;
-    let dense = selection == Selection::Auto && (pos0 + t) / IDX_RATIO <= IDX_TOPK;
+    qsa_prep_launch(ctx, n, sp, pos0, t, cache, sc)?;
+    // Short chunks (decode, verify) always run the sparse chain, whose
+    // launches do not depend on the position (scores grid sized for
+    // max_seq; <= 512 visible groups select all), so one CUDA graph spans
+    // the 2051-token boundary.
+    let dense = selection == Selection::Auto && t > SPLIT_T_MAX && (pos0 + t) / IDX_RATIO <= IDX_TOPK;
     if !dense {
-        qsa_select(ctx, pos0, t, cache, sc)?;
+        qsa_select(ctx, sp, pos0, t, cache, sc)?;
     }
-    qsa_attend_launch(ctx, pos0, t, cache, sc, dense)?;
+    qsa_attend_launch(ctx, sp, pos0, t, cache, sc, dense)?;
     cache.len = pos0 + t;
     cache.cur ^= 1;
     Ok(())
@@ -290,6 +297,7 @@ pub fn qsa_core(
 pub fn qsa_prep_launch(
     ctx: &ExecutionContext,
     n: &QsaNorms,
+    sp: &Tensor<i32>,
     pos0: usize,
     t: usize,
     cache: &QsaCache,
@@ -307,8 +315,7 @@ pub fn qsa_prep_launch(
             n.k,
             n.iq,
             &*sc.inv_freq,
-            hint_free(pos0),
-            hint_free(t),
+            sp,
             cache.max_seq() as i32,
             0,
         )
@@ -326,8 +333,7 @@ pub fn qsa_prep_launch(
             &*sc.idx,
             n.ik,
             &*sc.inv_freq,
-            hint_free(pos0),
-            hint_free(t),
+            sp,
         )
         .generics(vec![POOL_BG.to_string(), (IDX_RATIO * POOL_BG).to_string()])
         .grid((new_groups.div_ceil(POOL_BG).max(1) as u32, 1, 1))
@@ -340,14 +346,21 @@ pub fn qsa_prep_launch(
 /// Indexer scores + top-k for every row of the chunk, in score sub-blocks:
 /// `sc.sel` rows `0..t`. Needs `qsa_prep_launch` first (pooled keys of the
 /// chunk's own groups).
-pub fn qsa_select(ctx: &ExecutionContext, pos0: usize, t: usize, cache: &QsaCache, sc: &QsaScratch) -> Result<()> {
+pub fn qsa_select(
+    ctx: &ExecutionContext,
+    sp: &Tensor<i32>,
+    pos0: usize,
+    t: usize,
+    cache: &QsaCache,
+    sc: &QsaScratch,
+) -> Result<()> {
     let sb = sc.scores.shape()[0] as usize;
     let mut row0 = 0;
     while row0 < t {
         let rows = sb.min(t - row0);
-        qsa_scores_launch(ctx, pos0, row0, rows, cache, sc)?;
+        qsa_scores_launch(ctx, sp, pos0, row0, rows, cache, sc)?;
         unsafe {
-            qsa_topk(&*sc.sel, &*sc.scores, hint_free(pos0), hint_free(row0))
+            qsa_topk(&*sc.sel, &*sc.scores, sp, hint_free(row0))
                 .generics(vec![TOPK_BN.to_string()])
                 .grid((rows as u32, 1, 1))
                 .execute(ctx)
@@ -360,9 +373,12 @@ pub fn qsa_select(ctx: &ExecutionContext, pos0: usize, t: usize, cache: &QsaCach
 
 /// Scores of chunk rows `row0..row0 + rows` (`rows <= sc.scores` rows,
 /// `row0` a multiple of `PREP_BT`) into `sc.scores` rows `0..rows`; groups
-/// past a row's visible count hold junk.
+/// past a row's visible count hold junk. Short blocks (`rows <=
+/// SPLIT_T_MAX`) launch the grid for every group of `max_seq` (position
+/// independent, for CUDA graphs); the kernel skips the invisible tiles.
 pub fn qsa_scores_launch(
     ctx: &ExecutionContext,
+    sp: &Tensor<i32>,
     pos0: usize,
     row0: usize,
     rows: usize,
@@ -370,12 +386,12 @@ pub fn qsa_scores_launch(
     sc: &QsaScratch,
 ) -> Result<()> {
     ensure!(row0.is_multiple_of(PREP_BT) && rows <= sc.scores.shape()[0] as usize, "qsa_scores: rows {row0}+{rows}");
-    let groups = (pos0 + row0 + rows) / IDX_RATIO;
+    let groups = if rows <= SPLIT_T_MAX { sc.scores.shape()[1] as usize } else { (pos0 + row0 + rows) / IDX_RATIO };
     if groups == 0 {
         return Ok(());
     }
     unsafe {
-        qsa_scores(&*sc.scores, &*sc.iq, &*cache.pooled, hint_free(pos0), hint_free(row0))
+        qsa_scores(&*sc.scores, &*sc.iq, &*cache.pooled, sp, hint_free(row0))
             .generics(vec![PREP_BT.to_string(), (IDX_HEADS * PREP_BT).to_string(), SCORE_BN.to_string()])
             .grid((rows.div_ceil(PREP_BT) as u32, groups.div_ceil(SCORE_BN) as u32, 1))
             .execute(ctx)
@@ -389,7 +405,8 @@ pub fn qsa_scores_launch(
 /// else the groups in `sc.sel` plus the tail.
 pub fn qsa_attend_launch(
     ctx: &ExecutionContext,
-    pos0: usize,
+    sp: &Tensor<i32>,
+    _pos0: usize,
     t: usize,
     cache: &QsaCache,
     sc: &QsaScratch,
@@ -407,7 +424,7 @@ pub fn qsa_attend_launch(
             &*cache.v,
             &*sc.sel,
             &*sc.proj,
-            hint_free(pos0),
+            sp,
             cache.max_seq() as i32,
             dense as i32,
             splits as i32,
@@ -432,6 +449,12 @@ pub fn qsa_attend_launch(
 #[cutile::module]
 pub mod qwen4_qsa_kernels {
     use cutile::core::*;
+
+    /// Word `i` of the `StepParams` buffer (`super::super::StepParams`).
+    fn sp_get(sp: &Tensor<i32, { [-1] }>, i: i32) -> i32 {
+        let v: Tile<i32, { [1] }> = sp.partition(const_shape![1]).load([i]);
+        tile_to_scalar(v.reshape(const_shape![]))
+    }
 
     fn imin(a: i32, b: i32) -> i32 {
         let t: Tile<i32, { [] }> = min_tile(scalar_to_tile(a), scalar_to_tile(b));
@@ -536,14 +559,13 @@ pub mod qwen4_qsa_kernels {
         k_norm: &Tensor<f32, { [-1] }>,
         iq_norm: &Tensor<f32, { [-1] }>,
         inv_freq: &Tensor<f32, { [-1] }>,
-        pos0: f32,
-        t_len: f32,
+        step: &Tensor<i32, { [-1] }>,
         max_seq: i32,
         zero: i32,
     ) {
-        // f32 so lengths don't each JIT their own copy (`hint_free`).
-        let pos0: i32 = convert_scalar(pos0);
-        let t_len: i32 = convert_scalar(t_len);
+        // `StepParams` words 0 (pos0) and 1 (t).
+        let pos0: i32 = sp_get(step, 0i32);
+        let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let tb: i32 = pid.0;
         // `+ zero` (a runtime 0): the y grid spans q_out, the cache and
@@ -680,11 +702,10 @@ pub mod qwen4_qsa_kernels {
         idx: &Tensor<f32, { [-1, -1] }>,
         ik_norm: &Tensor<f32, { [-1] }>,
         inv_freq: &Tensor<f32, { [-1] }>,
-        pos0: f32,
-        t_len: f32,
+        step: &Tensor<i32, { [-1] }>,
     ) {
-        let pos0: i32 = convert_scalar(pos0);
-        let t_len: i32 = convert_scalar(t_len);
+        let pos0: i32 = sp_get(step, 0i32);
+        let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let cb: i32 = pid.0;
         let g_first: i32 = pos0 / 4i32;
@@ -752,17 +773,19 @@ pub mod qwen4_qsa_kernels {
         scores: &Tensor<f32, { [-1, -1] }>,
         iq: &Tensor<f16, { [-1, -1] }>,
         pooled: &Tensor<f16, { [-1, -1] }>,
-        pos0: f32,
+        step: &Tensor<i32, { [-1] }>,
         row0: f32,
     ) {
-        let pos0: i32 = convert_scalar(pos0);
+        let pos0: i32 = sp_get(step, 0i32);
         let row0: i32 = convert_scalar(row0);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let tb: i32 = pid.0;
         let j: i32 = pid.1;
         let t0: i32 = row0 + tb * BT;
         let nvis_hi: i32 = (pos0 + t0 + BT) / 4i32;
-        if j * BN < nvis_hi {
+        // Rows that see <= 512 groups select all of them (`qsa_topk`
+        // ignores their scores), so a block whose last row does is skipped.
+        if nvis_hi > 512i32 && j * BN < nvis_hi {
             let q: Tile<f16, { [BT, 512] }> = iq.partition(const_shape![BT, 512]).load([row0 / BT + tb, 0i32]);
             let q: Tile<f16, { [BM, 128] }> = q.reshape(const_shape![BM, 128]);
             let k: Tile<f16, { [BN, 128] }> = pooled.partition(const_shape![BN, 128]).load([j, 0i32]);
@@ -781,15 +804,20 @@ pub mod qwen4_qsa_kernels {
     /// (scores are >= 0, so the bits order like the values; −0 → 0) for
     /// groups `< n_vis`, −1 for the rest.
     fn topk_keys<const BN: i32>(scores: &Tensor<f32, { [-1, -1] }>, r: i32, jc: i32, n_vis: i32) -> Tile<i32, { [BN] }> {
-        let x: Tile<f32, { [1, BN] }> = scores.partition(const_shape![1, BN]).load([r, jc]);
-        let x1: Tile<f32, { [BN] }> = x.reshape(const_shape![BN]);
-        let xi: Tile<i32, { [BN] }> = bitcast(x1);
         let zero: Tile<i32, { [BN] }> = constant(0i32, const_shape![BN]);
         let neg1: Tile<i32, { [BN] }> = constant(-1i32, const_shape![BN]);
         let lane: Tile<i32, { [BN] }> = iota(const_shape![BN]);
         let gid: Tile<i32, { [BN] }> = lane + broadcast_scalar(jc * BN, const_shape![BN]);
         let ok: Tile<bool, { [BN] }> = lt_tile(gid, broadcast_scalar(n_vis, const_shape![BN]));
-        let pos: Tile<i32, { [BN] }> = max_tile(xi, zero);
+        let mut pos: Tile<i32, { [BN] }> = zero;
+        // <= 512 visible groups: all are selected, scores not read (and not
+        // computed: `qsa_scores` skips such rows).
+        if n_vis > 512i32 {
+            let x: Tile<f32, { [1, BN] }> = scores.partition(const_shape![1, BN]).load([r, jc]);
+            let x1: Tile<f32, { [BN] }> = x.reshape(const_shape![BN]);
+            let xi: Tile<i32, { [BN] }> = bitcast(x1);
+            pos = max_tile(xi, zero);
+        }
         select(ok, pos, neg1)
     }
 
@@ -803,10 +831,10 @@ pub mod qwen4_qsa_kernels {
     unsafe fn qsa_topk<const BN: i32>(
         sel: &Tensor<i32, { [-1, -1] }>,
         scores: &Tensor<f32, { [-1, -1] }>,
-        pos0: f32,
+        step: &Tensor<i32, { [-1] }>,
         row0: f32,
     ) {
-        let pos0: i32 = convert_scalar(pos0);
+        let pos0: i32 = sp_get(step, 0i32);
         let row0: i32 = convert_scalar(row0);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let r: i32 = pid.0;
@@ -915,12 +943,12 @@ pub mod qwen4_qsa_kernels {
         vc: &Tensor<f16, { [-1, -1, -1] }>,
         sel: &Tensor<i32, { [-1, -1] }>,
         proj: &Tensor<f32, { [-1, -1] }>,
-        pos0: f32,
+        step: &Tensor<i32, { [-1] }>,
         max_seq: i32,
         dense: i32,
         splits: i32,
     ) {
-        let pos0: i32 = convert_scalar(pos0);
+        let pos0: i32 = sp_get(step, 0i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let kvh: i32 = pid.1;

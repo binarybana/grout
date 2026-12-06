@@ -24,7 +24,7 @@ use super::config::{
 };
 use super::dense::linear_q8;
 use super::weights::GdnWeights;
-use super::{Alloc, D, hint_free, nbytes};
+use super::{Alloc, D, nbytes};
 use anyhow::{Result, anyhow, ensure};
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
@@ -36,6 +36,12 @@ use std::sync::Arc;
 #[cutile::module]
 pub mod qwen4_gdn_kernels {
     use cutile::core::*;
+
+    /// Word `i` of the `StepParams` buffer (`super::super::StepParams`).
+    fn sp_get(sp: &Tensor<i32, { [-1] }>, i: i32) -> i32 {
+        let v: Tile<i32, { [1] }> = sp.partition(const_shape![1]).load([i]);
+        tile_to_scalar(v.reshape(const_shape![]))
+    }
 
     /// Causal depthwise conv (k = 4, lag-major weights) + silu over one
     /// 128-channel head of the qkv channels, l2norm on q / k heads (q also
@@ -66,10 +72,10 @@ pub mod qwen4_gdn_kernels {
         eps: f32,
         q_scale: f32,
         c0: i32,
-        t_len: f32,
+        step: &Tensor<i32, { [-1] }>,
     ) {
-        // f32 so lengths don't each JIT their own copy (`hint_free`).
-        let t_len: i32 = convert_scalar(t_len);
+        // Chunk length from `StepParams.t` (word 1).
+        let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         // `c0` is 0: a runtime offset keeps the launch check from demanding
@@ -165,9 +171,9 @@ pub mod qwen4_gdn_kernels {
         k_tile: i32,
         v_tile0: i32,
         nvc: i32,
-        t_len: f32,
+        step: &Tensor<i32, { [-1] }>,
     ) {
-        let t_len: i32 = convert_scalar(t_len);
+        let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let j: i32 = pid.0;
         let c: i32 = pid.1;
@@ -340,11 +346,13 @@ fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Err
 }
 
 /// `y = GDN(m)` for rows `< t`: `m` `[>= t, HIDDEN]` f16, `y` `[>= t,
-/// HIDDEN]` f32. Advances `st` by `t` tokens.
+/// HIDDEN]` f32. Advances `st` by `t` tokens. `sp` is the `StepParams`
+/// buffer (`super::StepBuf`), holding `t` in word `SP_T`.
 pub fn gdn_block(
     ctx: &ExecutionContext,
     w: &GdnWeights,
     m: &Tensor<f16>,
+    sp: &Tensor<i32>,
     t: usize,
     st: &mut GdnState,
     sc: &GdnScratch,
@@ -354,7 +362,7 @@ pub fn gdn_block(
         return Ok(());
     }
     linear_q8(ctx, &w.proj, m, t, &sc.proj)?;
-    gdn_core(ctx, w.into(), &sc.proj, t, st, sc)?;
+    gdn_core(ctx, w.into(), &sc.proj, sp, t, st, sc)?;
     linear_q8(ctx, &w.out_proj, &sc.o16, t, y)
 }
 
@@ -362,11 +370,13 @@ pub fn gdn_block(
 /// GDN_PROJ_ROWS]` f32 (q | k | v | z | b | a, pre-conv) → `sc.o16` rows
 /// `< t` (the gated-normed scan output, `out_proj`'s input). Advances `st`
 /// by `t` tokens (flips `cur`). Also leaves `sc.qkv`, `sc.beta`, `sc.g` and
-/// `sc.o` for rows `< t`.
+/// `sc.o` for rows `< t`. The kernels read the chunk length from `sp`
+/// (`StepParams.t`, which must equal `t`); `t` sizes the grids.
 pub fn gdn_core(
     ctx: &ExecutionContext,
     w: GdnCoreWeights<'_>,
     proj: &Tensor<f32>,
+    sp: &Tensor<i32>,
     t: usize,
     st: &mut GdnState,
     sc: &GdnScratch,
@@ -397,7 +407,7 @@ pub fn gdn_core(
             1e-6f32,
             1.0 / (GDN_DK as f32).sqrt(),
             0,
-            hint_free(t),
+            sp,
         )
         .grid((t as u32, nqkv as u32 + 1, 1))
         .execute(ctx)
@@ -415,7 +425,7 @@ pub fn gdn_core(
             GDN_QK_HEADS as i32,
             (GDN_V0 / SCAN_BV) as i32,
             nvc as i32,
-            hint_free(t),
+            sp,
         )
         .generics(vec![SCAN_BV.to_string()])
         .grid((GDN_V_HEADS as u32, nvc as u32, 1))

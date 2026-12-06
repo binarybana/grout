@@ -29,7 +29,7 @@
 
 use super::config::{HC, HIDDEN, PLE_CONV, PLE_DIL, PLE_DIM, RESID, RMS_EPS};
 use super::weights::PleWeights;
-use super::{Alloc, D, dense, dptr, hint_free, nbytes};
+use super::{Alloc, D, dense, dptr, nbytes};
 use anyhow::{Result, anyhow, ensure};
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
@@ -41,6 +41,12 @@ use std::sync::Arc;
 #[cutile::module]
 pub mod qwen4_ple_kernels {
     use cutile::core::*;
+
+    /// Word `i` of the `StepParams` buffer (`super::super::StepParams`).
+    fn sp_get(sp: &Tensor<i32, { [-1] }>, i: i32) -> i32 {
+        let v: Tile<i32, { [1] }> = sp.partition(const_shape![1]).load([i]);
+        tile_to_scalar(v.reshape(const_shape![]))
+    }
 
     /// `1 / (1 + exp(-x))`.
     fn sigmoid<const N: i32>(x: Tile<f32, { [1, N] }>) -> Tile<f32, { [1, N] }> {
@@ -176,10 +182,10 @@ pub mod qwen4_ple_kernels {
         new_hist: &Tensor<f32, { [-1, -1] }>,
         scale: f32,
         nc: i32,
-        t_len: f32,
+        step: &Tensor<i32, { [-1] }>,
     ) {
-        // f32 so lengths don't each JIT their own copy (`hint_free`).
-        let t_len: i32 = convert_scalar(t_len);
+        // Chunk length from `StepParams.t` (word 1).
+        let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;
@@ -310,11 +316,12 @@ pub fn ple_block(
     x_out: &Tensor<f32>,
     emb_fp8: &Tensor<u8>,
     scale: f32,
+    sp: &Tensor<i32>,
     t: usize,
     st: &mut PleState,
     sc: &PleScratch,
 ) -> Result<()> {
-    ple_block_with(ctx, w, x_in, x_out, emb_fp8, scale, t, st, sc, dense::linear_f16)
+    ple_block_with(ctx, w, x_in, x_out, emb_fp8, scale, sp, t, st, sc, dense::linear_f16)
 }
 
 /// `ple_block` with the f16 projection supplied by the caller (signature of
@@ -328,6 +335,7 @@ pub fn ple_block_with<P>(
     x_out: &Tensor<f32>,
     emb_fp8: &Tensor<u8>,
     scale: f32,
+    sp: &Tensor<i32>,
     t: usize,
     st: &mut PleState,
     sc: &PleScratch,
@@ -340,7 +348,7 @@ where
     ple_dequant_rows(ctx, emb_fp8, t, &sc.emb)?;
     proj(ctx, &w.key, RESID, &sc.emb, t, &sc.key)?;
     proj(ctx, &w.value, HIDDEN, &sc.emb, t, &sc.val)?;
-    ple_post(ctx, w, x_in, x_out, scale, t, st, sc)
+    ple_post(ctx, w, x_in, x_out, scale, sp, t, st, sc)
 }
 
 /// Raw e4m3 bytes `emb_fp8` `[>= t, 2048]` → `emb` f16 (unscaled), rows `< t`.
@@ -365,6 +373,7 @@ pub fn ple_dequant_rows(ctx: &ExecutionContext, emb_fp8: &Tensor<u8>, t: usize, 
 /// The PLE block after its projections: `sc.key` / `sc.val` hold
 /// `key_proj(fp8)` / `value_proj(fp8)` (unscaled) for rows `< t`. Reads
 /// `st.hist[st.cur]`, writes `st.hist[st.cur ^ 1]` and flips `st.cur`.
+/// `sp`: the `StepParams` buffer (`t` in word `SP_T`, read by `ple_conv`).
 #[allow(clippy::too_many_arguments)]
 pub fn ple_post(
     ctx: &ExecutionContext,
@@ -372,6 +381,7 @@ pub fn ple_post(
     x_in: &Tensor<f32>,
     x_out: &Tensor<f32>,
     scale: f32,
+    sp: &Tensor<i32>,
     t: usize,
     st: &mut PleState,
     sc: &PleScratch,
@@ -397,7 +407,7 @@ pub fn ple_post(
     .map_err(kerr("ple_gate"))?;
     let (old, new) = (&*st.hist[st.cur], &*st.hist[st.cur ^ 1]);
     unsafe {
-        ple_conv(x_out, x_in, &*sc.gvn, old, &*w.conv, &*sc.val, &*sc.s, new, scale, NC as i32, hint_free(t))
+        ple_conv(x_out, x_in, &*sc.gvn, old, &*w.conv, &*sc.val, &*sc.s, new, scale, NC as i32, sp)
             .generics(vec![CH.to_string()])
             .grid((t as u32, (RESID / CH) as u32, 1))
             .execute(ctx)

@@ -311,3 +311,27 @@ video, batching revisit.
 
 Reuse sources: `oxide-kernels/src/{gemv,verify,moe_mma}.rs`, `src/inkling/{draft_policy,ngram,dspark_kernels,kernels}.rs`,
 `benchmarks/src/bin/inkling_bench.rs`.
+
+## Interface changes (Phase N)
+
+1. **`StepParams` (lead, 2026-12-05; `src/qwen4/mod.rs`, change `wywxyzkw`).** 32 i32 words in one device tensor per
+   engine (`qwen4::StepBuf { dev: D<i32> }`; f32 fields as bits; `SP_*` = word indices). Words: 0 `pos0`, 1 `t`,
+   2 `count = pos0 + t`, 3 `parity` (ping-pong `cur` of every state; informational: until slot rings the engine
+   captures one graph per parity), 4 `gdn_slot`, 5 `conv_len`, 6 `ple_len`, 7 `qsa_tail`, 8 `accepted` (4-8 reserved
+   for Phase S rings / device commit), 9 `token` (last device-sampled token, −1 none), 10/11 `seed_lo/hi`, 12 `flags`
+   (bit 0 sample, bit 1 presence), 13 `top_k`, 14 `temp`, 15 `top_p`, 16 `min_p`, 17 `presence` (f32 bits), 18-31
+   reserved (Phase S). Kernels take `step: &Tensor<i32, { [-1] }>` and read a word with a `[1]` partition load
+   (`sp_get(step, i)` helper in each module). The host writes it (`StepBuf::set` / `set_chunk`, stream-ordered,
+   pageable source) before every eager chunk; the decode graph advances `pos0`/`count`/`parity` on the device.
+   - Block signatures gained `sp: &Tensor<i32>` (before `t` / `pos0`): `gdn_block(ctx, w, m, sp, t, st, sc, y)`,
+     `gdn_core(ctx, w, proj, sp, t, st, sc)`, `ple_block(.., scale, sp, t, st, sc)`, `ple_block_with`, `ple_post`,
+     `qsa_block(ctx, w, m, sp, pos0, t, cache, sc, y)`, `qsa_core(ctx, n, sp, pos0, t, cache, sc, sel)`,
+     `qsa_prep_launch`, `qsa_select`, `qsa_scores_launch`, `qsa_attend_launch` (all `(ctx, [n,] sp, pos0, ..)`). Host
+     `pos0`/`t` still size grids and check caches; kernels read `pos0`/`t` from `sp` only (`row0` of the QSA score
+     sub-blocks stays an f32 scalar). Tests: `StepBuf::temp(stream, pos0, t)`.
+   - HC, MoE, dense, embed take no step scalars (T=1 grids are fixed).
+   - QSA: chunks of `t <= SPLIT_T_MAX` (decode, verify) always run the sparse chain; the score grid covers every
+     group of `max_seq` and `qsa_scores` skips blocks whose rows see ≤ 512 groups, `qsa_topk` selects all of them
+     without reading scores. Decode launches are position independent (one graph across 2051 tokens). Prefill chunks
+     keep the dense path at ≤ 512 groups (bit-identical prefill).
+

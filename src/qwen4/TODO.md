@@ -262,3 +262,25 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   tokens in the caches and the next turn re-prefills; (3) `tool_choice` other than "none" is not enforced; (4)
   images/video/audio parts are rejected (text-only); (5) the `anti_injection` prompt is encoded as text (goldens) but
   greedy output didn't echo it — model behaviour, not a server issue.
+
+### Lead, Phase N (2026-12-05)
+- **Baseline (change `oyqmuzol`, `qwen4_bench`, eager, RTX 5090, other agents' builds running):** tg128 156.4 ± 2.5
+  (d0), 154.4 ± 4.9 (d4096), 153.8 ± 1.4 (d32768) t/s; pp2048 6,666 ± 200, pp16384 6,466 ± 37 (d0); at d4096 6,293 /
+  6,295; at d32768 5,972 / 5,939. nsys (tg64 at d4096): **1,054 kernels/token**, GPU busy 5.52 ms/token, step span
+  7.27 ms/token (137 t/s under nsys); gemv_q8 323/token = 2.81 ms, MoE up/down GEMV 0.85 ms, QSA prep+pool 0.43 ms
+  (18-23 µs per call at T=1, unexpectedly slow: a B/N.6 item), HC glue (norm/act/mix/inject) 0.49 ms, cuBLAS f16
+  gemvx (router/indexer) 50/token 0.14 ms, PLE cuBLAS 2/token. Baseline binaries: `~/.cache/grout-q4/baseline/`
+  (`qwen4_bench`, `qwen4_kld`, `grout`), workspace `../grout-q4-base`.
+- **`StepParams` published (change `wywxyzkw`, on `nyqmrqzn` → `oyqmuzol` → merge `wuqmpmqq` of `tlktosll` +
+  `xsrknmsk`).** Spec: `src/qwen4/mod.rs` (`StepParams`, `StepBuf`, `SP_*`) and PLAN_NEXT "Interface changes (Phase
+  N)" §1. 32 i32 words: 0 pos0, 1 t, 2 count, 3 parity, 4 gdn_slot, 5 conv_len, 6 ple_len, 7 qsa_tail, 8 accepted
+  (4-8 Phase S), 9 token, 10/11 seed, 12 flags, 13 top_k, 14-17 temp/top_p/min_p/presence (f32 bits), 18-31
+  reserved. Kernels take `step: &Tensor<i32, { [-1] }>` (`sp_get(step, i)`); block fns take `sp: &Tensor<i32>`
+  before `t`/`pos0` (`gdn_block(ctx, w, m, sp, t, ..)`, `gdn_core(ctx, w, proj, sp, t, ..)`, `ple_*(.., scale, sp,
+  t, ..)`, `qsa_*(ctx, [n,] sp, pos0, t, ..)`); tests use `StepBuf::temp(stream, pos0, t)`. Ping-pong `cur` stays
+  host-side for now (graphs per parity). QSA decode (t ≤ 4) always sparse with select-all early-outs.
+  Gates: all qwen4 tests (incl. ignored G2/G3 and `cargo test --lib` 68) pass; prefill KL bit-identical to baseline
+  (4K wt2/code, 16K wt2: 1.217e-2 / 9.101e-3 / 1.206e-2); decode (from 1536, 1024 steps, crosses 2051) wt2 9.42e-3 →
+  1.017e-2, code 3.43e-3 → 3.74e-3 (≤ ×1.10; medians 2.84e-3 → 3.00e-3, 6.4e-5 → 5.9e-5): the attend's key-tile
+  split differs from the dense path below 2051 tokens (same keys, different online-softmax order).
+

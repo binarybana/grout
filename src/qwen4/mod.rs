@@ -123,6 +123,139 @@ pub unsafe fn rows_view<T: cutile::DType>(t: &Tensor<T>, row0: usize, rows: usiz
     Arc::new(unsafe { Tensor::borrow_raw_parts(ptr, ctx, vec![rows as i32, cols as i32], vec![cols as i32, 1]) })
 }
 
+/// Per-step scalars in device memory (PLAN_NEXT §N.1.1), read by every
+/// kernel that depends on the chunk's position or length, so a captured CUDA
+/// graph does not bake them in and the device can advance them itself.
+///
+/// Layout: `SP_WORDS` i32 words (f32 fields are stored as their bits), one
+/// `[SP_WORDS]` i32 device tensor per engine ([`StepBuf`]). Kernels take it
+/// as `sp: &Tensor<i32, { [-1] }>` and read word `i` with a `[1]` partition
+/// load. Words (`SP_*` constants are the indices):
+///
+/// | word | name | meaning |
+/// |---:|---|---|
+/// | 0 | `pos0` | first position of the step's rows (= tokens in the caches before it) |
+/// | 1 | `t` | rows in the step (1 for decode, `k + 1` for a verify) |
+/// | 2 | `count` | `pos0 + t` (tokens in the caches after the step) |
+/// | 3 | `parity` | ping-pong `cur` of every state (read `cur`, write `cur ^ 1`); informational until slot rings: the engine captures one graph per parity |
+/// | 4 | `gdn_slot` | Phase S: GDN state slot read by row 0 (slot ring; agent A) |
+/// | 5 | `conv_len` | Phase S: valid rows of the position-indexed GDN conv ring |
+/// | 6 | `ple_len` | Phase S: valid rows of the PLE `gvn` history ring |
+/// | 7 | `qsa_tail` | Phase S: valid rows of the QSA `ik_tail` ring |
+/// | 8 | `accepted` | Phase S: rows of the last verify accepted on the device (commit) |
+/// | 9 | `token` | token chosen by the last step's device sampling (`-1` = none) |
+/// | 10 | `seed_lo` | sampling seed, low 32 bits (noise = hash(seed, position, token)) |
+/// | 11 | `seed_hi` | sampling seed, high 32 bits |
+/// | 12 | `flags` | bit 0: sample (else argmax), bit 1: presence penalty on |
+/// | 13 | `top_k` | top-k (≤ `SAMPLE_K_MAX`; 0 = `SAMPLE_K_MAX`) |
+/// | 14 | `temp` | f32 bits: temperature |
+/// | 15 | `top_p` | f32 bits: nucleus mass (1 = off) |
+/// | 16 | `min_p` | f32 bits: min-p (0 = off) |
+/// | 17 | `presence` | f32 bits: presence penalty |
+/// | 18..32 | – | reserved (Phase S: per-row accept / draft fields) |
+///
+/// The host writes the whole struct (stream-ordered, pageable source) before
+/// every eager chunk; the decode graph's last kernel advances `pos0` /
+/// `count` / `parity` by `t` on the device.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepParams {
+    pub pos0: i32,
+    pub t: i32,
+    pub count: i32,
+    pub parity: i32,
+    pub gdn_slot: i32,
+    pub conv_len: i32,
+    pub ple_len: i32,
+    pub qsa_tail: i32,
+    pub accepted: i32,
+    pub token: i32,
+    pub seed_lo: u32,
+    pub seed_hi: u32,
+    pub flags: u32,
+    pub top_k: i32,
+    pub temp: f32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub presence: f32,
+    pub reserved: [i32; SP_WORDS - 18],
+}
+
+pub const SP_WORDS: usize = 32;
+pub const SP_POS0: usize = 0;
+pub const SP_T: usize = 1;
+pub const SP_COUNT: usize = 2;
+pub const SP_PARITY: usize = 3;
+pub const SP_GDN_SLOT: usize = 4;
+pub const SP_CONV_LEN: usize = 5;
+pub const SP_PLE_LEN: usize = 6;
+pub const SP_QSA_TAIL: usize = 7;
+pub const SP_ACCEPTED: usize = 8;
+pub const SP_TOKEN: usize = 9;
+pub const SP_SEED_LO: usize = 10;
+pub const SP_SEED_HI: usize = 11;
+pub const SP_FLAGS: usize = 12;
+pub const SP_TOP_K: usize = 13;
+pub const SP_TEMP: usize = 14;
+pub const SP_TOP_P: usize = 15;
+pub const SP_MIN_P: usize = 16;
+pub const SP_PRESENCE: usize = 17;
+/// `flags` bits.
+pub const SP_FLAG_SAMPLE: u32 = 1;
+pub const SP_FLAG_PRESENCE: u32 = 2;
+const _: () = assert!(size_of::<StepParams>() == SP_WORDS * 4);
+
+impl StepParams {
+    /// A chunk of `t` rows at `pos0` (sampling fields zero).
+    pub fn chunk(pos0: usize, t: usize) -> Self {
+        Self { pos0: pos0 as i32, t: t as i32, count: (pos0 + t) as i32, token: -1, ..Default::default() }
+    }
+
+    pub fn words(&self) -> [i32; SP_WORDS] {
+        // SAFETY: repr(C), 32 four-byte fields, no padding (asserted above).
+        unsafe { std::mem::transmute(*self) }
+    }
+}
+
+/// The engine's device copy of [`StepParams`].
+pub struct StepBuf {
+    /// `[SP_WORDS]` i32.
+    pub dev: D<i32>,
+}
+
+impl StepBuf {
+    pub fn new(stream: &Arc<Stream>) -> Result<Self> {
+        Ok(Self { dev: Alloc::new(stream).zeros(&[SP_WORDS])? })
+    }
+
+    pub fn bytes() -> usize {
+        nbytes::<i32>(SP_WORDS)
+    }
+
+    /// Stream-ordered upload of `p`. The source is pageable, so the copy
+    /// stages it before returning (safe to call back to back; not inside a
+    /// graph capture).
+    pub fn set(&self, stream: &Arc<Stream>, p: &StepParams) -> Result<()> {
+        let w = p.words();
+        // SAFETY: `dev` holds SP_WORDS i32; pageable source staged by the driver.
+        unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&self.dev), w.as_ptr(), SP_WORDS, stream) }
+            .map_err(|e| anyhow!("StepParams H2D failed: {e:?}"))
+    }
+
+    /// A new buffer holding `StepParams::chunk(pos0, t)` (tests, standalone
+    /// block calls; keep it alive until the stream has passed its users).
+    pub fn temp(stream: &Arc<Stream>, pos0: usize, t: usize) -> Result<Self> {
+        let b = Self::new(stream)?;
+        b.set_chunk(stream, pos0, t)?;
+        Ok(b)
+    }
+
+    /// `set(StepParams::chunk(pos0, t))`.
+    pub fn set_chunk(&self, stream: &Arc<Stream>, pos0: usize, t: usize) -> Result<()> {
+        self.set(stream, &StepParams::chunk(pos0, t))
+    }
+}
+
 /// `anyhow` error for a stub that a workstream has not implemented yet.
 #[macro_export]
 macro_rules! qwen4_todo {
