@@ -567,8 +567,26 @@ impl QwenTokenizer {
             .filter_map(|t| Some((t.get("content")?.as_str()?.to_string(), t.get("id")?.as_u64()? as u32)))
             .collect();
         added.clear();
-        specials.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        specials.sort_by_key(|(s, id)| (std::cmp::Reverse(s.len()), *id));
         let text = Tokenizer::from_bytes(serde_json::to_vec(&v)?).map_err(|e| anyhow!("{e}"))?;
+        Ok(Self { text, specials, cache: Mutex::new(HashMap::new()) })
+    }
+
+    /// [`Self::from_json`] without parsing the JSON again: the data tokenizer
+    /// is `full`'s pipeline (model, normalizer, pre-tokenizer, post-processor,
+    /// decoder) without its added tokens, which become the scaffold
+    /// specials. The server derives it from the engine's tokenizer.
+    pub fn from_tokenizer(full: &Tokenizer) -> Result<Self> {
+        let mut specials: Vec<(String, u32)> =
+            full.get_added_tokens_decoder().into_iter().map(|(id, t)| (t.content, id)).collect();
+        specials.sort_by_key(|(s, id)| (std::cmp::Reverse(s.len()), *id));
+        let mut text = Tokenizer::new(full.get_model().clone());
+        text.with_normalizer(full.get_normalizer().cloned())
+            .with_pre_tokenizer(full.get_pre_tokenizer().cloned())
+            .with_post_processor(full.get_post_processor().cloned())
+            .with_decoder(full.get_decoder().cloned())
+            .with_padding(full.get_padding().cloned());
+        text.with_truncation(full.get_truncation().cloned()).map_err(|e| anyhow!("{e}"))?;
         Ok(Self { text, specials, cache: Mutex::new(HashMap::new()) })
     }
 
@@ -647,6 +665,17 @@ mod tests {
         Some(QwenTokenizer::from_model_dir(&dir).unwrap())
     }
 
+    /// The tokenizer the server uses: derived from the full tokenizer
+    /// (`from_tokenizer`), which must match `from_model_dir` exactly.
+    pub(crate) fn derived_tokenizer() -> Option<QwenTokenizer> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hf_models/qwen4_35b_a3b_nvfp4");
+        let path = dir.join("tokenizer-compat/tokenizer.json");
+        if !path.exists() {
+            return None;
+        }
+        Some(QwenTokenizer::from_tokenizer(&Tokenizer::from_file(&path).unwrap()).unwrap())
+    }
+
     fn cases() -> Json {
         serde_json::from_str(include_str!("testdata/qwen4_chat_cases.json")).unwrap()
     }
@@ -657,6 +686,11 @@ mod tests {
     #[test]
     fn qwen4_chat_matches_reference() {
         let Some(tok) = tokenizer() else { return };
+        chat_matches_reference(&tok);
+        chat_matches_reference(&derived_tokenizer().unwrap());
+    }
+
+    fn chat_matches_reference(tok: &QwenTokenizer) {
         let cases = cases();
         for case in cases["chat"].as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
@@ -692,6 +726,13 @@ mod tests {
     #[test]
     fn qwen4_text_matches_tiktoken() {
         let Some(tok) = tokenizer() else { return };
+        text_matches_tiktoken(&tok);
+        let derived = derived_tokenizer().unwrap();
+        assert_eq!(derived.specials, tok.specials);
+        text_matches_tiktoken(&derived);
+    }
+
+    fn text_matches_tiktoken(tok: &QwenTokenizer) {
         let cases = cases();
         for case in cases["text"].as_array().unwrap() {
             let want: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();

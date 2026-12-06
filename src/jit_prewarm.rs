@@ -10,10 +10,11 @@
 //! [`record`] writes every specialization in cuTile's in-memory cache to a
 //! manifest. [`start`] reads it at the next startup and compiles every entry
 //! through the public `compile_from_context` on a thread pool, in the
-//! background, while the weights load. `InklingEngine::load` calls
-//! [`start`] (once per process; later calls are no-ops), and the engine
-//! records when it is dropped ([`RecordOnDrop`]); `grout-server` also
-//! records right after its warmup. Each entry is rebuilt
+//! background, while the weights load. `InklingEngine::load` and
+//! `Qwen4Engine::load` call [`start`] with their [`Model`] (once per
+//! process; later calls are no-ops), and the engine records when it is
+//! dropped ([`RecordOnDrop`]); `grout-server` also records right after its
+//! warmup and after any request that compiled something. Each entry is rebuilt
 //! into the same `TileFunctionKey` the generated launcher builds, so a later
 //! launch is an in-memory hit (or blocks on the slot if that compile is still
 //! running); the validator comes from the same compile, so launch checks are
@@ -21,16 +22,32 @@
 //! skipped (its key could never be looked up again), and the manifest is
 //! rewritten from the cache after warmup, so stale entries drop out.
 //!
-//! There is one manifest per source tree (crate root), at
-//! `~/.cache/grout/jit_manifest-<dir>-<hash>.json`: workspaces with different
-//! kernels used to share one file and mark each other's entries stale on
-//! every run. Keying on the crate root rather than on the kernels' source
-//! hashes keeps a workspace's still-valid entries (unchanged modules) across
-//! a kernel edit and keeps the file count bounded by the number of trees.
-//! Writers merge under an advisory lock and publish with an atomic rename.
+//! There is one manifest per source tree (crate root) and model, at
+//! `~/.cache/grout/jit_manifest-<dir>-<hash>-<model>.json`: workspaces with
+//! different kernels used to share one file and mark each other's entries
+//! stale on every run. Keying on the crate root rather than on the kernels'
+//! source hashes keeps a workspace's still-valid entries (unchanged modules)
+//! across a kernel edit and keeps the file count bounded by the number of
+//! trees. Keying on the model ([`Model`], passed to [`start`] by the engine
+//! that loads) keeps one model's startup from compiling the other's kernels:
+//! a process records every kernel it compiled into its model's file, so a
+//! kernel shared by both models (e.g. `inkling_kernels::gemv_q8`, which
+//! Qwen4 also launches) is in both files, and new kernels or variants (CUDA
+//! graph captures, new regimes) are picked up from the run that first
+//! launches them, with nothing listed by hand. Writers merge under an
+//! advisory lock and publish with an atomic rename.
+//!
+//! When a model has no manifest yet, the first start compiles a fallback
+//! instead: Qwen4 the checked-in seed `src/qwen4/jit_seed.json` (so a first
+//! ever start with an empty JIT cache compiles its kernels on the pool while
+//! the weights load instead of serially in the warmup; entries of an edited
+//! module are skipped by source hash; `scripts/qwen4_jit_seed.sh`
+//! regenerates it), Inkling the tree's pre-per-model manifest without its
+//! Qwen4 entries.
 //!
 //! `GROUT_JIT_PREWARM=0` disables both halves; `GROUT_JIT_PREWARM_THREADS`
-//! sets the pool size; `GROUT_JIT_MANIFEST` overrides the manifest path.
+//! sets the pool size; `GROUT_JIT_MANIFEST` overrides the manifest path (for
+//! every model); `GROUT_JIT_SEED=0` disables the fallback.
 
 use anyhow::{Result, anyhow};
 use cutile::cuda_async::device_operation::ExecutionContext;
@@ -79,12 +96,34 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 12] {
     ]
 }
 
+/// The engine a process loads; picks its manifest (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    Inkling,
+    Qwen4,
+}
+
+impl Model {
+    fn tag(self) -> &'static str {
+        match self {
+            Model::Inkling => "inkling",
+            Model::Qwen4 => "qwen4",
+        }
+    }
+}
+
+/// The model of the first [`start`] in this process.
+static MODEL: std::sync::OnceLock<Model> = std::sync::OnceLock::new();
+
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     version: u32,
     /// The crate root this manifest belongs to (informational).
     #[serde(default)]
     root: Option<String>,
+    /// Warmup steps whose kernels are all in `entries` (see [`has_warmed`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warmed: Vec<String>,
     entries: Vec<Entry>,
 }
 
@@ -246,11 +285,8 @@ fn cache_dir() -> Option<PathBuf> {
     Some(base.join("grout"))
 }
 
-/// `jit_manifest-<last dir component>-<FNV-1a of the crate root>.json`.
-fn manifest_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("GROUT_JIT_MANIFEST") {
-        return Some(PathBuf::from(p));
-    }
+/// `jit_manifest-<last dir component>-<FNV-1a of the crate root>`.
+fn tree_stem() -> String {
     let hash = ROOT
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
@@ -258,16 +294,58 @@ fn manifest_path() -> Option<PathBuf> {
         .file_name()
         .map(|n| n.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect())
         .unwrap_or_default();
-    Some(cache_dir()?.join(format!("jit_manifest-{name}-{:08x}.json", hash as u32)))
+    format!("jit_manifest-{name}-{:08x}", hash as u32)
 }
 
-/// The pre-per-tree manifest, read (never written) when this tree has none
-/// yet; its entries for other trees' kernels are skipped as stale.
-fn legacy_manifest_path() -> Option<PathBuf> {
-    if std::env::var_os("GROUT_JIT_MANIFEST").is_some() {
+/// `<tree stem>-<model>.json`, or `GROUT_JIT_MANIFEST`.
+fn manifest_path(model: Model) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("GROUT_JIT_MANIFEST") {
+        return Some(PathBuf::from(p));
+    }
+    Some(cache_dir()?.join(format!("{}-{}.json", tree_stem(), model.tag())))
+}
+
+/// The checked-in Qwen4 seed (see the module docs).
+const QWEN4_SEED: &str = include_str!("qwen4/jit_seed.json");
+
+/// What a model with no manifest file compiles and merges into its first
+/// recording: Qwen4's seed; for Inkling the tree's pre-per-model manifest
+/// minus its Qwen4 entries, else the pre-per-tree `jit_manifest.json` (both
+/// read, never written; other trees' kernels in it are skipped as stale).
+fn fallback(model: Model) -> Option<Manifest> {
+    if std::env::var("GROUT_JIT_SEED").is_ok_and(|v| v == "0") {
         return None;
     }
-    Some(cache_dir()?.join("jit_manifest.json"))
+    match model {
+        Model::Qwen4 => match serde_json::from_str::<Manifest>(QWEN4_SEED) {
+            Ok(m) if m.version == VERSION => Some(m),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("jit prewarm: ignoring unreadable Qwen4 seed: {e}");
+                None
+            }
+        },
+        Model::Inkling => {
+            if std::env::var_os("GROUT_JIT_MANIFEST").is_some() {
+                return None;
+            }
+            let dir = cache_dir()?;
+            let mut m = read_manifest(&dir.join(format!("{}.json", tree_stem())))
+                .or_else(|| read_manifest(&dir.join("jit_manifest.json")))?;
+            m.entries.retain(|e| !e.module.starts_with("qwen4_"));
+            m.warmed.clear();
+            Some(m)
+        }
+    }
+}
+
+/// The model's manifest, else its [`fallback`]; `true` if from the file.
+fn load_manifest(model: Model) -> Option<(Manifest, bool)> {
+    let path = manifest_path(model)?;
+    match read_manifest(&path) {
+        Some(m) => Some((m, true)),
+        None => fallback(model).map(|m| (m, false)),
+    }
 }
 
 fn read_manifest(path: &std::path::Path) -> Option<Manifest> {
@@ -304,11 +382,14 @@ impl FileLock {
 
 /// Writes every specialization in cuTile's in-memory cache to the manifest.
 /// Call once the process has compiled what a startup should prewarm.
+/// A no-op in a process that never called [`start`] (no model to file it
+/// under).
 pub fn record() -> Result<()> {
     if !enabled() {
         return Ok(());
     }
-    let path = manifest_path().ok_or_else(|| anyhow!("no manifest path (HOME unset)"))?;
+    let Some(&model) = MODEL.get() else { return Ok(()) };
+    let path = manifest_path(model).ok_or_else(|| anyhow!("no manifest path (HOME unset)"))?;
     let mut entries = Vec::new();
     // SAFETY: the predicate keeps every entry, so nothing is evicted and no
     // module can unload; this only enumerates the keys.
@@ -331,7 +412,22 @@ pub fn record() -> Result<()> {
     }
     let _lock = FileLock::acquire(&path)?;
     let table = modules();
-    let previous = read_manifest(&path).map_or_else(Vec::new, |m| m.entries);
+    // No file yet: merge the fallback this start compiled, so a run that
+    // compiled only part of it (no `--mtp`, a short CLI run) keeps the rest.
+    let (previous, from_file) = match read_manifest(&path) {
+        Some(m) => (m, true),
+        None => (fallback(model).unwrap_or(Manifest { version: VERSION, root: None, warmed: vec![], entries: vec![] }), false),
+    };
+    let mut warmed = previous.warmed;
+    let mut new_warm = false;
+    for w in WARMED.lock().unwrap().iter() {
+        if !warmed.contains(w) {
+            warmed.push(w.clone());
+            new_warm = true;
+        }
+    }
+    warmed.sort();
+    let previous = previous.entries;
     let mut seen: std::collections::HashSet<String> =
         entries.iter().filter_map(|e| serde_json::to_string(e).ok()).collect();
     let mut kept = std::collections::HashSet::new();
@@ -352,12 +448,12 @@ pub fn record() -> Result<()> {
         }
     }
     // Nothing new and nothing stale: leave the file alone.
-    if stale == 0 && kept.len() == seen.len() {
+    if from_file && stale == 0 && kept.len() == seen.len() && !new_warm {
         return Ok(());
     }
     entries.sort_by(|a, b| (&a.module, &a.function).cmp(&(&b.module, &b.function)));
     let n = entries.len();
-    let json = serde_json::to_vec(&Manifest { version: VERSION, root: Some(ROOT.to_string()), entries })?;
+    let json = serde_json::to_vec(&Manifest { version: VERSION, root: Some(ROOT.to_string()), warmed, entries })?;
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let tmp = path.with_extension(format!(
         "json.{}.{}.tmp",
@@ -419,22 +515,48 @@ static RUNNING: Mutex<Option<std::thread::JoinHandle<Result<Report>>>> = Mutex::
 /// next start doesn't report the same failure.
 static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static STARTED: std::sync::Once = std::sync::Once::new();
+/// The `warmed` list of the manifest [`start`] read.
+static LOADED_WARMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Warmup steps this process completed, written by the next [`record`].
+static WARMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Starts compiling the manifest's kernels in the background, once per
-/// process (later calls are no-ops). A no-op when disabled or when there is
-/// no manifest yet (the first run records one).
-pub fn start() {
-    STARTED.call_once(start_once);
+/// Starts compiling `model`'s manifest kernels in the background, once per
+/// process (later calls are no-ops; a process records under the model of its
+/// first call). A no-op when disabled or when there is no manifest and no
+/// fallback (the first run records one).
+pub fn start(model: Model) {
+    let _ = MODEL.set(model);
+    STARTED.call_once(|| start_once(model));
 }
 
-fn start_once() {
+/// Whether the manifest this process prewarmed says a run already did
+/// warmup step `step` (see [`mark_warmed`]) and recorded its kernels. A
+/// caller can skip that step when, in addition, the prewarm compiled every
+/// entry (no stale or failed ones) and the warmup so far compiled nothing:
+/// then the step's kernels are all compiled already.
+pub fn has_warmed(step: &str) -> bool {
+    LOADED_WARMED.lock().unwrap().iter().any(|w| w == step)
+}
+
+/// Notes that warmup step `step` ran; the next [`record`] writes it next to
+/// the kernels it compiled.
+pub fn mark_warmed(step: &str) {
+    let mut w = WARMED.lock().unwrap();
+    if !w.iter().any(|x| x == step) {
+        w.push(step.to_string());
+    }
+}
+
+fn start_once(model: Model) {
     if !enabled() {
         return;
     }
     crate::model::enable_jit_disk_cache();
-    let Some(path) = manifest_path() else { return };
-    let manifest = read_manifest(&path).or_else(|| read_manifest(&legacy_manifest_path()?));
-    let Some(manifest) = manifest else { return };
+    let Some((manifest, from_file)) = load_manifest(model) else { return };
+    if log_enabled() && !from_file {
+        eprintln!("jit prewarm: no {} manifest yet; compiling the fallback ({} entries)", model.tag(), manifest.entries.len());
+    }
+    *LOADED_WARMED.lock().unwrap() = manifest.warmed.clone();
     // Retain the primary context here, on the caller's thread, before the
     // pool starts: `InklingEngine::load` calls `Context::new(0)` right after
     // `start()`, and two threads retaining the primary context at once
@@ -570,5 +692,51 @@ mod tests {
             mods.iter().any(|m| m.0 == "vision_kernels"),
             "vision_kernels must be registered in the prewarm table"
         );
+    }
+
+    /// The Qwen4 seed parses and names only registered modules. Entries of a
+    /// module edited since the seed was generated are skipped at startup
+    /// (counted here, not failed: kernel work shouldn't break this test);
+    /// `qwen4_seed_is_current` is the strict check.
+    #[test]
+    fn qwen4_seed_parses() {
+        let m: Manifest = serde_json::from_str(QWEN4_SEED).expect("src/qwen4/jit_seed.json parses");
+        assert_eq!(m.version, VERSION);
+        assert!(!m.entries.is_empty());
+        let table = modules();
+        for e in &m.entries {
+            assert!(table.iter().any(|t| t.0 == e.module), "seed names unknown module {}", e.module);
+        }
+        let stale = m.entries.iter().filter(|e| !table.iter().any(|t| t.0 == e.module && t.2 == e.source_hash)).count();
+        if stale > 0 {
+            eprintln!("qwen4 JIT seed: {stale} of {} entries stale; regenerate with scripts/qwen4_jit_seed.sh", m.entries.len());
+        }
+    }
+
+    /// Strict: every seed entry matches the current module sources
+    /// (`cargo test --lib qwen4_seed_is_current -- --ignored`; regenerate
+    /// with `scripts/qwen4_jit_seed.sh`).
+    #[test]
+    #[ignore]
+    fn qwen4_seed_is_current() {
+        let m: Manifest = serde_json::from_str(QWEN4_SEED).unwrap();
+        let table = modules();
+        let stale: Vec<String> = m
+            .entries
+            .iter()
+            .filter(|e| !table.iter().any(|t| t.0 == e.module && t.2 == e.source_hash))
+            .map(|e| format!("{}::{}", e.module, e.function))
+            .collect();
+        assert!(stale.is_empty(), "stale seed entries (run scripts/qwen4_jit_seed.sh): {stale:?}");
+    }
+
+    #[test]
+    fn manifest_paths_are_per_model() {
+        if std::env::var_os("GROUT_JIT_MANIFEST").is_some() {
+            return;
+        }
+        let (i, q) = (manifest_path(Model::Inkling).unwrap(), manifest_path(Model::Qwen4).unwrap());
+        assert_ne!(i, q);
+        assert!(q.to_string_lossy().ends_with("-qwen4.json"), "{}", q.display());
     }
 }

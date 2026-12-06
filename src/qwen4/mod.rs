@@ -31,6 +31,7 @@ pub mod engine;
 pub mod engram;
 pub mod gdn;
 pub mod hc;
+pub mod memlog;
 pub mod moe;
 pub mod ple;
 pub mod qsa;

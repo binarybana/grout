@@ -58,7 +58,12 @@ pub const T_MAX: usize = 2048;
 pub const MAX_SEQ: usize = 32_768;
 /// Device memory kept free after every engine buffer: cuBLAS workspaces,
 /// cuTile modules, driver slack. `GROUT_QWEN4_RESERVE_MB` overrides.
-const RESERVE_MB: usize = 768;
+/// Measured (`GROUT_MEMLOG=1`, max_seq 131072, chunk 2048): everything
+/// allocated after the buffers is 278 MiB (warmup 130, then +148 on the
+/// first long prefill: cuBLAS at large shapes; nothing more over a 106K
+/// prefill + 4K decode or sampled requests; no transients in 10 Hz
+/// nvidia-smi); `feed_all_logits` adds 64 MiB. Reserve = 278 + 128.
+const RESERVE_MB: usize = 416;
 
 #[cutile::module]
 pub mod qwen4_engine_kernels {
@@ -394,24 +399,30 @@ impl Qwen4Engine {
     /// chunks of up to `t_max` (rounded up to whole 16-row tiles).
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
-        // Prewarms every module in `jit_prewarm::modules()` (Qwen4's
-        // included) from the last run's manifest.
-        crate::jit_prewarm::start();
+        // The tokenizer (13 MB of JSON, ~0.3 s) parses on its own thread,
+        // off the CUDA-init -> weight-stream critical path.
+        let tok_dir = model_dir.to_path_buf();
+        let tokenizer = std::thread::spawn(move || {
+            ["tokenizer-compat/tokenizer.json", "tokenizer.json"]
+                .iter()
+                .map(|f| tok_dir.join(f))
+                .find(|p| p.exists())
+                .context("no tokenizer-compat/tokenizer.json or tokenizer.json")
+                .and_then(|p| Tokenizer::from_file(&p).map_err(|e| anyhow!("{}: {e}", p.display())))
+        });
+        // Prewarms the kernels the last Qwen4 run of this tree recorded (or
+        // the checked-in seed), compiled while the weights load.
+        crate::jit_prewarm::start(crate::jit_prewarm::Model::Qwen4);
         ensure!(t_max > 0 && max_seq > 0, "t_max and max_seq must be positive");
         let t_max = t_max.next_multiple_of(16);
         let cfg = Qwen4Config::from_model_dir(model_dir)?;
-        let tokenizer = ["tokenizer-compat/tokenizer.json", "tokenizer.json"]
-            .iter()
-            .map(|f| model_dir.join(f))
-            .find(|p| p.exists())
-            .context("no tokenizer-compat/tokenizer.json or tokenizer.json")
-            .and_then(|p| Tokenizer::from_file(&p).map_err(|e| anyhow!("{}: {e}", p.display())))?;
 
         let device = Context::new(0).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
         let stream = device.new_stream().map_err(|e| anyhow!("stream creation failed: {e:?}"))?;
         let t0 = Instant::now();
         let w = weights::load(model_dir, &cfg, &stream)?;
         eprintln!("qwen4: weights loaded in {:.1}s ({:.2} GiB)", t0.elapsed().as_secs_f64(), gib(w.bytes));
+        let tokenizer = tokenizer.join().map_err(|_| anyhow!("tokenizer thread panicked"))??;
         let engram = EngramStore::open(model_dir, &cfg)?;
 
         // Fit check before allocating anything sized by max_seq.

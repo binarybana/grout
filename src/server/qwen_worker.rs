@@ -87,25 +87,60 @@ pub fn plan(history: &[u32], ids: Vec<u32>, last: Option<&LastReply>, im_end: u3
     Plan { ids, resume: 0, spliced: false }
 }
 
-/// Starts the engine thread and waits for the model to load and warm up.
-pub fn spawn(cfg: QwenWorkerConfig, tok: Arc<Tokenizer>, sp: QwenSpecial) -> Result<std_mpsc::Sender<QwenJob>> {
+/// The engine thread while it loads and warms up (see [`spawn`]).
+pub struct Pending {
+    tok_rx: std_mpsc::Receiver<Result<Arc<Tokenizer>>>,
+    ready_rx: std_mpsc::Receiver<Result<()>>,
+    job_tx: std_mpsc::Sender<QwenJob>,
+}
+
+impl Pending {
+    /// The engine's tokenizer (the server shares it rather than parsing the
+    /// 13 MB JSON again), once the weights are loaded; the warmup runs on.
+    pub fn tokenizer(&self) -> Result<Arc<Tokenizer>> {
+        self.tok_rx.recv().map_err(|_| anyhow!("engine thread exited during load"))?
+    }
+
+    /// Waits for the warmup; then jobs can be sent.
+    pub fn ready(self) -> Result<std_mpsc::Sender<QwenJob>> {
+        self.ready_rx.recv().map_err(|_| anyhow!("engine thread exited during warmup"))??;
+        Ok(self.job_tx)
+    }
+}
+
+/// Starts the engine thread: it loads the model (first thing the process
+/// does, so the CUDA context and the weight stream start at once) and warms
+/// up. The caller sets up the HTTP side meanwhile ([`Pending`]).
+pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
     let (job_tx, job_rx) = std_mpsc::channel::<QwenJob>();
+    let (tok_tx, tok_rx) = std_mpsc::channel::<Result<Arc<Tokenizer>>>();
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
     std::thread::Builder::new().name("qwen4-engine".into()).spawn(move || {
-        let mut engine = match load(&cfg) {
-            Ok(e) => {
-                let _ = ready_tx.send(Ok(()));
-                e
-            }
+        crate::qwen4::memlog::mark_start();
+        let loaded = Qwen4Engine::load(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk).and_then(|e| {
+            let tok = Arc::new(e.tokenizer().clone());
+            let sp = QwenSpecial::from_tokenizer(&tok)?;
+            Ok((e, tok, sp))
+        });
+        let (mut engine, tok, sp) = match loaded {
+            Ok(l) => l,
             Err(e) => {
-                let _ = ready_tx.send(Err(e));
+                let _ = tok_tx.send(Err(e));
                 return;
             }
         };
+        crate::qwen4::memlog::mark("loaded");
+        let _ = tok_tx.send(Ok(tok.clone()));
+        if let Err(e) = warmup(&mut engine, &cfg) {
+            let _ = ready_tx.send(Err(e));
+            return;
+        }
+        let _ = ready_tx.send(Ok(()));
         let mut worker = Worker { tok, sp, prefix_cache: cfg.prefix_cache, last: None };
         let mut jit_seen = cutile::tile_kernel::jit_compile_count();
         for job in job_rx {
             worker.run(&mut engine, job);
+            crate::qwen4::memlog::request(&format!("pos {}", engine.pos()));
             // Kernels first compiled by a request go into the prewarm
             // manifest now (the server usually dies by signal, so the
             // engine's record-on-drop never runs).
@@ -118,19 +153,22 @@ pub fn spawn(cfg: QwenWorkerConfig, tok: Arc<Tokenizer>, sp: QwenSpecial) -> Res
             }
         }
     })?;
-    ready_rx.recv().map_err(|_| anyhow!("engine thread exited during load"))??;
-    Ok(job_tx)
+    Ok(Pending { tok_rx, ready_rx, job_tx })
 }
 
-fn load(cfg: &QwenWorkerConfig) -> Result<Qwen4Engine> {
-    // `Qwen4Engine::load` starts the JIT prewarm (the kernels the last run
-    // recorded, compiled while the weights load).
-    let mut engine = Qwen4Engine::load(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk)?;
+/// Prefill lengths of the startup ladder (see [`warmup`]).
+const LADDER: [usize; 9] = [2, 7, 16, 17, 31, 32, 33, 100, 2100];
+
+fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig) -> Result<()> {
     let t0 = Instant::now();
     eprintln!("grout-server: warming up (JIT)...");
-    if let Some(r) = crate::jit_prewarm::wait() {
+    // `Qwen4Engine::load` started the JIT prewarm (the kernels the last run
+    // recorded, or the seed, compiled while the weights load).
+    let prewarm = crate::jit_prewarm::wait();
+    if let Some(r) = &prewarm {
         eprintln!("grout-server: JIT prewarm: {r} (waited {:.2}s)", t0.elapsed().as_secs_f64());
     }
+    let jit0 = cutile::tile_kernel::jit_compile_count();
     let mut log = WarmupLog::new();
     let ids = engine.encode(&engine.render_prompt("Hello", "high"))?;
     engine.set_sampling(None);
@@ -149,11 +187,27 @@ fn load(cfg: &QwenWorkerConfig) -> Result<Qwen4Engine> {
     let text = "The quick brown fox jumps over the lazy dog while the agent reads files. ".repeat(150);
     let filler = engine.encode(&text)?;
     let longest = (cfg.max_seq / 2).min(filler.len());
-    let ladder: Vec<usize> =
-        [2, 7, 16, 17, 31, 32, 33, 100, 2100].into_iter().filter(|&n| n <= longest && cfg.prefill_warmup).collect();
-    for &n in &ladder {
-        engine.generate_ids_streaming(&filler[..n], 2, |_| true)?;
-        log.mark(&format!("prefill t={n}"));
+    let ladder: Vec<usize> = LADDER.into_iter().filter(|&n| n <= longest && cfg.prefill_warmup).collect();
+    // The ladder only compiles kernels. Skip it (~0.5 s) when a run with this
+    // chunk size already did it and recorded its kernels, every manifest
+    // entry compiled (none stale: no kernel module changed since), and the
+    // generations above compiled nothing: then its kernels are all here.
+    // `GROUT_QWEN4_LADDER=1` always runs it.
+    let step = format!("qwen4 ladder t_max={} {ladder:?}", cfg.prefill_chunk.next_multiple_of(16));
+    let force = std::env::var("GROUT_QWEN4_LADDER").is_ok_and(|v| v == "1");
+    let compiled_nothing = cutile::tile_kernel::jit_compile_count() == jit0;
+    let all_prewarmed = prewarm.as_ref().is_some_and(|r| r.skipped == 0 && r.failed == 0);
+    let skip = !force && !ladder.is_empty() && compiled_nothing && all_prewarmed && crate::jit_prewarm::has_warmed(&step);
+    if skip {
+        log.note("prefill ladder skipped (all its kernels prewarmed)");
+    } else {
+        for &n in &ladder {
+            engine.generate_ids_streaming(&filler[..n], 2, |_| true)?;
+            log.mark(&format!("prefill t={n}"));
+        }
+        if !ladder.is_empty() {
+            crate::jit_prewarm::mark_warmed(&step);
+        }
     }
     engine.reset()?;
     if let Err(e) = crate::jit_prewarm::record() {
@@ -161,7 +215,18 @@ fn load(cfg: &QwenWorkerConfig) -> Result<Qwen4Engine> {
     }
     let free = crate::inkling::dspark::device_free().map_or(f64::NAN, |b| b as f64 / (1u64 << 30) as f64);
     eprintln!("grout-server: warm in {:.1}s ({free:.2} GiB of device memory free)", t0.elapsed().as_secs_f64());
-    Ok(engine)
+    let c = engine.config();
+    let state = c.num_gdn() * crate::qwen4::gdn::GdnState::bytes()
+        + c.num_qsa() * crate::qwen4::qsa::QsaCache::bytes(cfg.max_seq)
+        + crate::qwen4::ple::PleState::bytes();
+    let t = cfg.prefill_chunk.next_multiple_of(16);
+    let scratch = crate::qwen4::hc::HcScratch::bytes(t, cfg.max_seq)
+        + crate::qwen4::gdn::GdnScratch::bytes(t, cfg.max_seq)
+        + crate::qwen4::qsa::QsaScratch::bytes(t, cfg.max_seq)
+        + crate::qwen4::moe::MoeScratch::bytes(t, cfg.max_seq)
+        + crate::qwen4::ple::PleScratch::bytes(t, cfg.max_seq);
+    crate::qwen4::memlog::load_report(state, scratch);
+    Ok(())
 }
 
 /// Per-step warmup time and JIT compiles, printed when `GROUT_WARMUP_LOG=1`.
@@ -180,9 +245,19 @@ impl WarmupLog {
     fn mark(&mut self, what: &str) {
         if self.enabled {
             let jit = cutile::tile_kernel::jit_compile_count();
-            eprintln!("warmup {what:<14} {:7.2}s  jit +{}", self.last.elapsed().as_secs_f64(), jit - self.jit);
+            let mem = match crate::qwen4::memlog::enabled().then(crate::qwen4::memlog::free_mib).flatten() {
+                Some(f) => format!("  free {f:.0} MiB"),
+                None => String::new(),
+            };
+            eprintln!("warmup {what:<14} {:7.2}s  jit +{}{mem}", self.last.elapsed().as_secs_f64(), jit - self.jit);
             self.jit = jit;
             self.last = Instant::now();
+        }
+    }
+
+    fn note(&self, what: &str) {
+        if self.enabled {
+            eprintln!("warmup {what}");
         }
     }
 }
