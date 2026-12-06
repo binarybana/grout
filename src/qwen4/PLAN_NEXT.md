@@ -171,6 +171,8 @@ Acceptance ≥ 0.85/0.65 (depth 1/2, greedy, code); MTP greedy == plain greedy o
 `--mode verify` ≤ decode KL × 1.1; server 18-request geomean ≥ 1.3x plain; pi 18/18 at T=1. **USER CHECKPOINT S:**
 MTP default-on (Auto/`--mtp`/`--no-mtp`), hot-vocab size, NVFP4 vs Q8 MTP experts.
 
+> **Checkpoint S (user, 2026-12-06):** Gate S passed (TODO.md "Gate S"). MTP **on by default** (CLI + server, `--no-mtp` opt-out). Next: cheaper draft head + draft-cache memory (user: losing 2-4 points of draft acceptance is acceptable for worthwhile memory/speed savings), Phase P prefill, Phase V vision + F.2 snapshots. N-gram drafting not selected.
+
 ## P. Prefill. Target ≥ 10K t/s pp2048 @ d0, ≥ 7K @ 32K, ≥ 3K @ 256K
 Measured at the milestone: 5.9-8.0K t/s on 1.5-8K-token suffixes resumed at 1.6-45K cached tokens (server).
 0. Profile first (`qwen4_bench -p 2048 -n 0 -d 65536` under nsys). Rough per-2048-chunk estimates: GDN sequential scan
