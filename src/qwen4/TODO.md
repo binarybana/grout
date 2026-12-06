@@ -1108,3 +1108,43 @@ Run once on the combined stack (nvfp4+fp8 KV unless noted, RTX 5090, `~/.cache/g
   (with near-deterministic early tokens one prefix decided it).
 - Since `nnwtsnoo` every verify row is bit-identical to plain decode, so MTP output equals plain output and the
   policy's picks cannot change the text.
+
+### llama.cpp local baseline (2026-12-06)
+- GGUF: `unsloth/Qwen4-35B-A3B-GGUF` @ `85a51187`, UD-Q4_K_XL (shard 1 = 24.7 GB model + built-in MTP head; shard 2 =
+  11.5 GB IQ4_NL engram, mmap'd on CPU, lazy row reads), `/home/jason/src/hf_models/qwen4_35b_a3b_gguf/`. GGUF arch `qwen4exp`.
+- llama.cpp b13032 = `845648f8a0a74c018feeb2209df046b16cb7522a` (Qwen4 = PR #33626), CUDA 13.5, `120a-real`, Release,
+  `~/.cache/llama.cpp/src/build`. The mise (9544) and `~/src/llama_unsloth` (b12588) builds predate Qwen4.
+- Flags (Unsloth's): `-ngl 99 -fa on -lm mmap -lzm on -ot per_layer_token_embd=CPU`, b 2048 / ub 512, 8 threads, KV f16
+  unless noted. llama-bench, one gpu-run per process, desktop holding ~5.5 GiB of VRAM. Logs: `~/.cache/llama.cpp/bench/logs/`.
+
+| test | KV | llama.cpp t/s | grout t/s (Phase N gate) | grout/llama |
+|---|---|---:|---:|---:|
+| tg128 d0 | f16 | 211 steady (5-rep mean 204 ± 15; rep 1 cold 192) | 317.3 | 1.50x |
+| tg128 @ 4K | f16 | 205.5 ± 0.7 | 291.4 | 1.42x |
+| tg128 @ 32K | f16 | 196.2 ± 2.5 | 288.8 | 1.47x |
+| tg128 @ 32K | q8_0 | 170.8 ± 1.2 | | |
+| tg128 @ 64K | f16 | 186.0 ± 0.5 | | |
+| tg128 @ 128K | q8_0 | 120.7 ± 0.5 | 280.0 (f16) / 271.6 (nvfp4+fp8) | 2.3x |
+| tg128 @ 128K | f16 | OOM (needs ~0.3 GiB more with 5.5 GiB desktop) | 280.0 | |
+| pp2048 | f16 | 8,449 ± 68 | 9,611 (noisy) | ~1.14x |
+| pp16384 | f16 | 9,052 ± 276 | 9,510 (noisy) | ~1.05x |
+
+MTP (llama-server `--spec-type draft-mtp --spec-draft-n-max N`, `-c 32768 -np 1 --reasoning off`, greedy, 512 tokens,
+mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay):
+
+| n-max | code t/s | prose t/s | accept code / prose | Unsloth page |
+|---|---:|---:|---|---|
+| 0 | 204.9 | 202.8 | | 174.9 / 168.6 |
+| 1 | 270.9 | 239.0 | 0.94 / 0.66 | 224.0 / 205.3 |
+| 2 | 298.1 | 238.1 | 0.76 / 0.48 | |
+| 3 | 305.4 | 223.4 | 0.64 / 0.35 | 221.2 / 174.9 |
+
+- Current llama.cpp is ~20% faster than Unsloth's published 5090 numbers (their page gives no depth/prompt/commit).
+  Grout's plain-decode lead is 1.42-1.50x at <= 32K (not 1.65x vs 175) and 2.3x at 128K.
+- llama.cpp MTP n-max 3 on code (305) ~= grout plain d0 (317); grout MTP must beat ~305 code / ~239 prose.
+- llama.cpp decode falls 12% by 64K (f16); q8_0 KV costs 13% at 32K; 128K f16 does not fit next to a 5.5 GiB desktop.
+- VRAM: weights 22,724 MiB; KV f16 ~1.6 GiB per 64K (q8_0 ~0.85); RS 63 MiB; compute 526-572 MiB; whole-GPU peak
+  incl. desktop 29.1 GiB (d0) to 31.4 GiB (128K q8_0); server MTP @ 32K ctx 31.0 GiB.
+- Decode insensitive to host load (4K: 205.9 at load 11, 205.5 at ~5). One unexplained hang before weight upload at
+  d=64K (62 min, killed by coordinator); not reproducible, reruns took 28-32 s; runs now use a GPU-context watchdog.
+- llama.cpp prefill is steadier (±1-3%) than grout's pp numbers; its engram is IQ4_NL (11 GB) vs grout's FP8 (19 GiB).
