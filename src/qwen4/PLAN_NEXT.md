@@ -119,6 +119,8 @@ L2 (`cp.async.bulk.prefetch.L2`; Inkling +3%; 14 MB/layer of active experts fits
 tg128 ≥ 260 d0 / ≥ 230 @ 32K (ABBA vs start-of-phase build); KL (i)-(iii); greedy text unchanged on 5 prompts modulo
 near-ties. **USER CHECKPOINT N:** numbers vs llama.cpp, KV format decision (§K), whether to bake γ into weights.
 
+> **Checkpoint N (user, 2026-12-06):** N closed (317 t/s d0, 289 @32K, see TODO.md). KV default = NVFP4 K/V + fp8 indexer; lift the 256K auto cap after a 512K needle test. Phase S approved; GGUF baseline download approved.
+
 ## S. Phase S: speculative decoding (MTP/NEXTN). Target ≥ 1.35x plain on code/chat at T=0 (≥ 350 t/s), ≥ 1.2x prose T=1; never < 1.0x
 
 ### S.1 Model and memory
