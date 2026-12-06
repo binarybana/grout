@@ -4,25 +4,85 @@
 //! plus the query's own unfinished group. Owner: workstream B.
 //!
 //! `linear_q8(proj)`, `linear_f16(indexer)` → `qsa_prep` (q/k norm + RoPE,
-//! K/V write at `pos`, iq norm + RoPE, raw ik → tail, pooled key = rope(norm(
-//! mean of 4 raw ik)) at the group's first position for every group the
-//! chunk completes) → `qsa_scores` (groups `g < ⌊count_t/4⌋`, else −inf) →
-//! `qsa_topk` (512 per row, ascending group ids; all groups when ≤ 512) →
-//! `qsa_attend` (scale 1/16, online softmax, × σ(gate) → f16 `[T, 4096]`) →
+//! K/V write at `pos`, iq norm + RoPE) → `qsa_pool` (pooled key =
+//! rope(norm(mean of 4 raw ik)) at the group's first position for every
+//! group the chunk completes; raw ik of the unfinished group → tail) →
+//! `qsa_scores` (groups `g < ⌊count_t/4⌋`) → `qsa_topk` (512 per row,
+//! ascending group ids, −1 pads; all groups when ≤ 512) → `qsa_attend`
+//! (scale 1/16, online softmax, × σ(gate) → f16 `[T, 4096]`) →
 //! `linear_q8(o_proj)`. Up to 512 complete groups (≤ 2051 tokens) this is
-//! plain causal attention. A query that closes its group gets no tail and
-//! competes for its own group (reference behaviour; RESEARCH §12.3).
+//! plain causal attention, and a chunk whose last row sees ≤ 512 groups skips
+//! the indexer scores entirely ("dense"; identical result). A query that
+//! closes its group gets no tail and competes for its own group (reference
+//! behaviour; RESEARCH §12.3).
+//!
+//! Semantics checked against transformers `modeling_qwen4_moe.py`
+//! (`Qwen4MoeTextQSAIndexer`, `prepare_compression_groups`,
+//! `select_compression_indices`, `apply_rotary_pos_emb`):
+//! - RoPE pairs are NeoX `rotate_half` over the first 64 dims only (dims i
+//!   and i + 32, i < 32; `cos = cat(freqs, freqs)`); dims 64.. untouched. The
+//!   indexer query uses the same 64 dims of its 128.
+//! - Pooled key = `k_layernorm(mean_f32(raw ik of the 4 tokens))`, roped with
+//!   the cos/sin of the group's FIRST token (`cos_groups[:, :, 0]`).
+//! - Scores: f32 matmul of normed+roped iq with pooled keys, relu, sum over
+//!   the 4 heads, / √128. Visible: `g < count_t // 4`. `torch.topk` of
+//!   `min(512, groups)`; ties are unspecified there, here the lowest group
+//!   ids win. Scores are ≥ 0, so f32 bits order like the values.
+//! - Tail: `4·(count_t//4) ..= t` (empty when t closes a group).
+//!
+//! Kernels (one `#[cutile::module]`, `qwen4_qsa_kernels`):
+//! - `qsa_prep` grid (⌈T/16⌉, 22): 16 q heads | 2 kv heads (K norm+rope and V
+//!   scattered into the cache at `pos0 + t`) | 4 indexer heads.
+//! - `qsa_pool` grid (max(1, ⌈new groups/16⌉)): pooled keys of completed
+//!   groups, raw ik gathered from the chunk or the old tail; CTA 0 writes the
+//!   new tail (ping-pong).
+//! - `qsa_scores` grid (⌈rows/16⌉, ⌈groups/128⌉): `mma` [64 = 16 tokens × 4
+//!   heads, 128] × [128, 128 groups], relu, head sum. Rows run in sub-blocks
+//!   of `QsaScratch::scores` rows (≤ `SCORE_BUDGET` bytes), so the score
+//!   memory is bounded whatever `max_seq` is.
+//! - `qsa_topk` grid (rows): exact radix select of the 512th largest key (8
+//!   passes of 4 bits, 16 thresholds per pass), then an ordered compaction.
+//! - `qsa_attend` grid (T, 2, splits): one token × one kv head (8 q heads)
+//!   per CTA, 64 gathered keys per step (16 groups, or the tail), `S^T = K ·
+//!   Q^T` as `[64, 8]` so the 8 query heads are the mma N; short chunks (T ≤
+//!   4: decode) split the key list 16 ways and `qsa_merge` combines.
 
-use super::config::{HEAD_DIM, IDX_DIM, IDX_HEADS, IDX_PROJ_ROWS, IDX_RATIO, IDX_TOPK, NUM_HEADS, NUM_KV_HEADS, QSA_PROJ_ROWS, ROPE_DIM, rope_inv_freq};
+use super::config::{
+    HEAD_DIM, IDX_DIM, IDX_HEADS, IDX_PROJ_ROWS, IDX_RATIO, IDX_TOPK, NUM_HEADS, NUM_KV_HEADS, QSA_PROJ_ROWS, ROPE_DIM,
+    rope_inv_freq,
+};
+use super::dense::{linear_f16, linear_q8};
 use super::weights::QsaWeights;
-use super::{Alloc, D, nbytes};
-use crate::qwen4_todo;
-use anyhow::Result;
+use super::{Alloc, D, hint_free, nbytes};
+use anyhow::{Result, anyhow, ensure};
 use cutile::core::f16;
-use cutile::cuda_async::device_operation::ExecutionContext;
+use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cutile::cuda_core::Stream;
 use cutile::tensor::Tensor;
+#[allow(unused_imports)]
+use cutile::tile_kernel::TileKernel;
 use std::sync::Arc;
+
+pub use qwen4_qsa_kernels::{qsa_attend, qsa_merge, qsa_pool, qsa_prep, qsa_scores, qsa_topk};
+
+/// Token rows per CTA in `qsa_prep` and `qsa_scores` (also the score
+/// sub-block granularity).
+pub const PREP_BT: usize = 16;
+/// Groups per CTA in `qsa_pool`.
+pub const POOL_BG: usize = 16;
+/// Groups per `qsa_scores` tile.
+pub const SCORE_BN: usize = 128;
+/// Scores per `qsa_topk` chunk.
+pub const TOPK_BN: usize = 2048;
+/// Groups per `qsa_attend` step (`ATTEND_BN = 4 × ATTEND_NG` keys).
+pub const ATTEND_NG: usize = 16;
+pub const ATTEND_BN: usize = IDX_RATIO * ATTEND_NG;
+/// Key-list splits for short chunks (`t <= SPLIT_T_MAX`), merged by `qsa_merge`.
+pub const SPLITS: usize = 16;
+pub const SPLIT_T_MAX: usize = 4;
+/// Byte budget of the score sub-block (`QsaScratch::scores`): 2048 rows at
+/// 64K context, 1024 at 128K.
+pub const SCORE_BUDGET: usize = 128 << 20;
 
 /// One QSA layer's cache for positions `0..len` (`len == pos0` before a
 /// chunk; the block sets `len = pos0 + t`). Sparsity is in compute only:
@@ -62,12 +122,29 @@ impl QsaCache {
             + 2 * nbytes::<f32>(IDX_RATIO * IDX_DIM)
     }
 
+    /// Positions the cache holds.
+    pub fn max_seq(&self) -> usize {
+        self.k.shape()[1] as usize
+    }
+
     /// Empties the cache (stale rows are never read past `len`).
     pub fn reset(&mut self) {
         self.cur = 0;
         self.len = 0;
     }
 }
+
+/// Rows of the score sub-block for `t_max` / `max_seq`: as many as fit in
+/// `SCORE_BUDGET` (whole `PREP_BT` blocks, at least one), at most `t_max`
+/// rounded up to a block.
+pub fn score_rows(t_max: usize, max_seq: usize) -> usize {
+    let groups = max_seq.div_ceil(IDX_RATIO);
+    let fit = (SCORE_BUDGET / (groups * size_of::<f32>()) / PREP_BT * PREP_BT).max(PREP_BT);
+    fit.min(t_max.next_multiple_of(PREP_BT))
+}
+
+const GQA: usize = NUM_HEADS / NUM_KV_HEADS;
+const PART_ROWS: usize = SPLIT_T_MAX * NUM_KV_HEADS * SPLITS;
 
 /// Per-call scratch shared by the 10 QSA layers. Fields are B's to change;
 /// keep `new` / `bytes`.
@@ -80,14 +157,21 @@ pub struct QsaScratch {
     pub q: D<f16>,
     /// Normed + roped indexer queries `[t_max, IDX_HEADS * IDX_DIM]` f16.
     pub iq: D<f16>,
-    /// Group scores `[t_max, max_seq / 4]` f32.
+    /// Group scores of one row sub-block `[score_rows, max_seq / 4]` f32
+    /// (row r = chunk row `row0 + r`).
     pub scores: D<f32>,
     /// Selected group ids `[t_max, IDX_TOPK]` i32 (ascending; −1 pads).
+    /// Not written by a dense chunk.
     pub sel: D<i32>,
     /// Gated attention output `[t_max, NUM_HEADS * HEAD_DIM]` f16.
     pub o16: D<f16>,
     /// RoPE inverse frequencies `[ROPE_DIM / 2]` f32 (`config::rope_inv_freq`).
     pub inv_freq: D<f32>,
+    /// Split-K partials for `t <= SPLIT_T_MAX`: row `(t * 2 + kvh) * SPLITS +
+    /// s`; acc `[rows, 8, HEAD_DIM]`, running max / sum `[rows, 8]`.
+    pub part_acc: D<f32>,
+    pub part_m: D<f32>,
+    pub part_l: D<f32>,
 }
 
 impl QsaScratch {
@@ -98,20 +182,59 @@ impl QsaScratch {
             idx: a.zeros(&[t_max, IDX_PROJ_ROWS])?,
             q: a.zeros(&[t_max, NUM_HEADS * HEAD_DIM])?,
             iq: a.zeros(&[t_max, IDX_HEADS * IDX_DIM])?,
-            scores: a.zeros(&[t_max, max_seq.div_ceil(IDX_RATIO)])?,
+            scores: a.zeros(&[score_rows(t_max, max_seq), max_seq.div_ceil(IDX_RATIO)])?,
             sel: a.zeros(&[t_max, IDX_TOPK])?,
             o16: a.zeros(&[t_max, NUM_HEADS * HEAD_DIM])?,
             inv_freq: a.upload(rope_inv_freq().to_vec(), &[ROPE_DIM / 2])?,
+            part_acc: a.zeros(&[PART_ROWS, GQA, HEAD_DIM])?,
+            part_m: a.zeros(&[PART_ROWS, GQA])?,
+            part_l: a.zeros(&[PART_ROWS, GQA])?,
         };
         debug_assert_eq!(a.bytes, Self::bytes(t_max, max_seq));
         Ok(s)
     }
 
     pub fn bytes(t_max: usize, max_seq: usize) -> usize {
-        nbytes::<f32>(t_max * (QSA_PROJ_ROWS + IDX_PROJ_ROWS + max_seq.div_ceil(IDX_RATIO)) + ROPE_DIM / 2)
-            + nbytes::<f16>(t_max * (2 * NUM_HEADS * HEAD_DIM + IDX_HEADS * IDX_DIM))
+        nbytes::<f32>(
+            t_max * (QSA_PROJ_ROWS + IDX_PROJ_ROWS)
+                + score_rows(t_max, max_seq) * max_seq.div_ceil(IDX_RATIO)
+                + ROPE_DIM / 2
+                + PART_ROWS * GQA * (HEAD_DIM + 2),
+        ) + nbytes::<f16>(t_max * (2 * NUM_HEADS * HEAD_DIM + IDX_HEADS * IDX_DIM))
             + nbytes::<i32>(t_max * IDX_TOPK)
     }
+
+    fn t_max(&self) -> usize {
+        self.q.shape()[0] as usize
+    }
+}
+
+/// The four norm weights QSA applies on the device (`+1` folded).
+pub struct QsaNorms<'a> {
+    pub q: &'a Tensor<f32>,
+    pub k: &'a Tensor<f32>,
+    pub iq: &'a Tensor<f32>,
+    pub ik: &'a Tensor<f32>,
+}
+
+impl<'a> From<&'a QsaWeights> for QsaNorms<'a> {
+    fn from(w: &'a QsaWeights) -> Self {
+        Self { q: &w.q_norm, k: &w.k_norm, iq: &w.iq_norm, ik: &w.ik_norm }
+    }
+}
+
+/// How `qsa_core` picks keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Dense causal attention when every row sees ≤ 512 groups (identical
+    /// result), indexer top-k otherwise.
+    Auto,
+    /// Always run the indexer scores and top-k (tests).
+    Sparse,
+}
+
+fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
+    move |e| anyhow!("kernel `{name}` failed: {e:?}")
 }
 
 /// `y = QSA(m)` for positions `pos0..pos0 + t` (`cache.len == pos0`): `m`
@@ -127,6 +250,862 @@ pub fn qsa_block(
     sc: &QsaScratch,
     y: &Tensor<f32>,
 ) -> Result<()> {
-    let _ = (ctx, w, m, pos0, t, cache, sc, y);
-    qwen4_todo!("qsa::qsa_block (B)")
+    ensure!(cache.len == pos0, "qsa: cache holds {} positions, chunk starts at {pos0}", cache.len);
+    linear_q8(ctx, &w.proj, m, t, &sc.proj)?;
+    linear_f16(ctx, &w.indexer, IDX_PROJ_ROWS, m, t, &sc.idx)?;
+    qsa_core(ctx, &QsaNorms::from(w), pos0, t, cache, sc, Selection::Auto)?;
+    linear_q8(ctx, &w.o_proj, &sc.o16, t, y)
+}
+
+/// Everything between the projections: from `sc.proj` / `sc.idx` (rows
+/// `0..t`) to `sc.o16` (gated attention output, rows `0..t`), updating the
+/// cache (K/V, pooled keys, tail; then `len = pos0 + t`, `cur` flipped).
+pub fn qsa_core(
+    ctx: &ExecutionContext,
+    n: &QsaNorms,
+    pos0: usize,
+    t: usize,
+    cache: &mut QsaCache,
+    sc: &QsaScratch,
+    selection: Selection,
+) -> Result<()> {
+    let max_seq = cache.max_seq();
+    ensure!(cache.len == pos0, "qsa: cache holds {} positions, chunk starts at {pos0}", cache.len);
+    ensure!(t >= 1 && t <= sc.t_max(), "qsa: chunk of {t} rows (t_max {})", sc.t_max());
+    ensure!(pos0 + t <= max_seq, "qsa: positions up to {} exceed max_seq {max_seq}", pos0 + t);
+    ensure!(sc.scores.shape()[1] as usize == max_seq.div_ceil(IDX_RATIO), "qsa: scratch built for another max_seq");
+    qsa_prep_launch(ctx, n, pos0, t, cache, sc)?;
+    let dense = selection == Selection::Auto && (pos0 + t) / IDX_RATIO <= IDX_TOPK;
+    if !dense {
+        qsa_select(ctx, pos0, t, cache, sc)?;
+    }
+    qsa_attend_launch(ctx, pos0, t, cache, sc, dense)?;
+    cache.len = pos0 + t;
+    cache.cur ^= 1;
+    Ok(())
+}
+
+/// `qsa_prep` + `qsa_pool`: q / iq, the cache's K/V rows and pooled keys, and
+/// the new tail in `ik_tail[cur ^ 1]` (`cur` is not flipped here).
+pub fn qsa_prep_launch(
+    ctx: &ExecutionContext,
+    n: &QsaNorms,
+    pos0: usize,
+    t: usize,
+    cache: &QsaCache,
+    sc: &QsaScratch,
+) -> Result<()> {
+    unsafe {
+        qsa_prep(
+            &*sc.q,
+            &*sc.iq,
+            &*cache.k,
+            &*cache.v,
+            &*sc.proj,
+            &*sc.idx,
+            n.q,
+            n.k,
+            n.iq,
+            &*sc.inv_freq,
+            hint_free(pos0),
+            hint_free(t),
+            cache.max_seq() as i32,
+            0,
+        )
+        .generics(vec![PREP_BT.to_string()])
+        .grid((t.div_ceil(PREP_BT) as u32, (NUM_HEADS + NUM_KV_HEADS + IDX_HEADS) as u32, 1))
+        .execute(ctx)
+    }
+    .map_err(kerr("qsa_prep"))?;
+    let new_groups = (pos0 + t) / IDX_RATIO - pos0 / IDX_RATIO;
+    unsafe {
+        qsa_pool(
+            &*cache.pooled,
+            &*cache.ik_tail[cache.cur ^ 1],
+            &*cache.ik_tail[cache.cur],
+            &*sc.idx,
+            n.ik,
+            &*sc.inv_freq,
+            hint_free(pos0),
+            hint_free(t),
+        )
+        .generics(vec![POOL_BG.to_string(), (IDX_RATIO * POOL_BG).to_string()])
+        .grid((new_groups.div_ceil(POOL_BG).max(1) as u32, 1, 1))
+        .execute(ctx)
+    }
+    .map_err(kerr("qsa_pool"))?;
+    Ok(())
+}
+
+/// Indexer scores + top-k for every row of the chunk, in score sub-blocks:
+/// `sc.sel` rows `0..t`. Needs `qsa_prep_launch` first (pooled keys of the
+/// chunk's own groups).
+pub fn qsa_select(ctx: &ExecutionContext, pos0: usize, t: usize, cache: &QsaCache, sc: &QsaScratch) -> Result<()> {
+    let sb = sc.scores.shape()[0] as usize;
+    let mut row0 = 0;
+    while row0 < t {
+        let rows = sb.min(t - row0);
+        qsa_scores_launch(ctx, pos0, row0, rows, cache, sc)?;
+        unsafe {
+            qsa_topk(&*sc.sel, &*sc.scores, hint_free(pos0), hint_free(row0))
+                .generics(vec![TOPK_BN.to_string()])
+                .grid((rows as u32, 1, 1))
+                .execute(ctx)
+        }
+        .map_err(kerr("qsa_topk"))?;
+        row0 += rows;
+    }
+    Ok(())
+}
+
+/// Scores of chunk rows `row0..row0 + rows` (`rows <= sc.scores` rows,
+/// `row0` a multiple of `PREP_BT`) into `sc.scores` rows `0..rows`; groups
+/// past a row's visible count hold junk.
+pub fn qsa_scores_launch(
+    ctx: &ExecutionContext,
+    pos0: usize,
+    row0: usize,
+    rows: usize,
+    cache: &QsaCache,
+    sc: &QsaScratch,
+) -> Result<()> {
+    ensure!(row0.is_multiple_of(PREP_BT) && rows <= sc.scores.shape()[0] as usize, "qsa_scores: rows {row0}+{rows}");
+    let groups = (pos0 + row0 + rows) / IDX_RATIO;
+    if groups == 0 {
+        return Ok(());
+    }
+    unsafe {
+        qsa_scores(&*sc.scores, &*sc.iq, &*cache.pooled, hint_free(pos0), hint_free(row0))
+            .generics(vec![PREP_BT.to_string(), (IDX_HEADS * PREP_BT).to_string(), SCORE_BN.to_string()])
+            .grid((rows.div_ceil(PREP_BT) as u32, groups.div_ceil(SCORE_BN) as u32, 1))
+            .execute(ctx)
+    }
+    .map_err(kerr("qsa_scores"))?;
+    Ok(())
+}
+
+/// Gathered attention + output gate into `sc.o16` rows `0..t`. `dense`:
+/// every key `<= pos` (only valid when no row sees more than 512 groups);
+/// else the groups in `sc.sel` plus the tail.
+pub fn qsa_attend_launch(
+    ctx: &ExecutionContext,
+    pos0: usize,
+    t: usize,
+    cache: &QsaCache,
+    sc: &QsaScratch,
+    dense: bool,
+) -> Result<()> {
+    let splits = if t <= SPLIT_T_MAX { SPLITS } else { 1 };
+    unsafe {
+        qsa_attend(
+            &*sc.o16,
+            &*sc.part_acc,
+            &*sc.part_m,
+            &*sc.part_l,
+            &*sc.q,
+            &*cache.k,
+            &*cache.v,
+            &*sc.sel,
+            &*sc.proj,
+            hint_free(pos0),
+            cache.max_seq() as i32,
+            dense as i32,
+            splits as i32,
+        )
+        .generics(vec![ATTEND_BN.to_string(), ATTEND_NG.to_string()])
+        .grid((t as u32, NUM_KV_HEADS as u32, splits as u32))
+        .execute(ctx)
+    }
+    .map_err(kerr("qsa_attend"))?;
+    if splits > 1 {
+        unsafe {
+            qsa_merge(&*sc.o16, &*sc.part_acc, &*sc.part_m, &*sc.part_l, &*sc.proj)
+                .generics(vec![SPLITS.to_string()])
+                .grid((t as u32, NUM_HEADS as u32, 1))
+                .execute(ctx)
+        }
+        .map_err(kerr("qsa_merge"))?;
+    }
+    Ok(())
+}
+
+#[cutile::module]
+pub mod qwen4_qsa_kernels {
+    use cutile::core::*;
+
+    fn imin(a: i32, b: i32) -> i32 {
+        let t: Tile<i32, { [] }> = min_tile(scalar_to_tile(a), scalar_to_tile(b));
+        tile_to_scalar(t)
+    }
+
+    fn sum_i32<const N: i32>(x: Tile<i32, { [N] }>) -> i32 {
+        let s: Tile<i32, { [1] }> = reduce_sum(x, 0i32);
+        tile_to_scalar(s.reshape(const_shape![]))
+    }
+
+    /// NeoX RoPE of one 64-dim block: `x1` = dims 0..32, `x2` = 32..64.
+    fn rope_pair<const BT: i32>(
+        x1: Tile<f32, { [BT, 1, 32] }>,
+        x2: Tile<f32, { [BT, 1, 32] }>,
+        posf: Tile<f32, { [BT, 1, 1] }>,
+        invf: Tile<f32, { [1, 1, 32] }>,
+    ) -> Tile<f32, { [BT, 2, 32] }> {
+        let th: Tile<f32, { [BT, 1, 32] }> =
+            posf.broadcast(const_shape![BT, 1, 32]) * invf.broadcast(const_shape![BT, 1, 32]);
+        let c: Tile<f32, { [BT, 1, 32] }> = cos(th);
+        let s: Tile<f32, { [BT, 1, 32] }> = sin(th);
+        let y1: Tile<f32, { [BT, 1, 32] }> = x1 * c - x2 * s;
+        let y2: Tile<f32, { [BT, 1, 32] }> = x2 * c + x1 * s;
+        let y: Tile<f32, { [BT, 2, 32] }> = cat(y1, y2, 1i32);
+        y
+    }
+
+    /// `x · rsqrt(mean(x²) + 1e-6) · w` per row (`inv_w` = 1 / width).
+    fn rms_rows<const BT: i32, const W: i32>(
+        x: Tile<f32, { [BT, W] }>,
+        w: Tile<f32, { [1, W] }>,
+        inv_w: f32,
+    ) -> Tile<f32, { [BT, W] }> {
+        let ss: Tile<f32, { [BT] }> = reduce_sum(x * x, 1i32);
+        let ss: Tile<f32, { [BT, 1] }> = ss.reshape(const_shape![BT, 1]);
+        let iw: Tile<f32, { [BT, 1] }> = broadcast_scalar(inv_w, const_shape![BT, 1]);
+        let eps: Tile<f32, { [BT, 1] }> = constant(1.0e-6f32, const_shape![BT, 1]);
+        let r: Tile<f32, { [BT, 1] }> = rsqrt(ss * iw + eps, ftz::Disabled);
+        x * r.broadcast(const_shape![BT, W]) * w.broadcast(const_shape![BT, W])
+    }
+
+    /// RMSNorm + partial RoPE of 256-wide rows (q / k heads).
+    fn norm_rope_256<const BT: i32>(
+        x: Tile<f32, { [BT, 256] }>,
+        w: Tile<f32, { [1, 256] }>,
+        posf: Tile<f32, { [BT, 1, 1] }>,
+        invf: Tile<f32, { [1, 1, 32] }>,
+    ) -> Tile<f32, { [BT, 256] }> {
+        let xn: Tile<f32, { [BT, 256] }> = rms_rows::<BT, 256>(x, w, 0.00390625f32);
+        let x3: Tile<f32, { [BT, 8, 32] }> = xn.reshape(const_shape![BT, 8, 32]);
+        let z: Tile<i32, { [] }> = scalar_to_tile(0i32);
+        let x1: Tile<f32, { [BT, 1, 32] }> = extract(x3, [z, scalar_to_tile(0i32), z]);
+        let x2: Tile<f32, { [BT, 1, 32] }> = extract(x3, [z, scalar_to_tile(1i32), z]);
+        let r0: Tile<f32, { [BT, 2, 32] }> = rope_pair::<BT>(x1, x2, posf, invf);
+        let r1: Tile<f32, { [BT, 2, 32] }> = extract(x3, [z, scalar_to_tile(1i32), z]);
+        let r2: Tile<f32, { [BT, 2, 32] }> = extract(x3, [z, scalar_to_tile(2i32), z]);
+        let r3: Tile<f32, { [BT, 2, 32] }> = extract(x3, [z, scalar_to_tile(3i32), z]);
+        let a: Tile<f32, { [BT, 4, 32] }> = cat(r0, r1, 1i32);
+        let b: Tile<f32, { [BT, 4, 32] }> = cat(r2, r3, 1i32);
+        let o: Tile<f32, { [BT, 8, 32] }> = cat(a, b, 1i32);
+        o.reshape(const_shape![BT, 256])
+    }
+
+    /// RMSNorm + partial RoPE of 128-wide rows (indexer q heads, pooled keys).
+    fn norm_rope_128<const BT: i32>(
+        x: Tile<f32, { [BT, 128] }>,
+        w: Tile<f32, { [1, 128] }>,
+        posf: Tile<f32, { [BT, 1, 1] }>,
+        invf: Tile<f32, { [1, 1, 32] }>,
+    ) -> Tile<f32, { [BT, 128] }> {
+        let xn: Tile<f32, { [BT, 128] }> = rms_rows::<BT, 128>(x, w, 0.0078125f32);
+        let x3: Tile<f32, { [BT, 4, 32] }> = xn.reshape(const_shape![BT, 4, 32]);
+        let z: Tile<i32, { [] }> = scalar_to_tile(0i32);
+        let x1: Tile<f32, { [BT, 1, 32] }> = extract(x3, [z, scalar_to_tile(0i32), z]);
+        let x2: Tile<f32, { [BT, 1, 32] }> = extract(x3, [z, scalar_to_tile(1i32), z]);
+        let r0: Tile<f32, { [BT, 2, 32] }> = rope_pair::<BT>(x1, x2, posf, invf);
+        let r1: Tile<f32, { [BT, 2, 32] }> = extract(x3, [z, scalar_to_tile(1i32), z]);
+        let o: Tile<f32, { [BT, 4, 32] }> = cat(r0, r1, 1i32);
+        o.reshape(const_shape![BT, 128])
+    }
+
+    fn load_invf(inv_freq: &Tensor<f32, { [-1] }>) -> Tile<f32, { [1, 1, 32] }> {
+        let f: Tile<f32, { [32] }> = inv_freq.partition(const_shape![32]).load([0i32]);
+        f.reshape(const_shape![1, 1, 32])
+    }
+
+    /// q / k / v / iq for BT chunk rows. Grid: (⌈T/BT⌉, 22): j < 16 query
+    /// head j → `q_out[t, j*256..]`; j = 16, 17 kv head j−16: normed + roped
+    /// K and raw V into `kc` / `vc[kvh, pos0 + t, :]` (rows `t < t_len`);
+    /// j = 18..21 indexer head j−18 → `iq_out[t, (j−18)*128..]`. `proj`
+    /// `[t_max, 9216]`, `idx` `[t_max, 640]`. `zero` = 0.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn qsa_prep<const BT: i32>(
+        q_out: &Tensor<f16, { [-1, -1] }>,
+        iq_out: &Tensor<f16, { [-1, -1] }>,
+        kc: &Tensor<f16, { [-1, -1, -1] }>,
+        vc: &Tensor<f16, { [-1, -1, -1] }>,
+        proj: &Tensor<f32, { [-1, -1] }>,
+        idx: &Tensor<f32, { [-1, -1] }>,
+        q_norm: &Tensor<f32, { [-1] }>,
+        k_norm: &Tensor<f32, { [-1] }>,
+        iq_norm: &Tensor<f32, { [-1] }>,
+        inv_freq: &Tensor<f32, { [-1] }>,
+        pos0: f32,
+        t_len: f32,
+        max_seq: i32,
+        zero: i32,
+    ) {
+        // f32 so lengths don't each JIT their own copy (`hint_free`).
+        let pos0: i32 = convert_scalar(pos0);
+        let t_len: i32 = convert_scalar(t_len);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let tb: i32 = pid.0;
+        // `+ zero` (a runtime 0): the y grid spans q_out, the cache and
+        // iq_out, so no launch check ties it to q_out's 16 column tiles.
+        let j: i32 = pid.1 + zero;
+        let rows: Tile<i32, { [BT] }> = iota(const_shape![BT]);
+        let rows: Tile<i32, { [BT] }> = rows + broadcast_scalar(tb * BT, const_shape![BT]);
+        let p: Tile<i32, { [BT] }> = rows + broadcast_scalar(pos0, const_shape![BT]);
+        let pf: Tile<f32, { [BT] }> = itof(p, rounding::NearestEven);
+        let posf: Tile<f32, { [BT, 1, 1] }> = pf.reshape(const_shape![BT, 1, 1]);
+        let invf: Tile<f32, { [1, 1, 32] }> = load_invf(inv_freq);
+        if j < 16i32 {
+            let x: Tile<f32, { [BT, 256] }> = proj.partition(const_shape![BT, 256]).load([tb, 2i32 * j]);
+            let w: Tile<f32, { [256] }> = q_norm.partition(const_shape![256]).load([0i32]);
+            let y: Tile<f32, { [BT, 256] }> = norm_rope_256::<BT>(x, w.reshape(const_shape![1, 256]), posf, invf);
+            let y16: Tile<f16, { [BT, 256] }> = convert_tile(y);
+            let mut op = unsafe { q_out.partition_full_mut(const_shape![BT, 256]) };
+            op.store(y16, [tb, j]);
+        } else {
+            if j < 18i32 {
+                let kh: i32 = j - 16i32;
+                let x: Tile<f32, { [BT, 256] }> = proj.partition(const_shape![BT, 256]).load([tb, 32i32 + kh]);
+                let w: Tile<f32, { [256] }> = k_norm.partition(const_shape![256]).load([0i32]);
+                let y: Tile<f32, { [BT, 256] }> =
+                    norm_rope_256::<BT>(x, w.reshape(const_shape![1, 256]), posf, invf);
+                let k16: Tile<f16, { [BT, 256] }> = convert_tile(y);
+                let xv: Tile<f32, { [BT, 256] }> = proj.partition(const_shape![BT, 256]).load([tb, 34i32 + kh]);
+                let v16: Tile<f16, { [BT, 256] }> = convert_tile(xv);
+                let tl: Tile<i32, { [BT] }> = broadcast_scalar(t_len, const_shape![BT]);
+                let live: Tile<bool, { [BT] }> = lt_tile(rows, tl);
+                let live2: Tile<bool, { [BT, 256] }> =
+                    live.reshape(const_shape![BT, 1]).broadcast(const_shape![BT, 256]);
+                let crow: Tile<i32, { [BT] }> = p + broadcast_scalar(kh * max_seq, const_shape![BT]);
+                let crow2: Tile<i32, { [BT, 256] }> =
+                    crow.reshape(const_shape![BT, 1]).broadcast(const_shape![BT, 256]);
+                let col: Tile<i32, { [256] }> = iota(const_shape![256]);
+                let col2: Tile<i32, { [BT, 256] }> =
+                    col.reshape(const_shape![1, 256]).broadcast(const_shape![BT, 256]);
+                let c256: Tile<i32, { [BT, 256] }> = constant(256i32, const_shape![BT, 256]);
+                let off: Tile<i32, { [BT, 256] }> = crow2 * c256 + col2;
+                let kb: PointerTile<*const f16, { [] }> = pointer_to_tile(kc.as_ptr());
+                let kb1: PointerTile<*const f16, { [1, 1] }> = kb.reshape(const_shape![1, 1]);
+                let kb2: PointerTile<*const f16, { [BT, 256] }> = kb1.broadcast(const_shape![BT, 256]);
+                let kpc: PointerTile<*const f16, { [BT, 256] }> = addptr_tile(kb2, off);
+                let kpm: PointerTile<*mut f16, { [BT, 256] }> = cast_tile_mut(kpc);
+                // SAFETY: live rows write their own cache cells (pos < max_seq).
+                let _s1: Token = unsafe {
+                    store_ptr_tko(kpm, k16, ordering::Relaxed, Some(scope::Device), Some(live2), None, Latency::<0>)
+                };
+                let vb: PointerTile<*const f16, { [] }> = pointer_to_tile(vc.as_ptr());
+                let vb1: PointerTile<*const f16, { [1, 1] }> = vb.reshape(const_shape![1, 1]);
+                let vb2: PointerTile<*const f16, { [BT, 256] }> = vb1.broadcast(const_shape![BT, 256]);
+                let vpc: PointerTile<*const f16, { [BT, 256] }> = addptr_tile(vb2, off);
+                let vpm: PointerTile<*mut f16, { [BT, 256] }> = cast_tile_mut(vpc);
+                // SAFETY: as above.
+                let _s2: Token = unsafe {
+                    store_ptr_tko(vpm, v16, ordering::Relaxed, Some(scope::Device), Some(live2), None, Latency::<0>)
+                };
+            } else {
+                let h: i32 = j - 18i32;
+                let x: Tile<f32, { [BT, 128] }> = idx.partition(const_shape![BT, 128]).load([tb, h]);
+                let w: Tile<f32, { [128] }> = iq_norm.partition(const_shape![128]).load([0i32]);
+                let y: Tile<f32, { [BT, 128] }> =
+                    norm_rope_128::<BT>(x, w.reshape(const_shape![1, 128]), posf, invf);
+                let y16: Tile<f16, { [BT, 128] }> = convert_tile(y);
+                let mut op = unsafe { iq_out.partition_full_mut(const_shape![BT, 128]) };
+                op.store(y16, [tb, h]);
+            }
+        }
+    }
+
+    /// Raw indexer keys of positions `p` (`[BR]`, `ok` lanes only) as
+    /// `[BR, 128]`: chunk row `p − pos0` of `idx` (cols 512..640) when `p >=
+    /// pos0`, else row `p − tail0` of `tail` (the unfinished group the chunk
+    /// continues). Other lanes are zero.
+    fn raw_ik<const BR: i32>(
+        idx: &Tensor<f32, { [-1, -1] }>,
+        tail: &Tensor<f32, { [-1, -1] }>,
+        p: Tile<i32, { [BR] }>,
+        ok: Tile<bool, { [BR] }>,
+        pos0: i32,
+        tail0: i32,
+    ) -> Tile<f32, { [BR, 128] }> {
+        let pos0_t: Tile<i32, { [BR] }> = broadcast_scalar(pos0, const_shape![BR]);
+        let in_chunk: Tile<bool, { [BR] }> = ok & ge_tile(p, pos0_t);
+        let in_tail: Tile<bool, { [BR] }> = ok & lt_tile(p, pos0_t);
+        let zero_r: Tile<i32, { [BR] }> = constant(0i32, const_shape![BR]);
+        let rc: Tile<i32, { [BR] }> = select(in_chunk, p - pos0_t, zero_r);
+        let tail0_t: Tile<i32, { [BR] }> = broadcast_scalar(tail0, const_shape![BR]);
+        let rt: Tile<i32, { [BR] }> = select(in_tail, p - tail0_t, zero_r);
+        let col: Tile<i32, { [128] }> = iota(const_shape![128]);
+        let col2: Tile<i32, { [BR, 128] }> = col.reshape(const_shape![1, 128]).broadcast(const_shape![BR, 128]);
+        let c640: Tile<i32, { [BR, 128] }> = constant(640i32, const_shape![BR, 128]);
+        let c512: Tile<i32, { [BR, 128] }> = constant(512i32, const_shape![BR, 128]);
+        let c128: Tile<i32, { [BR, 128] }> = constant(128i32, const_shape![BR, 128]);
+        let mc: Tile<bool, { [BR, 128] }> = in_chunk.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+        let mt: Tile<bool, { [BR, 128] }> = in_tail.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+        let rc2: Tile<i32, { [BR, 128] }> = rc.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+        let offc: Tile<i32, { [BR, 128] }> = rc2 * c640 + c512 + col2;
+        let rt2: Tile<i32, { [BR, 128] }> = rt.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+        let offt: Tile<i32, { [BR, 128] }> = rt2 * c128 + col2;
+        let ib: PointerTile<*const f32, { [] }> = pointer_to_tile(idx.as_ptr());
+        let ib1: PointerTile<*const f32, { [1, 1] }> = ib.reshape(const_shape![1, 1]);
+        let ib2: PointerTile<*const f32, { [BR, 128] }> = ib1.broadcast(const_shape![BR, 128]);
+        let ipc: PointerTile<*const f32, { [BR, 128] }> = addptr_tile(ib2, offc);
+        // SAFETY: unmasked lanes address chunk rows 0 <= p - pos0 < t_len.
+        let (xc, _t1): (Tile<f32, { [BR, 128] }>, Token) = unsafe {
+            load_ptr_tko(ipc, ordering::Relaxed, Some(scope::Device), Some(mc), None, None, Latency::<0>)
+        };
+        let tbp: PointerTile<*const f32, { [] }> = pointer_to_tile(tail.as_ptr());
+        let tb1: PointerTile<*const f32, { [1, 1] }> = tbp.reshape(const_shape![1, 1]);
+        let tb2: PointerTile<*const f32, { [BR, 128] }> = tb1.broadcast(const_shape![BR, 128]);
+        let tpc: PointerTile<*const f32, { [BR, 128] }> = addptr_tile(tb2, offt);
+        // SAFETY: unmasked lanes address tail rows 0 <= p - tail0 < 4.
+        let (xt, _t2): (Tile<f32, { [BR, 128] }>, Token) = unsafe {
+            load_ptr_tko(tpc, ordering::Relaxed, Some(scope::Device), Some(mt), None, None, Latency::<0>)
+        };
+        let zero: Tile<f32, { [BR, 128] }> = constant(0.0f32, const_shape![BR, 128]);
+        let xtz: Tile<f32, { [BR, 128] }> = select(mt, xt, zero);
+        select(mc, xc, xtz)
+    }
+
+    /// Pooled indexer keys of the groups the chunk completes, `g` in
+    /// `[pos0/4, (pos0+t)/4)`: mean of the 4 raw keys, RMSNorm (`ik_norm`),
+    /// RoPE at position `4g`, f16 into `pooled[g]`. Raw keys of positions
+    /// before `pos0` come from `tail_old`. CTA 0 also writes the new tail
+    /// (positions `4⌊(pos0+t)/4⌋ .. pos0+t`) to `tail_new` (never the same
+    /// tensor as `tail_old`). Grid: (max(1, ⌈groups/BG⌉),); BR = 4·BG.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn qsa_pool<const BG: i32, const BR: i32>(
+        pooled: &Tensor<f16, { [-1, -1] }>,
+        tail_new: &Tensor<f32, { [-1, -1] }>,
+        tail_old: &Tensor<f32, { [-1, -1] }>,
+        idx: &Tensor<f32, { [-1, -1] }>,
+        ik_norm: &Tensor<f32, { [-1] }>,
+        inv_freq: &Tensor<f32, { [-1] }>,
+        pos0: f32,
+        t_len: f32,
+    ) {
+        let pos0: i32 = convert_scalar(pos0);
+        let t_len: i32 = convert_scalar(t_len);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let cb: i32 = pid.0;
+        let g_first: i32 = pos0 / 4i32;
+        let g_end: i32 = (pos0 + t_len) / 4i32;
+        let tail0: i32 = g_first * 4i32;
+        let g0: i32 = g_first + cb * BG;
+        let k: Tile<i32, { [BR] }> = iota(const_shape![BR]);
+        let c4: Tile<i32, { [BR] }> = constant(4i32, const_shape![BR]);
+        let g: Tile<i32, { [BR] }> = k / c4 + broadcast_scalar(g0, const_shape![BR]);
+        let p: Tile<i32, { [BR] }> = g * c4 + k % c4;
+        let gok: Tile<bool, { [BR] }> = lt_tile(g, broadcast_scalar(g_end, const_shape![BR]));
+        let x: Tile<f32, { [BR, 128] }> = raw_ik::<BR>(idx, tail_old, p, gok, pos0, tail0);
+        let x3: Tile<f32, { [BG, 4, 128] }> = x.reshape(const_shape![BG, 4, 128]);
+        let xs: Tile<f32, { [BG, 128] }> = reduce_sum(x3, 1i32);
+        let mean: Tile<f32, { [BG, 128] }> = xs * constant(0.25f32, const_shape![BG, 128]);
+        let w: Tile<f32, { [128] }> = ik_norm.partition(const_shape![128]).load([0i32]);
+        let gi: Tile<i32, { [BG] }> = iota(const_shape![BG]);
+        let gg: Tile<i32, { [BG] }> = gi + broadcast_scalar(g0, const_shape![BG]);
+        let gpos: Tile<i32, { [BG] }> = gg * constant(4i32, const_shape![BG]);
+        let gposf: Tile<f32, { [BG] }> = itof(gpos, rounding::NearestEven);
+        let y: Tile<f32, { [BG, 128] }> = norm_rope_128::<BG>(
+            mean,
+            w.reshape(const_shape![1, 128]),
+            gposf.reshape(const_shape![BG, 1, 1]),
+            load_invf(inv_freq),
+        );
+        let y16: Tile<f16, { [BG, 128] }> = convert_tile(y);
+        let gv: Tile<bool, { [BG] }> = lt_tile(gg, broadcast_scalar(g_end, const_shape![BG]));
+        let gv2: Tile<bool, { [BG, 128] }> = gv.reshape(const_shape![BG, 1]).broadcast(const_shape![BG, 128]);
+        let zero_g: Tile<i32, { [BG] }> = constant(0i32, const_shape![BG]);
+        let gs: Tile<i32, { [BG] }> = select(gv, gg, zero_g);
+        let col: Tile<i32, { [128] }> = iota(const_shape![128]);
+        let col2: Tile<i32, { [BG, 128] }> = col.reshape(const_shape![1, 128]).broadcast(const_shape![BG, 128]);
+        let c128: Tile<i32, { [BG, 128] }> = constant(128i32, const_shape![BG, 128]);
+        let gs2: Tile<i32, { [BG, 128] }> = gs.reshape(const_shape![BG, 1]).broadcast(const_shape![BG, 128]);
+        let off: Tile<i32, { [BG, 128] }> = gs2 * c128 + col2;
+        let pb: PointerTile<*const f16, { [] }> = pointer_to_tile(pooled.as_ptr());
+        let pb1: PointerTile<*const f16, { [1, 1] }> = pb.reshape(const_shape![1, 1]);
+        let pb2: PointerTile<*const f16, { [BG, 128] }> = pb1.broadcast(const_shape![BG, 128]);
+        let ppc: PointerTile<*const f16, { [BG, 128] }> = addptr_tile(pb2, off);
+        let ppm: PointerTile<*mut f16, { [BG, 128] }> = cast_tile_mut(ppc);
+        // SAFETY: valid lanes write pooled rows g < (pos0 + t) / 4 <= max_seq / 4.
+        let _s: Token =
+            unsafe { store_ptr_tko(ppm, y16, ordering::Relaxed, Some(scope::Device), Some(gv2), None, Latency::<0>) };
+
+        if cb == 0i32 {
+            let r4: Tile<i32, { [4] }> = iota(const_shape![4]);
+            let p4: Tile<i32, { [4] }> = r4 + broadcast_scalar(g_end * 4i32, const_shape![4]);
+            let end4: Tile<i32, { [4] }> = broadcast_scalar(pos0 + t_len, const_shape![4]);
+            let ok4: Tile<bool, { [4] }> = lt_tile(p4, end4);
+            let xt: Tile<f32, { [4, 128] }> = raw_ik::<4>(idx, tail_old, p4, ok4, pos0, tail0);
+            let mut tp = unsafe { tail_new.partition_full_mut(const_shape![4, 128]) };
+            tp.store(xt, [0i32, 0i32]);
+        }
+    }
+
+    /// Indexer scores of chunk rows `row0 + tb*BT ..` (BT tokens × 4 heads =
+    /// BM mma rows) against pooled-key tile j (BN groups):
+    /// `Σ_h relu(iq[t,h] · pooled[g]) / √128` into `scores[row − row0, g]`.
+    /// Tiles past the block's visible groups are skipped; groups past a
+    /// row's own count hold junk (`qsa_topk` masks them). `row0` is a
+    /// multiple of BT. Grid: (⌈rows/BT⌉, ⌈groups/BN⌉).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn qsa_scores<const BT: i32, const BM: i32, const BN: i32>(
+        scores: &Tensor<f32, { [-1, -1] }>,
+        iq: &Tensor<f16, { [-1, -1] }>,
+        pooled: &Tensor<f16, { [-1, -1] }>,
+        pos0: f32,
+        row0: f32,
+    ) {
+        let pos0: i32 = convert_scalar(pos0);
+        let row0: i32 = convert_scalar(row0);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let tb: i32 = pid.0;
+        let j: i32 = pid.1;
+        let t0: i32 = row0 + tb * BT;
+        let nvis_hi: i32 = (pos0 + t0 + BT) / 4i32;
+        if j * BN < nvis_hi {
+            let q: Tile<f16, { [BT, 512] }> = iq.partition(const_shape![BT, 512]).load([row0 / BT + tb, 0i32]);
+            let q: Tile<f16, { [BM, 128] }> = q.reshape(const_shape![BM, 128]);
+            let k: Tile<f16, { [BN, 128] }> = pooled.partition(const_shape![BN, 128]).load([j, 0i32]);
+            let zero: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
+            let s: Tile<f32, { [BM, BN] }> = mma(q, k.transpose(), zero);
+            let s: Tile<f32, { [BM, BN] }> = max_tile(s, zero);
+            let s3: Tile<f32, { [BT, 4, BN] }> = s.reshape(const_shape![BT, 4, BN]);
+            let ss: Tile<f32, { [BT, BN] }> = reduce_sum(s3, 1i32);
+            let sc: Tile<f32, { [BT, BN] }> = ss * constant(0.08838834764831845f32, const_shape![BT, BN]);
+            let mut sp = unsafe { scores.partition_full_mut(const_shape![BT, BN]) };
+            sp.store(sc, [tb, j]);
+        }
+    }
+
+    /// Integer keys of scores chunk `jc` of score row `r`: the f32 bits
+    /// (scores are >= 0, so the bits order like the values; −0 → 0) for
+    /// groups `< n_vis`, −1 for the rest.
+    fn topk_keys<const BN: i32>(scores: &Tensor<f32, { [-1, -1] }>, r: i32, jc: i32, n_vis: i32) -> Tile<i32, { [BN] }> {
+        let x: Tile<f32, { [1, BN] }> = scores.partition(const_shape![1, BN]).load([r, jc]);
+        let x1: Tile<f32, { [BN] }> = x.reshape(const_shape![BN]);
+        let xi: Tile<i32, { [BN] }> = bitcast(x1);
+        let zero: Tile<i32, { [BN] }> = constant(0i32, const_shape![BN]);
+        let neg1: Tile<i32, { [BN] }> = constant(-1i32, const_shape![BN]);
+        let lane: Tile<i32, { [BN] }> = iota(const_shape![BN]);
+        let gid: Tile<i32, { [BN] }> = lane + broadcast_scalar(jc * BN, const_shape![BN]);
+        let ok: Tile<bool, { [BN] }> = lt_tile(gid, broadcast_scalar(n_vis, const_shape![BN]));
+        let pos: Tile<i32, { [BN] }> = max_tile(xi, zero);
+        select(ok, pos, neg1)
+    }
+
+    /// Top-512 groups of score row `r` (chunk row `t = row0 + r`, position
+    /// `pos0 + t`, visible groups `n_vis = (pos + 1) / 4`) into `sel[t, :]`,
+    /// ascending, −1 padded. Exact: a radix search finds the 512th largest
+    /// key τ (8 passes of 4 bits, 16 thresholds each), then every key > τ
+    /// and the lowest-id keys == τ fill the 512 (all groups if n_vis ≤ 512).
+    /// Grid: (rows,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn qsa_topk<const BN: i32>(
+        sel: &Tensor<i32, { [-1, -1] }>,
+        scores: &Tensor<f32, { [-1, -1] }>,
+        pos0: f32,
+        row0: f32,
+    ) {
+        let pos0: i32 = convert_scalar(pos0);
+        let row0: i32 = convert_scalar(row0);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let r: i32 = pid.0;
+        let t: i32 = row0 + r;
+        let n_vis: i32 = (pos0 + t + 1i32) / 4i32;
+        let nch: i32 = (n_vis + BN - 1i32) / BN;
+        let one: Tile<i32, { [BN] }> = constant(1i32, const_shape![BN]);
+        let zero: Tile<i32, { [BN] }> = constant(0i32, const_shape![BN]);
+        let mut tau: i32 = 0i32;
+        let mut need: i32 = 512i32;
+        if n_vis > 512i32 {
+            let thr: Tile<i32, { [16] }> = iota(const_shape![16]);
+            let one16: Tile<i32, { [16] }> = constant(1i32, const_shape![16]);
+            let zero16: Tile<i32, { [16] }> = constant(0i32, const_shape![16]);
+            let big16: Tile<i32, { [16] }> = constant(2147483647i32, const_shape![16]);
+            let k16: Tile<i32, { [16] }> = constant(512i32, const_shape![16]);
+            let one2: Tile<i32, { [BN, 16] }> = constant(1i32, const_shape![BN, 16]);
+            let zero2: Tile<i32, { [BN, 16] }> = constant(0i32, const_shape![BN, 16]);
+            let mut step: i32 = 268435456i32;
+            for _pass in 0i32..8i32 {
+                // cand_i = tau + i * step; wrapped (>= 2^31) candidates count 0.
+                let cand: Tile<i32, { [16] }> =
+                    broadcast_scalar(tau, const_shape![16]) + thr * broadcast_scalar(step, const_shape![16]);
+                let cand: Tile<i32, { [16] }> = select(lt_tile(cand, zero16), big16, cand);
+                let cand2: Tile<i32, { [BN, 16] }> = cand.reshape(const_shape![1, 16]).broadcast(const_shape![BN, 16]);
+                let mut cnt: Tile<i32, { [16] }> = zero16;
+                for jc in 0i32..nch {
+                    let key: Tile<i32, { [BN] }> = topk_keys::<BN>(scores, r, jc, n_vis);
+                    let key2: Tile<i32, { [BN, 16] }> = key.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 16]);
+                    let ge: Tile<i32, { [BN, 16] }> = select(ge_tile(key2, cand2), one2, zero2);
+                    let c: Tile<i32, { [16] }> = reduce_sum(ge, 0i32);
+                    cnt = cnt + c;
+                }
+                let ok: Tile<bool, { [16] }> = ge_tile(cnt, k16) & ge_tile(thr, one16);
+                let num: i32 = sum_i32::<16>(select(ok, one16, zero16));
+                tau = tau + num * step;
+                step = step / 16i32;
+            }
+            let tau_g: Tile<i32, { [BN] }> = broadcast_scalar(tau, const_shape![BN]);
+            let mut c_gt: i32 = 0i32;
+            for jc in 0i32..nch {
+                let key: Tile<i32, { [BN] }> = topk_keys::<BN>(scores, r, jc, n_vis);
+                let gt: Tile<i32, { [BN] }> = select(gt_tile(key, tau_g), one, zero);
+                c_gt = c_gt + sum_i32::<BN>(gt);
+            }
+            need = 512i32 - c_gt;
+        }
+        // Ordered compaction: a pick's slot = number of earlier picks.
+        let sb: PointerTile<*const i32, { [] }> = pointer_to_tile(sel.as_ptr());
+        let sb1: PointerTile<*const i32, { [1] }> = sb.reshape(const_shape![1]);
+        let sbn: PointerTile<*const i32, { [BN] }> = sb1.broadcast(const_shape![BN]);
+        let lane: Tile<i32, { [BN] }> = iota(const_shape![BN]);
+        let tau_t: Tile<i32, { [BN] }> = broadcast_scalar(tau, const_shape![BN]);
+        let need_t: Tile<i32, { [BN] }> = broadcast_scalar(need, const_shape![BN]);
+        let mut base: i32 = 0i32;
+        let mut eq_seen: i32 = 0i32;
+        for jc in 0i32..nch {
+            let key: Tile<i32, { [BN] }> = topk_keys::<BN>(scores, r, jc, n_vis);
+            let eqb: Tile<bool, { [BN] }> = eq_tile(key, tau_t);
+            let eqi: Tile<i32, { [BN] }> = select(eqb, one, zero);
+            let eq_incl: Tile<i32, { [BN] }> = scan_sum(eqi, 0i32, reverse::Forward, 0i32);
+            let eq_rank: Tile<i32, { [BN] }> = eq_incl - eqi + broadcast_scalar(eq_seen, const_shape![BN]);
+            let take: Tile<bool, { [BN] }> = gt_tile(key, tau_t) | (eqb & lt_tile(eq_rank, need_t));
+            let fi: Tile<i32, { [BN] }> = select(take, one, zero);
+            let f_incl: Tile<i32, { [BN] }> = scan_sum(fi, 0i32, reverse::Forward, 0i32);
+            let dest: Tile<i32, { [BN] }> = f_incl - fi + broadcast_scalar(t * 512i32 + base, const_shape![BN]);
+            let gid: Tile<i32, { [BN] }> = lane + broadcast_scalar(jc * BN, const_shape![BN]);
+            let dest: Tile<i32, { [BN] }> = select(take, dest, zero);
+            let pc: PointerTile<*const i32, { [BN] }> = addptr_tile(sbn, dest);
+            let pm: PointerTile<*mut i32, { [BN] }> = cast_tile_mut(pc);
+            // SAFETY: at most 512 picks per row; taken lanes write sel[t, < 512].
+            let _s: Token =
+                unsafe { store_ptr_tko(pm, gid, ordering::Relaxed, Some(scope::Device), Some(take), None, Latency::<0>) };
+            base = base + sum_i32::<BN>(fi);
+            eq_seen = eq_seen + sum_i32::<BN>(eqi);
+        }
+        // −1 in the slots past the picks (disjoint from the stores above).
+        let l512: Tile<i32, { [512] }> = iota(const_shape![512]);
+        let pad: Tile<bool, { [512] }> = ge_tile(l512, broadcast_scalar(base, const_shape![512]));
+        let s5: PointerTile<*const i32, { [512] }> = sb1.broadcast(const_shape![512]);
+        let o5: Tile<i32, { [512] }> = l512 + broadcast_scalar(t * 512i32, const_shape![512]);
+        let pc5: PointerTile<*const i32, { [512] }> = addptr_tile(s5, o5);
+        let pm5: PointerTile<*mut i32, { [512] }> = cast_tile_mut(pc5);
+        let neg: Tile<i32, { [512] }> = constant(-1i32, const_shape![512]);
+        // SAFETY: row t of sel.
+        let _s5: Token =
+            unsafe { store_ptr_tko(pm5, neg, ordering::Relaxed, Some(scope::Device), Some(pad), None, Latency::<0>) };
+    }
+
+    /// Gathered sparse attention for chunk row t, kv head `kvh` (query heads
+    /// `8·kvh ..`), key-list split `s` of `splits`. Keys: `dense == 1`: every
+    /// position `<= pos` in BN tiles; else the `min(n_vis, 512)` groups of
+    /// `sel[t]` (NG per step, 4 keys each) then the tail `4·n_vis ..= pos`.
+    /// `S^T = K · Q^T` is `[BN, 8]`, scale 1/16, online softmax, P rounded to
+    /// f16 for `acc^T += V^T · P`. `splits == 1`: output × σ(gate) → f16
+    /// `out[t, kvh*2048 ..]`; else partials to row `(t*2 + kvh)*splits + s`
+    /// of `part_*` for `qsa_merge`. Grid: (T, 2, splits).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn qsa_attend<const BN: i32, const NG: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        part_acc: &Tensor<f32, { [-1, -1, -1] }>,
+        part_m: &Tensor<f32, { [-1, -1] }>,
+        part_l: &Tensor<f32, { [-1, -1] }>,
+        q: &Tensor<f16, { [-1, -1] }>,
+        kc: &Tensor<f16, { [-1, -1, -1] }>,
+        vc: &Tensor<f16, { [-1, -1, -1] }>,
+        sel: &Tensor<i32, { [-1, -1] }>,
+        proj: &Tensor<f32, { [-1, -1] }>,
+        pos0: f32,
+        max_seq: i32,
+        dense: i32,
+        splits: i32,
+    ) {
+        let pos0: i32 = convert_scalar(pos0);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let kvh: i32 = pid.1;
+        let split: i32 = pid.2;
+        let p: i32 = pos0 + t;
+        let n_vis: i32 = (p + 1i32) / 4i32;
+        let n_groups: i32 = imin(n_vis, 512i32);
+        let n_main: i32 = (n_groups + NG - 1i32) / NG;
+        let tail0: i32 = n_vis * 4i32;
+        let mut n_steps: i32 = n_main;
+        if tail0 <= p {
+            n_steps = n_main + 1i32;
+        }
+        if dense == 1i32 {
+            n_steps = (p + BN) / BN;
+        }
+        let per: i32 = (n_steps + splits - 1i32) / splits;
+        let st0: i32 = split * per;
+        let st1: i32 = imin(st0 + per, n_steps);
+
+        let transpose_2d: Array<{ [1, 0] }> = Array::<{ [1, 0] }> { dims: &[1i32, 0i32] };
+        let q2: Tile<f16, { [1, 2048] }> = q.partition(const_shape![1, 2048]).load([t, kvh]);
+        let q8: Tile<f16, { [8, 256] }> = q2.reshape(const_shape![8, 256]);
+        let qt: Tile<f16, { [256, 8] }> = permute(q8, transpose_2d);
+
+        let lane: Tile<i32, { [BN] }> = iota(const_shape![BN]);
+        let zero_n: Tile<i32, { [BN] }> = constant(0i32, const_shape![BN]);
+        let p_t: Tile<i32, { [BN] }> = broadcast_scalar(p, const_shape![BN]);
+        let gl: Tile<i32, { [NG] }> = iota(const_shape![NG]);
+        let r4: Tile<i32, { [4] }> = iota(const_shape![4]);
+        let r4b: Tile<i32, { [NG, 4] }> = r4.reshape(const_shape![1, 4]).broadcast(const_shape![NG, 4]);
+        let c4: Tile<i32, { [NG, 4] }> = constant(4i32, const_shape![NG, 4]);
+        let neg_g: Tile<i32, { [NG] }> = constant(-1i32, const_shape![NG]);
+        let col: Tile<i32, { [256] }> = iota(const_shape![256]);
+        let col2: Tile<i32, { [BN, 256] }> = col.reshape(const_shape![1, 256]).broadcast(const_shape![BN, 256]);
+        let c256: Tile<i32, { [BN, 256] }> = constant(256i32, const_shape![BN, 256]);
+        let kb: PointerTile<*const f16, { [] }> = pointer_to_tile(kc.as_ptr());
+        let kb1: PointerTile<*const f16, { [1, 1] }> = kb.reshape(const_shape![1, 1]);
+        let kb2: PointerTile<*const f16, { [BN, 256] }> = kb1.broadcast(const_shape![BN, 256]);
+        let vb: PointerTile<*const f16, { [] }> = pointer_to_tile(vc.as_ptr());
+        let vb1: PointerTile<*const f16, { [1, 1] }> = vb.reshape(const_shape![1, 1]);
+        let vb2: PointerTile<*const f16, { [BN, 256] }> = vb1.broadcast(const_shape![BN, 256]);
+        let zero_kf: Tile<f32, { [BN, 256] }> = constant(0.0f32, const_shape![BN, 256]);
+        let zero_k: Tile<f16, { [BN, 256] }> = convert_tile(zero_kf);
+        let zero_s: Tile<f32, { [BN, 8] }> = constant(0.0f32, const_shape![BN, 8]);
+        let scale: Tile<f32, { [BN, 8] }> = constant(0.0625f32, const_shape![BN, 8]);
+        let neg_s: Tile<f32, { [BN, 8] }> = constant(-1.0e30f32, const_shape![BN, 8]);
+        let zero_pt: Tile<f32, { [8, BN] }> = constant(0.0f32, const_shape![8, BN]);
+
+        let mut m: Tile<f32, { [8, 1] }> = constant(-1.0e30f32, const_shape![8, 1]);
+        let mut l: Tile<f32, { [8, 1] }> = constant(0.0f32, const_shape![8, 1]);
+        let mut acc: Tile<f32, { [256, 8] }> = constant(0.0f32, const_shape![256, 8]);
+        for jj in st0..st1 {
+            let mut kpos: Tile<i32, { [BN] }> = lane + broadcast_scalar(jj * BN, const_shape![BN]);
+            if dense == 0i32 {
+                if jj < n_main {
+                    let ids: Tile<i32, { [1, NG] }> = sel.partition(const_shape![1, NG]).load([t, jj]);
+                    let ids: Tile<i32, { [NG] }> = ids.reshape(const_shape![NG]);
+                    let gi: Tile<i32, { [NG] }> = gl + broadcast_scalar(jj * NG, const_shape![NG]);
+                    let gok: Tile<bool, { [NG] }> = lt_tile(gi, broadcast_scalar(n_groups, const_shape![NG]));
+                    let ids: Tile<i32, { [NG] }> = select(gok, ids, neg_g);
+                    let ids2: Tile<i32, { [NG, 4] }> = ids.reshape(const_shape![NG, 1]).broadcast(const_shape![NG, 4]);
+                    let k4: Tile<i32, { [NG, 4] }> = ids2 * c4 + r4b;
+                    kpos = k4.reshape(const_shape![BN]);
+                } else {
+                    kpos = lane + broadcast_scalar(tail0, const_shape![BN]);
+                }
+            }
+            let valid: Tile<bool, { [BN] }> = ge_tile(kpos, zero_n) & le_tile(kpos, p_t);
+            let kps: Tile<i32, { [BN] }> = select(valid, kpos, zero_n);
+            let row: Tile<i32, { [BN] }> = kps + broadcast_scalar(kvh * max_seq, const_shape![BN]);
+            let row2: Tile<i32, { [BN, 256] }> = row.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 256]);
+            let off: Tile<i32, { [BN, 256] }> = row2 * c256 + col2;
+            let v2: Tile<bool, { [BN, 256] }> = valid.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 256]);
+            let kpp: PointerTile<*const f16, { [BN, 256] }> = addptr_tile(kb2, off);
+            // SAFETY: valid lanes address cache rows kvh * max_seq + pos, pos <= p < max_seq.
+            let (kraw, _t1): (Tile<f16, { [BN, 256] }>, Token) = unsafe {
+                load_ptr_tko(kpp, ordering::Relaxed, Some(scope::Device), Some(v2), None, None, Latency::<0>)
+            };
+            let kt: Tile<f16, { [BN, 256] }> = select(v2, kraw, zero_k);
+            let vpp: PointerTile<*const f16, { [BN, 256] }> = addptr_tile(vb2, off);
+            // SAFETY: as above.
+            let (vraw, _t2): (Tile<f16, { [BN, 256] }>, Token) = unsafe {
+                load_ptr_tko(vpp, ordering::Relaxed, Some(scope::Device), Some(v2), None, None, Latency::<0>)
+            };
+            let vt: Tile<f16, { [BN, 256] }> = select(v2, vraw, zero_k);
+
+            let s: Tile<f32, { [BN, 8] }> = mma(kt, qt, zero_s);
+            let vs: Tile<bool, { [BN, 8] }> = valid.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 8]);
+            let s: Tile<f32, { [BN, 8] }> = select(vs, s * scale, neg_s);
+            let s_t: Tile<f32, { [8, BN] }> = permute(s, transpose_2d);
+            let smax: Tile<f32, { [8] }> = reduce_max(s_t, 1i32);
+            let m_new: Tile<f32, { [8, 1] }> = max_tile(m, smax.reshape(const_shape![8, 1]));
+            let pr: Tile<f32, { [8, BN] }> = exp(s_t - m_new.broadcast(const_shape![8, BN]));
+            let vt8: Tile<bool, { [8, BN] }> = valid.reshape(const_shape![1, BN]).broadcast(const_shape![8, BN]);
+            let pr: Tile<f32, { [8, BN] }> = select(vt8, pr, zero_pt);
+            let alpha: Tile<f32, { [8, 1] }> = exp(m - m_new);
+            let psum: Tile<f32, { [8] }> = reduce_sum(pr, 1i32);
+            l = l * alpha + psum.reshape(const_shape![8, 1]);
+            let pp: Tile<f32, { [BN, 8] }> = permute(pr, transpose_2d);
+            let p16: Tile<f16, { [BN, 8] }> = convert_tile(pp);
+            let v_tr: Tile<f16, { [256, BN] }> = permute(vt, transpose_2d);
+            let a_row: Tile<f32, { [1, 8] }> = alpha.reshape(const_shape![1, 8]);
+            acc = acc * a_row.broadcast(const_shape![256, 8]);
+            acc = mma(v_tr, p16, acc);
+            m = m_new;
+        }
+        if splits == 1i32 {
+            let l_row: Tile<f32, { [1, 8] }> = l.reshape(const_shape![1, 8]);
+            let o: Tile<f32, { [256, 8] }> = true_div(acc, l_row.broadcast(const_shape![256, 8]));
+            let o8: Tile<f32, { [8, 256] }> = permute(o, transpose_2d);
+            // Gate pre-activations proj[t, (8 kvh + i) * 512 + 256 + d].
+            let hi: Tile<i32, { [8] }> = iota(const_shape![8]);
+            let c512: Tile<i32, { [8] }> = constant(512i32, const_shape![8]);
+            let hoff: Tile<i32, { [8] }> = (hi + broadcast_scalar(kvh * 8i32, const_shape![8])) * c512;
+            let cg: Tile<i32, { [256] }> = iota(const_shape![256]);
+            let hoff2: Tile<i32, { [8, 256] }> = hoff.reshape(const_shape![8, 1]).broadcast(const_shape![8, 256]);
+            let cg2: Tile<i32, { [8, 256] }> = cg.reshape(const_shape![1, 256]).broadcast(const_shape![8, 256]);
+            let goff: Tile<i32, { [8, 256] }> =
+                hoff2 + cg2 + broadcast_scalar(t * 9216i32 + 256i32, const_shape![8, 256]);
+            let gb: PointerTile<*const f32, { [] }> = pointer_to_tile(proj.as_ptr());
+            let gb1: PointerTile<*const f32, { [1, 1] }> = gb.reshape(const_shape![1, 1]);
+            let gb2: PointerTile<*const f32, { [8, 256] }> = gb1.broadcast(const_shape![8, 256]);
+            let gp: PointerTile<*const f32, { [8, 256] }> = addptr_tile(gb2, goff);
+            // SAFETY: row t < t_len of proj, gate columns of this kv head's query heads.
+            let (gate, _tg): (Tile<f32, { [8, 256] }>, Token) = unsafe {
+                load_ptr_tko(gp, ordering::Relaxed, Some(scope::Device), None, None, None, Latency::<0>)
+            };
+            let one: Tile<f32, { [8, 256] }> = constant(1.0f32, const_shape![8, 256]);
+            let zero: Tile<f32, { [8, 256] }> = constant(0.0f32, const_shape![8, 256]);
+            let sig: Tile<f32, { [8, 256] }> = true_div(one, one + exp(zero - gate));
+            let y: Tile<f32, { [8, 256] }> = o8 * sig;
+            let y16: Tile<f16, { [8, 256] }> = convert_tile(y);
+            let mut op = unsafe { out.partition_full_mut(const_shape![1, 2048]) };
+            op.store(y16.reshape(const_shape![1, 2048]), [t, kvh]);
+        } else {
+            let prow: i32 = (t * 2i32 + kvh) * splits + split;
+            let acc8: Tile<f32, { [8, 256] }> = permute(acc, transpose_2d);
+            let mut ap = unsafe { part_acc.partition_full_mut(const_shape![1, 8, 256]) };
+            ap.store(acc8.reshape(const_shape![1, 8, 256]), [prow, 0i32, 0i32]);
+            let mut mp = unsafe { part_m.partition_full_mut(const_shape![1, 8]) };
+            mp.store(m.reshape(const_shape![1, 8]), [prow, 0i32]);
+            let mut lp = unsafe { part_l.partition_full_mut(const_shape![1, 8]) };
+            lp.store(l.reshape(const_shape![1, 8]), [prow, 0i32]);
+        }
+    }
+
+    /// Combines the S `qsa_attend` splits of (token t, head h) and applies
+    /// the output gate: `out[t, h*256..]`. Grid: (T, 16).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn qsa_merge<const S: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        part_acc: &Tensor<f32, { [-1, -1, -1] }>,
+        part_m: &Tensor<f32, { [-1, -1] }>,
+        part_l: &Tensor<f32, { [-1, -1] }>,
+        proj: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let h: i32 = pid.1;
+        let blk: i32 = t * 2i32 + h / 8i32;
+        let i: i32 = h % 8i32;
+        let m2: Tile<f32, { [S, 1] }> = part_m.partition(const_shape![S, 1]).load([blk, i]);
+        let ms: Tile<f32, { [S] }> = m2.reshape(const_shape![S]);
+        let l2: Tile<f32, { [S, 1] }> = part_l.partition(const_shape![S, 1]).load([blk, i]);
+        let ls: Tile<f32, { [S] }> = l2.reshape(const_shape![S]);
+        let a3: Tile<f32, { [S, 1, 256] }> = part_acc.partition(const_shape![S, 1, 256]).load([blk, i, 0i32]);
+        let accs: Tile<f32, { [S, 256] }> = a3.reshape(const_shape![S, 256]);
+        let mmax: Tile<f32, { [1] }> = reduce_max(ms, 0i32);
+        let mmax: f32 = tile_to_scalar(mmax.reshape(const_shape![]));
+        let w: Tile<f32, { [S] }> = exp(ms - broadcast_scalar(mmax, const_shape![S]));
+        let lw: Tile<f32, { [1] }> = reduce_sum(ls * w, 0i32);
+        let lw: f32 = tile_to_scalar(lw.reshape(const_shape![]));
+        let w2: Tile<f32, { [S, 1] }> = w.reshape(const_shape![S, 1]);
+        let wacc: Tile<f32, { [S, 256] }> = accs * w2.broadcast(const_shape![S, 256]);
+        let acc: Tile<f32, { [256] }> = reduce_sum(wacc, 0i32);
+        let acc: Tile<f32, { [1, 256] }> = acc.reshape(const_shape![1, 256]);
+        let gate: Tile<f32, { [1, 256] }> = proj.partition(const_shape![1, 256]).load([t, 2i32 * h + 1i32]);
+        let one: Tile<f32, { [1, 256] }> = constant(1.0f32, const_shape![1, 256]);
+        let zero: Tile<f32, { [1, 256] }> = constant(0.0f32, const_shape![1, 256]);
+        let sig: Tile<f32, { [1, 256] }> = true_div(one, one + exp(zero - gate));
+        let lb: Tile<f32, { [1, 256] }> = broadcast_scalar(lw, const_shape![1, 256]);
+        let o: Tile<f32, { [1, 256] }> = true_div(acc, lb) * sig;
+        let o16: Tile<f16, { [1, 256] }> = convert_tile(o);
+        let mut op = unsafe { out.partition_full_mut(const_shape![1, 256]) };
+        op.store(o16, [t, h]);
+    }
 }
