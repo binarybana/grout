@@ -1,8 +1,9 @@
 //! Dense projections, f32 out. Owner: workstream E (P0/P1).
 //!
-//! `linear_q8` dispatch (Inkling's `dense()` without SIMT/PDL): `t == 1` →
-//! `gemv_q8`; `t <= 16` → `gemm_q8_rows` (whole 8/16-row tiles); else
-//! `q8_dequant` into a dequant scratch → cuBLAS f32-acc
+//! `linear_q8` dispatch (Inkling's `dense()` without PDL): `t == 1` →
+//! the SIMT GEMV (`simt::gemv_q8`, `GROUT_QWEN4_SIMT_GEMV`) or `gemv_q8`;
+//! `t <= 16` → `gemm_q8_rows` (whole 8/16-row tiles); else `q8_dequant`
+//! into a dequant scratch → cuBLAS f32-acc
 //! (`cublas::gemm_f16_f32out_raw`). `linear_f16`: `t == 1` → the lead's
 //! `engine::gemv_f16` (Phase N, `GROUT_QWEN4_GEMV_F16=0` reverts), else
 //! cuBLAS f32-acc.
@@ -97,6 +98,9 @@ pub fn linear_q8(ctx: &ExecutionContext, w: &Q8Weight, x: &Tensor<f16>, t: usize
     let (m, k) = (w.rows, w.cols);
     check(x, out, m, k, t)?;
     ensure!(k % Q8_BK == 0, "dense: Q8_0 K = {k} is not a multiple of {Q8_BK}");
+    if t == 1 && super::simt::flags().gemv {
+        return super::simt::gemv_q8(ctx, w, x, out);
+    }
     if t == 1 {
         // Rows per CTA, measured on an RTX 5090 for Inkling.
         let br = match m {

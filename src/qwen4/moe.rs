@@ -379,6 +379,8 @@ fn moe_block_inner(
     };
     if grouped {
         experts_grouped(ctx, &w.experts, m, t, sc)?;
+    } else if super::simt::flags().moe_gemv {
+        super::simt::experts_gemv(ctx, &w.experts, m, t, sc)?;
     } else {
         experts_gemv(ctx, &w.experts, m, t, sc)?;
     }

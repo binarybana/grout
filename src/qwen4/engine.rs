@@ -25,15 +25,16 @@
 //! replaced, X read back after every half) for layerwise checks against the
 //! reference dumps.
 
-use super::config::{EOS_TOKEN, HC, HIDDEN, LAYERS, PLE_LAYER, Qwen4Config, RESID, ROUTER_ROWS, VOCAB};
-use super::dense::{self, DEQUANT_ELEMS, linear_q8, linear_q8_slice};
+use super::config::{EOS_TOKEN, HC, HIDDEN, IDX_PROJ_ROWS, LAYERS, PLE_LAYER, Qwen4Config, RESID, ROUTER_ROWS, VOCAB};
+use super::dense::{self, DEQUANT_ELEMS, linear_f16, linear_q8, linear_q8_slice};
 use super::engram::{EngramStore, TOKEN_BYTES};
-use super::gdn::{GdnScratch, GdnState, gdn_block};
+use super::gdn::{GdnScratch, GdnState, gdn_block, gdn_core};
 use super::hc::{HcScratch, hc_inject, hc_pre};
 use super::moe::{MoeScratch, moe_block, moe_block_hooked};
 use super::ple::{PleScratch, PleState, ple_block};
-use super::qsa::{QsaCache, QsaScratch, qsa_block};
+use super::qsa::{QsaCache, QsaNorms, QsaScratch, Selection, qsa_block, qsa_core};
 use super::sample::{self, Sampler, VOCAB_PAD};
+use super::simt::{self, SimtScratch};
 use super::weights::{self, Mixer, ModelWeights};
 use super::{Alloc, D, Q8Weight, StepBuf, StepParams, dptr, nbytes, rows_view};
 use crate::inkling::engine::{RawGraph, SamplingParams};
@@ -279,6 +280,7 @@ struct Scratch {
     qsa: QsaScratch,
     moe: MoeScratch,
     ple: PleScratch,
+    simt: SimtScratch,
 }
 
 impl Scratch {
@@ -288,6 +290,7 @@ impl Scratch {
             + QsaScratch::bytes(t_max, max_seq)
             + MoeScratch::bytes(t_max, max_seq)
             + PleScratch::bytes(t_max, max_seq)
+            + SimtScratch::bytes()
             + dense::scratch_bytes()
     }
 }
@@ -442,7 +445,13 @@ impl Qwen4Engine {
             qsa: QsaScratch::new(&stream, t_max, max_seq)?,
             moe: MoeScratch::new(&stream, t_max, max_seq)?,
             ple: PleScratch::new(&stream, t_max, max_seq)?,
+            simt: SimtScratch::new(&stream)?,
         };
+        eprintln!("{}", simt::describe());
+        let fl = simt::flags();
+        if fl.gemv || fl.moe_gemv || fl.hc || fl.inject || fl.moe {
+            simt::preload()?;
+        }
         let gdn = (0..cfg.num_gdn()).map(|_| GdnState::new(&stream)).collect::<Result<_>>()?;
         let qsa = (0..cfg.num_qsa()).map(|_| QsaCache::new(&stream, max_seq)).collect::<Result<_>>()?;
         let ple = PleState::new(&stream)?;
@@ -1026,6 +1035,9 @@ impl Qwen4Engine {
     ) -> Result<usize> {
         let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, step, .. } = self;
         let sp = &*step.dev;
+        // One-token fused SIMT paths (simt.rs switches); never under a probe.
+        let fl = *simt::flags();
+        let dec = t == 1 && probe.is_none();
         for (l, lw) in w.layers.iter().enumerate().skip(range.start).take(range.len()) {
             if l == PLE_LAYER {
                 let pw = lw.ple.as_ref().context("layer 1 has no PLE weights")?;
@@ -1034,18 +1046,43 @@ impl Qwen4Engine {
             }
             for half in [Half::Attn, Half::Mlp] {
                 let hw = if half == Half::Attn { &lw.attn_hc } else { &lw.mlp_hc };
-                hc_pre(ctx, hw, &b.x[cur], t, &sc.hc, &b.m, Some(&b.inj))?;
+                if dec && fl.hc {
+                    simt::hc_mix(ctx, hw, dptr(&b.x[cur]), &sc.hc, &sc.simt, &b.m, Some(&b.inj))?;
+                } else {
+                    hc_pre(ctx, hw, &b.x[cur], t, &sc.hc, &b.m, Some(&b.inj))?;
+                }
                 let given = match probe.as_deref_mut() {
                     Some(p) => (p.y_override)(l, half, pos0, t)?,
                     None => None,
                 };
+                // Inject in the producer's epilogue (X[cur] → X[cur ^ 1]).
+                let inject = (dec && fl.inject).then(|| (dptr(&b.x[cur]), dptr(&b.x[cur ^ 1]), &*b.inj));
+                let mut injected = false;
                 match (given, half, &lw.mixer) {
                     (Some(y), ..) => h2d(stream, &b.y, &y, t * HIDDEN)?,
                     (None, Half::Attn, Mixer::Gdn(gw)) => {
-                        gdn_block(ctx, gw, &b.m, sp, t, &mut gdn[cfg.kind_index(l)], &sc.gdn, &b.y)?
+                        let st = &mut gdn[cfg.kind_index(l)];
+                        if let Some(inj) = inject {
+                            linear_q8(ctx, &gw.proj, &b.m, t, &sc.gdn.proj)?;
+                            gdn_core(ctx, gw.into(), &sc.gdn.proj, sp, t, st, &sc.gdn)?;
+                            simt::gemv_q8_inject(ctx, &gw.out_proj, &sc.gdn.o16, Some(inj), None)?;
+                            injected = true;
+                        } else {
+                            gdn_block(ctx, gw, &b.m, sp, t, st, &sc.gdn, &b.y)?
+                        }
                     }
                     (None, Half::Attn, Mixer::Qsa(qw)) => {
-                        qsa_block(ctx, qw, &b.m, sp, pos0, t, &mut qsa[cfg.kind_index(l)], &sc.qsa, &b.y)?
+                        let cache = &mut qsa[cfg.kind_index(l)];
+                        if let Some(inj) = inject {
+                            ensure!(cache.len == pos0, "qsa: cache holds {} positions, chunk at {pos0}", cache.len);
+                            linear_q8(ctx, &qw.proj, &b.m, t, &sc.qsa.proj)?;
+                            linear_f16(ctx, &qw.indexer, IDX_PROJ_ROWS, &b.m, t, &sc.qsa.idx)?;
+                            qsa_core(ctx, &QsaNorms::from(qw), sp, pos0, t, cache, &sc.qsa, Selection::Auto)?;
+                            simt::gemv_q8_inject(ctx, &qw.o_proj, &sc.qsa.o16, Some(inj), None)?;
+                            injected = true;
+                        } else {
+                            qsa_block(ctx, qw, &b.m, sp, pos0, t, cache, &sc.qsa, &b.y)?
+                        }
                     }
                     (None, Half::Mlp, _) => match probe.as_deref_mut().and_then(|p| p.router.as_deref_mut()) {
                         Some(hook) => {
@@ -1058,10 +1095,16 @@ impl Qwen4Engine {
                             };
                             moe_block_hooked(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y, &mut h)?
                         }
+                        None if dec && fl.moe => {
+                            simt::moe_fused(ctx, &lw.moe, &b.m, &sc.moe, &sc.simt, &b.y, inject)?;
+                            injected = inject.is_some();
+                        }
                         None => moe_block(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y)?,
                     },
                 }
-                hc_inject(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t)?;
+                if !injected {
+                    hc_inject(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t)?;
+                }
                 cur ^= 1;
                 if let Some(p) = probe.as_deref_mut() {
                     (p.on_x)(Some((l, half)), pos0, &d2h(stream, &b.x[cur], t * RESID)?)?;
@@ -1076,8 +1119,13 @@ impl Qwen4Engine {
     fn head_last(&self, ctx: &ExecutionContext, cur: usize, t: usize) -> Result<()> {
         let (w, b, sc) = (&self.w, &self.b, &self.sc);
         // SAFETY: the view lives inside this call; `b.x[cur]` outlives it.
-        let last = unsafe { rows_view(&b.x[cur], t - 1, 1) };
-        hc_pre(ctx, &w.final_hc, &last, 1, &sc.hc, &b.m, None)?;
+        if simt::flags().hc {
+            let row = dptr(&b.x[cur]) + ((t - 1) * RESID * size_of::<f32>()) as u64;
+            simt::hc_mix(ctx, &w.final_hc, row, &sc.hc, &sc.simt, &b.m, None)?;
+        } else {
+            let last = unsafe { rows_view(&b.x[cur], t - 1, 1) };
+            hc_pre(ctx, &w.final_hc, &last, 1, &sc.hc, &b.m, None)?;
+        }
         linear_q8(ctx, &w.lm_head, &b.m, 1, &b.logits)
     }
 

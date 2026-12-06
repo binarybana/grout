@@ -177,7 +177,7 @@ pub(crate) fn dot_e2m1x8(w: u32, x: [u32; 4], acc: f32) -> f32 {
 /// row, `n_it` of them. `PDL_IN`: issue the first batch of weight loads, then
 /// `griddepcontrol.wait`, then the activation loads.
 #[device]
-unsafe fn row_dot<const FMT: u32, const LPR: u32, const NB: usize, const PDL_IN: bool>(
+pub(crate) unsafe fn row_dot<const FMT: u32, const LPR: u32, const NB: usize, const PDL_IN: bool>(
     wrow: *const u8,
     srow: *const u8,
     xrow: *const u8,
@@ -274,7 +274,7 @@ unsafe fn row_dot<const FMT: u32, const LPR: u32, const NB: usize, const PDL_IN:
 /// one row per lane group is bound by the activation loads, not DRAM. Each
 /// row's sum is formed in the same order as `row_dot`'s (the same bits).
 #[device]
-unsafe fn row_dot_r<const FMT: u32, const LPR: u32, const NB: usize, const R: usize, const PDL_IN: bool>(
+pub(crate) unsafe fn row_dot_r<const FMT: u32, const LPR: u32, const NB: usize, const R: usize, const PDL_IN: bool>(
     wrow: *const u8,
     wstride: usize,
     srow: *const u8,
