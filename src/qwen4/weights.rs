@@ -281,7 +281,7 @@ unsafe fn scatter_copy(stream: &Stream, src: u64, dst: u64, width: usize, height
 
 /// Returns the device memory pool's unused reserve (the freed upload
 /// scratch, ~1 GiB) to the driver, so the engine's fit check sees it.
-fn trim_mem_pool() -> Result<()> {
+pub(super) fn trim_mem_pool() -> Result<()> {
     use cudarc::driver::sys as cs;
     unsafe {
         let mut dev: cs::CUdevice = 0;

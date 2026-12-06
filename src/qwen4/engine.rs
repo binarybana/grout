@@ -56,6 +56,24 @@ use tokenizers::Tokenizer;
 pub const T_MAX: usize = 2048;
 /// Default context (PLAN §1: 32K default, verified to 64K).
 pub const MAX_SEQ: usize = 32_768;
+/// `max_seq` for [`Qwen4Engine::load`] meaning "the largest multiple of
+/// `AUTO_STEP` that fits" (`--max-seq-len auto`).
+pub const MAX_SEQ_AUTO: usize = 0;
+const AUTO_STEP: usize = 16_384;
+/// Smallest prefill chunk the fit check steps down to.
+const T_MIN: usize = 512;
+
+/// `--max-seq-len` values: a token count or `auto` (`MAX_SEQ_AUTO`).
+pub fn parse_max_seq(s: &str) -> std::result::Result<usize, String> {
+    match s {
+        "auto" => Ok(MAX_SEQ_AUTO),
+        _ => match s.parse::<usize>() {
+            Ok(0) => Err("0 is not a context length (use `auto`)".into()),
+            Ok(n) => Ok(n),
+            Err(e) => Err(format!("{s:?}: {e} (expected a token count or `auto`)")),
+        },
+    }
+}
 /// Device memory kept free after every engine buffer: cuBLAS workspaces,
 /// cuTile modules, driver slack. `GROUT_QWEN4_RESERVE_MB` overrides.
 /// Measured (`GROUT_MEMLOG=1`, max_seq 131072, chunk 2048): everything
@@ -359,6 +377,12 @@ impl Qwen4Output {
 pub struct Qwen4Engine {
     /// Decode graphs (captured at the first graph step; dropped first).
     graphs: Option<DecodeGraphs>,
+    /// The f16 embedding table in page-locked host memory; `w.embed` is a
+    /// zero-copy device view of it (PLAN_NEXT K.2). `None`:
+    /// `GROUT_QWEN4_EMBED_HOST=0`, the table stays on the GPU. `w.embed`
+    /// only borrows it; the engine syncs in `Drop` before fields drop.
+    #[allow(dead_code)]
+    embed_host: Option<PinnedHostBuffer<f16>>,
     /// Graph-mode bookkeeping (`graph_step`).
     gs: GraphState,
     cfg: Qwen4Config,
@@ -396,7 +420,10 @@ pub struct Qwen4Engine {
 
 impl Qwen4Engine {
     /// Loads the checkpoint and allocates caches for `max_seq` tokens and
-    /// chunks of up to `t_max` (rounded up to whole 16-row tiles).
+    /// chunks of up to `t_max` (rounded up to whole 16-row tiles). Fit
+    /// check (PLAN_NEXT K.5): `MAX_SEQ_AUTO` takes the largest multiple of
+    /// 16K that fits at `t_max`; an explicit `max_seq` that does not fit
+    /// halves the chunk down to 512, then fails with the numbers.
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
         // The tokenizer (13 MB of JSON, ~0.3 s) parses on its own thread,
@@ -413,40 +440,34 @@ impl Qwen4Engine {
         // Prewarms the kernels the last Qwen4 run of this tree recorded (or
         // the checked-in seed), compiled while the weights load.
         crate::jit_prewarm::start(crate::jit_prewarm::Model::Qwen4);
-        ensure!(t_max > 0 && max_seq > 0, "t_max and max_seq must be positive");
-        let t_max = t_max.next_multiple_of(16);
+        ensure!(t_max > 0, "t_max must be positive");
+        let (asked_seq, asked_t) = (max_seq, t_max.next_multiple_of(16));
+        let t_max = asked_t;
         let cfg = Qwen4Config::from_model_dir(model_dir)?;
 
         let device = Context::new(0).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
         let stream = device.new_stream().map_err(|e| anyhow!("stream creation failed: {e:?}"))?;
         let t0 = Instant::now();
-        let w = weights::load(model_dir, &cfg, &stream)?;
+        let mut w = weights::load(model_dir, &cfg, &stream)?;
         eprintln!("qwen4: weights loaded in {:.1}s ({:.2} GiB)", t0.elapsed().as_secs_f64(), gib(w.bytes));
+        let embed_host = embed_to_host(&stream, &mut w)?;
         let tokenizer = tokenizer.join().map_err(|_| anyhow!("tokenizer thread panicked"))??;
         let engram = EngramStore::open(model_dir, &cfg)?;
 
         // Fit check before allocating anything sized by max_seq.
-        let state = cfg.num_gdn() * GdnState::bytes()
-            + cfg.num_qsa() * QsaCache::bytes(max_seq)
-            + PleState::bytes()
-            + StepBuf::bytes()
-            + Sampler::bytes();
-        let need = Buffers::bytes(t_max) + Scratch::bytes(t_max, max_seq) + state;
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
         let free = crate::inkling::dspark::device_free()? as usize;
+        let cap = cfg.text.max_position_embeddings.max(AUTO_STEP);
+        let (max_seq, t_max) = fit(&cfg, max_seq, t_max, cap, free, reserve)?;
+        let need = need_bytes(&cfg, max_seq, t_max);
         eprintln!(
-            "qwen4: buffers {:.2} GiB (state+KV {:.2} at max_seq {max_seq}, t_max {t_max}), free {:.2} GiB, reserve {:.2}",
-            gib(need),
-            gib(state),
+            "qwen4: fit: max_seq {max_seq}{}, chunk {t_max}{}: buffers {:.2} GiB (state+KV {:.2}), free {:.2} GiB, reserve {:.2}",
+            if asked_seq == MAX_SEQ_AUTO { " (auto)" } else { "" },
+            if t_max < asked_t { format!(" (stepped down from {asked_t})") } else { String::new() },
+            gib(need.total()),
+            gib(need.state),
             gib(free),
             gib(reserve)
-        );
-        ensure!(
-            need + reserve <= free,
-            "qwen4: max_seq {max_seq} / t_max {t_max} need {:.2} GiB + {:.2} reserve, {:.2} GiB free; lower --max-seq-len",
-            gib(need),
-            gib(reserve),
-            gib(free)
         );
 
         let b = Buffers::new(&stream, t_max)?;
@@ -476,6 +497,7 @@ impl Qwen4Engine {
             logits: PinnedHostBuffer::zeroed(cu, VOCAB).map_err(pinned)?,
         };
         let mut engine = Self {
+            embed_host,
             graphs: None,
             gs: GraphState { off: std::env::var("GROUT_QWEN4_GRAPHS").is_ok_and(|v| v == "0"), ..Default::default() },
             cfg,
@@ -521,6 +543,11 @@ impl Qwen4Engine {
 
     pub fn max_seq(&self) -> usize {
         self.max_seq
+    }
+
+    /// Prefill chunk (`t_max`) after the fit check.
+    pub fn prefill_chunk(&self) -> usize {
+        self.t_max
     }
 
     /// Tokens currently in the caches.
@@ -906,8 +933,13 @@ impl Qwen4Engine {
         res?;
         let done = self.stream.context().new_event_with_flags(None).map_err(|e| anyhow!("event create failed: {e:?}"))?;
         let (Ok(g0), Ok(g1)) = (<[RawGraph; 2]>::try_from(g0), <[RawGraph; 2]>::try_from(g1)) else { unreachable!() };
+        eprintln!(
+            "qwen4: decode graphs captured in {:.2}s (g0 {} + g1 {} nodes per token)",
+            t0.elapsed().as_secs_f64(),
+            g0[0].node_count(),
+            g1[0].node_count()
+        );
         self.graphs = Some(DecodeGraphs { g0, g1, done });
-        eprintln!("qwen4: decode graphs captured in {:.2}s", t0.elapsed().as_secs_f64());
         Ok(())
     }
 
@@ -1151,6 +1183,105 @@ impl Qwen4Engine {
         self.sync()?;
         Ok(self.host.logits.as_slice())
     }
+}
+
+/// Device bytes of the engine's buffers at (`max_seq`, `t_max`).
+struct Need {
+    buffers: usize,
+    scratch: usize,
+    state: usize,
+}
+
+impl Need {
+    fn total(&self) -> usize {
+        self.buffers + self.scratch + self.state
+    }
+}
+
+fn need_bytes(cfg: &Qwen4Config, max_seq: usize, t_max: usize) -> Need {
+    Need {
+        buffers: Buffers::bytes(t_max),
+        scratch: Scratch::bytes(t_max, max_seq),
+        state: cfg.num_gdn() * GdnState::bytes()
+            + cfg.num_qsa() * QsaCache::bytes(max_seq)
+            + PleState::bytes()
+            + StepBuf::bytes()
+            + Sampler::bytes(),
+    }
+}
+
+/// K.5: (`max_seq`, `t_max`) to allocate. `MAX_SEQ_AUTO`: the largest
+/// multiple of `AUTO_STEP` up to `cap` that fits at `t_max`; explicit:
+/// `t_max` halved down to `T_MIN` until it fits, else an error with the
+/// numbers.
+fn fit(cfg: &Qwen4Config, max_seq: usize, t_max: usize, cap: usize, free: usize, reserve: usize) -> Result<(usize, usize)> {
+    let fits = |ms: usize, tm: usize| need_bytes(cfg, ms, tm).total() + reserve <= free;
+    if max_seq == MAX_SEQ_AUTO {
+        let ms = (1..=cap / AUTO_STEP).rev().map(|k| k * AUTO_STEP).find(|&ms| fits(ms, t_max));
+        return ms.map(|ms| (ms, t_max)).with_context(|| {
+            format!(
+                "qwen4: not even {AUTO_STEP} tokens fit at chunk {t_max}: need {:.2} GiB + {:.2} reserve, {:.2} GiB free",
+                gib(need_bytes(cfg, AUTO_STEP, t_max).total()),
+                gib(reserve),
+                gib(free)
+            )
+        });
+    }
+    let mut tm = t_max;
+    loop {
+        if fits(max_seq, tm) {
+            return Ok((max_seq, tm));
+        }
+        if tm <= T_MIN {
+            anyhow::bail!(
+                "qwen4: max_seq {max_seq} needs {:.2} GiB + {:.2} reserve even at chunk {tm} ({:.2} GiB at chunk {t_max}), \
+                 {:.2} GiB free; lower --max-seq-len or use `auto`",
+                gib(need_bytes(cfg, max_seq, tm).total()),
+                gib(reserve),
+                gib(need_bytes(cfg, max_seq, t_max).total()),
+                gib(free)
+            );
+        }
+        tm = (tm / 2).max(T_MIN).next_multiple_of(16);
+    }
+}
+
+/// Moves `w.embed` (f16 `[VOCAB, HIDDEN]`, 0.95 GiB) to page-locked host
+/// memory and points `w.embed` at it (device-accessible at the same address
+/// under unified addressing): `embed_rows` reads 4 KiB per token over PCIe,
+/// the same bytes, so bit-identical; frees 0.95 GiB of device memory.
+fn embed_to_host(stream: &Arc<Stream>, w: &mut ModelWeights) -> Result<Option<PinnedHostBuffer<f16>>> {
+    if std::env::var("GROUT_QWEN4_EMBED_HOST").is_ok_and(|v| v == "0") {
+        return Ok(None);
+    }
+    let n = VOCAB * HIDDEN;
+    ensure!(w.embed.shape() == [VOCAB as i32, HIDDEN as i32], "embed shape {:?}", w.embed.shape());
+    let mut host = PinnedHostBuffer::<f16>::zeroed(stream.context(), n).map_err(|e| anyhow!("pinned embed alloc failed: {e:?}"))?;
+    // SAFETY: pinned destination of n f16; synced below.
+    unsafe { memcpy_dtoh_async(host.as_mut_ptr(), dptr(&w.embed), n, stream) }.map_err(|e| anyhow!("embed D2H failed: {e:?}"))?;
+    stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
+    // SAFETY: `host` lives in the engine next to `w` and outlives every use.
+    let view = unsafe {
+        Tensor::<f16>::borrow_raw_parts(host.as_ptr() as u64, w.embed.context().clone(), vec![VOCAB as i32, HIDDEN as i32], vec![HIDDEN as i32, 1])
+    };
+    // Drops the device table. The free completes asynchronously (completion
+    // tracking) and the pool keeps freed blocks: wait for it and trim, so
+    // the fit check sees the 0.95 GiB.
+    let before = crate::inkling::dspark::device_free()? as usize;
+    w.embed = Arc::new(view);
+    let t0 = Instant::now();
+    let mut freed = 0;
+    while t0.elapsed() < Duration::from_secs(2) {
+        stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))?;
+        weights::trim_mem_pool()?;
+        freed = (crate::inkling::dspark::device_free()? as usize).saturating_sub(before);
+        if freed >= n * 2 / 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!("qwen4: embed table on the host (pinned, zero-copy): {:.2} GiB device memory freed in {:.0} ms", gib(freed), t0.elapsed().as_secs_f64() * 1e3);
+    Ok(Some(host))
 }
 
 impl Drop for Qwen4Engine {

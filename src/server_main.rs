@@ -40,8 +40,9 @@ struct Args {
     /// layers keep fixed rings (~0.8 GiB), so 131072 needs about 2.8 GiB of
     /// KV in int8 (4.8 GiB in f16). Past ~600K the 32 GB card runs out.
     /// Default 65536 (Inkling), 32768 (Qwen4: ~20 KiB per token of f16 KV;
-    /// the load fails with a message when it doesn't fit).
-    #[arg(long)]
+    /// the load fails with a message when it doesn't fit). Qwen4 also takes
+    /// `auto`: the largest multiple of 16K that fits.
+    #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
     /// Global-attention KV cache format: int8 (codes plus an f16 scale per
@@ -162,7 +163,7 @@ async fn main() -> Result<()> {
         seed: None,
     };
     let model_name = args.model_name.clone().unwrap_or_else(|| "inkling-2-mini".into());
-    let max_seq_len = args.max_seq_len.unwrap_or(65536);
+    let max_seq_len = args.max_seq_len.filter(|&n| n != grout::qwen4::engine::MAX_SEQ_AUTO).unwrap_or(65536);
     let prefill_chunk = args.prefill_chunk.unwrap_or(4096);
 
     let jobs = worker::spawn(

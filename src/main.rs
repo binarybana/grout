@@ -21,7 +21,9 @@ struct Args {
     #[arg(long, default_value_t = 128)]
     max_new_tokens: usize,
 
-    #[arg(long)]
+    /// Context length in tokens; Qwen4 also takes `auto` (the largest
+    /// multiple of 16K that fits).
+    #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
     #[arg(long, default_value_t = false)]
@@ -117,7 +119,7 @@ fn parse_reasoning_effort(raw: &str) -> Result<f32> {
 }
 
 fn run_inkling(args: &Args) -> Result<()> {
-    let max_seq = args.max_seq_len.unwrap_or(65536);
+    let max_seq = args.max_seq_len.filter(|&n| n != grout::qwen4::engine::MAX_SEQ_AUTO).unwrap_or(65536);
     let mut engine = InklingEngine::load(&args.model, max_seq, args.prefill_chunk.unwrap_or(4096))?;
     engine.set_chat_template_enabled(!args.raw_prompt);
     engine.set_reasoning_effort(parse_reasoning_effort(&args.reasoning_effort)?)?;

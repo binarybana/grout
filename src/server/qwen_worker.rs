@@ -90,7 +90,7 @@ pub fn plan(history: &[u32], ids: Vec<u32>, last: Option<&LastReply>, im_end: u3
 /// The engine thread while it loads and warms up (see [`spawn`]).
 pub struct Pending {
     tok_rx: std_mpsc::Receiver<Result<Arc<Tokenizer>>>,
-    ready_rx: std_mpsc::Receiver<Result<()>>,
+    ready_rx: std_mpsc::Receiver<Result<usize>>,
     job_tx: std_mpsc::Sender<QwenJob>,
 }
 
@@ -101,10 +101,12 @@ impl Pending {
         self.tok_rx.recv().map_err(|_| anyhow!("engine thread exited during load"))?
     }
 
-    /// Waits for the warmup; then jobs can be sent.
-    pub fn ready(self) -> Result<std_mpsc::Sender<QwenJob>> {
-        self.ready_rx.recv().map_err(|_| anyhow!("engine thread exited during warmup"))??;
-        Ok(self.job_tx)
+    /// Waits for the warmup; then jobs can be sent. Also returns the
+    /// engine's context length (the fit check may have picked it:
+    /// `--max-seq-len auto`).
+    pub fn ready(self) -> Result<(std_mpsc::Sender<QwenJob>, usize)> {
+        let max_seq = self.ready_rx.recv().map_err(|_| anyhow!("engine thread exited during warmup"))??;
+        Ok((self.job_tx, max_seq))
     }
 }
 
@@ -114,7 +116,7 @@ impl Pending {
 pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
     let (job_tx, job_rx) = std_mpsc::channel::<QwenJob>();
     let (tok_tx, tok_rx) = std_mpsc::channel::<Result<Arc<Tokenizer>>>();
-    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<()>>();
+    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<usize>>();
     std::thread::Builder::new().name("qwen4-engine".into()).spawn(move || {
         crate::qwen4::memlog::mark_start();
         let loaded = Qwen4Engine::load(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk).and_then(|e| {
@@ -135,7 +137,7 @@ pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
             let _ = ready_tx.send(Err(e));
             return;
         }
-        let _ = ready_tx.send(Ok(()));
+        let _ = ready_tx.send(Ok(engine.max_seq()));
         let mut worker = Worker { tok, sp, prefix_cache: cfg.prefix_cache, last: None };
         let mut jit_seen = cutile::tile_kernel::jit_compile_count();
         for job in job_rx {
@@ -186,14 +188,14 @@ fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig) -> Result<()> {
     // prefill and decode.
     let text = "The quick brown fox jumps over the lazy dog while the agent reads files. ".repeat(150);
     let filler = engine.encode(&text)?;
-    let longest = (cfg.max_seq / 2).min(filler.len());
+    let longest = (engine.max_seq() / 2).min(filler.len());
     let ladder: Vec<usize> = LADDER.into_iter().filter(|&n| n <= longest && cfg.prefill_warmup).collect();
     // The ladder only compiles kernels. Skip it (~0.5 s) when a run with this
     // chunk size already did it and recorded its kernels, every manifest
     // entry compiled (none stale: no kernel module changed since), and the
     // generations above compiled nothing: then its kernels are all here.
     // `GROUT_QWEN4_LADDER=1` always runs it.
-    let step = format!("qwen4 ladder t_max={} {ladder:?}", cfg.prefill_chunk.next_multiple_of(16));
+    let step = format!("qwen4 ladder t_max={} {ladder:?}", engine.prefill_chunk());
     let force = std::env::var("GROUT_QWEN4_LADDER").is_ok_and(|v| v == "1");
     let compiled_nothing = cutile::tile_kernel::jit_compile_count() == jit0;
     let all_prewarmed = prewarm.as_ref().is_some_and(|r| r.skipped == 0 && r.failed == 0);
@@ -217,14 +219,15 @@ fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig) -> Result<()> {
     eprintln!("grout-server: warm in {:.1}s ({free:.2} GiB of device memory free)", t0.elapsed().as_secs_f64());
     let c = engine.config();
     let state = c.num_gdn() * crate::qwen4::gdn::GdnState::bytes()
-        + c.num_qsa() * crate::qwen4::qsa::QsaCache::bytes(cfg.max_seq)
+        + c.num_qsa() * crate::qwen4::qsa::QsaCache::bytes(engine.max_seq())
         + crate::qwen4::ple::PleState::bytes();
-    let t = cfg.prefill_chunk.next_multiple_of(16);
-    let scratch = crate::qwen4::hc::HcScratch::bytes(t, cfg.max_seq)
-        + crate::qwen4::gdn::GdnScratch::bytes(t, cfg.max_seq)
-        + crate::qwen4::qsa::QsaScratch::bytes(t, cfg.max_seq)
-        + crate::qwen4::moe::MoeScratch::bytes(t, cfg.max_seq)
-        + crate::qwen4::ple::PleScratch::bytes(t, cfg.max_seq);
+    // The fit check may have changed both (`auto`, chunk step-down).
+    let (t, ms) = (engine.prefill_chunk(), engine.max_seq());
+    let scratch = crate::qwen4::hc::HcScratch::bytes(t, ms)
+        + crate::qwen4::gdn::GdnScratch::bytes(t, ms)
+        + crate::qwen4::qsa::QsaScratch::bytes(t, ms)
+        + crate::qwen4::moe::MoeScratch::bytes(t, ms)
+        + crate::qwen4::ple::PleScratch::bytes(t, ms);
     crate::qwen4::memlog::load_report(state, scratch);
     Ok(())
 }

@@ -746,6 +746,14 @@ impl RawGraph {
         Ok(g)
     }
 
+    /// Nodes in the graph (kernels, memsets, ...): launches per replay.
+    pub(crate) fn node_count(&self) -> usize {
+        let mut n: usize = 0;
+        // SAFETY: valid graph; a null node array returns the count only.
+        let _ = unsafe { cu_sys::cuGraphGetNodes(self.graph, std::ptr::null_mut(), &mut n) };
+        n
+    }
+
     /// # Safety
     /// Every buffer the graph references must still be alive.
     pub(crate) unsafe fn launch(&self, stream: &Stream) -> Result<()> {

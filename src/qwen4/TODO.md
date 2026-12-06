@@ -405,3 +405,28 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
 - **engine.rs hunks for the lead** (all in `Qwen4Engine::load` + the constant): (1) `jit_prewarm::start()` →
   `start(crate::jit_prewarm::Model::Qwen4)` (signature change: compile error if missed); (2) tokenizer parse
   moved into a `std::thread::spawn` before `start`, joined right after `weights::load`; (3) `RESERVE_MB = 416`.
+- **K.2 embed on the host + K.5 fit check (lead, 2026-12-06, on the boot merge).** `embed_to_host`: the f16 embed
+  table is copied to pinned host memory after the weight load and `w.embed` becomes a zero-copy view of it (UVA);
+  the device table is dropped and the pool trimmed (`weights::trim_mem_pool`; the async free lands within ~8 ms):
+  **0.94 GiB device memory freed**, bit-identical (KL wt2 prefill / code decode equal to the merged tree, g4 passes).
+  Opt-out `GROUT_QWEN4_EMBED_HOST=0`. +1 GB pinned host RAM. K.5: `--max-seq-len auto` (grout CLI + grout-server;
+  `qwen4::engine::parse_max_seq`, `MAX_SEQ_AUTO = 0`) = the largest multiple of 16K ≤ max_position_embeddings that
+  fits at the chunk; an explicit length that does not fit halves the chunk down to 512, then errors with the numbers
+  (needed at the asked chunk and at 512, reserve, free). One log line `qwen4: fit: max_seq N (auto), chunk C [(stepped
+  down from 2048)]: buffers .. (state+KV ..), free .., reserve ..`. Desktop today: auto = **212,992** (163,840
+  before K.2), free 6.00 GiB after weights. The server reads the engine's actual max_seq / chunk after load
+  (`Pending::ready` returns it; `/v1/models` max_model_len, the length check, the warmup ladder and memlog use it).
+  GROUT_MEMLOG is the boot agent's `memlog.rs`. No MTP term yet (Phase S adds it to `need_bytes`).
+- **N.2 PDL (not done here):** K's oxide kernels are PDL-aware and run with PDL inside G0/G1; the cuTile kernels
+  (gdn/qsa/ple/hc/moe tile paths, sample, embed, gemv_f16) still launch without the PDL attribute. Their files belong
+  to A/B/D; wiring `gdc_wait`/`launch_dependents` there is left for the owners (or the lead after their changes land).
+- **Phase N lead status (2026-12-06, tip = the K.2/K.5 change).** Launches per decode token: baseline eager 1,054
+  kernels + 3 memcpy; now g0 13 + g1 519 = **532 graph nodes**, host side 2 graph launches + 1 engram H2D (+1 ids H2D
+  when the fed token is not the device-sampled one) + 1 event record (`qwen4: decode graphs captured ... nodes` log
+  line; 1,055 nodes with K's switches off). Final ABBA (`abba3.sh`, B = baseline `oyqmuzol`, E = tip eager
+  `GROUT_QWEN4_GRAPHS=0`, G = tip; load avg ~23-25 from other agents, 3 interleaved rounds, tg128 t/s):
+  d0 B 78/101/99, E 227/166/201, G 255/261/236; d4096 B 84/81/91, E 218/271/203, G 262/255/261;
+  d32768 B 90/87/87, E 222/229/192, G 250/237/216. Graphs over the K-fused eager ≈ 1.1-1.25x (K halved the launches
+  first; graphs alone were 1.7x over the unfused eager); tip ≈ 2.6-2.9x the baseline under this load (the baseline
+  is host-bound: 156 t/s quiet). Quiet-machine numbers still to take. nsys with `--cuda-graph-trace=node` +
+  `--capture-range=cudaProfilerApi` wrote no report (twice); counts above come from `cuGraphGetNodes`.

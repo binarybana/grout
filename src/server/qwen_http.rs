@@ -672,14 +672,14 @@ pub async fn serve(cfg: QwenServeConfig) -> Result<()> {
     let tokenizer = pending.tokenizer()?;
     let special = QwenSpecial::from_tokenizer(&tokenizer)?;
     let chat = QwenTokenizer::from_tokenizer(&tokenizer)?;
-    let jobs = pending.ready()?;
+    let (jobs, max_seq) = pending.ready()?;
     let state = Arc::new(QwenState {
         jobs: Mutex::new(jobs),
         tokenizer,
         chat,
         special,
         model_id: cfg.model_name.clone(),
-        max_seq: cfg.max_seq,
+        max_seq,
         defaults,
         default_effort,
         verbose: cfg.verbose,
