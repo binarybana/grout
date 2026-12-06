@@ -32,7 +32,7 @@ use super::gdn::{GdnScratch, GdnState, gdn_block};
 use super::hc::{HcScratch, hc_inject, hc_pre};
 use super::moe::{MoeScratch, moe_block, moe_block_hooked};
 use super::ple::{PleScratch, PleState, ple_block};
-use super::qsa::{QsaCache, QsaScratch, qsa_block};
+use super::qsa::{QsaCache, QsaFormat, QsaScratch, qsa_block};
 use super::weights::{self, Mixer, ModelWeights};
 use super::{Alloc, D, Q8Weight, StepBuf, dptr, nbytes, rows_view};
 use crate::inkling::engine::SamplingParams;
@@ -245,7 +245,14 @@ pub struct Qwen4Engine {
 impl Qwen4Engine {
     /// Loads the checkpoint and allocates caches for `max_seq` tokens and
     /// chunks of up to `t_max` (rounded up to whole 16-row tiles).
+    /// QSA cache formats from `GROUT_QWEN4_KV` / `GROUT_QWEN4_INDEXER`
+    /// (default f16 / f16).
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
+        Self::load_with(model_dir, max_seq, t_max, QsaFormat::resolve(None, None)?)
+    }
+
+    /// `load` with explicit QSA cache formats (`--kv-dtype`, `--indexer-dtype`).
+    pub fn load_with(model_dir: &Path, max_seq: usize, t_max: usize, qsa_fmt: QsaFormat) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
         // Prewarms every module in `jit_prewarm::modules()` (Qwen4's
         // included) from the last run's manifest.
@@ -269,14 +276,14 @@ impl Qwen4Engine {
 
         // Fit check before allocating anything sized by max_seq.
         let state = cfg.num_gdn() * GdnState::bytes()
-            + cfg.num_qsa() * QsaCache::bytes(max_seq)
+            + cfg.num_qsa() * QsaCache::bytes(max_seq, qsa_fmt)
             + PleState::bytes()
             + StepBuf::bytes();
         let need = Buffers::bytes(t_max) + Scratch::bytes(t_max, max_seq) + state;
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
         let free = crate::inkling::dspark::device_free()? as usize;
         eprintln!(
-            "qwen4: buffers {:.2} GiB (state+KV {:.2} at max_seq {max_seq}, t_max {t_max}), free {:.2} GiB, reserve {:.2}",
+            "qwen4: buffers {:.2} GiB (state+KV {:.2} at max_seq {max_seq}, t_max {t_max}; QSA {qsa_fmt}), free {:.2} GiB, reserve {:.2}",
             gib(need),
             gib(state),
             gib(free),
@@ -299,7 +306,7 @@ impl Qwen4Engine {
             ple: PleScratch::new(&stream, t_max, max_seq)?,
         };
         let gdn = (0..cfg.num_gdn()).map(|_| GdnState::new(&stream)).collect::<Result<_>>()?;
-        let qsa = (0..cfg.num_qsa()).map(|_| QsaCache::new(&stream, max_seq)).collect::<Result<_>>()?;
+        let qsa = (0..cfg.num_qsa()).map(|_| QsaCache::new(&stream, max_seq, qsa_fmt)).collect::<Result<_>>()?;
         let ple = PleState::new(&stream)?;
         let step = StepBuf::new(&stream)?;
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
@@ -773,7 +780,7 @@ mod tests {
     #[test]
     fn state_bytes_match_plan_budget() {
         let cfg = Qwen4Config::parse(include_str!("testdata/config.json")).unwrap();
-        let kv = cfg.num_qsa() * QsaCache::bytes(65_536);
+        let kv = cfg.num_qsa() * QsaCache::bytes(65_536, QsaFormat::default());
         assert!((gib(kv) - 1.29).abs() < 0.02, "{}", gib(kv));
         let st = cfg.num_gdn() * GdnState::bytes() + PleState::bytes();
         assert!((gib(st) - 0.13).abs() < 0.02, "{}", gib(st));

@@ -84,47 +84,186 @@ pub const SPLIT_T_MAX: usize = 4;
 /// 64K context, 1024 at 128K.
 pub const SCORE_BUDGET: usize = 128 << 20;
 
+/// K/V cache storage (PLAN_NEXT §K.1, §K.3). Bytes per token per layer
+/// (K + V, both kv heads): f16 2048, int8 1056, NVFP4 576.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvFormat {
+    /// f16 K/V.
+    F16,
+    /// int8 codes + an f16 scale per 64 channels (`d = f16(amax/127)`,
+    /// round half away from zero; Inkling's int8 KV).
+    Int8,
+    /// vLLM `qsa_nvfp4._store_qat_row`: E2M1 codes (low nibble = even dim) +
+    /// one e4m3 scale per 16 values, `scale = e4m3(clamp(amax·(1/6), 2^-9,
+    /// 448))`, codes by scaled-midpoint comparisons (RNE), no global scale.
+    Nvfp4,
+}
+
+impl KvFormat {
+    /// Bytes of one token's K + V in one QSA layer.
+    pub const fn kv_bytes_per_token(self) -> usize {
+        let per_row = match self {
+            Self::F16 => 2 * HEAD_DIM,
+            Self::Int8 => HEAD_DIM + 2 * (HEAD_DIM / 64),
+            Self::Nvfp4 => HEAD_DIM / 2 + HEAD_DIM / 16,
+        };
+        2 * NUM_KV_HEADS * per_row
+    }
+
+    /// Kernel generic `KVF`.
+    const fn code(self) -> i32 {
+        match self {
+            Self::F16 => 0,
+            Self::Int8 => 1,
+            Self::Nvfp4 => 2,
+        }
+    }
+}
+
+/// Storage formats of one QSA cache (CLI `--kv-dtype f16|int8|nvfp4[:own]`,
+/// `--indexer-dtype f16|fp8`; env `GROUT_QWEN4_KV`, `GROUT_QWEN4_INDEXER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QsaFormat {
+    pub kv: KvFormat,
+    /// Quantized K/V only. `true` (`:own`, vLLM): every key, the chunk's own
+    /// rows included, is read back from the quantized cache. `false`: rows
+    /// of the current chunk are attended from an exact f16 copy (only keys
+    /// of earlier chunks are quantized); the reference's `--kv nvfp4`.
+    pub own: bool,
+    /// Pooled indexer keys as plain e4m3 (no scale; RNE from f32), as
+    /// SGLang/vLLM `--qsa-indexer-dtype fp8_e4m3`. Else f16.
+    pub indexer_fp8: bool,
+}
+
+impl Default for QsaFormat {
+    fn default() -> Self {
+        Self { kv: KvFormat::F16, own: true, indexer_fp8: false }
+    }
+}
+
+impl QsaFormat {
+    /// `--kv-dtype` value: `f16`, `int8`, `nvfp4`, optionally `:own`.
+    pub fn parse_kv(s: &str) -> Result<(KvFormat, bool)> {
+        let (base, own) = match s.strip_suffix(":own") {
+            Some(b) => (b, true),
+            None => (s, false),
+        };
+        let kv = match base {
+            "f16" => KvFormat::F16,
+            "int8" | "q8" => KvFormat::Int8,
+            "nvfp4" | "fp4" => KvFormat::Nvfp4,
+            other => anyhow::bail!("KV dtype {other:?}: expected f16, int8 or nvfp4 (optionally :own)"),
+        };
+        Ok((kv, own || kv == KvFormat::F16))
+    }
+
+    /// `--indexer-dtype` value: `f16` or `fp8` (`fp8_e4m3`).
+    pub fn parse_indexer(s: &str) -> Result<bool> {
+        match s {
+            "f16" | "bf16" => Ok(false),
+            "fp8" | "fp8_e4m3" | "e4m3" => Ok(true),
+            other => anyhow::bail!("indexer dtype {other:?}: expected f16 or fp8"),
+        }
+    }
+
+    /// Explicit values if given, else `GROUT_QWEN4_KV` / `GROUT_QWEN4_INDEXER`,
+    /// else f16 / f16.
+    pub fn resolve(kv: Option<&str>, indexer: Option<&str>) -> Result<Self> {
+        let env = |k: &str| std::env::var(k).ok();
+        let kv_s = kv.map(str::to_string).or_else(|| env("GROUT_QWEN4_KV")).unwrap_or_else(|| "f16".into());
+        let ix_s = indexer.map(str::to_string).or_else(|| env("GROUT_QWEN4_INDEXER")).unwrap_or_else(|| "f16".into());
+        let (kv, own) = Self::parse_kv(&kv_s)?;
+        Ok(Self { kv, own, indexer_fp8: Self::parse_indexer(&ix_s)? })
+    }
+
+    /// Bytes per token of one layer's cache (K/V + pooled indexer key).
+    pub const fn bytes_per_token(&self) -> usize {
+        self.kv.kv_bytes_per_token() + if self.indexer_fp8 { IDX_DIM / IDX_RATIO } else { 2 * IDX_DIM / IDX_RATIO }
+    }
+}
+
+impl std::fmt::Display for QsaFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kv = match self.kv {
+            KvFormat::F16 => "f16",
+            KvFormat::Int8 => "int8",
+            KvFormat::Nvfp4 => "nvfp4",
+        };
+        let own = if self.kv != KvFormat::F16 && self.own { ":own" } else { "" };
+        write!(f, "kv {kv}{own}, indexer {}", if self.indexer_fp8 { "fp8" } else { "f16" })
+    }
+}
+
 /// One QSA layer's cache for positions `0..len` (`len == pos0` before a
 /// chunk; the block sets `len = pos0 + t`). Sparsity is in compute only:
-/// every position's K/V is kept.
+/// every position's K/V is kept. K/V tensors have 4 row blocks of
+/// `max_seq` rows: block `w * 2 + kvh` (w = 0 K, 1 V; kv head kvh). Only the
+/// tensors of `fmt` are sized by `max_seq`; the others are 1-row dummies
+/// (the kernels take every format's tensors).
 pub struct QsaCache {
-    /// Post-norm, post-RoPE keys `[NUM_KV_HEADS, max_seq, HEAD_DIM]` f16.
-    pub k: D<f16>,
-    /// Values `[NUM_KV_HEADS, max_seq, HEAD_DIM]` f16.
-    pub v: D<f16>,
-    /// Pooled indexer keys `[max_seq / 4, IDX_DIM]` f16, normed + roped at
-    /// the group's first position; valid for groups `< len / 4`.
+    pub fmt: QsaFormat,
+    /// f16: post-norm, post-RoPE keys and values `[4, max_seq, HEAD_DIM]`.
+    pub kv: D<f16>,
+    /// int8 codes `[4, max_seq, HEAD_DIM]` and f16 scales `[4, max_seq, 4]`.
+    pub kv8: D<i8>,
+    pub kv8s: D<f16>,
+    /// NVFP4 packed E2M1 `[4, max_seq, HEAD_DIM / 2]` and e4m3 scale bytes
+    /// `[4, max_seq, HEAD_DIM / 16]`.
+    pub kv4: D<u8>,
+    pub kv4s: D<u8>,
+    /// Pooled indexer keys `[max_seq / 4, IDX_DIM]` (f16 in `pooled`, or
+    /// e4m3 bytes in `pooled8`), normed + roped at the group's first
+    /// position; valid for groups `< len / 4`.
     pub pooled: D<f16>,
+    pub pooled8: D<u8>,
     /// Raw indexer keys of the unfinished group (`len % 4` rows valid)
     /// `[IDX_RATIO, IDX_DIM]` f32, ping-ponged (read `cur`, write `cur ^ 1`).
     pub ik_tail: [D<f32>; 2],
     pub cur: usize,
     pub len: usize,
+    max_seq: usize,
 }
 
 impl QsaCache {
-    pub fn new(stream: &Arc<Stream>, max_seq: usize) -> Result<Self> {
+    pub fn new(stream: &Arc<Stream>, max_seq: usize, fmt: QsaFormat) -> Result<Self> {
         let mut a = Alloc::new(stream);
+        let rows = |f: KvFormat| if fmt.kv == f { max_seq } else { 1 };
+        let groups = max_seq.div_ceil(IDX_RATIO);
         let s = Self {
-            k: a.zeros(&[NUM_KV_HEADS, max_seq, HEAD_DIM])?,
-            v: a.zeros(&[NUM_KV_HEADS, max_seq, HEAD_DIM])?,
-            pooled: a.zeros(&[max_seq.div_ceil(IDX_RATIO), IDX_DIM])?,
+            fmt,
+            kv: a.zeros(&[4, rows(KvFormat::F16), HEAD_DIM])?,
+            kv8: a.zeros(&[4, rows(KvFormat::Int8), HEAD_DIM])?,
+            kv8s: a.zeros(&[4, rows(KvFormat::Int8), HEAD_DIM / 64])?,
+            kv4: a.zeros(&[4, rows(KvFormat::Nvfp4), HEAD_DIM / 2])?,
+            kv4s: a.zeros(&[4, rows(KvFormat::Nvfp4), HEAD_DIM / 16])?,
+            pooled: a.zeros(&[if fmt.indexer_fp8 { 1 } else { groups }, IDX_DIM])?,
+            pooled8: a.zeros(&[if fmt.indexer_fp8 { groups } else { 1 }, IDX_DIM])?,
             ik_tail: a.pair(&[IDX_RATIO, IDX_DIM])?,
             cur: 0,
             len: 0,
+            max_seq,
         };
-        debug_assert_eq!(a.bytes, Self::bytes(max_seq));
+        debug_assert_eq!(a.bytes, Self::bytes(max_seq, fmt));
         Ok(s)
     }
 
-    pub fn bytes(max_seq: usize) -> usize {
-        nbytes::<f16>(2 * NUM_KV_HEADS * max_seq * HEAD_DIM + max_seq.div_ceil(IDX_RATIO) * IDX_DIM)
+    /// Device bytes of `new(_, max_seq, fmt)` (dummies included).
+    pub fn bytes(max_seq: usize, fmt: QsaFormat) -> usize {
+        let groups = max_seq.div_ceil(IDX_RATIO);
+        let dummies = [KvFormat::F16, KvFormat::Int8, KvFormat::Nvfp4]
+            .iter()
+            .filter(|&&f| f != fmt.kv)
+            .map(|f| f.kv_bytes_per_token())
+            .sum::<usize>();
+        max_seq * fmt.kv.kv_bytes_per_token()
+            + dummies
+            + if fmt.indexer_fp8 { groups * IDX_DIM + 2 * IDX_DIM } else { 2 * groups * IDX_DIM + IDX_DIM }
             + 2 * nbytes::<f32>(IDX_RATIO * IDX_DIM)
     }
 
     /// Positions the cache holds.
     pub fn max_seq(&self) -> usize {
-        self.k.shape()[1] as usize
+        self.max_seq
     }
 
     /// Empties the cache (stale rows are never read past `len`).
@@ -172,6 +311,10 @@ pub struct QsaScratch {
     pub part_acc: D<f32>,
     pub part_m: D<f32>,
     pub part_l: D<f32>,
+    /// Exact f16 K/V of the chunk's own rows `[4, t_max, HEAD_DIM]` (block
+    /// `w * 2 + kvh`), written and read only for a quantized cache with
+    /// `own == false`.
+    pub kvc: D<f16>,
 }
 
 impl QsaScratch {
@@ -189,6 +332,7 @@ impl QsaScratch {
             part_acc: a.zeros(&[PART_ROWS, GQA, HEAD_DIM])?,
             part_m: a.zeros(&[PART_ROWS, GQA])?,
             part_l: a.zeros(&[PART_ROWS, GQA])?,
+            kvc: a.zeros(&[4, t_max, HEAD_DIM])?,
         };
         debug_assert_eq!(a.bytes, Self::bytes(t_max, max_seq));
         Ok(s)
@@ -200,7 +344,7 @@ impl QsaScratch {
                 + score_rows(t_max, max_seq) * max_seq.div_ceil(IDX_RATIO)
                 + ROPE_DIM / 2
                 + PART_ROWS * GQA * (HEAD_DIM + 2),
-        ) + nbytes::<f16>(t_max * (2 * NUM_HEADS * HEAD_DIM + IDX_HEADS * IDX_DIM))
+        ) + nbytes::<f16>(t_max * (2 * NUM_HEADS * HEAD_DIM + IDX_HEADS * IDX_DIM + 4 * HEAD_DIM))
             + nbytes::<i32>(t_max * IDX_TOPK)
     }
 
@@ -307,8 +451,12 @@ pub fn qsa_prep_launch(
         qsa_prep(
             &*sc.q,
             &*sc.iq,
-            &*cache.k,
-            &*cache.v,
+            &*cache.kv,
+            &*cache.kv8,
+            &*cache.kv8s,
+            &*cache.kv4,
+            &*cache.kv4s,
+            &*sc.kvc,
             &*sc.proj,
             &*sc.idx,
             n.q,
@@ -319,7 +467,7 @@ pub fn qsa_prep_launch(
             cache.max_seq() as i32,
             0,
         )
-        .generics(vec![PREP_BT.to_string()])
+        .generics(vec![PREP_BT.to_string(), cache.fmt.kv.code().to_string(), (cache.fmt.own as i32).to_string()])
         .grid((t.div_ceil(PREP_BT) as u32, (NUM_HEADS + NUM_KV_HEADS + IDX_HEADS) as u32, 1))
         .execute(ctx)
     }
@@ -328,6 +476,7 @@ pub fn qsa_prep_launch(
     unsafe {
         qsa_pool(
             &*cache.pooled,
+            &*cache.pooled8,
             &*cache.ik_tail[cache.cur ^ 1],
             &*cache.ik_tail[cache.cur],
             &*sc.idx,
@@ -335,7 +484,7 @@ pub fn qsa_prep_launch(
             &*sc.inv_freq,
             sp,
         )
-        .generics(vec![POOL_BG.to_string(), (IDX_RATIO * POOL_BG).to_string()])
+        .generics(vec![POOL_BG.to_string(), (IDX_RATIO * POOL_BG).to_string(), (cache.fmt.indexer_fp8 as i32).to_string()])
         .grid((new_groups.div_ceil(POOL_BG).max(1) as u32, 1, 1))
         .execute(ctx)
     }
@@ -391,8 +540,13 @@ pub fn qsa_scores_launch(
         return Ok(());
     }
     unsafe {
-        qsa_scores(&*sc.scores, &*sc.iq, &*cache.pooled, sp, hint_free(row0))
-            .generics(vec![PREP_BT.to_string(), (IDX_HEADS * PREP_BT).to_string(), SCORE_BN.to_string()])
+        qsa_scores(&*sc.scores, &*sc.iq, &*cache.pooled, &*cache.pooled8, sp, hint_free(row0))
+            .generics(vec![
+                PREP_BT.to_string(),
+                (IDX_HEADS * PREP_BT).to_string(),
+                SCORE_BN.to_string(),
+                (cache.fmt.indexer_fp8 as i32).to_string(),
+            ])
             .grid((rows.div_ceil(PREP_BT) as u32, groups.div_ceil(SCORE_BN) as u32, 1))
             .execute(ctx)
     }
@@ -420,16 +574,26 @@ pub fn qsa_attend_launch(
             &*sc.part_m,
             &*sc.part_l,
             &*sc.q,
-            &*cache.k,
-            &*cache.v,
+            &*cache.kv,
+            &*cache.kv8,
+            &*cache.kv8s,
+            &*cache.kv4,
+            &*cache.kv4s,
+            &*sc.kvc,
             &*sc.sel,
             &*sc.proj,
             sp,
             cache.max_seq() as i32,
+            sc.t_max() as i32,
             dense as i32,
             splits as i32,
         )
-        .generics(vec![ATTEND_BN.to_string(), ATTEND_NG.to_string()])
+        .generics(vec![
+            ATTEND_BN.to_string(),
+            ATTEND_NG.to_string(),
+            cache.fmt.kv.code().to_string(),
+            (cache.fmt.own as i32).to_string(),
+        ])
         .grid((t as u32, NUM_KV_HEADS as u32, splits as u32))
         .execute(ctx)
     }
@@ -542,17 +706,224 @@ pub mod qwen4_qsa_kernels {
         f.reshape(const_shape![1, 1, 32])
     }
 
+    /// Masked scatter of a `[R, C]` tile to `base[row[r] * C + c]`.
+    fn scatter_rows<E: ElementType, const R: i32, const C: i32>(
+        base: *const E,
+        x: Tile<E, { [R, C] }>,
+        row: Tile<i32, { [R] }>,
+        live: Tile<bool, { [R] }>,
+    ) {
+        let col: Tile<i32, { [C] }> = iota(const_shape![C]);
+        let col2: Tile<i32, { [R, C] }> = col.reshape(const_shape![1, C]).broadcast(const_shape![R, C]);
+        let row2: Tile<i32, { [R, C] }> = row.reshape(const_shape![R, 1]).broadcast(const_shape![R, C]);
+        let cc: Tile<i32, { [R, C] }> = broadcast_scalar(C, const_shape![R, C]);
+        let off: Tile<i32, { [R, C] }> = row2 * cc + col2;
+        let live2: Tile<bool, { [R, C] }> = live.reshape(const_shape![R, 1]).broadcast(const_shape![R, C]);
+        let b: PointerTile<*const E, { [] }> = pointer_to_tile(base);
+        let b1: PointerTile<*const E, { [1, 1] }> = b.reshape(const_shape![1, 1]);
+        let b2: PointerTile<*const E, { [R, C] }> = b1.broadcast(const_shape![R, C]);
+        let pc: PointerTile<*const E, { [R, C] }> = addptr_tile(b2, off);
+        let pm: PointerTile<*mut E, { [R, C] }> = cast_tile_mut(pc);
+        // SAFETY: callers pass rows inside the tensor behind `base`.
+        let _s: Token =
+            unsafe { store_ptr_tko(pm, x, ordering::Relaxed, Some(scope::Device), Some(live2), None, Latency::<0>) };
+    }
+
+    /// Masked gather of a `[R, C]` tile from `base[row[r] * C + c]` (dead
+    /// rows unspecified: callers select them away).
+    fn gather_rows<E: ElementType, const R: i32, const C: i32>(
+        base: *const E,
+        row: Tile<i32, { [R] }>,
+        live: Tile<bool, { [R] }>,
+    ) -> Tile<E, { [R, C] }> {
+        let col: Tile<i32, { [C] }> = iota(const_shape![C]);
+        let col2: Tile<i32, { [R, C] }> = col.reshape(const_shape![1, C]).broadcast(const_shape![R, C]);
+        let row2: Tile<i32, { [R, C] }> = row.reshape(const_shape![R, 1]).broadcast(const_shape![R, C]);
+        let cc: Tile<i32, { [R, C] }> = broadcast_scalar(C, const_shape![R, C]);
+        let off: Tile<i32, { [R, C] }> = row2 * cc + col2;
+        let live2: Tile<bool, { [R, C] }> = live.reshape(const_shape![R, 1]).broadcast(const_shape![R, C]);
+        let b: PointerTile<*const E, { [] }> = pointer_to_tile(base);
+        let b1: PointerTile<*const E, { [1, 1] }> = b.reshape(const_shape![1, 1]);
+        let b2: PointerTile<*const E, { [R, C] }> = b1.broadcast(const_shape![R, C]);
+        let pc: PointerTile<*const E, { [R, C] }> = addptr_tile(b2, off);
+        // SAFETY: live rows are inside the tensor behind `base`.
+        let (x, _t): (Tile<E, { [R, C] }>, Token) =
+            unsafe { load_ptr_tko(pc, ordering::Relaxed, Some(scope::Device), Some(live2), None, None, Latency::<0>) };
+        x
+    }
+
+    /// int8 codes of `[R, 256]` f32 rows, one f16 scale per 64: `d =
+    /// f16(amax / 127)`, code = round half away from zero of `|x| / d`
+    /// computed exactly (no `true_div`, clamped before `ftoi`; Inkling's
+    /// `kv_conv_cache` rule), sign applied after.
+    fn int8_encode<const R: i32>(x: Tile<f32, { [R, 256] }>) -> (Tile<i8, { [R, 256] }>, Tile<f16, { [R, 4] }>) {
+        let y3: Tile<f32, { [R, 4, 64] }> = x.reshape(const_shape![R, 4, 64]);
+        let ay: Tile<f32, { [R, 4, 64] }> = absf(y3);
+        let amax: Tile<f32, { [R, 4] }> = reduce_max(ay, 2i32);
+        let c127: Tile<f32, { [R, 4] }> = constant(127.0f32, const_shape![R, 4]);
+        let d16: Tile<f16, { [R, 4] }> = convert_tile(amax / c127);
+        let d: Tile<f32, { [R, 4] }> = convert_tile(d16);
+        let zero2: Tile<f32, { [R, 4] }> = constant(0.0f32, const_shape![R, 4]);
+        let one2: Tile<f32, { [R, 4] }> = constant(1.0f32, const_shape![R, 4]);
+        let d_safe: Tile<f32, { [R, 4] }> = select(gt_tile(d, zero2), d, one2);
+        let db: Tile<f32, { [R, 4, 64] }> = d_safe.reshape(const_shape![R, 4, 1]).broadcast(const_shape![R, 4, 64]);
+        let ax: Tile<f32, { [R, 4, 64] }> = ay / db;
+        let zero3: Tile<f32, { [R, 4, 64] }> = constant(0.0f32, const_shape![R, 4, 64]);
+        let one3: Tile<f32, { [R, 4, 64] }> = constant(1.0f32, const_shape![R, 4, 64]);
+        let half3: Tile<f32, { [R, 4, 64] }> = constant(0.5f32, const_shape![R, 4, 64]);
+        let max3: Tile<f32, { [R, 4, 64] }> = constant(127.0f32, const_shape![R, 4, 64]);
+        let axc: Tile<f32, { [R, 4, 64] }> = min_tile(ax, max3);
+        let ti: Tile<i32, { [R, 4, 64] }> = ftoi(axc, rounding::NearestIntToZero);
+        let tr: Tile<f32, { [R, 4, 64] }> = itof(ti, rounding::NearestEven);
+        let r: Tile<f32, { [R, 4, 64] }> = tr + select(ge_tile(axc - tr, half3), one3, zero3);
+        let r: Tile<f32, { [R, 4, 64] }> = r - select(gt_tile((r - half3) * db, ay), one3, zero3);
+        let up_ok: Tile<bool, { [R, 4, 64] }> = lt_tile(r, max3);
+        let r: Tile<f32, { [R, 4, 64] }> = r + select(up_ok, select(ge_tile(ay, (r + half3) * db), one3, zero3), zero3);
+        let dpos: Tile<bool, { [R, 4, 64] }> =
+            gt_tile(d.reshape(const_shape![R, 4, 1]).broadcast(const_shape![R, 4, 64]), zero3);
+        let r: Tile<f32, { [R, 4, 64] }> = select(dpos, r, zero3);
+        let rs: Tile<f32, { [R, 4, 64] }> = select(lt_tile(y3, zero3), zero3 - r, r);
+        let codes: Tile<i8, { [R, 4, 64] }> = ftoi(rs, rounding::NearestIntToZero);
+        (codes.reshape(const_shape![R, 256]), d16)
+    }
+
+    /// NVFP4 QAT rows (vLLM `qsa_nvfp4._store_qat_row`): per 16 values
+    /// `s = e4m3(clamp(amax * (1/6), 2^-9, 448))` (RNE), E2M1 code = number
+    /// of midpoints passed (strict at 0.25/1.25/2.5/5, inclusive at
+    /// 0.75/1.75/3.5: round to nearest even, saturating at 6), sign bit 3
+    /// from the f32 sign bit. Returns packed bytes (even dim in the low
+    /// nibble) `[R, 128]` and scale bytes `[R, 16]`.
+    fn nvfp4_encode<const R: i32>(x: Tile<f32, { [R, 256] }>) -> (Tile<u8, { [R, 128] }>, Tile<u8, { [R, 16] }>) {
+        let g: Tile<f32, { [R, 16, 16] }> = x.reshape(const_shape![R, 16, 16]);
+        let a: Tile<f32, { [R, 16, 16] }> = absf(g);
+        let amax: Tile<f32, { [R, 16] }> = reduce_max(a, 2i32);
+        let sixth: Tile<f32, { [R, 16] }> = constant(0.16666667f32, const_shape![R, 16]);
+        let lo: Tile<f32, { [R, 16] }> = constant(0.001953125f32, const_shape![R, 16]);
+        let hi: Tile<f32, { [R, 16] }> = constant(448.0f32, const_shape![R, 16]);
+        let s: Tile<f32, { [R, 16] }> = min_tile(max_tile(amax * sixth, lo), hi);
+        let s8: Tile<f8e4m3fn, { [R, 16] }> = convert_tile(s);
+        let sf: Tile<f32, { [R, 16] }> = convert_tile(s8);
+        let sb: Tile<f32, { [R, 16, 16] }> = sf.reshape(const_shape![R, 16, 1]).broadcast(const_shape![R, 16, 16]);
+        let one: Tile<i32, { [R, 16, 16] }> = constant(1i32, const_shape![R, 16, 16]);
+        let zero: Tile<i32, { [R, 16, 16] }> = constant(0i32, const_shape![R, 16, 16]);
+        let c025: Tile<f32, { [R, 16, 16] }> = constant(0.25f32, const_shape![R, 16, 16]);
+        let c075: Tile<f32, { [R, 16, 16] }> = constant(0.75f32, const_shape![R, 16, 16]);
+        let c125: Tile<f32, { [R, 16, 16] }> = constant(1.25f32, const_shape![R, 16, 16]);
+        let c175: Tile<f32, { [R, 16, 16] }> = constant(1.75f32, const_shape![R, 16, 16]);
+        let c250: Tile<f32, { [R, 16, 16] }> = constant(2.5f32, const_shape![R, 16, 16]);
+        let c350: Tile<f32, { [R, 16, 16] }> = constant(3.5f32, const_shape![R, 16, 16]);
+        let c500: Tile<f32, { [R, 16, 16] }> = constant(5.0f32, const_shape![R, 16, 16]);
+        let code: Tile<i32, { [R, 16, 16] }> = select(gt_tile(a, c025 * sb), one, zero)
+            + select(ge_tile(a, c075 * sb), one, zero)
+            + select(gt_tile(a, c125 * sb), one, zero)
+            + select(ge_tile(a, c175 * sb), one, zero)
+            + select(gt_tile(a, c250 * sb), one, zero)
+            + select(ge_tile(a, c350 * sb), one, zero)
+            + select(gt_tile(a, c500 * sb), one, zero);
+        let bits: Tile<i32, { [R, 16, 16] }> = bitcast(g);
+        let eight: Tile<i32, { [R, 16, 16] }> = constant(8i32, const_shape![R, 16, 16]);
+        let code: Tile<i32, { [R, 16, 16] }> = code + select(lt_tile(bits, zero), eight, zero);
+        let c3: Tile<i32, { [R, 128, 2] }> = code.reshape(const_shape![R, 128, 2]);
+        let z: Tile<i32, { [] }> = scalar_to_tile(0i32);
+        let lo_n: Tile<i32, { [R, 128, 1] }> = extract(c3, [z, z, scalar_to_tile(0i32)]);
+        let hi_n: Tile<i32, { [R, 128, 1] }> = extract(c3, [z, z, scalar_to_tile(1i32)]);
+        let c16: Tile<i32, { [R, 128, 1] }> = constant(16i32, const_shape![R, 128, 1]);
+        let byte: Tile<i32, { [R, 128, 1] }> = lo_n + hi_n * c16;
+        let b8: Tile<u8, { [R, 128, 1] }> = trunci(byte, overflow::NoUnsignedWrap);
+        let sbytes: Tile<u8, { [R, 16] }> = bitcast(s8);
+        (b8.reshape(const_shape![R, 128]), sbytes)
+    }
+
+    /// Writes `[R, 256]` f32 rows to cache rows `row` (live rows only) in
+    /// format KVF: 0 f16 → `kv`, 1 int8 → `kv8` + `kv8s`, 2 NVFP4 → `kv4` +
+    /// `kv4s` (row r of every tensor is row `row[r]` of its `[4·max_seq, _]`
+    /// view).
+    fn store_kv<const R: i32, const KVF: i32>(
+        kv: &Tensor<f16, { [-1, -1, -1] }>,
+        kv8: &Tensor<i8, { [-1, -1, -1] }>,
+        kv8s: &Tensor<f16, { [-1, -1, -1] }>,
+        kv4: &Tensor<u8, { [-1, -1, -1] }>,
+        kv4s: &Tensor<u8, { [-1, -1, -1] }>,
+        x: Tile<f32, { [R, 256] }>,
+        row: Tile<i32, { [R] }>,
+        live: Tile<bool, { [R] }>,
+    ) {
+        if KVF == 0i32 {
+            let x16: Tile<f16, { [R, 256] }> = convert_tile(x);
+            scatter_rows::<f16, R, 256>(kv.as_ptr(), x16, row, live);
+        }
+        if KVF == 1i32 {
+            let (c, d): (Tile<i8, { [R, 256] }>, Tile<f16, { [R, 4] }>) = int8_encode::<R>(x);
+            scatter_rows::<i8, R, 256>(kv8.as_ptr(), c, row, live);
+            scatter_rows::<f16, R, 4>(kv8s.as_ptr(), d, row, live);
+        }
+        if KVF == 2i32 {
+            let (c, sc): (Tile<u8, { [R, 128] }>, Tile<u8, { [R, 16] }>) = nvfp4_encode::<R>(x);
+            scatter_rows::<u8, R, 128>(kv4.as_ptr(), c, row, live);
+            scatter_rows::<u8, R, 16>(kv4s.as_ptr(), sc, row, live);
+        }
+    }
+
+    /// `[R, 256]` f16 K or V rows `row` (live rows; others zero) of a cache
+    /// in format KVF. Dequantization is exact in f16: int8 code × f16 scale
+    /// is rounded once (as a dequant in f32 then f16), E2M1 × e4m3 is
+    /// representable.
+    fn load_kv<const R: i32, const KVF: i32>(
+        kv: &Tensor<f16, { [-1, -1, -1] }>,
+        kv8: &Tensor<i8, { [-1, -1, -1] }>,
+        kv8s: &Tensor<f16, { [-1, -1, -1] }>,
+        kv4: &Tensor<u8, { [-1, -1, -1] }>,
+        kv4s: &Tensor<u8, { [-1, -1, -1] }>,
+        row: Tile<i32, { [R] }>,
+        live: Tile<bool, { [R] }>,
+    ) -> Tile<f16, { [R, 256] }> {
+        let zf: Tile<f32, { [R, 256] }> = constant(0.0f32, const_shape![R, 256]);
+        let zero: Tile<f16, { [R, 256] }> = convert_tile(zf);
+        let mut x: Tile<f16, { [R, 256] }> = zero;
+        if KVF == 0i32 {
+            x = gather_rows::<f16, R, 256>(kv.as_ptr(), row, live);
+        }
+        if KVF == 1i32 {
+            let c: Tile<i8, { [R, 256] }> = gather_rows::<i8, R, 256>(kv8.as_ptr(), row, live);
+            let d: Tile<f16, { [R, 4] }> = gather_rows::<f16, R, 4>(kv8s.as_ptr(), row, live);
+            let c3: Tile<i8, { [R, 4, 64] }> = c.reshape(const_shape![R, 4, 64]);
+            let cf: Tile<f16, { [R, 4, 64] }> = convert_tile(c3);
+            let v: Tile<f16, { [R, 4, 64] }> = cf * d.reshape(const_shape![R, 4, 1]).broadcast(const_shape![R, 4, 64]);
+            x = v.reshape(const_shape![R, 256]);
+        }
+        if KVF == 2i32 {
+            let c: Tile<u8, { [R, 128] }> = gather_rows::<u8, R, 128>(kv4.as_ptr(), row, live);
+            let sb: Tile<u8, { [R, 16] }> = gather_rows::<u8, R, 16>(kv4s.as_ptr(), row, live);
+            let cp: Tile<f4e2m1fnx2, { [R, 128] }> = bitcast(c);
+            let codes: Tile<f4e2m1fn, { [R, 256] }> = cp.unpack(const_shape![R, 256]);
+            let cf: Tile<f16, { [R, 256] }> = convert_tile(codes);
+            let s8: Tile<f8e4m3fn, { [R, 16] }> = bitcast(sb);
+            let sf: Tile<f16, { [R, 16] }> = convert_tile(s8);
+            let c3: Tile<f16, { [R, 16, 16] }> = cf.reshape(const_shape![R, 16, 16]);
+            let v: Tile<f16, { [R, 16, 16] }> = c3 * sf.reshape(const_shape![R, 16, 1]).broadcast(const_shape![R, 16, 16]);
+            x = v.reshape(const_shape![R, 256]);
+        }
+        let live2: Tile<bool, { [R, 256] }> = live.reshape(const_shape![R, 1]).broadcast(const_shape![R, 256]);
+        select(live2, x, zero)
+    }
+
     /// q / k / v / iq for BT chunk rows. Grid: (⌈T/BT⌉, 22): j < 16 query
     /// head j → `q_out[t, j*256..]`; j = 16, 17 kv head j−16: normed + roped
-    /// K and raw V into `kc` / `vc[kvh, pos0 + t, :]` (rows `t < t_len`);
-    /// j = 18..21 indexer head j−18 → `iq_out[t, (j−18)*128..]`. `proj`
-    /// `[t_max, 9216]`, `idx` `[t_max, 640]`. `zero` = 0.
+    /// K and raw V (from f32) into cache rows `(w*2 + kvh)*max_seq + pos0 + t`
+    /// (rows `t < t_len`) in format KVF (`store_kv`), plus exact f16 copies
+    /// into `kvc[w*2 + kvh, t]` when KVF != 0 and OWN == 0; j = 18..21
+    /// indexer head j−18 → `iq_out[t, (j−18)*128..]`. `proj` `[t_max,
+    /// 9216]`, `idx` `[t_max, 640]`. `zero` = 0.
     #[cutile::entry(print_ir = false)]
-    unsafe fn qsa_prep<const BT: i32>(
+    unsafe fn qsa_prep<const BT: i32, const KVF: i32, const OWN: i32>(
         q_out: &Tensor<f16, { [-1, -1] }>,
         iq_out: &Tensor<f16, { [-1, -1] }>,
-        kc: &Tensor<f16, { [-1, -1, -1] }>,
-        vc: &Tensor<f16, { [-1, -1, -1] }>,
+        kv: &Tensor<f16, { [-1, -1, -1] }>,
+        kv8: &Tensor<i8, { [-1, -1, -1] }>,
+        kv8s: &Tensor<f16, { [-1, -1, -1] }>,
+        kv4: &Tensor<u8, { [-1, -1, -1] }>,
+        kv4s: &Tensor<u8, { [-1, -1, -1] }>,
+        kvc: &Tensor<f16, { [-1, -1, -1] }>,
         proj: &Tensor<f32, { [-1, -1] }>,
         idx: &Tensor<f32, { [-1, -1] }>,
         q_norm: &Tensor<f32, { [-1] }>,
@@ -591,39 +962,22 @@ pub mod qwen4_qsa_kernels {
                 let w: Tile<f32, { [256] }> = k_norm.partition(const_shape![256]).load([0i32]);
                 let y: Tile<f32, { [BT, 256] }> =
                     norm_rope_256::<BT>(x, w.reshape(const_shape![1, 256]), posf, invf);
-                let k16: Tile<f16, { [BT, 256] }> = convert_tile(y);
                 let xv: Tile<f32, { [BT, 256] }> = proj.partition(const_shape![BT, 256]).load([tb, 34i32 + kh]);
-                let v16: Tile<f16, { [BT, 256] }> = convert_tile(xv);
                 let tl: Tile<i32, { [BT] }> = broadcast_scalar(t_len, const_shape![BT]);
                 let live: Tile<bool, { [BT] }> = lt_tile(rows, tl);
-                let live2: Tile<bool, { [BT, 256] }> =
-                    live.reshape(const_shape![BT, 1]).broadcast(const_shape![BT, 256]);
-                let crow: Tile<i32, { [BT] }> = p + broadcast_scalar(kh * max_seq, const_shape![BT]);
-                let crow2: Tile<i32, { [BT, 256] }> =
-                    crow.reshape(const_shape![BT, 1]).broadcast(const_shape![BT, 256]);
-                let col: Tile<i32, { [256] }> = iota(const_shape![256]);
-                let col2: Tile<i32, { [BT, 256] }> =
-                    col.reshape(const_shape![1, 256]).broadcast(const_shape![BT, 256]);
-                let c256: Tile<i32, { [BT, 256] }> = constant(256i32, const_shape![BT, 256]);
-                let off: Tile<i32, { [BT, 256] }> = crow2 * c256 + col2;
-                let kb: PointerTile<*const f16, { [] }> = pointer_to_tile(kc.as_ptr());
-                let kb1: PointerTile<*const f16, { [1, 1] }> = kb.reshape(const_shape![1, 1]);
-                let kb2: PointerTile<*const f16, { [BT, 256] }> = kb1.broadcast(const_shape![BT, 256]);
-                let kpc: PointerTile<*const f16, { [BT, 256] }> = addptr_tile(kb2, off);
-                let kpm: PointerTile<*mut f16, { [BT, 256] }> = cast_tile_mut(kpc);
-                // SAFETY: live rows write their own cache cells (pos < max_seq).
-                let _s1: Token = unsafe {
-                    store_ptr_tko(kpm, k16, ordering::Relaxed, Some(scope::Device), Some(live2), None, Latency::<0>)
-                };
-                let vb: PointerTile<*const f16, { [] }> = pointer_to_tile(vc.as_ptr());
-                let vb1: PointerTile<*const f16, { [1, 1] }> = vb.reshape(const_shape![1, 1]);
-                let vb2: PointerTile<*const f16, { [BT, 256] }> = vb1.broadcast(const_shape![BT, 256]);
-                let vpc: PointerTile<*const f16, { [BT, 256] }> = addptr_tile(vb2, off);
-                let vpm: PointerTile<*mut f16, { [BT, 256] }> = cast_tile_mut(vpc);
-                // SAFETY: as above.
-                let _s2: Token = unsafe {
-                    store_ptr_tko(vpm, v16, ordering::Relaxed, Some(scope::Device), Some(live2), None, Latency::<0>)
-                };
+                let krow: Tile<i32, { [BT] }> = p + broadcast_scalar(kh * max_seq, const_shape![BT]);
+                let vrow: Tile<i32, { [BT] }> = p + broadcast_scalar((2i32 + kh) * max_seq, const_shape![BT]);
+                store_kv::<BT, KVF>(kv, kv8, kv8s, kv4, kv4s, y, krow, live);
+                store_kv::<BT, KVF>(kv, kv8, kv8s, kv4, kv4s, xv, vrow, live);
+                if KVF != 0i32 {
+                    if OWN == 0i32 {
+                        let k16: Tile<f16, { [BT, 256] }> = convert_tile(y);
+                        let v16: Tile<f16, { [BT, 256] }> = convert_tile(xv);
+                        let mut cp = unsafe { kvc.partition_full_mut(const_shape![1, BT, 256]) };
+                        cp.store(k16.reshape(const_shape![1, BT, 256]), [kh, tb, 0i32]);
+                        cp.store(v16.reshape(const_shape![1, BT, 256]), [2i32 + kh, tb, 0i32]);
+                    }
+                }
             } else {
                 let h: i32 = j - 18i32;
                 let x: Tile<f32, { [BT, 128] }> = idx.partition(const_shape![BT, 128]).load([tb, h]);
@@ -690,13 +1044,15 @@ pub mod qwen4_qsa_kernels {
 
     /// Pooled indexer keys of the groups the chunk completes, `g` in
     /// `[pos0/4, (pos0+t)/4)`: mean of the 4 raw keys, RMSNorm (`ik_norm`),
-    /// RoPE at position `4g`, f16 into `pooled[g]`. Raw keys of positions
+    /// RoPE at position `4g`, into `pooled[g]` (f16) or `pooled8[g]` (e4m3,
+    /// RNE, IX8 == 1). Raw keys of positions
     /// before `pos0` come from `tail_old`. CTA 0 also writes the new tail
     /// (positions `4⌊(pos0+t)/4⌋ .. pos0+t`) to `tail_new` (never the same
     /// tensor as `tail_old`). Grid: (max(1, ⌈groups/BG⌉),); BR = 4·BG.
     #[cutile::entry(print_ir = false)]
-    unsafe fn qsa_pool<const BG: i32, const BR: i32>(
+    unsafe fn qsa_pool<const BG: i32, const BR: i32, const IX8: i32>(
         pooled: &Tensor<f16, { [-1, -1] }>,
+        pooled8: &Tensor<u8, { [-1, -1] }>,
         tail_new: &Tensor<f32, { [-1, -1] }>,
         tail_old: &Tensor<f32, { [-1, -1] }>,
         idx: &Tensor<f32, { [-1, -1] }>,
@@ -732,24 +1088,18 @@ pub mod qwen4_qsa_kernels {
             gposf.reshape(const_shape![BG, 1, 1]),
             load_invf(inv_freq),
         );
-        let y16: Tile<f16, { [BG, 128] }> = convert_tile(y);
         let gv: Tile<bool, { [BG] }> = lt_tile(gg, broadcast_scalar(g_end, const_shape![BG]));
-        let gv2: Tile<bool, { [BG, 128] }> = gv.reshape(const_shape![BG, 1]).broadcast(const_shape![BG, 128]);
         let zero_g: Tile<i32, { [BG] }> = constant(0i32, const_shape![BG]);
         let gs: Tile<i32, { [BG] }> = select(gv, gg, zero_g);
-        let col: Tile<i32, { [128] }> = iota(const_shape![128]);
-        let col2: Tile<i32, { [BG, 128] }> = col.reshape(const_shape![1, 128]).broadcast(const_shape![BG, 128]);
-        let c128: Tile<i32, { [BG, 128] }> = constant(128i32, const_shape![BG, 128]);
-        let gs2: Tile<i32, { [BG, 128] }> = gs.reshape(const_shape![BG, 1]).broadcast(const_shape![BG, 128]);
-        let off: Tile<i32, { [BG, 128] }> = gs2 * c128 + col2;
-        let pb: PointerTile<*const f16, { [] }> = pointer_to_tile(pooled.as_ptr());
-        let pb1: PointerTile<*const f16, { [1, 1] }> = pb.reshape(const_shape![1, 1]);
-        let pb2: PointerTile<*const f16, { [BG, 128] }> = pb1.broadcast(const_shape![BG, 128]);
-        let ppc: PointerTile<*const f16, { [BG, 128] }> = addptr_tile(pb2, off);
-        let ppm: PointerTile<*mut f16, { [BG, 128] }> = cast_tile_mut(ppc);
-        // SAFETY: valid lanes write pooled rows g < (pos0 + t) / 4 <= max_seq / 4.
-        let _s: Token =
-            unsafe { store_ptr_tko(ppm, y16, ordering::Relaxed, Some(scope::Device), Some(gv2), None, Latency::<0>) };
+        // Valid lanes write pooled rows g < (pos0 + t) / 4 <= max_seq / 4.
+        if IX8 == 0i32 {
+            let y16: Tile<f16, { [BG, 128] }> = convert_tile(y);
+            scatter_rows::<f16, BG, 128>(pooled.as_ptr(), y16, gs, gv);
+        } else {
+            let y8: Tile<f8e4m3fn, { [BG, 128] }> = convert_tile(y);
+            let yb: Tile<u8, { [BG, 128] }> = bitcast(y8);
+            scatter_rows::<u8, BG, 128>(pooled8.as_ptr(), yb, gs, gv);
+        }
 
         if cb == 0i32 {
             let r4: Tile<i32, { [4] }> = iota(const_shape![4]);
@@ -762,6 +1112,25 @@ pub mod qwen4_qsa_kernels {
         }
     }
 
+    /// Pooled-key tile j (`[BN, 128]`, f16; e4m3 converted exactly when
+    /// IX8 == 1).
+    fn load_pooled<const BN: i32, const IX8: i32>(
+        pooled: &Tensor<f16, { [-1, -1] }>,
+        pooled8: &Tensor<u8, { [-1, -1] }>,
+        j: i32,
+    ) -> Tile<f16, { [BN, 128] }> {
+        let zf: Tile<f32, { [BN, 128] }> = constant(0.0f32, const_shape![BN, 128]);
+        let mut k: Tile<f16, { [BN, 128] }> = convert_tile(zf);
+        if IX8 == 0i32 {
+            k = pooled.partition(const_shape![BN, 128]).load([j, 0i32]);
+        } else {
+            let kb: Tile<u8, { [BN, 128] }> = pooled8.partition(const_shape![BN, 128]).load([j, 0i32]);
+            let k8: Tile<f8e4m3fn, { [BN, 128] }> = bitcast(kb);
+            k = convert_tile(k8);
+        }
+        k
+    }
+
     /// Indexer scores of chunk rows `row0 + tb*BT ..` (BT tokens × 4 heads =
     /// BM mma rows) against pooled-key tile j (BN groups):
     /// `Σ_h relu(iq[t,h] · pooled[g]) / √128` into `scores[row − row0, g]`.
@@ -769,10 +1138,11 @@ pub mod qwen4_qsa_kernels {
     /// row's own count hold junk (`qsa_topk` masks them). `row0` is a
     /// multiple of BT. Grid: (⌈rows/BT⌉, ⌈groups/BN⌉).
     #[cutile::entry(print_ir = false)]
-    unsafe fn qsa_scores<const BT: i32, const BM: i32, const BN: i32>(
+    unsafe fn qsa_scores<const BT: i32, const BM: i32, const BN: i32, const IX8: i32>(
         scores: &Tensor<f32, { [-1, -1] }>,
         iq: &Tensor<f16, { [-1, -1] }>,
         pooled: &Tensor<f16, { [-1, -1] }>,
+        pooled8: &Tensor<u8, { [-1, -1] }>,
         step: &Tensor<i32, { [-1] }>,
         row0: f32,
     ) {
@@ -788,7 +1158,7 @@ pub mod qwen4_qsa_kernels {
         if nvis_hi > 512i32 && j * BN < nvis_hi {
             let q: Tile<f16, { [BT, 512] }> = iq.partition(const_shape![BT, 512]).load([row0 / BT + tb, 0i32]);
             let q: Tile<f16, { [BM, 128] }> = q.reshape(const_shape![BM, 128]);
-            let k: Tile<f16, { [BN, 128] }> = pooled.partition(const_shape![BN, 128]).load([j, 0i32]);
+            let k: Tile<f16, { [BN, 128] }> = load_pooled::<BN, IX8>(pooled, pooled8, j);
             let zero: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
             let s: Tile<f32, { [BM, BN] }> = mma(q, k.transpose(), zero);
             let s: Tile<f32, { [BM, BN] }> = max_tile(s, zero);
@@ -925,7 +1295,10 @@ pub mod qwen4_qsa_kernels {
     }
 
     /// Gathered sparse attention for chunk row t, kv head `kvh` (query heads
-    /// `8·kvh ..`), key-list split `s` of `splits`. Keys: `dense == 1`: every
+    /// `8·kvh ..`), key-list split `s` of `splits`. K/V rows `(w*2 + kvh) *
+    /// max_seq + pos` of a KVF-format cache (`load_kv`); with a quantized
+    /// cache and OWN == 0, positions `>= pos0` from the chunk's f16 copy
+    /// `kvc[w*2 + kvh, pos − pos0]` (`kvc` has `t_max` rows per block). Keys: `dense == 1`: every
     /// position `<= pos` in BN tiles; else the `min(n_vis, 512)` groups of
     /// `sel[t]` (NG per step, 4 keys each) then the tail `4·n_vis ..= pos`.
     /// `S^T = K · Q^T` is `[BN, 8]`, scale 1/16, online softmax, P rounded to
@@ -933,18 +1306,23 @@ pub mod qwen4_qsa_kernels {
     /// `out[t, kvh*2048 ..]`; else partials to row `(t*2 + kvh)*splits + s`
     /// of `part_*` for `qsa_merge`. Grid: (T, 2, splits).
     #[cutile::entry(print_ir = false)]
-    unsafe fn qsa_attend<const BN: i32, const NG: i32>(
+    unsafe fn qsa_attend<const BN: i32, const NG: i32, const KVF: i32, const OWN: i32>(
         out: &Tensor<f16, { [-1, -1] }>,
         part_acc: &Tensor<f32, { [-1, -1, -1] }>,
         part_m: &Tensor<f32, { [-1, -1] }>,
         part_l: &Tensor<f32, { [-1, -1] }>,
         q: &Tensor<f16, { [-1, -1] }>,
-        kc: &Tensor<f16, { [-1, -1, -1] }>,
-        vc: &Tensor<f16, { [-1, -1, -1] }>,
+        kv: &Tensor<f16, { [-1, -1, -1] }>,
+        kv8: &Tensor<i8, { [-1, -1, -1] }>,
+        kv8s: &Tensor<f16, { [-1, -1, -1] }>,
+        kv4: &Tensor<u8, { [-1, -1, -1] }>,
+        kv4s: &Tensor<u8, { [-1, -1, -1] }>,
+        kvc: &Tensor<f16, { [-1, -1, -1] }>,
         sel: &Tensor<i32, { [-1, -1] }>,
         proj: &Tensor<f32, { [-1, -1] }>,
         step: &Tensor<i32, { [-1] }>,
         max_seq: i32,
+        t_max: i32,
         dense: i32,
         splits: i32,
     ) {
@@ -982,17 +1360,15 @@ pub mod qwen4_qsa_kernels {
         let r4b: Tile<i32, { [NG, 4] }> = r4.reshape(const_shape![1, 4]).broadcast(const_shape![NG, 4]);
         let c4: Tile<i32, { [NG, 4] }> = constant(4i32, const_shape![NG, 4]);
         let neg_g: Tile<i32, { [NG] }> = constant(-1i32, const_shape![NG]);
-        let col: Tile<i32, { [256] }> = iota(const_shape![256]);
-        let col2: Tile<i32, { [BN, 256] }> = col.reshape(const_shape![1, 256]).broadcast(const_shape![BN, 256]);
-        let c256: Tile<i32, { [BN, 256] }> = constant(256i32, const_shape![BN, 256]);
-        let kb: PointerTile<*const f16, { [] }> = pointer_to_tile(kc.as_ptr());
-        let kb1: PointerTile<*const f16, { [1, 1] }> = kb.reshape(const_shape![1, 1]);
-        let kb2: PointerTile<*const f16, { [BN, 256] }> = kb1.broadcast(const_shape![BN, 256]);
-        let vb: PointerTile<*const f16, { [] }> = pointer_to_tile(vc.as_ptr());
-        let vb1: PointerTile<*const f16, { [1, 1] }> = vb.reshape(const_shape![1, 1]);
-        let vb2: PointerTile<*const f16, { [BN, 256] }> = vb1.broadcast(const_shape![BN, 256]);
-        let zero_kf: Tile<f32, { [BN, 256] }> = constant(0.0f32, const_shape![BN, 256]);
-        let zero_k: Tile<f16, { [BN, 256] }> = convert_tile(zero_kf);
+        // Keys at positions >= cut come from the chunk's exact f16 copy
+        // (quantized cache, OWN == 0); all others from the cache.
+        let mut cut: i32 = 2147483647i32;
+        if KVF != 0i32 {
+            if OWN == 0i32 {
+                cut = pos0;
+            }
+        }
+        let cut_t: Tile<i32, { [BN] }> = broadcast_scalar(cut, const_shape![BN]);
         let zero_s: Tile<f32, { [BN, 8] }> = constant(0.0f32, const_shape![BN, 8]);
         let scale: Tile<f32, { [BN, 8] }> = constant(0.0625f32, const_shape![BN, 8]);
         let neg_s: Tile<f32, { [BN, 8] }> = constant(-1.0e30f32, const_shape![BN, 8]);
@@ -1019,22 +1395,26 @@ pub mod qwen4_qsa_kernels {
             }
             let valid: Tile<bool, { [BN] }> = ge_tile(kpos, zero_n) & le_tile(kpos, p_t);
             let kps: Tile<i32, { [BN] }> = select(valid, kpos, zero_n);
-            let row: Tile<i32, { [BN] }> = kps + broadcast_scalar(kvh * max_seq, const_shape![BN]);
-            let row2: Tile<i32, { [BN, 256] }> = row.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 256]);
-            let off: Tile<i32, { [BN, 256] }> = row2 * c256 + col2;
-            let v2: Tile<bool, { [BN, 256] }> = valid.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 256]);
-            let kpp: PointerTile<*const f16, { [BN, 256] }> = addptr_tile(kb2, off);
-            // SAFETY: valid lanes address cache rows kvh * max_seq + pos, pos <= p < max_seq.
-            let (kraw, _t1): (Tile<f16, { [BN, 256] }>, Token) = unsafe {
-                load_ptr_tko(kpp, ordering::Relaxed, Some(scope::Device), Some(v2), None, None, Latency::<0>)
-            };
-            let kt: Tile<f16, { [BN, 256] }> = select(v2, kraw, zero_k);
-            let vpp: PointerTile<*const f16, { [BN, 256] }> = addptr_tile(vb2, off);
-            // SAFETY: as above.
-            let (vraw, _t2): (Tile<f16, { [BN, 256] }>, Token) = unsafe {
-                load_ptr_tko(vpp, ordering::Relaxed, Some(scope::Device), Some(v2), None, None, Latency::<0>)
-            };
-            let vt: Tile<f16, { [BN, 256] }> = select(v2, vraw, zero_k);
+            let in_cache: Tile<bool, { [BN] }> = valid & lt_tile(kps, cut_t);
+            let krow: Tile<i32, { [BN] }> = kps + broadcast_scalar(kvh * max_seq, const_shape![BN]);
+            let vrow: Tile<i32, { [BN] }> = kps + broadcast_scalar((2i32 + kvh) * max_seq, const_shape![BN]);
+            let mut kt: Tile<f16, { [BN, 256] }> = load_kv::<BN, KVF>(kv, kv8, kv8s, kv4, kv4s, krow, in_cache);
+            let mut vt: Tile<f16, { [BN, 256] }> = load_kv::<BN, KVF>(kv, kv8, kv8s, kv4, kv4s, vrow, in_cache);
+            if KVF != 0i32 {
+                if OWN == 0i32 {
+                    let in_chunk: Tile<bool, { [BN] }> = valid & ge_tile(kps, cut_t);
+                    let crow: Tile<i32, { [BN] }> = kps - cut_t + broadcast_scalar(kvh * t_max, const_shape![BN]);
+                    let cvrow: Tile<i32, { [BN] }> = kps - cut_t + broadcast_scalar((2i32 + kvh) * t_max, const_shape![BN]);
+                    let crow: Tile<i32, { [BN] }> = select(in_chunk, crow, zero_n);
+                    let cvrow: Tile<i32, { [BN] }> = select(in_chunk, cvrow, zero_n);
+                    let kx: Tile<f16, { [BN, 256] }> = load_kv::<BN, 0>(kvc, kv8, kv8s, kv4, kv4s, crow, in_chunk);
+                    let vx: Tile<f16, { [BN, 256] }> = load_kv::<BN, 0>(kvc, kv8, kv8s, kv4, kv4s, cvrow, in_chunk);
+                    let ic2: Tile<bool, { [BN, 256] }> =
+                        in_chunk.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 256]);
+                    kt = select(ic2, kx, kt);
+                    vt = select(ic2, vx, vt);
+                }
+            }
 
             let s: Tile<f32, { [BN, 8] }> = mma(kt, qt, zero_s);
             let vs: Tile<bool, { [BN, 8] }> = valid.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 8]);
