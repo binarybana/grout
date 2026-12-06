@@ -1291,9 +1291,9 @@ impl InklingEngine {
     /// `load` with an explicit global KV cache format.
     pub fn load_with_kv(model_dir: &Path, max_seq: usize, t_max: usize, kv_dtype: KvDtype) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
-        // Compile the kernels the last run of this tree recorded on a thread
-        // pool while the weights load (once per process).
-        crate::jit_prewarm::start();
+        // Compile the kernels the last Inkling run of this tree recorded on a
+        // thread pool while the weights load (once per process).
+        crate::jit_prewarm::start(crate::jit_prewarm::Model::Inkling);
         let cfg = InklingConfig::from_model_dir(model_dir)?;
         let lc = &cfg.text.loop_config;
         let block = cfg.text.n_layers_per_attn_res_block;

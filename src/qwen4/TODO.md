@@ -262,3 +262,50 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   tokens in the caches and the next turn re-prefills; (3) `tool_choice` other than "none" is not enforced; (4)
   images/video/audio parts are rejected (text-only); (5) the `anti_injection` prompt is encoded as text (goldens) but
   greedy output didn't echo it — model behaviour, not a server issue.
+
+### Boot: startup + VRAM ride-along (T.1-T.4, M.1-M.2; 2026-12-06, `grout-q4-boot`)
+- **T.1 per-model manifests.** `jit_prewarm::start(Model::Qwen4 | Model::Inkling)`; files
+  `~/.cache/grout/jit_manifest-<tree>-<hash>-{qwen4,inkling}.json`. A process records every kernel it compiled
+  into its model's file (shared `inkling_kernels` entries end up in both), so new kernels/variants (N.1 graphs,
+  new regimes) are picked up from the first run that launches them; nothing is hand-listed. Inkling's first start
+  migrates the old per-tree file minus `qwen4_*` (173 → 139 entries, verified). `GROUT_JIT_MANIFEST` still
+  overrides for both models.
+- **T.2.** grout-server's Qwen4 path spawns the engine thread first (weight load starts at 0.12-0.17 s, was
+  1.35-1.51 s); the HTTP side gets the engine's tokenizer back (`qwen_worker::Pending`) and derives the chat data
+  tokenizer from it (`QwenTokenizer::from_tokenizer`, no JSON re-parse; goldens run on both constructions). The
+  engine parses its tokenizer on a side thread joined after the weights (engine.rs hunk).
+- **T.3.** The prefill ladder is skipped when the manifest's `warmed` list holds this ladder (`qwen4 ladder
+  t_max=… [lengths]`), the prewarm had 0 stale/failed entries, and greedy+sampled warmup compiled nothing.
+  Otherwise it runs before listening as before (not deferred: dev runs after a kernel edit would otherwise charge
+  the ladder's JIT to the first request's TTFT). `GROUT_QWEN4_LADDER=1` forces it. Note: the ladder's 2100-token
+  prefill grows device memory +148 MiB (cuBLAS at large shapes); skipping it moves that growth to the first long
+  request (accounted in M.2), it is not a saving.
+- **T.4 seed.** `src/qwen4/jit_seed.json` (60 entries + the ladder flag), compiled on the pool when no qwen4
+  manifest exists; entries of edited modules are skipped by source hash. Regenerate with
+  `scripts/qwen4_jit_seed.sh` after Qwen4 kernel edits / N.1 graphs (`qwen4_seed_parses` prints the stale count;
+  `qwen4_seed_is_current -- --ignored` is strict). `GROUT_JIT_SEED=0` disables it.
+- **Timings** (exec → listening, medians; one gpu-run per run or per ABBA pair; load average 23 from other
+  agents' builds the whole time, so the nice-19 prewarm pool was slow: absolute numbers are well above the quiet
+  survey, the deltas are the point). base = `tlktosll` build with the 173-entry mixed manifest:
+  | case | base | new | notes |
+  |---|---:|---:|---|
+  | Qwen4 warm (3 ABBA pairs) | 15.6 | 8.2 | weights→listening 7.1 → 0.65 s |
+  | Qwen4 cold page cache (3 pairs) | 18.3 | 9.3 | |
+  | Qwen4 first-ever, empty JIT cache (2 pairs) | 55.6 | 11.1 | seed prewarm 10-15 s at nice 19, waited 2-6 s |
+  | T.1 alone (new binary, old manifest vs own; 1 pair) | 12.6 | 6.9 | |
+  | T.3 alone (`GROUT_QWEN4_LADDER=1` vs default; 1 pair) | 7.2 | 6.6 | |
+  | Inkling warm, --mtp auto (2 pairs) | 14.1 | 11.9 | 139 vs 173 prewarmed; request OK |
+  First token = listening + 1.05 s in every case (survey's 1 s sleep). Greedy text base vs new identical over 256
+  tokens of a ~4K prompt at chunk 2048 and 512 (`grout` CLI); no compute path changed.
+- **M.1** `GROUT_MEMLOG=1` (`src/qwen4/memlog.rs`): NVML free before the context, `cuMemGetInfo` marks at weights
+  start/done, loaded, warm; one category line; growth after each request. 32K:
+  `qwen4 process 23242 MiB (driver) = ctx 503 + weights 20656 + pool slack 198 + KV/state 786 + activations 974
+  (module scratch 919, engine buffers 55) + warmup 130 [unaccounted -5]; free 3299 MiB`. Pool slack is ~200 MiB
+  (plan said ~118). cuTile modules ≈ 0 confirmed: the 150 MiB "173-kernel" difference is the ladder's cuBLAS growth.
+- **M.2** at 131072/2048: post-buffer growth 130 (warmup) + 148 (first 106K prefill) = 278 MiB, then flat over
+  4096 decode steps and two sampled requests; 10 Hz nvidia-smi peak = idle level (25438 MiB), no transients.
+  `feed_all_logits` adds a 64 MiB [64, VOCAB] buffer. `RESERVE_MB` 768 → 416 (278 + 128): +352 MiB ≈ +17K
+  f16 tokens of `--max-seq-len` (estimate; cutoffs not re-measured).
+- **engine.rs hunks for the lead** (all in `Qwen4Engine::load` + the constant): (1) `jit_prewarm::start()` →
+  `start(crate::jit_prewarm::Model::Qwen4)` (signature change: compile error if missed); (2) tokenizer parse
+  moved into a `std::thread::spawn` before `start`, joined right after `weights::load`; (3) `RESERVE_MB = 416`.

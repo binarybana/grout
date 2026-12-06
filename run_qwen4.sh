@@ -10,6 +10,11 @@
 # Env: MODEL (default ../hf_models/qwen4_35b_a3b_nvfp4), PORT (default 8080),
 #      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 32768),
 #      PREFILL_CHUNK (default 2048).
+# Diagnostics: GROUT_WARMUP_LOG=1 (per-step warmup time + JIT compiles),
+#      GROUT_MEMLOG=1 (device memory by load stage, one category line after
+#      warmup, growth after every request). Startup compiles the kernels the
+#      last Qwen4 run of this tree recorded (~/.cache/grout/jit_manifest-*-qwen4.json),
+#      or the checked-in seed src/qwen4/jit_seed.json on a first start.
 # Clients: point an OpenAI client at http://$HOST:$PORT/v1, model
 # "qwen4-35b-a3b". Thinking: reasoning_effort (off/low/high/xhigh, or
 # none/minimal/medium/max), enable_thinking, or chat_template_kwargs; for pi

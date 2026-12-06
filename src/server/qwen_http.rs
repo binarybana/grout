@@ -652,32 +652,27 @@ pub async fn serve(cfg: QwenServeConfig) -> Result<()> {
         Some(e) => map_effort(&JsonValue::String(e.clone())).map_err(|e| anyhow!(e))?,
         None => None,
     };
-    let tok_path = ["tokenizer-compat/tokenizer.json", "tokenizer.json"]
-        .iter()
-        .map(|f| cfg.model_dir.join(f))
-        .find(|p| p.exists())
-        .context("no tokenizer-compat/tokenizer.json or tokenizer.json")?;
-    let tokenizer =
-        Arc::new(Tokenizer::from_file(&tok_path).map_err(|e| anyhow!("failed to load {}: {e}", tok_path.display()))?);
-    let special = QwenSpecial::from_tokenizer(&tokenizer)?;
-    let chat = QwenTokenizer::from_model_dir(&cfg.model_dir)?;
+    // The engine thread starts first: CUDA init and the weight stream are
+    // the critical path. The HTTP side shares the engine's tokenizer (one
+    // parse of the 13 MB JSON instead of three) and derives the chat data
+    // tokenizer from it while the warmup runs.
+    let pending = qwen_worker::spawn(QwenWorkerConfig {
+        model_dir: cfg.model_dir.clone(),
+        max_seq: cfg.max_seq,
+        prefill_chunk: cfg.prefill_chunk,
+        prefix_cache: cfg.prefix_cache,
+        prefill_warmup: cfg.prefill_warmup,
+    })?;
     eprintln!(
         "grout-server: Qwen4 sampling defaults: thinking {:?}; non-thinking {:?}; default effort {}",
         defaults.thinking,
         defaults.plain,
         default_effort.as_deref().unwrap_or("high (template)")
     );
-    let jobs = qwen_worker::spawn(
-        QwenWorkerConfig {
-            model_dir: cfg.model_dir.clone(),
-            max_seq: cfg.max_seq,
-            prefill_chunk: cfg.prefill_chunk,
-            prefix_cache: cfg.prefix_cache,
-            prefill_warmup: cfg.prefill_warmup,
-        },
-        tokenizer.clone(),
-        special.clone(),
-    )?;
+    let tokenizer = pending.tokenizer()?;
+    let special = QwenSpecial::from_tokenizer(&tokenizer)?;
+    let chat = QwenTokenizer::from_tokenizer(&tokenizer)?;
+    let jobs = pending.ready()?;
     let state = Arc::new(QwenState {
         jobs: Mutex::new(jobs),
         tokenizer,

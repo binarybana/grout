@@ -846,11 +846,14 @@ fn wanted(name: &str, layer: Option<usize>, head: bool) -> bool {
 /// `model.language_model.`) onto `stream`'s device. Owner: E.
 pub fn load(model_dir: &Path, cfg: &Qwen4Config, stream: &Arc<Stream>) -> Result<ModelWeights> {
     let t0 = Instant::now();
+    super::memlog::mark("weights start");
     let files = Files::open(model_dir)?;
     let mut ld = Loader::new(&files, stream, |n| wanted(n, None, true))?;
     let (embed, final_hc, lm_head) = ld.head()?;
     let layers = (0..LAYERS).map(|l| ld.layer(cfg, l)).collect::<Result<Vec<_>>>()?;
     let bytes = ld.finish("model", t0)?.total();
+    super::memlog::set_weights_bytes(bytes);
+    super::memlog::mark("weights done");
     Ok(ModelWeights { embed, layers, final_hc, lm_head, bytes })
 }
 
