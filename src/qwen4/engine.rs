@@ -404,6 +404,21 @@ struct GraphState {
     tok_pending: bool,
 }
 
+/// Prefill timing accumulated by every eager chunk (`forward_chunk`), for
+/// benchmarks: [`Qwen4Engine::chunk_timing`] / [`Qwen4Engine::reset_chunk_timing`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChunkTiming {
+    pub chunks: usize,
+    pub tokens: usize,
+    /// Host engram gather (the part the GPU waits for), seconds.
+    pub gather_s: f64,
+    /// Device time from the inputs' copies to the chunk's last kernel
+    /// (CUDA events), milliseconds.
+    pub gpu_ms: f64,
+    /// Wall time of the chunks (gather, launches, sync), seconds.
+    pub wall_s: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Qwen4Output {
     pub text: String,
@@ -477,6 +492,11 @@ pub struct Qwen4Engine {
     snap: engine_snap::Snaps,
     /// Image input (`engine_vision.rs`; `LoadOpts::vision_tokens`).
     vision: Option<engine_vision::VisionState>,
+    /// Chunk start / end events and the accumulated [`ChunkTiming`].
+    timing_ev: [Event; 2],
+    timing: ChunkTiming,
+    /// `engram_preload`: a token sequence from position 0 and its engram bytes.
+    engram_pre: Option<(Vec<u32>, Vec<u8>)>,
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
@@ -646,6 +666,7 @@ impl Qwen4Engine {
         let step = StepBuf::new(&stream)?;
         let sampler = Sampler::new(&stream)?;
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
+        let ev_err = |e| anyhow!("event creation failed: {e:?}");
         let cu = stream.context();
         let mtp = engine_mtp::new_state(&stream, mtp_w, &w, max_seq, &opts)?;
         let spec = if mtp.is_some() { Some(engine_spec::new_spec(&stream, cfg.num_gdn(), cfg.num_qsa())?) } else { None };
@@ -655,6 +676,7 @@ impl Qwen4Engine {
             emb: PinnedHostBuffer::zeroed(cu, t_max * TOKEN_BYTES).map_err(pinned)?,
             logits: PinnedHostBuffer::zeroed(cu, VOCAB).map_err(pinned)?,
         };
+        let timing_ev = [cu.new_event().map_err(ev_err)?, cu.new_event().map_err(ev_err)?];
         let mut engine = Self {
             embed_host,
             graphs: None,
@@ -686,6 +708,9 @@ impl Qwen4Engine {
             verify_bufs: None,
             snap,
             vision,
+            timing_ev,
+            timing: ChunkTiming::default(),
+            engram_pre: None,
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         engine.sync_sampling_words();
@@ -836,6 +861,30 @@ impl Qwen4Engine {
             self.forward_chunk(chunk, None)?;
         }
         Ok(())
+    }
+
+    /// Prefill timing of the eager chunks since the last reset.
+    pub fn chunk_timing(&self) -> ChunkTiming {
+        self.timing
+    }
+
+    pub fn reset_chunk_timing(&mut self) {
+        self.timing = ChunkTiming::default();
+    }
+
+    /// Benchmarks: gathers the engram bytes of the sequence `tokens` (from
+    /// position 0) into host memory once; later chunks whose tokens and
+    /// two-token history match it at their position copy from there instead
+    /// of reading the mmap'd table (2 KiB per token, but a cold row costs a
+    /// 4 KiB page: 64K tokens touch ~4 GiB of page cache). `&[]` drops it.
+    pub fn engram_preload(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            self.engram_pre = None;
+            return;
+        }
+        let mut bytes = vec![0u8; tokens.len() * TOKEN_BYTES];
+        self.engram.gather(tokens, [EOS_TOKEN; 2], &mut bytes);
+        self.engram_pre = Some((tokens.to_vec(), bytes));
     }
 
     /// Feeds `tokens` and returns the last token's logits.
@@ -1206,7 +1255,16 @@ impl Qwen4Engine {
             *d = s as i32;
         }
         let hist = self.engram_hist();
-        self.engram.gather(tokens, hist, &mut self.host.emb.as_mut_slice()[..t * TOKEN_BYTES]);
+        let pos0 = self.history.len();
+        let dst = &mut self.host.emb.as_mut_slice()[..t * TOKEN_BYTES];
+        // Rows depend on the token and the two before it only.
+        let pre = self.engram_pre.as_ref().filter(|(ids, _)| {
+            ids.len() >= pos0 + t && ids[pos0..pos0 + t] == *tokens && ids[pos0.saturating_sub(2)..pos0] == self.history[pos0.saturating_sub(2)..]
+        });
+        match pre {
+            Some((_, bytes)) => dst.copy_from_slice(&bytes[pos0 * TOKEN_BYTES..(pos0 + t) * TOKEN_BYTES]),
+            None => self.engram.gather(tokens, hist, dst),
+        }
         // SAFETY: pinned sources and device buffers outlive the copies; the
         // chunk syncs before the staging buffers are rewritten.
         unsafe {
@@ -1226,7 +1284,11 @@ impl Qwen4Engine {
         ensure!(t > 0 && t <= self.t_max, "chunk of {t} tokens (t_max {})", self.t_max);
         self.leave_graph_mode()?;
         self.ring_leave()?;
+        let t0 = Instant::now();
         self.upload_inputs(tokens)?;
+        let gather_s = t0.elapsed().as_secs_f64();
+        let ev = |e| anyhow!("event record failed: {e:?}");
+        self.timing_ev[0].record(&self.stream).map_err(ev)?;
         let ctx = ExecutionContext::new(self.stream.clone());
         let head = probe.as_ref().is_none_or(|p| p.layers == LAYERS);
         let ran = self.forward_body(&ctx, pos0, t, probe).and_then(|cur| {
@@ -1237,10 +1299,19 @@ impl Qwen4Engine {
             self.head_last(&ctx, cur, t)?;
             self.mtp_after_chunk(&ctx, cur, pos0, t)
         });
+        let recorded = self.timing_ev[1].record(&self.stream).map_err(ev);
         let synced = self.sync();
         drop(ctx);
         ran?;
         synced?;
+        recorded?;
+        let gpu_ms = self.timing_ev[0].elapsed_time(&self.timing_ev[1]).map_err(|e| anyhow!("event timing failed: {e:?}"))?;
+        let tm = &mut self.timing;
+        tm.chunks += 1;
+        tm.tokens += t;
+        tm.gather_s += gather_s;
+        tm.gpu_ms += gpu_ms as f64;
+        tm.wall_s += t0.elapsed().as_secs_f64();
         self.history.extend_from_slice(tokens);
         Ok(())
     }

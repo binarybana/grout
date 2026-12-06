@@ -27,6 +27,19 @@
 //! (`generate_spec_streaming`), alternating ABBA over `--reps`. Reports
 //! decode t/s of both, the ratio and the spec statistics.
 //! (`--forced` is reserved.)
+//!
+//! `--text FILE[,FILE..]`: reproducible prefill (Phase P). The files are
+//! encoded and concatenated into one fixed token stream (repeated if too
+//! short); `ppN @ dD` fills `stream[..D]` (untimed) and times
+//! `stream[D..D + N]`, the same tokens every repetition (the warm-up
+//! repetitions pull their engram rows into the page cache); `--engram-mem` gathers them into
+//! host memory up front and the engine copies from there (no IO in the timed
+//! runs: a cold row reads a 4 KiB page, so 64K tokens touch ~4 GiB of page
+//! cache, and the 19 GiB table competes with the weights' page cache and other
+//! processes). Besides wall t/s it reports the spread
+//! (max - min over mean), the GPU-only rate (CUDA events per chunk, inputs
+//! copied to last kernel) and the host engram gather per chunk. Load average
+//! and IO pressure are printed before and after.
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -113,6 +126,90 @@ struct Args {
     /// Phase S: teacher-force a reference reply (not implemented yet).
     #[arg(long)]
     forced: bool,
+
+    /// Reproducible prefill on a fixed real-text token stream (module doc).
+    #[arg(long, value_delimiter = ',')]
+    text: Vec<PathBuf>,
+
+    /// `--text`: gather the stream's engram rows into host memory first
+    /// (no page-cache / disk reads in the timed runs; module doc).
+    #[arg(long)]
+    engram_mem: bool,
+}
+
+/// The `--text` token stream, at least `need` tokens long.
+fn text_stream(engine: &Qwen4Engine, files: &[PathBuf], need: usize) -> Result<Vec<u32>> {
+    let mut one = Vec::new();
+    for f in files {
+        let s = std::fs::read_to_string(f).with_context(|| format!("failed to read {}", f.display()))?;
+        one.extend(engine.encode(&s)?);
+    }
+    anyhow::ensure!(!one.is_empty(), "--text: no tokens");
+    let mut out = Vec::with_capacity(need);
+    while out.len() < need {
+        out.extend_from_slice(&one[..one.len().min(need - out.len())]);
+    }
+    eprintln!("qwen4_bench: text stream {} tokens ({} distinct before repeating)", out.len(), one.len());
+    Ok(out)
+}
+
+fn machine_load() -> String {
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let io = std::fs::read_to_string("/proc/pressure/io").unwrap_or_default();
+    let full = io.lines().find(|l| l.starts_with("full")).unwrap_or("").replace("full ", "");
+    format!("load {} | io full {}", load.split_whitespace().take(3).collect::<Vec<_>>().join(" "), full)
+}
+
+/// `ppN @ dD` on the text stream: (wall t/s, gpu-only t/s, gather ms per chunk).
+fn run_pp_text(engine: &mut Qwen4Engine, stream: &[u32], depth: usize, n: usize) -> Result<(f64, f64, f64)> {
+    engine.reset()?;
+    if depth > 0 {
+        engine.feed(&stream[..depth])?;
+    }
+    engine.reset_chunk_timing();
+    let t0 = Instant::now();
+    engine.feed(&stream[depth..depth + n])?;
+    let wall = t0.elapsed().as_secs_f64();
+    let tm = engine.chunk_timing();
+    Ok((n as f64 / wall, n as f64 / (tm.gpu_ms / 1e3), tm.gather_s * 1e3 / tm.chunks.max(1) as f64))
+}
+
+fn text_main(args: &Args, engine: &mut Qwen4Engine) -> Result<()> {
+    let deepest = args.n_depth.iter().copied().max().unwrap_or(0);
+    let longest = args.n_prompt.iter().copied().max().unwrap_or(0);
+    let stream = text_stream(engine, &args.text, deepest + longest)?;
+    println!("before: {}", machine_load());
+    println!("| model | test | t/s | spread | gpu t/s | gather ms/chunk | runs |");
+    println!("| --- | --- | --: | --: | --: | --: | --- |");
+    for &depth in &args.n_depth {
+        let suffix = if depth > 0 { format!(" @ d{depth}") } else { String::new() };
+        for &n in args.n_prompt.iter().filter(|&&n| n > 0) {
+            if args.engram_mem {
+                engine.engram_preload(&stream[..depth + n]);
+            }
+            let (mut wall, mut gpu, mut gather) = (Vec::new(), Vec::new(), Vec::new());
+            for rep in 0..args.warmup + args.reps {
+                let (w, g, ga) = run_pp_text(engine, &stream, depth, n)?;
+                if rep >= args.warmup {
+                    wall.push(w);
+                    gpu.push(g);
+                    gather.push(ga);
+                }
+            }
+            let (mean, std) = mean_std(&wall);
+            let lo = wall.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = wall.iter().copied().fold(0.0, f64::max);
+            let runs = wall.iter().map(|v| format!("{v:.0}")).collect::<Vec<_>>().join(" ");
+            println!(
+                "| grout qwen4-35b-a3b | pp{n}{suffix} | {mean:.2} ± {std:.2} | {:.1}% | {:.2} | {:.2} | {runs} |",
+                100.0 * (hi - lo) / mean,
+                mean_std(&gpu).0,
+                mean_std(&gather).0
+            );
+        }
+    }
+    println!("after: {}", machine_load());
+    Ok(())
 }
 
 fn random_tokens(rng: &mut StdRng, n: usize, vocab: usize) -> Vec<u32> {
@@ -331,6 +428,9 @@ fn main() -> Result<()> {
         return spec_main(&args, &mut engine);
     }
     engine.set_presence_penalty(args.presence);
+    if !args.text.is_empty() {
+        return text_main(&args, &mut engine);
+    }
     // Random ids over the regular (non-added) vocabulary.
     let vocab = engine.tokenizer().get_vocab_size(false);
     let mut rng = StdRng::seed_from_u64(args.seed);
