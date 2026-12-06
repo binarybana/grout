@@ -430,3 +430,22 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   first; graphs alone were 1.7x over the unfused eager); tip ≈ 2.6-2.9x the baseline under this load (the baseline
   is host-bound: 156 t/s quiet). Quiet-machine numbers still to take. nsys with `--cuda-graph-trace=node` +
   `--capture-range=cudaProfilerApi` wrote no report (twice); counts above come from `cuGraphGetNodes`.
+- **FUSE_HC KL question settled: noise, default kept (lead, 2026-12-06).** Forced routing (NUMERICS §3;
+  `qwen4_numerics --chunk-b 1`, B = T=1 decode through the fused kernels forced to A's routing, A = chunk-2048
+  prefill, GEMV MoE path via `GROUT_QWEN4_MOE_GROUPED_MIN=100000`; the fused HC/inject paths now also run under a
+  probe, `dec = t == 1`): FUSE_HC on vs off — wt2 2K (A forced to the ref trace) KL(ref‖B) 1.520e-6 vs 1.550e-6,
+  KL(A‖B) 1.414e-6 vs 1.464e-6; code 2K KL(A‖B) 1.226e-6 vs 1.282e-6 (both at the GEMV floor ≤ 1e-5, the fused
+  mixer marginally better). Free-running decode (1024 steps) on vs off, mean / median: wt2 4K 9.02e-3 / 3.19e-3 vs
+  1.03e-2 / 3.25e-3 (on better); code 4K 4.35e-3 / 7.27e-5 vs 3.61e-3 / 6.96e-5; wt2 16K 1.066e-2 / 3.14e-3 vs
+  1.050e-2 / 3.07e-3; code 16K 7.20e-3 / 2.09e-4 vs 6.16e-3 / 2.07e-4 (max 0.79 vs 0.38: one near-tie position).
+  Mixed sign, medians within ±5%, means moved by single near-tie positions ⇒ routing-flip noise, not precision.
+- **N.2 PDL for the lead-owned cuTile kernels (lead, 2026-12-06).** PDL prologue (gdc_wait, `set_token` on every
+  activation / StepParams tensor, early launch_dependents; weights left untokened so their loads can start early)
+  plus `q4pdl!` launches (mod.rs; switch = `GROUT_QWEN4_PDL`, shared with K's oxide kernels) in: `embed_rows`,
+  `gemv_f16`, `step_advance` (engine.rs), `sample_cands` / `sample_final`, `hc_norm` / `hc_act` / `hc_mix` /
+  `hc_inject`, `ple_dequant` / `ple_gate` / `ple_conv`, `route_top8` / `moe_up_gemv` / `moe_down_gemv` /
+  `shared_swiglu` / `moe_combine` (MoE GEMV path; the grouped FP4 prefill kernels are not converted). Gates: PDL on
+  == off bit-identical (KL per-position dumps byte-equal: code decode + wt2 prefill with K's fusions on, code decode
+  with them off), g4 graph == eager with K's fusions on and off, all qwen4 tests, lib 70. Not done: gdn.rs (A) and
+  qsa.rs (B) — after their merges; perf not measured (quiet window). Tools: `~/.cache/grout-q4/tools/pdl_kernels.py`
+  (prologue) and `pdl_launch.py` (launch wrapping) for those files.

@@ -96,6 +96,11 @@ pub mod qwen4_engine_kernels {
         table: &Tensor<f16, { [-1, -1] }>,
         nc: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { x.set_token(gtok); ids.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;
@@ -120,6 +125,11 @@ pub mod qwen4_engine_kernels {
         w: &Tensor<f16, { [-1, -1] }>,
         k_tiles: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(gtok); x.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let wp = w.partition(const_shape![BR, BK]);
         let xp = x.partition(const_shape![1, BK]);
@@ -143,6 +153,11 @@ pub mod qwen4_engine_kernels {
     /// store).
     #[cutile::entry(print_ir = false)]
     unsafe fn step_advance(step: &Tensor<i32, { [-1] }>, ids: &Tensor<i32, { [-1] }>) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { step.set_token(gtok); ids.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let w: Tile<i32, { [32] }> = step.partition(const_shape![32]).load([0i32]);
         let p0: Tile<i32, { [1] }> = step.partition(const_shape![1]).load([0i32]);
         let pos0: i32 = tile_to_scalar(p0.reshape(const_shape![]));
@@ -172,7 +187,7 @@ pub mod qwen4_engine_kernels {
 
 /// `step_advance` (one CTA): `StepParams` past a decode step on the device.
 pub fn step_advance(ctx: &ExecutionContext, step: &Tensor<i32>, ids: &Tensor<i32>) -> Result<()> {
-    unsafe { qwen4_engine_kernels::step_advance(step, ids).grid((1, 1, 1)).execute(ctx) }
+    unsafe { q4pdl!(qwen4_engine_kernels::step_advance(step, ids).grid((1, 1, 1))).execute(ctx) }
         .map_err(|e| anyhow!("kernel `step_advance` failed: {e:?}"))?;
     Ok(())
 }
@@ -191,9 +206,9 @@ pub fn gemv_f16(ctx: &ExecutionContext, w: &Tensor<f16>, rows: usize, x: &Tensor
     };
     let br = if rows % br == 0 { br } else { 8 };
     unsafe {
-        qwen4_engine_kernels::gemv_f16(out, x, w, (k / GEMV_F16_BK) as i32)
+        q4pdl!(qwen4_engine_kernels::gemv_f16(out, x, w, (k / GEMV_F16_BK) as i32)
             .generics(vec![br.to_string(), GEMV_F16_BK.to_string(), "2".to_string()])
-            .grid(((rows / br) as u32, 1, 1))
+            .grid(((rows / br) as u32, 1, 1)))
             .execute(ctx)
     }
     .map_err(|e| anyhow!("kernel `gemv_f16` failed: {e:?}"))?;
@@ -1078,9 +1093,13 @@ impl Qwen4Engine {
     ) -> Result<usize> {
         let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, step, .. } = self;
         let sp = &*step.dev;
-        // One-token fused SIMT paths (simt.rs switches); never under a probe.
+        // One-token fused SIMT paths (simt.rs switches). Also under a probe
+        // (X is still materialized after every half, so `on_x` sees it; a
+        // `y_override` takes the unfused inject; a router hook takes the
+        // hooked MoE, arm order below), so the forced-routing numerics
+        // (`qwen4_numerics --chunk-b 1`) measure the decode kernels.
         let fl = *simt::flags();
-        let dec = t == 1 && probe.is_none();
+        let dec = t == 1;
         for (l, lw) in w.layers.iter().enumerate().skip(range.start).take(range.len()) {
             if l == PLE_LAYER {
                 let pw = lw.ple.as_ref().context("layer 1 has no PLE weights")?;
@@ -1298,9 +1317,9 @@ pub fn embed_rows(ctx: &ExecutionContext, embed: &Tensor<f16>, ids: &Tensor<i32>
     ensure!(x.shape()[1] as usize == RESID && embed.shape()[1] as usize == HIDDEN, "embed_rows shapes");
     let nc = HIDDEN / EMBED_CH;
     unsafe {
-        qwen4_engine_kernels::embed_rows(x, ids, embed, nc as i32)
+        q4pdl!(qwen4_engine_kernels::embed_rows(x, ids, embed, nc as i32)
             .generics(vec![EMBED_CH.to_string()])
-            .grid((t as u32, nc as u32, 1))
+            .grid((t as u32, nc as u32, 1)))
             .execute(ctx)
     }
     .map_err(|e| anyhow!("kernel `embed_rows` failed: {e:?}"))?;

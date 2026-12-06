@@ -66,6 +66,11 @@ pub mod qwen4_ple_kernels {
     /// Raw e4m3 table bytes to f16 (exact). Grid: (T,).
     #[cutile::entry(print_ir = false)]
     unsafe fn ple_dequant(out: &Tensor<f16, { [-1, -1] }>, src: &Tensor<f8e4m3fn, { [-1, -1] }>) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(gtok); src.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let v8: Tile<f8e4m3fn, { [1, 2048] }> = src.partition(const_shape![1, 2048]).load([t, 0i32]);
@@ -96,6 +101,11 @@ pub mod qwen4_ple_kernels {
         eps: f32,
         nch: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { gvn.set_token(gtok); gate.set_token(gtok); key.set_token(gtok); val.set_token(gtok); x.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let s: i32 = pid.1;
@@ -184,6 +194,11 @@ pub mod qwen4_ple_kernels {
         nc: i32,
         step: &Tensor<i32, { [-1] }>,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { xo.set_token(gtok); xi.set_token(gtok); gvn.set_token(gtok); hist.set_token(gtok); val.set_token(gtok); gate.set_token(gtok); new_hist.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         // Chunk length from `StepParams.t` (word 1).
         let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
@@ -366,7 +381,7 @@ pub fn ple_dequant_rows(ctx: &ExecutionContext, emb_fp8: &Tensor<u8>, t: usize, 
             vec![PLE_DIM as i32, 1],
         )
     };
-    unsafe { ple_dequant(emb, &fp8).grid((t as u32, 1, 1)).execute(ctx) }.map_err(kerr("ple_dequant"))?;
+    unsafe { q4pdl!(ple_dequant(emb, &fp8).grid((t as u32, 1, 1))).execute(ctx) }.map_err(kerr("ple_dequant"))?;
     Ok(())
 }
 
@@ -387,7 +402,7 @@ pub fn ple_post(
     sc: &PleScratch,
 ) -> Result<()> {
     unsafe {
-        ple_gate(
+        q4pdl!(ple_gate(
             &*sc.gvn,
             &*sc.s,
             &*sc.key,
@@ -401,15 +416,15 @@ pub fn ple_post(
             NC as i32,
         )
         .generics(vec![CH.to_string()])
-        .grid((t as u32, HC as u32, 1))
+        .grid((t as u32, HC as u32, 1)))
         .execute(ctx)
     }
     .map_err(kerr("ple_gate"))?;
     let (old, new) = (&*st.hist[st.cur], &*st.hist[st.cur ^ 1]);
     unsafe {
-        ple_conv(x_out, x_in, &*sc.gvn, old, &*w.conv, &*sc.val, &*sc.s, new, scale, NC as i32, sp)
+        q4pdl!(ple_conv(x_out, x_in, &*sc.gvn, old, &*w.conv, &*sc.val, &*sc.s, new, scale, NC as i32, sp)
             .generics(vec![CH.to_string()])
-            .grid((t as u32, (RESID / CH) as u32, 1))
+            .grid((t as u32, (RESID / CH) as u32, 1)))
             .execute(ctx)
     }
     .map_err(kerr("ple_conv"))?;

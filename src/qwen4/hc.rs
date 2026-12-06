@@ -49,6 +49,11 @@ pub mod qwen4_hc_kernels {
         w: &Tensor<f32, { [-1] }>,
         eps: f32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(gtok); x.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let s: i32 = pid.1;
@@ -77,6 +82,11 @@ pub mod qwen4_hc_kernels {
         d: &Tensor<f32, { [-1, -1] }>,
         has_inj: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { lo.set_token(gtok); inj.set_token(gtok); d.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let dv: Tile<f32, { [1, 256] }> = d.partition(const_shape![1, 256]).load([t, 0i32]);
@@ -107,6 +117,11 @@ pub mod qwen4_hc_kernels {
         xn: &Tensor<f16, { [-1, -1] }>,
         nc: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { m.set_token(gtok); g.set_token(gtok); xn.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;
@@ -135,6 +150,11 @@ pub mod qwen4_hc_kernels {
         y: &Tensor<f32, { [-1, -1] }>,
         nc: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { xo.set_token(gtok); xi.set_token(gtok); inj.set_token(gtok); y.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;
@@ -246,7 +266,7 @@ where
 /// `xn = hc_norm(x)` for rows `< t` (f32 `[>= t, RESID]` → f16); `w` is the
 /// `[RESID]` f32 norm weight with +1 folded.
 pub fn launch_norm(ctx: &ExecutionContext, w: &Tensor<f32>, x: &Tensor<f32>, t: usize, xn: &Tensor<f16>) -> Result<()> {
-    unsafe { hc_norm(xn, x, w, RMS_EPS).grid((t as u32, HC as u32, 1)).execute(ctx) }.map_err(kerr("hc_norm"))?;
+    unsafe { q4pdl!(hc_norm(xn, x, w, RMS_EPS).grid((t as u32, HC as u32, 1))).execute(ctx) }.map_err(kerr("hc_norm"))?;
     Ok(())
 }
 
@@ -260,16 +280,16 @@ pub fn launch_act(
     inj: &Tensor<f32>,
     has_inj: bool,
 ) -> Result<()> {
-    unsafe { hc_act(lo, inj, d, has_inj as i32).grid((t as u32, 1, 1)).execute(ctx) }.map_err(kerr("hc_act"))?;
+    unsafe { q4pdl!(hc_act(lo, inj, d, has_inj as i32).grid((t as u32, 1, 1))).execute(ctx) }.map_err(kerr("hc_act"))?;
     Ok(())
 }
 
 /// `m = mean_s σ(g_s) · xn_s` → f16, rows `< t`.
 pub fn launch_mix(ctx: &ExecutionContext, g: &Tensor<f32>, xn: &Tensor<f16>, t: usize, m: &Tensor<f16>) -> Result<()> {
     unsafe {
-        hc_mix(m, g, xn, NC as i32)
+        q4pdl!(hc_mix(m, g, xn, NC as i32)
             .generics(vec![CH.to_string()])
-            .grid((t as u32, NC as u32, 1))
+            .grid((t as u32, NC as u32, 1)))
             .execute(ctx)
     }
     .map_err(kerr("hc_mix"))?;
@@ -288,9 +308,9 @@ pub fn hc_inject(
 ) -> Result<()> {
     ensure!(t > 0, "hc_inject: t = 0");
     unsafe {
-        hc_inject_k(x_out, x_in, inj, y, NC as i32)
+        q4pdl!(hc_inject_k(x_out, x_in, inj, y, NC as i32)
             .generics(vec![CH.to_string()])
-            .grid((t as u32, NC as u32, 1))
+            .grid((t as u32, NC as u32, 1)))
             .execute(ctx)
     }
     .map_err(kerr("hc_inject"))?;

@@ -385,7 +385,7 @@ fn moe_block_inner(
         experts_gemv(ctx, &w.experts, m, t, sc)?;
     }
     dense.linear_q8(ctx, &w.shared_gate_up, m, t, &sc.sh_gu)?;
-    unsafe { shared_swiglu(&*sc.sh_act, &*sc.sh_gu).grid((t as u32, 1, 1)).execute(ctx) }
+    unsafe { q4pdl!(shared_swiglu(&*sc.sh_act, &*sc.sh_gu).grid((t as u32, 1, 1))).execute(ctx) }
         .map_err(kerr("shared_swiglu"))?;
     dense.linear_q8(ctx, &w.shared_down, &sc.sh_act, t, &sc.sh_out)?;
     if grouped { combine_padded(ctx, sc, t, y) } else { combine(ctx, sc, t, y) }
@@ -393,7 +393,7 @@ fn moe_block_inner(
 
 /// Top-8 routing of rows `< t` of `sc.logits` into `sc.topk_idx` / `topk_w`.
 pub fn route(ctx: &ExecutionContext, sc: &MoeScratch, t: usize) -> Result<()> {
-    unsafe { route_top8(&*sc.topk_idx, &*sc.topk_w, &*sc.logits).grid((t as u32, 1, 1)).execute(ctx) }
+    unsafe { q4pdl!(route_top8(&*sc.topk_idx, &*sc.topk_w, &*sc.logits).grid((t as u32, 1, 1))).execute(ctx) }
         .map_err(kerr("route_top8"))?;
     Ok(())
 }
@@ -401,9 +401,9 @@ pub fn route(ctx: &ExecutionContext, sc: &MoeScratch, t: usize) -> Result<()> {
 /// `y = Σ_k w_k expert_out[8t + k] + σ(logits[t, 256]) · sh_out[t]`.
 pub fn combine(ctx: &ExecutionContext, sc: &MoeScratch, t: usize, y: &Tensor<f32>) -> Result<()> {
     unsafe {
-        moe_combine(y, &*sc.expert_out, &*sc.topk_w, &*sc.sh_out, &*sc.logits, ROUTER_SHARED as i32)
+        q4pdl!(moe_combine(y, &*sc.expert_out, &*sc.topk_w, &*sc.sh_out, &*sc.logits, ROUTER_SHARED as i32)
             .generics(gnr(&[combine_ch()]))
-            .grid((t as u32, (HIDDEN / combine_ch()) as u32, 1))
+            .grid((t as u32, (HIDDEN / combine_ch()) as u32, 1)))
             .execute(ctx)
     }
     .map_err(kerr("moe_combine"))?;
@@ -428,7 +428,7 @@ pub fn experts_gemv(ctx: &ExecutionContext, ex: &Nvfp4Experts, m: &Tensor<f16>, 
     let n_assign = (t * TOP_K) as u32;
     let up_rows = 2 * MOE_INTER / g.up_br;
     unsafe {
-        moe_up_gemv(
+        q4pdl!(moe_up_gemv(
             &*sc.act,
             m,
             &*sc.topk_idx,
@@ -439,13 +439,13 @@ pub fn experts_gemv(ctx: &ExecutionContext, ex: &Nvfp4Experts, m: &Tensor<f16>, 
             (HIDDEN / g.up_bk) as i32,
         )
         .generics(gnr(&[g.up_br, g.up_br / 2, g.up_bk, g.up_bk / 2, g.up_bk / 16, g.latency]))
-        .grid((n_assign, up_rows as u32, 1))
+        .grid((n_assign, up_rows as u32, 1)))
         .execute(ctx)
     }
     .map_err(kerr("moe_up_gemv"))?;
     let down_rows = HIDDEN / g.down_br;
     unsafe {
-        moe_down_gemv(
+        q4pdl!(moe_down_gemv(
             &*sc.expert_out,
             &*sc.act,
             &*sc.topk_idx,
@@ -456,7 +456,7 @@ pub fn experts_gemv(ctx: &ExecutionContext, ex: &Nvfp4Experts, m: &Tensor<f16>, 
             (MOE_INTER / g.down_bk) as i32,
         )
         .generics(gnr(&[g.down_br, g.down_bk, g.down_bk / 2, g.down_bk / 16, g.latency]))
-        .grid((n_assign, down_rows as u32, 1))
+        .grid((n_assign, down_rows as u32, 1)))
         .execute(ctx)
     }
     .map_err(kerr("moe_down_gemv"))?;

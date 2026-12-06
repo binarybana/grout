@@ -25,6 +25,21 @@
 //! (`[D<T>; 2]` + `cur`: read `cur`, write `cur ^ 1`, flip on success).
 //! Lengths go to kernels as f32 (`hint_free`).
 
+/// `q4pdl!(launcher)`: the launcher with programmatic dependent launch when
+/// `GROUT_QWEN4_PDL` is on (default; `simt::flags().pdl`). Only for cuTile
+/// kernels whose every activation / `StepParams` access is token-ordered
+/// after their `gdc_wait_tko` (the PDL prologue; N.2).
+macro_rules! q4pdl {
+    ($l:expr) => {{
+        let l = $l;
+        // SAFETY: the kernel orders every predecessor-dependent access after
+        // its `gdc_wait_tko`.
+        #[allow(unused_unsafe)]
+        let l = if crate::qwen4::simt::flags().pdl { unsafe { l.programmatic_dependent_launch() } } else { l };
+        l
+    }};
+}
+
 pub mod config;
 pub mod dense;
 pub mod engine;

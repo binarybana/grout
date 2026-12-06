@@ -59,6 +59,11 @@ pub mod qwen4_moe_kernels {
         w_out: &Tensor<f32, { [-1, -1] }>,
         logits: &Tensor<f32, { [-1, -1] }>,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { idx_out.set_token(gtok); w_out.set_token(gtok); logits.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let lg: Tile<f32, { [1, 256] }> = logits.partition(const_shape![1, 256]).load([t, 0i32]);
@@ -124,6 +129,11 @@ pub mod qwen4_moe_kernels {
         row_tiles_per_expert: i32,
         k_tiles: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { act.set_token(gtok); x.set_token(gtok); idx.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let a: i32 = pid.0;
         let t: i32 = a / 8i32;
@@ -170,6 +180,11 @@ pub mod qwen4_moe_kernels {
         row_tiles_per_expert: i32,
         k_tiles: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(gtok); act.set_token(gtok); idx.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let a: i32 = pid.0;
         let t: i32 = a / 8i32;
@@ -204,6 +219,11 @@ pub mod qwen4_moe_kernels {
     /// `[T, 2 * 512]` f32 gate|up projection, f16 out. Grid: (T,).
     #[cutile::entry(print_ir = false)]
     unsafe fn shared_swiglu(act: &Tensor<f16, { [-1, -1] }>, gu: &Tensor<f32, { [-1, -1] }>) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { act.set_token(gtok); gu.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let v: Tile<f32, { [1, 1024] }> = gu.partition(const_shape![1, 1024]).load([t, 0i32]);
@@ -224,6 +244,11 @@ pub mod qwen4_moe_kernels {
         logits: &Tensor<f32, { [-1, -1] }>,
         gate_col: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { y.set_token(gtok); expert_out.set_token(gtok); weights.set_token(gtok); shared.set_token(gtok); logits.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let c: i32 = pid.1;

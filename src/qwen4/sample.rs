@@ -118,6 +118,11 @@ pub mod qwen4_sample_kernels {
         step: &Tensor<i32, { [-1] }>,
         vocab: i32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { cand_v.set_token(gtok); cand_i.set_token(gtok); logits.set_token(gtok); pres.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let b: i32 = pid.0;
         let flags: i32 = sp_get(step, 12i32);
@@ -183,6 +188,11 @@ pub mod qwen4_sample_kernels {
         cand_i: &Tensor<i32, { [-1, -1] }>,
         step: &Tensor<i32, { [-1] }>,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { ids.set_token(gtok); host_tok.set_token(gtok); pres.set_token(gtok); cand_v.set_token(gtok); cand_i.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let flags: i32 = sp_get(step, 12i32);
         let sample: i32 = flags % 2i32;
         let pres_on: i32 = (flags / 2i32) % 2i32;
@@ -356,20 +366,20 @@ impl Sampler {
     /// `ids[0]` and `host_tok[0]`.
     pub fn launch(&self, ctx: &ExecutionContext, logits: &Tensor<f32>, step: &Tensor<i32>, ids: &Tensor<i32>) -> Result<()> {
         unsafe {
-            sample_cands(&*self.cand_v, &*self.cand_i, logits, &*self.pres, step, VOCAB as i32)
+            q4pdl!(sample_cands(&*self.cand_v, &*self.cand_i, logits, &*self.pres, step, VOCAB as i32)
                 .generics(vec![SAMPLE_K_MAX.to_string()])
-                .grid((SAMPLE_NB as u32, 1, 1))
+                .grid((SAMPLE_NB as u32, 1, 1)))
                 .execute(ctx)
         }
         .map_err(kerr("sample_cands"))?;
         unsafe {
-            sample_final(ids, &*self.host_view, &*self.pres, &*self.cand_v, &*self.cand_i, step)
+            q4pdl!(sample_final(ids, &*self.host_view, &*self.pres, &*self.cand_v, &*self.cand_i, step)
                 .generics(vec![
                     SAMPLE_NB_PAD.to_string(),
                     SAMPLE_K_MAX.to_string(),
                     (SAMPLE_NB_PAD * SAMPLE_K_MAX).to_string(),
                 ])
-                .grid((1, 1, 1))
+                .grid((1, 1, 1)))
                 .execute(ctx)
         }
         .map_err(kerr("sample_final"))?;
