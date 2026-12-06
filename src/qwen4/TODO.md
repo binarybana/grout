@@ -274,7 +274,7 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
 - **`StepParams` published (change `wywxyzkw`, on `nyqmrqzn` → `oyqmuzol` → merge `wuqmpmqq` of `tlktosll` +
   `xsrknmsk`).** Spec: `src/qwen4/mod.rs` (`StepParams`, `StepBuf`, `SP_*`) and PLAN_NEXT "Interface changes (Phase
   N)" §1. 32 i32 words: 0 pos0, 1 t, 2 count, 3 parity, 4 gdn_slot, 5 conv_len, 6 ple_len, 7 qsa_tail, 8 accepted
-  (4-8 Phase S), 9 token, 10/11 seed, 12 flags, 13 top_k, 14-17 temp/top_p/min_p/presence (f32 bits), 18-31
+  (4-8 Phase S), 9 token, 10/11 seed, 12 flags, 13 top_k, 14-17 inv_temp/top_p/min_p/presence (f32 bits; word 14 renamed `temp` → `inv_temp` in the sampling change), 18-31
   reserved. Kernels take `step: &Tensor<i32, { [-1] }>` (`sp_get(step, i)`); block fns take `sp: &Tensor<i32>`
   before `t`/`pos0` (`gdn_block(ctx, w, m, sp, t, ..)`, `gdn_core(ctx, w, proj, sp, t, ..)`, `ple_*(.., scale, sp,
   t, ..)`, `qsa_*(ctx, [n,] sp, pos0, t, ..)`); tests use `StepBuf::temp(stream, pos0, t)`. Ping-pong `cur` stays
@@ -284,3 +284,18 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   1.017e-2, code 3.43e-3 → 3.74e-3 (≤ ×1.10; medians 2.84e-3 → 3.00e-3, 6.4e-5 → 5.9e-5): the attend's key-tile
   split differs from the dense path below 2051 tokens (same keys, different online-softmax order).
 
+- **Device sampling + decode f16 GEMV (sampling change, on `wywxyzkw`).** `src/qwen4/sample.rs`: `sample_cands`
+  (243 blocks × 1024 vocab, per-block top-32 by z·inv_temp [+ Gumbel in full-vocab mode]) → `sample_final` (top-k
+  20 → softmax at T → top-p (exclusive scan < p) → min-p → Gumbel-max; or argmax, lowest id on ties); presence
+  penalty from a byte map `[VOCAB_PAD]` (cuTile `shli`/`muli` overflow::None is broken, so no bitset); noise =
+  lowbias32(seed, pos, token) with 23-bit u (no u == 1.0). Writes the token to `ids[0]` (device, next step's input)
+  and to pinned `host_tok` (zero-copy). Words 10-17 of `StepParams` carry seed/flags/top_k/inv_temp/top_p/min_p/
+  presence (set by `set_sampling`/`set_presence_penalty`). Engine `next_token` uses it unless
+  `GROUT_QWEN4_DEVICE_SAMPLE=0`; `logits` is now a `[VOCAB_PAD]` buffer (pad = -inf-safe, never read past VOCAB).
+  `linear_f16` at t == 1 uses a new cuTile `gemv_f16` (f32 acc) instead of cuBLAS (`GROUT_QWEN4_GEMV_F16=0` reverts):
+  takes cuBLAS off the decode path (router, indexer, PLE) for graphs. Gates: `tests/qwen4_sample.rs` (argmax ==
+  host incl. cross-block ties and presence; T=1 full-vocab 60K draws chi2 85 / dof 95, tail mass 0.770 vs 0.772;
+  top-k/top-p/min-p 40K draws chi2 ≈ dof in 3 configs, 0 picks outside the filtered set); real model greedy CLI text
+  device == host argmax on 3 prompts (128 tokens); all qwen4 tests + lib 68 pass; KL prefill bit-identical, decode
+  wt2 9.415e-3 / code 3.754e-3 (StepParams 1.017e-2 / 3.738e-3, base 9.417e-3 / 3.433e-3). tg ABBA not clean (load
+  avg 20 from other agents, eager decode is host-bound): redo with graphs.

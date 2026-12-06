@@ -3,8 +3,9 @@
 //! `linear_q8` dispatch (Inkling's `dense()` without SIMT/PDL): `t == 1` →
 //! `gemv_q8`; `t <= 16` → `gemm_q8_rows` (whole 8/16-row tiles); else
 //! `q8_dequant` into a dequant scratch → cuBLAS f32-acc
-//! (`cublas::gemm_f16_f32out_raw`). `linear_f16`: cuBLAS f32-acc for every
-//! `t` (grout has no f16-weight GEMV kernel; the f16 weights are small).
+//! (`cublas::gemm_f16_f32out_raw`). `linear_f16`: `t == 1` → the lead's
+//! `engine::gemv_f16` (Phase N, `GROUT_QWEN4_GEMV_F16=0` reverts), else
+//! cuBLAS f32-acc.
 //!
 //! Contract for callers: `x` rows `0..t` are read (`[>= t, K]` f16); `out`
 //! rows `0..t` are written (`[>= t, rows]` f32) and, for `1 < t <= 16`,
@@ -210,5 +211,16 @@ pub fn linear_f16(
     ensure!(ws.len() == 2 && ws[0] as usize >= rows, "dense: f16 weight {ws:?} for {rows} rows");
     let k = ws[1] as usize;
     check(x, out, rows, k, t)?;
+    if t == 1 && gemv_f16_on() && rows % 8 == 0 && k % 256 == 0 {
+        return super::engine::gemv_f16(ctx, w, rows, x, out);
+    }
     unsafe { gemm_f16_f32out_raw(ctx, super::dptr(w), super::dptr(x), super::dptr(out), rows, t, k) }
+}
+
+/// `GROUT_QWEN4_GEMV_F16=0`: decode `linear_f16` through cuBLAS (as before
+/// Phase N) instead of the `gemv_f16` kernel (graph-capturable, no cuBLAS
+/// handle on the decode path).
+fn gemv_f16_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_QWEN4_GEMV_F16").map_or(true, |v| v != "0"))
 }

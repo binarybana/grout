@@ -33,6 +33,7 @@ use super::hc::{HcScratch, hc_inject, hc_pre};
 use super::moe::{MoeScratch, moe_block, moe_block_hooked};
 use super::ple::{PleScratch, PleState, ple_block};
 use super::qsa::{QsaCache, QsaScratch, qsa_block};
+use super::sample::{self, Sampler, VOCAB_PAD};
 use super::weights::{self, Mixer, ModelWeights};
 use super::{Alloc, D, Q8Weight, StepBuf, dptr, nbytes, rows_view};
 use crate::inkling::engine::SamplingParams;
@@ -83,7 +84,59 @@ pub mod qwen4_engine_kernels {
             op.store(v, [t, s * nc + c]);
         }
     }
+
+    /// f16-weight GEMV for one row (decode `linear_f16`): `out[0, r] =
+    /// Σ_k w[r, k] · x[0, k]`, f32 products and accumulation (BK-wide
+    /// partial sums, reduced at the end). `w` `[>= rows, K]` (rows a
+    /// multiple of BR), K a multiple of BK. Grid: (rows / BR,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn gemv_f16<const BR: i32, const BK: i32, const LAT: i32>(
+        out: &Tensor<f32, { [-1, -1] }>,
+        x: &Tensor<f16, { [-1, -1] }>,
+        w: &Tensor<f16, { [-1, -1] }>,
+        k_tiles: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let wp = w.partition(const_shape![BR, BK]);
+        let xp = x.partition(const_shape![1, BK]);
+        let mut acc: Tile<f32, { [BR, BK] }> = constant(0.0f32, const_shape![BR, BK]);
+        for kk in 0i32..k_tiles {
+            let w16: Tile<f16, { [BR, BK] }> = wp.load_pipelined::<LAT>([pid.0, kk]);
+            let wv: Tile<f32, { [BR, BK] }> = convert_tile(w16);
+            let x16: Tile<f16, { [1, BK] }> = xp.load([0i32, kk]);
+            let xv: Tile<f32, { [1, BK] }> = convert_tile(x16);
+            acc = acc + wv * xv.broadcast(const_shape![BR, BK]);
+        }
+        let y: Tile<f32, { [BR] }> = reduce_sum(acc, 1i32);
+        let mut op = unsafe { out.partition_full_mut(const_shape![1, BR]) };
+        op.store(y.reshape(const_shape![1, BR]), [0i32, pid.0]);
+    }
 }
+
+/// `out[0, :rows] = w[:rows] · x[0]` (f16 weight, f32 out) with
+/// `gemv_f16`; `rows` a multiple of 8, K a multiple of 256. Owner: lead
+/// (N.1.4: cuBLAS out of decode).
+pub fn gemv_f16(ctx: &ExecutionContext, w: &Tensor<f16>, rows: usize, x: &Tensor<f16>, out: &Tensor<f32>) -> Result<()> {
+    let k = w.shape()[1] as usize;
+    ensure!(rows % 8 == 0 && k % GEMV_F16_BK == 0, "gemv_f16: {rows} x {k}");
+    let br = match rows {
+        0..=1023 => 8,
+        1024..=4095 => 16,
+        _ => 32,
+    };
+    let br = if rows % br == 0 { br } else { 8 };
+    unsafe {
+        qwen4_engine_kernels::gemv_f16(out, x, w, (k / GEMV_F16_BK) as i32)
+            .generics(vec![br.to_string(), GEMV_F16_BK.to_string(), "2".to_string()])
+            .grid(((rows / br) as u32, 1, 1))
+            .execute(ctx)
+    }
+    .map_err(|e| anyhow!("kernel `gemv_f16` failed: {e:?}"))?;
+    Ok(())
+}
+
+/// K step of `gemv_f16`.
+const GEMV_F16_BK: usize = 256;
 
 /// Column chunk of `embed_rows` (8 CTAs per token).
 const EMBED_CH: usize = 256;
@@ -139,13 +192,23 @@ struct Buffers {
     ids: D<i32>,
     /// Engram FP8 rows of the chunk `[t_max, TOKEN_BYTES]` u8.
     emb_fp8: D<u8>,
-    /// Logits of the chunk's last row `[1, VOCAB]` f32.
+    /// Logits of the chunk's last row `[1, VOCAB]` f32: a view of the
+    /// first `VOCAB` entries of `logits_pad`.
     logits: D<f32>,
+    /// `[VOCAB_PAD]` f32 (whole `sample_cands` blocks; the tail stays 0 and
+    /// is masked).
+    logits_pad: D<f32>,
 }
 
 impl Buffers {
     fn new(stream: &Arc<Stream>, t_max: usize) -> Result<Self> {
         let mut a = Alloc::new(stream);
+        let logits_pad: D<f32> = a.zeros(&[VOCAB_PAD])?;
+        // SAFETY: a view of `logits_pad`'s first VOCAB values; both live in
+        // `Buffers`, so the view never outlives the allocation.
+        let logits = Arc::new(unsafe {
+            Tensor::borrow_raw_parts(dptr(&logits_pad), logits_pad.context().clone(), vec![1, VOCAB as i32], vec![VOCAB as i32, 1])
+        });
         let b = Self {
             x: a.pair(&[t_max, RESID])?,
             m: a.zeros(&[t_max, HIDDEN])?,
@@ -153,14 +216,15 @@ impl Buffers {
             inj: a.zeros(&[t_max, HC])?,
             ids: a.zeros(&[t_max])?,
             emb_fp8: a.zeros(&[t_max, TOKEN_BYTES])?,
-            logits: a.zeros(&[1, VOCAB])?,
+            logits,
+            logits_pad,
         };
         debug_assert_eq!(a.bytes, Self::bytes(t_max));
         Ok(b)
     }
 
     fn bytes(t_max: usize) -> usize {
-        nbytes::<f32>(t_max * (2 * RESID + HIDDEN + HC) + VOCAB)
+        nbytes::<f32>(t_max * (2 * RESID + HIDDEN + HC) + VOCAB_PAD)
             + nbytes::<f16>(t_max * HIDDEN)
             + nbytes::<i32>(t_max)
             + t_max * TOKEN_BYTES
@@ -228,6 +292,11 @@ pub struct Qwen4Engine {
     ple: PleState,
     /// `StepParams` on the device (written before every eager chunk).
     step: StepBuf,
+    /// Device next-token selection (`sample.rs`).
+    sampler: Sampler,
+    /// Noise key of the device sampler (from `SamplingParams::seed`, else
+    /// drawn per `set_sampling`).
+    seed: u64,
     host: Host,
     t_max: usize,
     max_seq: usize,
@@ -271,7 +340,8 @@ impl Qwen4Engine {
         let state = cfg.num_gdn() * GdnState::bytes()
             + cfg.num_qsa() * QsaCache::bytes(max_seq)
             + PleState::bytes()
-            + StepBuf::bytes();
+            + StepBuf::bytes()
+            + Sampler::bytes();
         let need = Buffers::bytes(t_max) + Scratch::bytes(t_max, max_seq) + state;
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
         let free = crate::inkling::dspark::device_free()? as usize;
@@ -302,6 +372,7 @@ impl Qwen4Engine {
         let qsa = (0..cfg.num_qsa()).map(|_| QsaCache::new(&stream, max_seq)).collect::<Result<_>>()?;
         let ple = PleState::new(&stream)?;
         let step = StepBuf::new(&stream)?;
+        let sampler = Sampler::new(&stream)?;
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
         let cu = stream.context();
         let host = Host {
@@ -309,7 +380,7 @@ impl Qwen4Engine {
             emb: PinnedHostBuffer::zeroed(cu, t_max * TOKEN_BYTES).map_err(pinned)?,
             logits: PinnedHostBuffer::zeroed(cu, VOCAB).map_err(pinned)?,
         };
-        let engine = Self {
+        let mut engine = Self {
             cfg,
             model_dir: model_dir.to_path_buf(),
             tokenizer,
@@ -322,6 +393,8 @@ impl Qwen4Engine {
             qsa,
             ple,
             step,
+            sampler,
+            seed: 0,
             host,
             t_max,
             max_seq,
@@ -332,6 +405,7 @@ impl Qwen4Engine {
             rng: StdRng::from_entropy(),
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
+        engine.sync_sampling_words();
         engine.sync()?;
         Ok(engine)
     }
@@ -366,19 +440,45 @@ impl Qwen4Engine {
         if let Some(seed) = sampling.and_then(|s| s.seed) {
             self.rng = StdRng::seed_from_u64(seed);
         }
+        self.seed = match sampling.and_then(|s| s.seed) {
+            Some(s) => s,
+            None => rand::Rng::r#gen(&mut self.rng),
+        };
         self.sampling = sampling;
+        self.sync_sampling_words();
+    }
+
+    /// Mirrors the sampling configuration into the `StepParams` sampling
+    /// words (uploaded with the next chunk or `next_token`).
+    fn sync_sampling_words(&mut self) {
+        sample::set_sampling_words(&mut self.step.host, self.sampling.as_ref(), self.seed, self.presence_penalty);
+    }
+
+    /// Whether `next_token` selects on the device (greedy, or the
+    /// sampling parameters `sample::device_ok` accepts; else the host
+    /// sampler over the full logits). `GROUT_QWEN4_DEVICE_SAMPLE=0` forces
+    /// the host.
+    pub fn device_sampling(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("GROUT_QWEN4_DEVICE_SAMPLE").map_or(true, |v| v != "0"))
+            && sample::device_ok(self.sampling.as_ref())
     }
 
     /// Subtracted from the logit of every token already generated in this
     /// call (OpenAI `presence_penalty`; Qwen non-thinking default 1.5).
     pub fn set_presence_penalty(&mut self, p: f32) {
         self.presence_penalty = p;
+        self.sync_sampling_words();
     }
 
     /// Starts a new reply for the presence penalty, for callers that drive
     /// `feed` / `next_token` themselves (the server's resuming decode loop).
     pub fn clear_generated(&mut self) {
         self.generated.clear();
+        // Stream-ordered before any later sampling launch.
+        if let Err(e) = self.sampler.clear_presence(&self.stream) {
+            eprintln!("qwen4: presence map clear failed: {e:#}");
+        }
     }
 
     /// Empties every cache and recurrent state.
@@ -446,6 +546,19 @@ impl Qwen4Engine {
     /// Inkling's host `pick` (temperature, top-k, top-p, min-p) when
     /// sampling.
     pub fn next_token(&mut self) -> Result<u32> {
+        if self.device_sampling() {
+            ensure!(!self.history.is_empty(), "no logits before the first token");
+            self.step.upload(&self.stream)?;
+            let ctx = ExecutionContext::new(self.stream.clone());
+            let ran = self.sampler.launch(&ctx, &self.b.logits_pad, &self.step.dev, &self.b.ids);
+            let synced = self.sync();
+            drop(ctx);
+            ran?;
+            synced?;
+            let tok = self.sampler.token();
+            self.generated.insert(tok);
+            return Ok(tok);
+        }
         self.fetch_logits()?;
         let logits = self.host.logits.as_mut_slice();
         if self.presence_penalty != 0.0 {
@@ -481,7 +594,7 @@ impl Qwen4Engine {
         // Append-only resume (keep the caches when `ids` extends
         // `history`) is Phase 3 (lead).
         self.reset()?;
-        self.generated.clear();
+        self.clear_generated();
         let t0 = Instant::now();
         self.feed(ids)?;
         let prompt_elapsed = t0.elapsed();

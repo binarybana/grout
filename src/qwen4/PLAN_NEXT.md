@@ -319,7 +319,7 @@ Reuse sources: `oxide-kernels/src/{gemv,verify,moe_mma}.rs`, `src/inkling/{draft
    2 `count = pos0 + t`, 3 `parity` (ping-pong `cur` of every state; informational: until slot rings the engine
    captures one graph per parity), 4 `gdn_slot`, 5 `conv_len`, 6 `ple_len`, 7 `qsa_tail`, 8 `accepted` (4-8 reserved
    for Phase S rings / device commit), 9 `token` (last device-sampled token, −1 none), 10/11 `seed_lo/hi`, 12 `flags`
-   (bit 0 sample, bit 1 presence), 13 `top_k`, 14 `temp`, 15 `top_p`, 16 `min_p`, 17 `presence` (f32 bits), 18-31
+   (bit 0 sample, bit 1 presence), 13 `top_k`, 14 `inv_temp` (1/T), 15 `top_p`, 16 `min_p`, 17 `presence` (f32 bits), 18-31
    reserved (Phase S). Kernels take `step: &Tensor<i32, { [-1] }>` and read a word with a `[1]` partition load
    (`sp_get(step, i)` helper in each module). The host writes it (`StepBuf::set` / `set_chunk`, stream-ordered,
    pageable source) before every eager chunk; the decode graph advances `pos0`/`count`/`parity` on the device.

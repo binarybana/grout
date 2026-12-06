@@ -33,6 +33,7 @@ pub mod hc;
 pub mod moe;
 pub mod ple;
 pub mod qsa;
+pub mod sample;
 pub mod weights;
 
 pub use engine::Qwen4Engine;
@@ -148,7 +149,7 @@ pub unsafe fn rows_view<T: cutile::DType>(t: &Tensor<T>, row0: usize, rows: usiz
 /// | 11 | `seed_hi` | sampling seed, high 32 bits |
 /// | 12 | `flags` | bit 0: sample (else argmax), bit 1: presence penalty on |
 /// | 13 | `top_k` | top-k (≤ `SAMPLE_K_MAX`; 0 = `SAMPLE_K_MAX`) |
-/// | 14 | `temp` | f32 bits: temperature |
+/// | 14 | `inv_temp` | f32 bits: 1 / temperature |
 /// | 15 | `top_p` | f32 bits: nucleus mass (1 = off) |
 /// | 16 | `min_p` | f32 bits: min-p (0 = off) |
 /// | 17 | `presence` | f32 bits: presence penalty |
@@ -174,7 +175,7 @@ pub struct StepParams {
     pub seed_hi: u32,
     pub flags: u32,
     pub top_k: i32,
-    pub temp: f32,
+    pub inv_temp: f32,
     pub top_p: f32,
     pub min_p: f32,
     pub presence: f32,
@@ -196,7 +197,7 @@ pub const SP_SEED_LO: usize = 10;
 pub const SP_SEED_HI: usize = 11;
 pub const SP_FLAGS: usize = 12;
 pub const SP_TOP_K: usize = 13;
-pub const SP_TEMP: usize = 14;
+pub const SP_INV_TEMP: usize = 14;
 pub const SP_TOP_P: usize = 15;
 pub const SP_MIN_P: usize = 16;
 pub const SP_PRESENCE: usize = 17;
@@ -217,15 +218,23 @@ impl StepParams {
     }
 }
 
-/// The engine's device copy of [`StepParams`].
+/// The engine's device copy of [`StepParams`] and its host mirror (what
+/// the device holds once the stream has passed the last upload and every
+/// device-side advance the host mirrored).
 pub struct StepBuf {
     /// `[SP_WORDS]` i32.
     pub dev: D<i32>,
+    pub host: StepParams,
 }
 
 impl StepBuf {
     pub fn new(stream: &Arc<Stream>) -> Result<Self> {
-        Ok(Self { dev: Alloc::new(stream).zeros(&[SP_WORDS])? })
+        Ok(Self { dev: Alloc::new(stream).zeros(&[SP_WORDS])?, host: StepParams::chunk(0, 0) })
+    }
+
+    /// Uploads the host mirror.
+    pub fn upload(&self, stream: &Arc<Stream>) -> Result<()> {
+        self.set(stream, &self.host)
     }
 
     pub fn bytes() -> usize {
@@ -245,14 +254,17 @@ impl StepBuf {
     /// A new buffer holding `StepParams::chunk(pos0, t)` (tests, standalone
     /// block calls; keep it alive until the stream has passed its users).
     pub fn temp(stream: &Arc<Stream>, pos0: usize, t: usize) -> Result<Self> {
-        let b = Self::new(stream)?;
+        let mut b = Self::new(stream)?;
         b.set_chunk(stream, pos0, t)?;
         Ok(b)
     }
 
-    /// `set(StepParams::chunk(pos0, t))`.
-    pub fn set_chunk(&self, stream: &Arc<Stream>, pos0: usize, t: usize) -> Result<()> {
-        self.set(stream, &StepParams::chunk(pos0, t))
+    /// Sets `pos0`, `t`, `count` (and `token = -1`) in the mirror, keeping
+    /// the other words (sampling), and uploads it.
+    pub fn set_chunk(&mut self, stream: &Arc<Stream>, pos0: usize, t: usize) -> Result<()> {
+        let h = &mut self.host;
+        (h.pos0, h.t, h.count, h.token) = (pos0 as i32, t as i32, (pos0 + t) as i32, -1);
+        self.upload(stream)
     }
 }
 
