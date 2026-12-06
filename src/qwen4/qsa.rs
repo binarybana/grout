@@ -64,7 +64,7 @@ use cutile::tile_kernel::TileKernel;
 use std::sync::Arc;
 
 pub use qwen4_qsa_kernels::{
-    qsa_attend, qsa_merge, qsa_pool, qsa_prep, qsa_scores, qsa_topk, qsa_topk_local, qsa_topk_merge,
+    qsa_attend, qsa_merge, qsa_pool, qsa_pool_ring, qsa_prep, qsa_scores, qsa_topk, qsa_topk_local, qsa_topk_merge,
 };
 
 /// Token rows per CTA in `qsa_prep` and `qsa_scores` (also the score
@@ -523,6 +523,80 @@ pub fn qsa_core(
     Ok(())
 }
 
+/// Rows of the indexer-key tail ring of speculative verify chunks
+/// (`qsa_core_ring`): position `p`'s raw key in row `p % TAIL_RING`. A
+/// multiple of 4, so a group's 4 rows are contiguous.
+pub const TAIL_RING: usize = 20;
+/// Most rows of a `qsa_core_ring` chunk (`t + 3 <= TAIL_RING`, rounded to the
+/// GDN / PLE rings' 16).
+pub const RING_T_MAX: usize = 16;
+const _: () = assert!(TAIL_RING % IDX_RATIO == 0 && RING_T_MAX + IDX_RATIO - 1 <= TAIL_RING);
+
+/// A zeroed `[TAIL_RING, IDX_DIM]` f32 tail ring.
+pub fn tail_ring_new(stream: &Arc<Stream>) -> Result<D<f32>> {
+    Alloc::new(stream).zeros(&[TAIL_RING, IDX_DIM])
+}
+
+pub fn tail_ring_bytes() -> usize {
+    nbytes::<f32>(TAIL_RING * IDX_DIM)
+}
+
+/// The cache's ping-pong tail (`len % 4` raw keys of the unfinished group)
+/// into `ring` at positions `4⌊len/4⌋ ..` (stream-ordered copy).
+pub fn tail_ring_load(stream: &Arc<Stream>, cache: &QsaCache, ring: &Tensor<f32>) -> Result<()> {
+    let r = (cache.len / IDX_RATIO * IDX_RATIO) % TAIL_RING;
+    tail_copy(stream, super::dptr(ring) + (r * IDX_DIM * 4) as u64, super::dptr(&cache.ik_tail[cache.cur]))
+}
+
+/// `ring`'s unfinished group (positions `4⌊len/4⌋ ..`) back into the cache's
+/// `ik_tail[cur]`.
+pub fn tail_ring_store(stream: &Arc<Stream>, ring: &Tensor<f32>, cache: &QsaCache) -> Result<()> {
+    let r = (cache.len / IDX_RATIO * IDX_RATIO) % TAIL_RING;
+    tail_copy(stream, super::dptr(&cache.ik_tail[cache.cur]), super::dptr(ring) + (r * IDX_DIM * 4) as u64)
+}
+
+fn tail_copy(stream: &Arc<Stream>, dst: u64, src: u64) -> Result<()> {
+    // SAFETY: both ranges are one group (IDX_RATIO rows) inside live tail
+    // buffers; stream-ordered.
+    unsafe { cutile::cuda_core::memcpy_dtod_async::<u8>(dst, src, IDX_RATIO * IDX_DIM * 4, stream) }
+        .map_err(|e| anyhow!("qsa tail ring copy failed: {e:?}"))
+}
+
+/// `qsa_core` for a speculative verify chunk (`t <= RING_T_MAX`) at `pos0 =
+/// cache.len` with the indexer-key tail in the position-indexed `ring`
+/// (`qsa_pool_ring`): K/V rows, pooled keys and ring rows of positions
+/// `pos0..pos0 + t`, selection + attention into `sc.o16` rows `< t`. The
+/// cache does not move (`len`, `cur`): the commit of an accepted prefix
+/// sets `len`; rejected rows are rewritten before anything reads them.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_core_ring(
+    ctx: &ExecutionContext,
+    n: &QsaNorms,
+    sp: &Tensor<i32>,
+    pos0: usize,
+    t: usize,
+    cache: &QsaCache,
+    ring: &Tensor<f32>,
+    sc: &QsaScratch,
+) -> Result<()> {
+    let max_seq = cache.max_seq();
+    ensure!(cache.len == pos0, "qsa ring: cache holds {} positions, chunk starts at {pos0}", cache.len);
+    ensure!(t >= 1 && t <= RING_T_MAX.min(sc.t_max()), "qsa ring: chunk of {t} rows");
+    ensure!(pos0 + t <= max_seq, "qsa ring: positions up to {} exceed max_seq {max_seq}", pos0 + t);
+    ensure!(ring.shape() == [TAIL_RING as i32, IDX_DIM as i32], "qsa ring: tail ring {:?}", ring.shape());
+    prep_kernel(ctx, n, sp, t, cache, sc)?;
+    let new_groups = (pos0 + t) / IDX_RATIO - pos0 / IDX_RATIO;
+    let bg = if t <= SHORT_T_MAX { 1 } else { IDX_RATIO };
+    unsafe {
+        q4pdl!(qsa_pool_ring(&*cache.pooled, &*cache.pooled8, ring, &*sc.idx, n.ik, &*sc.inv_freq, sp, TAIL_RING as i32)
+            .generics(vec![bg.to_string(), (IDX_RATIO * bg).to_string(), (cache.fmt.indexer_fp8 as i32).to_string()])
+            .grid((new_groups.div_ceil(bg).max(1) as u32, 1, 1)))
+            .execute(ctx)
+    }
+    .map_err(kerr("qsa_pool_ring"))?;
+    super::verify::qsa_attend(ctx, sp, pos0, t, cache, sc)
+}
+
 /// `qsa_prep` + `qsa_pool`: q / iq, the cache's K/V rows and pooled keys, and
 /// the new tail in `ik_tail[cur ^ 1]` (`cur` is not flipped here).
 pub fn qsa_prep_launch(
@@ -534,6 +608,31 @@ pub fn qsa_prep_launch(
     cache: &QsaCache,
     sc: &QsaScratch,
 ) -> Result<()> {
+    prep_kernel(ctx, n, sp, t, cache, sc)?;
+    let new_groups = (pos0 + t) / IDX_RATIO - pos0 / IDX_RATIO;
+    // Verify chunks close at most 5 groups: 1-group tiles.
+    let bg = if t <= SHORT_T_MAX { 1 } else { POOL_BG };
+    unsafe {
+        q4pdl!(qsa_pool(
+            &*cache.pooled,
+            &*cache.pooled8,
+            &*cache.ik_tail[cache.cur ^ 1],
+            &*cache.ik_tail[cache.cur],
+            &*sc.idx,
+            n.ik,
+            &*sc.inv_freq,
+            sp,
+        )
+        .generics(vec![bg.to_string(), (IDX_RATIO * bg).to_string(), (cache.fmt.indexer_fp8 as i32).to_string()])
+        .grid((new_groups.div_ceil(bg).max(1) as u32, 1, 1)))
+        .execute(ctx)
+    }
+    .map_err(kerr("qsa_pool"))?;
+    Ok(())
+}
+
+/// `qsa_prep`: q / iq and the cache's K/V rows of the chunk.
+fn prep_kernel(ctx: &ExecutionContext, n: &QsaNorms, sp: &Tensor<i32>, t: usize, cache: &QsaCache, sc: &QsaScratch) -> Result<()> {
     // Decode / verify rows (t <= 16) use a 4-row tile: the 16-row tile
     // spends 4-16x the work on masked rows (NVFP4 encode spills at 16).
     let bt = if t <= SHORT_T_MAX { SPLIT_T_MAX } else { PREP_BT };
@@ -562,25 +661,7 @@ pub fn qsa_prep_launch(
         .execute(ctx)
     }
     .map_err(kerr("qsa_prep"))?;
-    let new_groups = (pos0 + t) / IDX_RATIO - pos0 / IDX_RATIO;
-    // Verify chunks close at most 5 groups: 1-group tiles.
-    let bg = if t <= SHORT_T_MAX { 1 } else { POOL_BG };
-    unsafe {
-        q4pdl!(qsa_pool(
-            &*cache.pooled,
-            &*cache.pooled8,
-            &*cache.ik_tail[cache.cur ^ 1],
-            &*cache.ik_tail[cache.cur],
-            &*sc.idx,
-            n.ik,
-            &*sc.inv_freq,
-            sp,
-        )
-        .generics(vec![bg.to_string(), (IDX_RATIO * bg).to_string(), (cache.fmt.indexer_fp8 as i32).to_string()])
-        .grid((new_groups.div_ceil(bg).max(1) as u32, 1, 1)))
-        .execute(ctx)
-    }
-    .map_err(kerr("qsa_pool"))?;
+
     Ok(())
 }
 
@@ -1270,6 +1351,146 @@ pub mod qwen4_qsa_kernels {
             let xt: Tile<f32, { [4, 128] }> = raw_ik::<4>(idx, tail_old, p4, ok4, pos0, tail0);
             let mut tp = unsafe { tail_new.partition_full_mut(const_shape![4, 128]) };
             tp.store(xt, [0i32, 0i32]);
+        }
+    }
+
+    /// `raw_ik` with the earlier positions' raw keys in the position-indexed
+    /// tail ring `ring` (`[rr, 128]`, position `p` in row `p % rr`), loads
+    /// ordered after `tok` (the PDL wait).
+    fn raw_ik_ring<const BR: i32>(
+        idx: &Tensor<f32, { [-1, -1] }>,
+        ring: &Tensor<f32, { [-1, -1] }>,
+        p: Tile<i32, { [BR] }>,
+        ok: Tile<bool, { [BR] }>,
+        pos0: i32,
+        rr: i32,
+        tok: Token,
+    ) -> Tile<f32, { [BR, 128] }> {
+        let pos0_t: Tile<i32, { [BR] }> = broadcast_scalar(pos0, const_shape![BR]);
+        let in_chunk: Tile<bool, { [BR] }> = ok & ge_tile(p, pos0_t);
+        let in_tail: Tile<bool, { [BR] }> = ok & lt_tile(p, pos0_t);
+        let zero_r: Tile<i32, { [BR] }> = constant(0i32, const_shape![BR]);
+        let rc: Tile<i32, { [BR] }> = select(in_chunk, p - pos0_t, zero_r);
+        let rr_t: Tile<i32, { [BR] }> = broadcast_scalar(rr, const_shape![BR]);
+        let pm: Tile<i32, { [BR] }> = p % rr_t;
+        let rt: Tile<i32, { [BR] }> = select(in_tail, pm, zero_r);
+        let col: Tile<i32, { [128] }> = iota(const_shape![128]);
+        let col2: Tile<i32, { [BR, 128] }> = col.reshape(const_shape![1, 128]).broadcast(const_shape![BR, 128]);
+        let c640: Tile<i32, { [BR, 128] }> = constant(640i32, const_shape![BR, 128]);
+        let c512: Tile<i32, { [BR, 128] }> = constant(512i32, const_shape![BR, 128]);
+        let c128: Tile<i32, { [BR, 128] }> = constant(128i32, const_shape![BR, 128]);
+        let mc: Tile<bool, { [BR, 128] }> = in_chunk.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+        let mt: Tile<bool, { [BR, 128] }> = in_tail.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+        let rc2: Tile<i32, { [BR, 128] }> = rc.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+        let offc: Tile<i32, { [BR, 128] }> = rc2 * c640 + c512 + col2;
+        let rt2: Tile<i32, { [BR, 128] }> = rt.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+        let offt: Tile<i32, { [BR, 128] }> = rt2 * c128 + col2;
+        let ib: PointerTile<*const f32, { [] }> = pointer_to_tile(idx.as_ptr());
+        let ib1: PointerTile<*const f32, { [1, 1] }> = ib.reshape(const_shape![1, 1]);
+        let ib2: PointerTile<*const f32, { [BR, 128] }> = ib1.broadcast(const_shape![BR, 128]);
+        let ipc: PointerTile<*const f32, { [BR, 128] }> = addptr_tile(ib2, offc);
+        // SAFETY: unmasked lanes address chunk rows 0 <= p - pos0 < t_len.
+        let (xc, _t1): (Tile<f32, { [BR, 128] }>, Token) = unsafe {
+            load_ptr_tko(ipc, ordering::Relaxed, Some(scope::Device), Some(mc), None, Some(tok), Latency::<0>)
+        };
+        let tbp: PointerTile<*const f32, { [] }> = pointer_to_tile(ring.as_ptr());
+        let tb1: PointerTile<*const f32, { [1, 1] }> = tbp.reshape(const_shape![1, 1]);
+        let tb2: PointerTile<*const f32, { [BR, 128] }> = tb1.broadcast(const_shape![BR, 128]);
+        let tpc: PointerTile<*const f32, { [BR, 128] }> = addptr_tile(tb2, offt);
+        // SAFETY: unmasked lanes address ring rows 0 <= p % rr < rr.
+        let (xt, _t2): (Tile<f32, { [BR, 128] }>, Token) = unsafe {
+            load_ptr_tko(tpc, ordering::Relaxed, Some(scope::Device), Some(mt), None, Some(tok), Latency::<0>)
+        };
+        let zero: Tile<f32, { [BR, 128] }> = constant(0.0f32, const_shape![BR, 128]);
+        let xtz: Tile<f32, { [BR, 128] }> = select(mt, xt, zero);
+        select(mc, xc, xtz)
+    }
+
+    /// `qsa_pool` for speculative verify chunks (`t <= 16`), with the
+    /// unfinished group's raw keys in the position-indexed ring `ring`
+    /// (`[rr, 128]` f32, position `p` in row `p % rr`) instead of the
+    /// ping-pong tail: pooled keys of the groups the chunk completes (raw
+    /// keys before `pos0` from the ring), and CTA 0 writes the raw key of
+    /// every chunk row `r < t` into ring row `(pos0 + r) % rr`. Rows past an
+    /// accepted prefix are junk but sit at positions the next chunk
+    /// rewrites before any read, so a rollback only moves `pos0`. Needs `t +
+    /// 3 <= rr` (no row the chunk writes aliases one it reads). Pooled keys
+    /// of groups a rejected row completed are rewritten by the chunk that
+    /// completes them again. Grid: (max(1, ⌈groups/BG⌉),); BR = 4·BG.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn qsa_pool_ring<const BG: i32, const BR: i32, const IX8: i32>(
+        pooled: &Tensor<f16, { [-1, -1] }>,
+        pooled8: &Tensor<u8, { [-1, -1] }>,
+        ring: &Tensor<f32, { [-1, -1] }>,
+        idx: &Tensor<f32, { [-1, -1] }>,
+        ik_norm: &Tensor<f32, { [-1] }>,
+        inv_freq: &Tensor<f32, { [-1] }>,
+        step: &Tensor<i32, { [-1] }>,
+        rr: i32,
+    ) {
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { pooled.set_token(gtok); pooled8.set_token(gtok); ring.set_token(gtok); idx.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
+        let pos0: i32 = sp_get(step, 0i32);
+        let t_len: i32 = sp_get(step, 1i32);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let cb: i32 = pid.0;
+        let g_first: i32 = pos0 / 4i32;
+        let g_end: i32 = (pos0 + t_len) / 4i32;
+        let g0: i32 = g_first + cb * BG;
+        let k: Tile<i32, { [BR] }> = iota(const_shape![BR]);
+        let c4: Tile<i32, { [BR] }> = constant(4i32, const_shape![BR]);
+        let g: Tile<i32, { [BR] }> = k / c4 + broadcast_scalar(g0, const_shape![BR]);
+        let p: Tile<i32, { [BR] }> = g * c4 + k % c4;
+        let gok: Tile<bool, { [BR] }> = lt_tile(g, broadcast_scalar(g_end, const_shape![BR]));
+        let x: Tile<f32, { [BR, 128] }> = raw_ik_ring::<BR>(idx, ring, p, gok, pos0, rr, gtok);
+        let x3: Tile<f32, { [BG, 4, 128] }> = x.reshape(const_shape![BG, 4, 128]);
+        let xs: Tile<f32, { [BG, 128] }> = reduce_sum(x3, 1i32);
+        let mean: Tile<f32, { [BG, 128] }> = xs * constant(0.25f32, const_shape![BG, 128]);
+        let w: Tile<f32, { [128] }> = ik_norm.partition(const_shape![128]).load([0i32]);
+        let gi: Tile<i32, { [BG] }> = iota(const_shape![BG]);
+        let gg: Tile<i32, { [BG] }> = gi + broadcast_scalar(g0, const_shape![BG]);
+        let gpos: Tile<i32, { [BG] }> = gg * constant(4i32, const_shape![BG]);
+        let gposf: Tile<f32, { [BG] }> = itof(gpos, rounding::NearestEven);
+        let y: Tile<f32, { [BG, 128] }> = norm_rope_128::<BG>(
+            mean,
+            w.reshape(const_shape![1, 128]),
+            gposf.reshape(const_shape![BG, 1, 1]),
+            load_invf(inv_freq),
+        );
+        let gv: Tile<bool, { [BG] }> = lt_tile(gg, broadcast_scalar(g_end, const_shape![BG]));
+        let zero_g: Tile<i32, { [BG] }> = constant(0i32, const_shape![BG]);
+        let gs: Tile<i32, { [BG] }> = select(gv, gg, zero_g);
+        if IX8 == 0i32 {
+            let y16: Tile<f16, { [BG, 128] }> = convert_tile(y);
+            scatter_rows::<f16, BG, 128>(pooled.as_ptr(), y16, gs, gv);
+        } else {
+            let y8: Tile<f8e4m3fn, { [BG, 128] }> = convert_tile(y);
+            let yb: Tile<u8, { [BG, 128] }> = bitcast(y8);
+            scatter_rows::<u8, BG, 128>(pooled8.as_ptr(), yb, gs, gv);
+        }
+        if cb == 0i32 {
+            // Every chunk row's raw key (cols 512..640 of `idx`) into the ring.
+            let r16: Tile<i32, { [16] }> = iota(const_shape![16]);
+            let live: Tile<bool, { [16] }> = lt_tile(r16, broadcast_scalar(t_len, const_shape![16]));
+            let xr: Tile<f32, { [16, 128] }> = idx.partition(const_shape![16, 128]).load([0i32, 4i32]);
+            let rr16: Tile<i32, { [16] }> = broadcast_scalar(rr, const_shape![16]);
+            let rows: Tile<i32, { [16] }> = (r16 + broadcast_scalar(pos0, const_shape![16])) % rr16;
+            let col: Tile<i32, { [128] }> = iota(const_shape![128]);
+            let col2: Tile<i32, { [16, 128] }> = col.reshape(const_shape![1, 128]).broadcast(const_shape![16, 128]);
+            let row2: Tile<i32, { [16, 128] }> = rows.reshape(const_shape![16, 1]).broadcast(const_shape![16, 128]);
+            let c128: Tile<i32, { [16, 128] }> = constant(128i32, const_shape![16, 128]);
+            let off: Tile<i32, { [16, 128] }> = row2 * c128 + col2;
+            let live2: Tile<bool, { [16, 128] }> = live.reshape(const_shape![16, 1]).broadcast(const_shape![16, 128]);
+            let b: PointerTile<*const f32, { [] }> = pointer_to_tile(ring.as_ptr());
+            let b1: PointerTile<*const f32, { [1, 1] }> = b.reshape(const_shape![1, 1]);
+            let b2: PointerTile<*const f32, { [16, 128] }> = b1.broadcast(const_shape![16, 128]);
+            let pc: PointerTile<*const f32, { [16, 128] }> = addptr_tile(b2, off);
+            let pm: PointerTile<*mut f32, { [16, 128] }> = cast_tile_mut(pc);
+            // SAFETY: live rows are ring rows `(pos0 + r) % rr < rr`.
+            let _s: Token = unsafe {
+                store_ptr_tko(pm, xr, ordering::Relaxed, Some(scope::Device), Some(live2), Some(gtok), Latency::<0>)
+            };
         }
     }
 

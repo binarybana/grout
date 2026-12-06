@@ -18,12 +18,21 @@
 //! deepest depth's tests in cudaProfilerStart/Stop (nsys
 //! `--capture-range=cudaProfilerApi`).
 //!
-//! `--spec` / `--forced` are reserved for Phase S (speculative decoding).
+//! `--spec`: MTP speculative decoding vs plain on real text (random ids
+//! give the drafter nothing to predict). For every `-d` depth and class
+//! (`--classes`, default `code,prose`): a chat prompt whose user turn holds
+//! `d` tokens of a class document (repo Rust sources / the Inkling notes)
+//! plus a class task, then `-n` generated tokens, plain
+//! (`generate_ids_streaming`, decode graphs) and speculative
+//! (`generate_spec_streaming`), alternating ABBA over `--reps`. Reports
+//! decode t/s of both, the ratio and the spec statistics.
+//! (`--forced` is reserved.)
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use grout::inkling::engine::SamplingParams;
 use grout::qwen4::Qwen4Engine;
+use grout::qwen4::engine::{LoadOpts, SpecStats};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -79,9 +88,17 @@ struct Args {
     #[arg(long, default_value_t = 16384)]
     fill_piece: usize,
 
-    /// Phase S: speculative decoding (not implemented yet).
+    /// MTP speculative decoding vs plain on real text (module doc).
     #[arg(long)]
     spec: bool,
+
+    /// `--spec`: prompt classes.
+    #[arg(long, value_delimiter = ',', default_value = "code,prose")]
+    classes: Vec<String>,
+
+    /// `--spec`: deterministic draft policy.
+    #[arg(long)]
+    deterministic: bool,
 
     /// Phase S: teacher-force a reference reply (not implemented yet).
     #[arg(long)]
@@ -185,10 +202,105 @@ fn mean_std(xs: &[f64]) -> (f64, f64) {
     (mean, var.sqrt())
 }
 
+/// Class document text (repo files) and task.
+fn class_doc(class: &str) -> Result<(String, &'static str)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let (files, task): (&[&str], &str) = match class {
+        "code" => (
+            &["src/qwen4/engine.rs", "src/qwen4/qsa.rs", "src/qwen4/gdn.rs", "src/qwen4/moe.rs", "src/inkling/engine.rs", "src/inkling/dspark.rs"],
+            "Write a Python function that parses a CSV file with a header row and returns a list of dicts. Include type hints, a docstring and unit tests.",
+        ),
+        "prose" => (
+            &["src/inkling/TODO.md", "src/qwen4/PLAN.md", "README.md"],
+            "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+        ),
+        "chat" => (
+            &["src/qwen4/PLAN.md", "src/inkling/TODO.md"],
+            "What are the main differences between TCP and UDP, and when would you use each? Answer with a short comparison.",
+        ),
+        c => bail!("unknown class {c}"),
+    };
+    let mut s = String::new();
+    for f in files {
+        s += &std::fs::read_to_string(root.join(f)).with_context(|| f.to_string())?;
+    }
+    Ok((s, task))
+}
+
+/// Chat prompt with `depth` tokens of the class document before the task.
+fn spec_prompt(engine: &Qwen4Engine, class: &str, depth: usize) -> Result<Vec<u32>> {
+    let (doc, task) = class_doc(class)?;
+    let mut doc_ids = engine.encode(&doc)?;
+    while doc_ids.len() < depth {
+        let again = doc_ids.clone();
+        doc_ids.extend(again);
+    }
+    doc_ids.truncate(depth);
+    let ctx = engine.tokenizer().decode(&doc_ids, false).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let user = if depth > 0 { format!("Here is some unrelated reference material:\n\n{ctx}\n\n---\n\n{task}") } else { task.to_string() };
+    engine.encode(&engine.render_prompt(&user, "off"))
+}
+
+fn spec_main(args: &Args, engine: &mut Qwen4Engine) -> Result<()> {
+    anyhow::ensure!(engine.spec_enabled(), "speculative decoding is not available");
+    engine.set_deterministic(args.deterministic);
+    let n = args.n_gen.iter().copied().max().unwrap_or(128);
+    println!("| test | plain t/s | spec t/s | ratio | spec stats |");
+    println!("| --- | --: | --: | --: | --- |");
+    for &depth in &args.n_depth {
+        for class in &args.classes {
+            let ids = spec_prompt(engine, class, depth)?;
+            let (mut p, mut s) = (Vec::new(), Vec::new());
+            let mut st = SpecStats::default();
+            for rep in 0..args.warmup + args.reps {
+                // ABBA: plain first on even reps.
+                for arm in if rep % 2 == 0 { [false, true] } else { [true, false] } {
+                    engine.set_sampling(sampling(args, rep));
+                    let out = if arm {
+                        engine.generate_spec_streaming(&ids, n, |_| true)?
+                    } else {
+                        engine.reset()?;
+                        engine.generate_ids_streaming(&ids, n, |_| true)?
+                    };
+                    if rep >= args.warmup {
+                        if arm {
+                            s.push(out.decode_tps());
+                            if let Some(x) = out.spec {
+                                for i in 0..x.rounds.len() {
+                                    st.rounds[i] += x.rounds[i];
+                                    st.tested[i] += x.tested[i];
+                                    st.ok[i] += x.ok[i];
+                                    st.cum_n[i] += x.cum_n[i];
+                                    st.cum_ok[i] += x.cum_ok[i];
+                                }
+                                st.tokens += x.tokens;
+                                st.draft_s += x.draft_s;
+                                st.verify_s += x.verify_s;
+                                st.extend_s += x.extend_s;
+                            }
+                        } else {
+                            p.push(out.decode_tps());
+                        }
+                    }
+                }
+            }
+            let ((pm, ps), (sm, ss)) = (mean_std(&p), mean_std(&s));
+            let tag = if args.temp > 0.0 { format!(" T{}", args.temp) } else { String::new() };
+            println!(
+                "| {class} tg{n} @ d{depth}{tag} (prompt {}) | {pm:.1} ± {ps:.1} | {sm:.1} ± {ss:.1} | {:.2} | {} |",
+                ids.len(),
+                sm / pm,
+                st.line()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
-    if args.spec || args.forced {
-        bail!("--spec / --forced: speculative decoding is Phase S (not implemented)");
+    if args.forced {
+        bail!("--forced is not implemented");
     }
     let longest = args.n_prompt.iter().chain(&args.n_gen).copied().max().unwrap_or(0);
     let deepest = args.n_depth.iter().copied().max().unwrap_or(0);
@@ -198,8 +310,14 @@ fn main() -> Result<()> {
     } else {
         deepest.max(1) + longest
     };
+    let needed = if args.spec { needed + 1024 } else { needed };
     let max_seq = args.max_seq_len.unwrap_or(needed.max(1024).next_multiple_of(1024));
-    let mut engine = Qwen4Engine::load(&args.model, max_seq, args.prefill_chunk)?;
+    let opts = LoadOpts { mtp: args.spec || LoadOpts::from_env()?.mtp, ..LoadOpts::from_env()? };
+    let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.prefill_chunk, opts)?;
+    if args.spec {
+        engine.set_presence_penalty(args.presence);
+        return spec_main(&args, &mut engine);
+    }
     engine.set_presence_penalty(args.presence);
     // Random ids over the regular (non-added) vocabulary.
     let vocab = engine.tokenizer().get_vocab_size(false);

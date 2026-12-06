@@ -32,6 +32,9 @@ use std::time::Instant;
 enum Mode {
     Prefill,
     Decode,
+    /// Speculative verify path (ring mode, MTP loaded): teacher-forced
+    /// chunks of `--verify-rows` tokens after `--decode-from`.
+    Verify,
 }
 
 #[derive(Parser)]
@@ -62,6 +65,9 @@ struct Args {
     /// Prefill chunk (the engine's t_max).
     #[arg(long, default_value_t = 2048)]
     chunk: usize,
+    /// Verify mode: rows per verify (1..=4).
+    #[arg(long, default_value_t = 4)]
+    verify_rows: usize,
     /// Decode mode: prompt tokens fed by prefill before the scored steps.
     #[arg(long, default_value_t = 1)]
     decode_from: usize,
@@ -254,7 +260,9 @@ fn main() -> Result<()> {
     let t = r.ids.len();
     ensure!(t >= 2, "reference has {t} tokens");
     let max_seq = (t + 64).next_multiple_of(1024);
-    let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.chunk, f16_opts()?)?;
+    let mut opts = f16_opts()?;
+    opts.mtp |= args.mode == Mode::Verify;
+    let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.chunk, opts)?;
     engine.reset()?;
 
     let start = Instant::now();
@@ -294,6 +302,22 @@ fn main() -> Result<()> {
                 keep(pos, &logits);
             }
         }
+        Mode::Verify => {
+            let from = args.decode_from;
+            ensure!(from >= 1 && from < t, "--decode-from must be in 1..{t}");
+            let end = args.limit.map_or(t, |l| (from + l).min(t));
+            engine.feed(&r.ids[..from])?;
+            let mut pos = from;
+            while pos < end {
+                let n = args.verify_rows.min(end - pos);
+                let rows = engine.verify_forced(&r.ids[pos..pos + n])?;
+                for (i, l) in rows.chunks_exact(VOCAB).enumerate() {
+                    scores.push(score(&r, pos + i, l));
+                    keep(pos + i, l);
+                }
+                pos += n;
+            }
+        }
     }
     let secs = start.elapsed().as_secs_f64();
     println!(
@@ -302,6 +326,7 @@ fn main() -> Result<()> {
         match args.mode {
             Mode::Prefill => "prefill",
             Mode::Decode => "decode",
+            Mode::Verify => "verify",
         },
         args.chunk,
         r.k,

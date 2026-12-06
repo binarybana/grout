@@ -644,6 +644,8 @@ pub struct QwenServeConfig {
     /// Any name `map_effort` accepts.
     pub default_effort: Option<String>,
     pub overrides: SamplingOverrides,
+    /// MTP speculative decoding (`--mtp`).
+    pub mtp: bool,
 }
 
 /// Loads the model, warms it up and serves until Ctrl-C.
@@ -665,6 +667,7 @@ pub async fn serve(cfg: QwenServeConfig) -> Result<()> {
         qsa_fmt: cfg.qsa_fmt,
         prefix_cache: cfg.prefix_cache,
         prefill_warmup: cfg.prefill_warmup,
+        mtp: cfg.mtp,
     })?;
     eprintln!(
         "grout-server: Qwen4 sampling defaults: thinking {:?}; non-thinking {:?}; default effort {}",

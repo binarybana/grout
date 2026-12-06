@@ -2,7 +2,8 @@
 # Regenerates src/qwen4/jit_seed.json, the JIT prewarm seed a Qwen4 process
 # compiles when it has no manifest yet (first-ever start; see
 # src/jit_prewarm.rs). Starts grout-server with an empty manifest and the seed
-# off, lets it warm up (greedy, sampled, prefill ladder), sends one chat
+# off, lets it warm up (greedy, sampled, prefill ladder, and with --mtp the
+# speculative verify / draft / extend shapes at k = 0..3), sends one chat
 # request, stops it and writes every kernel it compiled, one entry per line.
 # Rerun after editing a Qwen4 kernel module or adding launches (the
 # `qwen4_seed_parses` test prints how many entries went stale;
@@ -20,7 +21,7 @@ work=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/grout-seed.XXXXXX")
 trap 'kill $pid 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$work"' EXIT
 
 GROUT_JIT_MANIFEST="$work/manifest.json" GROUT_JIT_SEED=0 GROUT_QWEN4_LADDER=1 \
-    ./target/release/grout-server --model "$MODEL" --port "$PORT" --max-seq-len 32768 >"$work/log" 2>&1 &
+    ./target/release/grout-server --model "$MODEL" --port "$PORT" --max-seq-len 32768 --mtp >"$work/log" 2>&1 &
 pid=$!
 for _ in $(seq 600); do
     curl -sf "http://127.0.0.1:$PORT/v1/models" >/dev/null && break

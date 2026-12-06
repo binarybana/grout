@@ -1,0 +1,821 @@
+//! Speculative decoding with the MTP draft layer (PLAN_NEXT §S): the
+//! engine side (child module of `engine.rs`). Owner: lead (Phase S).
+//!
+//! # Round
+//! At trunk position `P` (`history.len()`), with `x_P` (the anchor: the
+//! token selected after position `P − 1`) and the MTP cache through row
+//! `P − 1` = `(H_{P−1}, x_P)`, whose head gave draft `d_1`:
+//! 1. **Draft**: chained MTP steps 2..=k (`Mtp::draft`) give `d_2..d_k`.
+//! 2. **Verify**: the trunk runs `[x_P, d_1..d_k]` (`t = k + 1` rows at
+//!    `P..P+k`) on the rings (below) without committing; every row gets
+//!    logits and a device selection `y_i` (the token after row `i`, chosen
+//!    exactly as plain decoding would there: `verify::sample_rows`).
+//! 3. **Accept**: `n` = leading drafts with `d_{i+1} == y_i`; the round
+//!    commits `x_P, d_1..d_n` (`n + 1` trunk rows) and emits `y_0..y_n`.
+//! 4. **Commit**: `pos0 += n + 1` (the rings need nothing else), QSA `len`.
+//! 5. **MTP extend** over rows `P..P+n` = `(H_{P+i}, y_i)` (the verify's
+//!    `H` rows, tokens `y_0..y_n`): writes the MTP K/V of the committed
+//!    positions over the draft rows' and drafts the next `d_1` from row
+//!    `P + n`. The next anchor is `y_n`.
+//!
+//! A `k = 0` round is a plain step through the same path (one verify row,
+//! one extend row); with `t = 1` the verify uses the plain decode kernels,
+//! so it is bit-identical to `Qwen4Engine::decode`.
+//!
+//! # Rings (ring mode)
+//! While speculating, the trunk's recurrent state lives in position-indexed
+//! rings so a rejected row leaves no trace and a rollback only moves `pos0`
+//! (§S.3.4): GDN state slots + conv input (`gdn::ring`), the QSA indexer-key
+//! tail (`qsa::qsa_core_ring`), the PLE conv history (`ple::ple_block_ring`).
+//! QSA K/V and pooled keys are position-indexed already (rejected rows are
+//! rewritten before any read; a group a rejected row completed is re-pooled
+//! by the chunk that completes it again). `ring_enter` copies the ping-pong
+//! states in after a prefill; `ring_leave` copies them back before any
+//! other chunk (eager prefill, decode graphs, probes).
+//!
+//! # Sampling (T > 0)
+//! The drafts are point masses (MTP argmax), so "draw `y_i ~ p_i` in verify
+//! row `i`, accept iff `y_i == d_{i+1}`, else emit `y_i`" is exact rejection
+//! sampling, and the draws use plain decoding's noise (hash of seed,
+//! position, token), so a seed gives the same text as plain sampling up to
+//! the verify path's rounding (Inkling `dspark.rs`, Sampling).
+//!
+//! # Draft tokens and the engram
+//! The verify's PLE input needs the engram rows of its tokens, gathered on
+//! the host: the drafts reach the host through mapped pinned words
+//! (`Mtp::host_drafts`) as each draft step finishes.
+
+use super::{Qwen4Engine, embed_rows, engine_mtp};
+use crate::qwen4::config::{LAYERS, RESID, VOCAB};
+use crate::qwen4::draft_policy::DraftPolicy;
+use crate::qwen4::gdn::ring::{GdnRing, ring_load, ring_store};
+use crate::qwen4::hc::hc_pre;
+use crate::qwen4::mtp::{IndexMode, K_MAX};
+use crate::qwen4::ple::{ple_ring_bytes, ple_ring_load, ple_ring_new, ple_ring_store};
+use crate::qwen4::qsa::{tail_ring_bytes, tail_ring_load, tail_ring_new, tail_ring_store};
+use crate::inkling::engine::RawGraph;
+use crate::qwen4::sample::VOCAB_PAD;
+use crate::qwen4::sample_rows::RowsSampler;
+use crate::qwen4::simt_verify;
+use crate::qwen4::verify::{self, RowSample};
+use crate::qwen4::{Alloc, D, SP_WORDS, StepParams, dptr, nbytes};
+use anyhow::{Context as _, Result, anyhow, ensure};
+use cutile::cuda_async::device_operation::ExecutionContext;
+use cutile::cuda_core::{PinnedHostBuffer, Stream};
+use cutile::tensor::Tensor;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Most verify rows (MTP depth + 1).
+pub const VROWS: usize = K_MAX + 1;
+/// MTP row stash capacity (rows of `k = 0` rounds before a forced flush).
+const STASH_ROWS: usize = 256;
+const _: () = assert!(VROWS <= verify::VERIFY_ROWS_MAX);
+
+/// Speculative decoding statistics of one `generate_spec` call.
+#[derive(Debug, Clone, Default)]
+pub struct SpecStats {
+    /// Rounds by drafts verified (`k = 0..=K_MAX`).
+    pub rounds: [usize; VROWS],
+    /// Per depth `j` (1-based): rounds that verified draft `j` with drafts
+    /// `1..j` accepted (`tested`), and those that accepted it (`ok`).
+    pub tested: [usize; VROWS],
+    pub ok: [usize; VROWS],
+    /// Per depth `j`: rounds with `k >= j` (`cum_n`), and those whose drafts
+    /// `1..=j` were all accepted (`cum_ok`): cumulative acceptance.
+    pub cum_n: [usize; VROWS],
+    pub cum_ok: [usize; VROWS],
+    /// Tokens emitted.
+    pub tokens: usize,
+    /// Host wall time per phase (s): draft, verify, extend + accept.
+    pub draft_s: f64,
+    pub verify_s: f64,
+    pub extend_s: f64,
+}
+
+impl SpecStats {
+    /// Conditional acceptance of depth `j`.
+    pub fn accept(&self, j: usize) -> f64 {
+        self.ok[j] as f64 / self.tested[j].max(1) as f64
+    }
+
+    /// Cumulative acceptance of depth `j` (drafts `1..=j` all accepted).
+    pub fn cum_accept(&self, j: usize) -> f64 {
+        self.cum_ok[j] as f64 / self.cum_n[j].max(1) as f64
+    }
+
+    /// Accepted drafts / verified drafts (llama.cpp's `draft_n_accepted /
+    /// draft_n`).
+    pub fn draft_accept(&self) -> f64 {
+        let drafted: usize = (0..self.rounds.len()).map(|k| k * self.rounds[k]).sum();
+        self.ok.iter().sum::<usize>() as f64 / drafted.max(1) as f64
+    }
+
+    pub fn total_rounds(&self) -> usize {
+        self.rounds.iter().sum()
+    }
+
+    /// One log line.
+    pub fn line(&self) -> String {
+        let r = self.total_rounds().max(1);
+        format!(
+            "spec: {} rounds (k0/1/2/3 {}/{}/{}/{}), {:.2} tok/round, drafts accepted {:.3}; accept cond {:.3}/{:.3}/{:.3} (n {}/{}/{}), cum {:.3}/{:.3}/{:.3}; ms/round draft {:.2} verify {:.2} extend {:.2}",
+            self.total_rounds(),
+            self.rounds[0],
+            self.rounds[1],
+            self.rounds[2],
+            self.rounds[3],
+            self.tokens as f64 / r as f64,
+            self.draft_accept(),
+            self.accept(1),
+            self.accept(2),
+            self.accept(3),
+            self.tested[1],
+            self.tested[2],
+            self.tested[3],
+            self.cum_accept(1),
+            self.cum_accept(2),
+            self.cum_accept(3),
+            self.draft_s * 1e3 / r as f64,
+            self.verify_s * 1e3 / r as f64,
+            self.extend_s * 1e3 / r as f64,
+        )
+    }
+
+    fn observe(&mut self, k: usize, n: usize) {
+        self.rounds[k] += 1;
+        for j in 1..=k {
+            if j <= n + 1 {
+                self.tested[j] += 1;
+                self.ok[j] += usize::from(j <= n);
+            }
+            self.cum_n[j] += 1;
+            self.cum_ok[j] += usize::from(j <= n);
+        }
+    }
+}
+
+/// Spec loop state (allocated with the MTP layer).
+pub(super) struct Spec {
+    /// Per GDN layer (`cfg.kind_index`): state slots + conv ring.
+    gdn: Vec<GdnRing>,
+    /// Per QSA layer: indexer-key tail ring `[TAIL_RING, IDX_DIM]`.
+    qsa: Vec<D<f32>>,
+    /// PLE conv history ring `[PLE_RING, RESID]`.
+    ple: D<f32>,
+    /// Ring mode: the rings (not the ping-pong states) hold the trunk state
+    /// at `pos() = history.len()`.
+    on: bool,
+    /// Verify logits: row `i` at `i * stride` (`stride` = `VOCAB_PAD` with
+    /// M2's head + row sampler, `VOCAB` for the generic head; `VROWS *
+    /// VOCAB_PAD + VOCAB_PAD` f32, so every row can be read as
+    /// `[VOCAB_PAD]`).
+    vlogits: D<f32>,
+    /// M2's multi-row lm_head (`simt_verify::lm_head_rows`) + row sampler
+    /// (`sample_rows`) for `t > 1` verifies: on with the `q8` verify kernels
+    /// unless `GROUT_QWEN4_SPEC_ROWS=0`. Persistent (never drop a
+    /// stream-ordered buffer just before a capture: `engine_verify.rs`).
+    rows: Option<RowsSampler>,
+    /// The last verify's selections are `rows`' (else `targets` / `host`).
+    last_rows: bool,
+    /// Per-row selection `StepParams` `[VROWS * SP_WORDS]`.
+    vsp: D<i32>,
+    /// Verify selections `y_i` `[16]` i32 (device), and the mapped host
+    /// words they are mirrored to.
+    targets: D<i32>,
+    host: PinnedHostBuffer<i32>,
+    host_view: D<i32>,
+    /// Scratch presence map of a verify (`RowSample::pres`).
+    vpres: D<i8>,
+    /// Committed trunk rows whose MTP rows are not run yet (lazy extend:
+    /// `k = 0` rounds skip the MTP): `H` `[STASH_ROWS, RESID]` and next
+    /// tokens `[STASH_ROWS]` of positions `pos() - lag .. pos()`.
+    stash_h: D<f32>,
+    stash_ids: D<i32>,
+    /// The next tokens of one `extend_rows` chunk (fixed address: graphs).
+    xids: D<i32>,
+    lag: usize,
+    /// Verify graphs per row count (`t - 1`) and the `b.x` index of `H`.
+    vgraphs: [Option<(RawGraph, usize)>; VROWS],
+    /// MTP extend graphs by (rows, MTP cache parity, `b.x` index of `H`)
+    /// and draft graphs by (depth, MTP cache parity, index share).
+    xgraphs: HashMap<(usize, usize, usize), RawGraph>,
+    dgraphs: HashMap<(usize, usize, bool), RawGraph>,
+    pub(super) policy: DraftPolicy,
+}
+
+/// Device bytes of the spec state (fit check; with the MTP layer).
+pub(super) fn bytes(num_gdn: usize, num_qsa: usize) -> usize {
+    num_gdn * GdnRing::bytes(VROWS)
+        + num_qsa * tail_ring_bytes()
+        + ple_ring_bytes()
+        + nbytes::<f32>((VROWS + 1) * VOCAB_PAD)
+        + RowsSampler::bytes()
+        + nbytes::<i32>(VROWS * SP_WORDS + 16)
+        + VOCAB_PAD
+        + nbytes::<f32>(STASH_ROWS * RESID)
+        + nbytes::<i32>(2 * STASH_ROWS)
+}
+
+/// M2's head + row sampler for multi-row verifies (`Spec::rows`).
+fn rows_on() -> bool {
+    simt_verify::mode().q8 && std::env::var("GROUT_QWEN4_SPEC_ROWS").map_or(true, |v| v != "0")
+}
+
+pub(super) fn new_spec(stream: &Arc<Stream>, num_gdn: usize, num_qsa: usize) -> Result<Spec> {
+    let mut a = Alloc::new(stream);
+    let host = PinnedHostBuffer::<i32>::zeroed(stream.context(), 16).map_err(|e| anyhow!("pinned host alloc failed: {e:?}"))?;
+    let targets: D<i32> = a.zeros(&[16])?;
+    // SAFETY: page-locked host memory is device-accessible at the same
+    // address (UVA); `host` lives in the struct next to the view.
+    let host_view =
+        Arc::new(unsafe { Tensor::<i32>::borrow_raw_parts(host.as_ptr() as u64, targets.context().clone(), vec![16], vec![1]) });
+    Ok(Spec {
+        gdn: (0..num_gdn).map(|_| GdnRing::new(stream, VROWS)).collect::<Result<_>>()?,
+        qsa: (0..num_qsa).map(|_| tail_ring_new(stream)).collect::<Result<_>>()?,
+        ple: ple_ring_new(stream)?,
+        on: false,
+        vlogits: a.zeros(&[(VROWS + 1) * VOCAB_PAD])?,
+        rows: rows_on().then(|| RowsSampler::new(stream)).transpose()?,
+        last_rows: false,
+        vsp: a.zeros(&[VROWS * SP_WORDS])?,
+        targets,
+        host,
+        host_view,
+        vpres: a.zeros(&[VOCAB_PAD])?,
+        stash_h: a.zeros(&[STASH_ROWS, RESID])?,
+        stash_ids: a.zeros(&[STASH_ROWS])?,
+        xids: a.zeros(&[STASH_ROWS])?,
+        lag: 0,
+        vgraphs: Default::default(),
+        xgraphs: HashMap::new(),
+        dgraphs: HashMap::new(),
+        policy: DraftPolicy::default(),
+    })
+}
+
+impl Spec {
+    /// The rings when ring mode is on (`run_layers`).
+    pub(super) fn rings(&self) -> Option<Rings<'_>> {
+        self.on.then_some(Rings { gdn: &self.gdn, qsa: &self.qsa, ple: &self.ple })
+    }
+}
+
+/// Borrowed rings for `run_layers`.
+pub(super) struct Rings<'a> {
+    pub gdn: &'a [GdnRing],
+    pub qsa: &'a [D<f32>],
+    pub ple: &'a D<f32>,
+}
+
+/// Whether to speculate (`GROUT_QWEN4_SPEC=0` turns the loop off with the
+/// MTP loaded).
+fn spec_env_on() -> bool {
+    std::env::var("GROUT_QWEN4_SPEC").map_or(true, |v| v != "0")
+}
+
+/// Verify graphs (`GROUT_QWEN4_SPEC_GRAPH=0`: eager).
+fn spec_graph_on() -> bool {
+    std::env::var("GROUT_QWEN4_SPEC_GRAPH").map_or(true, |v| v != "0")
+}
+
+/// Fixed draft depth (`GROUT_QWEN4_SPEC_K=0..3`), bypassing the policy.
+fn fixed_k() -> Option<usize> {
+    std::env::var("GROUT_QWEN4_SPEC_K").ok().and_then(|v| v.parse::<usize>().ok()).map(|k| k.min(K_MAX))
+}
+
+/// Draft index mode (`GROUT_QWEN4_MTP_SHARE=1`: index share).
+fn index_mode() -> IndexMode {
+    if std::env::var("GROUT_QWEN4_MTP_SHARE").is_ok_and(|v| v == "1") { IndexMode::Share } else { IndexMode::Exact }
+}
+
+impl Qwen4Engine {
+    /// Whether `generate` speculates: the MTP layer is loaded, the spec
+    /// state exists and device selection handles the sampling parameters.
+    pub fn spec_enabled(&self) -> bool {
+        self.spec.is_some() && self.mtp.is_some() && spec_env_on() && self.device_sampling()
+    }
+
+    /// Deterministic draft policy (`--deterministic`).
+    pub fn set_deterministic(&mut self, on: bool) {
+        if let Some(s) = self.spec.as_mut() {
+            s.policy.set_deterministic(on);
+        }
+    }
+
+    /// Copies the ping-pong trunk states into the rings (ring mode on).
+    pub(super) fn ring_enter(&mut self) -> Result<()> {
+        if self.spec.as_ref().is_some_and(|s| s.on) {
+            return Ok(());
+        }
+        self.leave_graph_mode()?;
+        let pos = self.history.len();
+        let Self { spec, gdn, qsa, ple, stream, .. } = self;
+        let sp = spec.as_mut().context("no spec state (MTP not loaded)")?;
+        for (st, r) in gdn.iter().zip(&sp.gdn) {
+            ring_load(stream, st, r, pos)?;
+        }
+        for (c, r) in qsa.iter().zip(&sp.qsa) {
+            ensure!(c.len == pos, "qsa cache holds {} positions at {pos}", c.len);
+            tail_ring_load(stream, c, r)?;
+        }
+        ple_ring_load(stream, ple, &sp.ple, pos)?;
+        sp.on = true;
+        Ok(())
+    }
+
+    /// Copies the rings back into the ping-pong states (ring mode off).
+    /// Called before every chunk that is not a ring verify.
+    pub(super) fn ring_leave(&mut self) -> Result<()> {
+        if !self.spec.as_ref().is_some_and(|s| s.on) {
+            return Ok(());
+        }
+        let pos = self.history.len();
+        let Self { spec, gdn, qsa, ple, stream, .. } = self;
+        let sp = spec.as_mut().context("no spec state")?;
+        for (st, r) in gdn.iter().zip(&sp.gdn) {
+            ring_store(stream, r, st, pos)?;
+        }
+        for (c, r) in qsa.iter().zip(&sp.qsa) {
+            ensure!(c.len == pos, "qsa cache holds {} positions at {pos}", c.len);
+            tail_ring_store(stream, r, c)?;
+        }
+        ple_ring_store(stream, &sp.ple, ple, pos)?;
+        sp.on = false;
+        Ok(())
+    }
+
+    /// Ring mode is lost on reset (the states are zeroed).
+    pub(super) fn ring_reset(&mut self) -> Result<()> {
+        if let Some(sp) = self.spec.as_mut() {
+            sp.on = false;
+        }
+        Ok(())
+    }
+
+    /// Enqueues the verify of `tokens` (`t = len <= VROWS` rows at `pos()`)
+    /// on the rings: inputs, trunk, head on every row, per-row selection
+    /// into `targets` / the host words. Commits nothing. Returns the `b.x`
+    /// index holding the rows' `H`. Through a per-`t` graph (the ring
+    /// forward reads every position from the device `StepParams`, so one
+    /// capture serves every position) unless `GROUT_QWEN4_SPEC_GRAPH=0`.
+    fn verify_enqueue(&mut self, ctx: &ExecutionContext, tokens: &[u32]) -> Result<usize> {
+        let (pos0, t) = (self.pos(), tokens.len());
+        ensure!((1..=VROWS).contains(&t), "verify of {t} rows");
+        ensure!(pos0 + t <= self.max_seq, "verify past max_seq");
+        ensure!(self.spec.as_ref().is_some_and(|s| s.on), "verify outside ring mode");
+        self.upload_inputs(tokens)?;
+        self.step.set_chunk(&self.stream, pos0, t)?;
+        // The decode graphs' device-word bookkeeping no longer holds.
+        self.gs.dev_pos = None;
+        self.gs.spec_g0 = None;
+        // Per-row selection parameters: row i selects the token at
+        // position pos0 + i + 1 (its noise key), with the engine's words.
+        let rows: Vec<i32> = (0..t)
+            .flat_map(|i| {
+                StepParams { pos0: (pos0 + i) as i32, t: 1, count: (pos0 + i + 1) as i32, token: -1, ..self.step.host }.words()
+            })
+            .collect();
+        {
+            let sp = self.spec.as_ref().context("no spec state")?;
+            // SAFETY: pageable source staged by the driver before returning.
+            unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&sp.vsp), rows.as_ptr(), rows.len(), &self.stream) }
+                .map_err(|e| anyhow!("verify StepParams H2D failed: {e:?}"))?;
+            // The rows' presence map starts as the reply's (the generic
+            // per-row sampler; M2's reads the map + `ids` directly).
+            if self.presence_penalty != 0.0 && !(t > 1 && sp.rows.is_some()) {
+                engine_mtp::dtod(&self.stream, dptr(&sp.vpres), dptr(&self.sampler.pres), VOCAB_PAD)?;
+            }
+        }
+        if !spec_graph_on() {
+            let sp = self.spec.as_mut().context("no spec state")?;
+            sp.last_rows = t > 1 && sp.rows.is_some();
+            return self.verify_body(ctx, t);
+        }
+        {
+            let sp = self.spec.as_mut().context("no spec state")?;
+            sp.last_rows = t > 1 && sp.rows.is_some();
+        }
+        let have = self.spec.as_ref().is_some_and(|s| s.vgraphs[t - 1].is_some());
+        if !have {
+            let t0 = Instant::now();
+            let stream = self.stream.clone();
+            let mut cur = 0;
+            let g = RawGraph::capture(&stream, |gctx| {
+                cur = self.verify_body(gctx, t)?;
+                Ok(())
+            })?;
+            if std::env::var("GROUT_QWEN4_SPEC_LOG").is_ok_and(|v| v == "1") {
+                eprintln!("qwen4: verify graph t={t} captured in {:.2}s ({} nodes)", t0.elapsed().as_secs_f64(), g.node_count());
+            }
+            self.spec.as_mut().context("no spec state")?.vgraphs[t - 1] = Some((g, cur));
+        }
+        let sp = self.spec.as_ref().context("no spec state")?;
+        let (g, cur) = sp.vgraphs[t - 1].as_ref().context("no verify graph")?;
+        // SAFETY: the engine owns every buffer the graph uses.
+        unsafe { g.launch(&self.stream)? };
+        Ok(*cur)
+    }
+
+    /// The verify's device work after its inputs (`verify_enqueue`):
+    /// embed, ring trunk, head, per-row selection. Position-independent.
+    fn verify_body(&mut self, ctx: &ExecutionContext, t: usize) -> Result<usize> {
+        let pos0 = self.pos();
+        embed_rows(ctx, &self.w.embed, &self.b.ids, t, &self.b.x[0])?;
+        let cur = self.run_layers(ctx, pos0, t, 0..LAYERS, 0, None)?;
+        let this = &*self;
+        let (w, b, sc, sampler) = (&this.w, &this.b, &this.sc, &this.sampler);
+        let sp = this.spec.as_ref().context("no spec state")?;
+        let (logits, stride) = if t == 1 {
+            // Plain decode's head (bit-identical k = 0 rounds).
+            this.head_last(ctx, cur, 1)?;
+            (&b.logits_pad, 0)
+        } else {
+            hc_pre(ctx, &w.final_hc, &b.x[cur], t, &sc.hc, &b.m, None)?;
+            let stride = if sp.rows.is_some() { VOCAB_PAD } else { VOCAB };
+            // SAFETY: a `[VROWS, stride]` view of `vlogits`, which outlives it.
+            let lv = unsafe {
+                Tensor::<f32>::borrow_raw_parts(
+                    dptr(&sp.vlogits),
+                    sp.vlogits.context().clone(),
+                    vec![VROWS as i32, stride as i32],
+                    vec![stride as i32, 1],
+                )
+            };
+            if let Some(rows) = &sp.rows {
+                // M2: one head launch at row stride VOCAB_PAD, one sampler
+                // for every row (same selection as the per-row path).
+                simt_verify::lm_head_rows(ctx, &w.lm_head, &b.m, t, &lv, VOCAB_PAD)?;
+                rows.launch(ctx, &lv, t, &sampler.pres, &b.ids, &this.step.dev)?;
+                return Ok(cur);
+            }
+            verify::lm_head(ctx, &w.lm_head, &b.m, t, &lv)?;
+            (&sp.vlogits, VOCAB)
+        };
+        let rs = RowSample { logits, stride, vsp: &sp.vsp, pres: &sp.vpres, out: &sp.targets, host_out: &sp.host_view };
+        verify::sample_rows(ctx, sampler, &rs, t)?;
+        Ok(cur)
+    }
+
+    /// Teacher-forced verify (numerics: KL `--mode verify`, tests): runs
+    /// `tokens` (`1..=VROWS` rows at `pos()`) through the ring verify path,
+    /// commits every row and returns their logits (`[t, VOCAB]` row-major).
+    /// Enters ring mode; the MTP cache is left stale.
+    pub fn verify_forced(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.verify_commit(tokens, tokens.len())
+    }
+
+    /// [`Self::verify_forced`] committing only the first `commit` rows (the
+    /// rest are rejected: rollback tests).
+    pub fn verify_commit(&mut self, tokens: &[u32], commit: usize) -> Result<Vec<f32>> {
+        ensure!(commit <= tokens.len(), "verify_commit: {commit} of {} rows", tokens.len());
+        ensure!(self.spec.is_some(), "verify_forced: no spec state (load with the MTP layer)");
+        self.ring_enter()?;
+        self.mtp_stale();
+        let t = tokens.len();
+        let ctx = ExecutionContext::new(self.stream.clone());
+        let ran = self.verify_enqueue(&ctx, tokens);
+        let synced = self.sync();
+        drop(ctx);
+        ran?;
+        synced?;
+        let sp = self.spec.as_ref().context("no spec state")?;
+        let mut v = vec![0f32; t * VOCAB];
+        if t == 1 {
+            v.copy_from_slice(&super::d2h(&self.stream, &self.b.logits_pad, VOCAB)?);
+        } else {
+            let stride = if sp.rows.is_some() { VOCAB_PAD } else { VOCAB };
+            let all = super::d2h(&self.stream, &sp.vlogits, t * stride)?;
+            for (i, r) in v.chunks_mut(VOCAB).enumerate() {
+                r.copy_from_slice(&all[i * stride..i * stride + VOCAB]);
+            }
+        }
+        self.spec_commit(tokens, commit, &[])?;
+        Ok(v)
+    }
+
+    /// The verify selections `y_0..y_{t-1}` (after a sync).
+    fn targets_host(&self, t: usize) -> Result<Vec<u32>> {
+        let sp = self.spec.as_ref().context("no spec state")?;
+        if let Some(rows) = sp.rows.as_ref().filter(|_| sp.last_rows) {
+            return Ok((0..t).map(|j| rows.token(j)).collect());
+        }
+        let h = sp.host.as_slice();
+        // SAFETY: device-written mapped words, read after a sync.
+        Ok((0..t).map(|i| unsafe { std::ptr::read_volatile(&h[i]) } as u32).collect())
+    }
+
+    /// Commits `c` rows of the last verify (`tokens[..c]` at `pos()`):
+    /// history, QSA lengths, presence of the emitted selections
+    /// `emitted`. The rings need nothing (positions come from `pos0`).
+    fn spec_commit(&mut self, tokens: &[u32], c: usize, emitted: &[u32]) -> Result<()> {
+        let pos = self.pos();
+        self.history.extend_from_slice(&tokens[..c]);
+        for q in &mut self.qsa {
+            q.len = pos + c;
+        }
+        if self.presence_penalty != 0.0 {
+            for &tok in emitted {
+                if self.generated.insert(tok) {
+                    // SAFETY: one byte inside the presence map; stream-ordered.
+                    unsafe { cutile::cuda_core::memset_d8_async(self.sampler.pres_ptr() + tok as u64, 1, 1, &self.stream) }
+                        .map_err(|e| anyhow!("presence set failed: {e:?}"))?;
+                }
+            }
+        } else {
+            self.generated.extend(emitted.iter().copied());
+        }
+        Ok(())
+    }
+
+    /// Appends the `c` committed rows of the last verify to the MTP stash
+    /// (`H` from `b.x[cur]` rows `0..c`, next tokens `targets[0..c]`).
+    fn stash_push(&mut self, cur: usize, c: usize) -> Result<()> {
+        let Self { spec, b, stream, .. } = self;
+        let sp = spec.as_mut().context("no spec state")?;
+        ensure!(sp.lag + c <= STASH_ROWS, "mtp stash overflow");
+        let row = engine_mtp::ROW;
+        engine_mtp::dtod(stream, dptr(&sp.stash_h) + (sp.lag * row) as u64, dptr(&b.x[cur]), c * row)?;
+        let src = match sp.rows.as_ref().filter(|_| sp.last_rows) {
+            Some(rows) => dptr(&rows.out),
+            None => dptr(&sp.targets),
+        };
+        engine_mtp::dtod(stream, dptr(&sp.stash_ids) + (sp.lag * 4) as u64, src, c * 4)?;
+        sp.lag += c;
+        Ok(())
+    }
+
+    /// Runs the stashed MTP rows (`Mtp::extend`, which also drafts step 1
+    /// from the last one). `keep_last`: leave the last row pending instead
+    /// (`mtp_after_chunk`'s state after a chunk; a stop).
+    fn stash_flush(&mut self, ctx: &ExecutionContext, keep_last: bool) -> Result<()> {
+        let lag = self.spec.as_ref().context("no spec state")?.lag;
+        if lag == 0 {
+            return Ok(());
+        }
+        let n = lag - usize::from(keep_last);
+        let pos0 = self.pos() - lag;
+        // Power-of-two chunks: a handful of extend shapes (JIT variants,
+        // graphs up to VROWS rows) whatever the stash length.
+        let mut s0 = 0;
+        while s0 < n {
+            let cn = 1usize << (n - s0).min(self.t_max).ilog2();
+            self.extend_rows(ctx, s0, pos0 + s0, cn)?;
+            s0 += cn;
+        }
+        let Self { mtp, spec, stream, .. } = self;
+        let sp = spec.as_mut().context("no spec state")?;
+        if keep_last {
+            let st = mtp.as_mut().context("no mtp")?;
+            let row = engine_mtp::ROW;
+            engine_mtp::dtod(stream, dptr(&st.pending), dptr(&sp.stash_h) + ((lag - 1) * row) as u64, row)?;
+        }
+        sp.lag = 0;
+        Ok(())
+    }
+
+    /// MTP extend over stash rows `s0..s0 + n` at `pos0` (copied into
+    /// `b.x[0]`), through a graph per (n, cache parity) for `n <= VROWS`.
+    fn extend_rows(&mut self, ctx: &ExecutionContext, s0: usize, pos0: usize, n: usize) -> Result<()> {
+        {
+            let Self { mtp, spec, b, stream, .. } = &mut *self;
+            let sp = spec.as_ref().context("no spec state")?;
+            let row = engine_mtp::ROW;
+            engine_mtp::dtod(stream, dptr(&b.x[0]), dptr(&sp.stash_h) + (s0 * row) as u64, n * row)?;
+            engine_mtp::dtod(stream, dptr(&sp.xids), dptr(&sp.stash_ids) + (s0 * 4) as u64, n * 4)?;
+            mtp.as_mut().context("no mtp")?.mtp.set_rows(stream, pos0, n)?;
+        }
+        let eager = |this: &mut Self, ctx: &ExecutionContext| -> Result<()> {
+            let Self { mtp, spec, b, sc, w, .. } = this;
+            let st = mtp.as_mut().context("no mtp")?;
+            let sp = spec.as_ref().context("no spec state")?;
+            // SAFETY: `n <= STASH_ROWS` words of `xids`.
+            let ids = unsafe { verify::view1(&sp.xids, 0, n) };
+            st.mtp.extend(ctx, &engine_mtp::io(b, sc, w), 0, &ids, pos0, n)?;
+            Ok(())
+        };
+        if !spec_graph_on() || n > VROWS {
+            return eager(self, ctx);
+        }
+        let m = &self.mtp.as_ref().context("no mtp")?.mtp;
+        ensure!(m.len == pos0 && m.cache.len == pos0, "mtp: cache holds {} rows, extend at {pos0}", m.len);
+        let key = (n, m.cache.cur, 0);
+        if self.spec.as_ref().context("no spec state")?.xgraphs.contains_key(&key) {
+            // The host side of `Mtp::extend` (the graph does the device side).
+            let m = &mut self.mtp.as_mut().context("no mtp")?.mtp;
+            m.len = pos0 + n;
+            m.cache.len = pos0 + n;
+            m.cache.cur ^= 1;
+        } else {
+            // Capturing runs the host side once.
+            let stream = self.stream.clone();
+            let g = RawGraph::capture(&stream, |gctx| eager(self, gctx))?;
+            self.spec.as_mut().context("no spec state")?.xgraphs.insert(key, g);
+        }
+        let g = &self.spec.as_ref().context("no spec state")?.xgraphs[&key];
+        // SAFETY: the engine owns every buffer the graph uses.
+        unsafe { g.launch(&self.stream) }
+    }
+
+    /// Chained MTP draft steps 2..=k (`Mtp::draft`), through a graph per
+    /// (k, cache parity, mode) unless `GROUT_QWEN4_SPEC_GRAPH=0`.
+    fn spec_draft(&mut self, ctx: &ExecutionContext, k: usize, mode: IndexMode) -> Result<()> {
+        if k < 2 {
+            return Ok(());
+        }
+        let eager = |this: &mut Self, ctx: &ExecutionContext| -> Result<()> {
+            let Self { mtp, b, sc, w, .. } = this;
+            mtp.as_mut().context("no mtp")?.mtp.draft(ctx, &engine_mtp::io(b, sc, w), k, mode)
+        };
+        if !spec_graph_on() {
+            return eager(self, ctx);
+        }
+        let key = (k, self.mtp.as_ref().context("no mtp")?.mtp.cache.cur, matches!(mode, IndexMode::Share));
+        if !self.spec.as_ref().context("no spec state")?.dgraphs.contains_key(&key) {
+            let stream = self.stream.clone();
+            let g = RawGraph::capture(&stream, |gctx| eager(self, gctx))?;
+            self.spec.as_mut().context("no spec state")?.dgraphs.insert(key, g);
+        }
+        let g = &self.spec.as_ref().context("no spec state")?.dgraphs[&key];
+        // SAFETY: as in `extend_rows`.
+        unsafe { g.launch(&self.stream) }
+    }
+
+    /// Speculative decoding from the current state (server resume path):
+    /// `first` is the token selected after the fed history (already
+    /// emitted by the caller). Emits up to `max_new` more tokens through
+    /// `on_token` (stopping as `generate_spec_streaming` does) and returns
+    /// them with the statistics. Requires [`Self::spec_enabled`] and
+    /// [`Self::mtp_ready`].
+    pub fn decode_spec(&mut self, first: u32, max_new: usize, mut on_token: impl FnMut(u32) -> bool) -> Result<(Vec<u32>, SpecStats)> {
+        ensure!(self.spec_enabled() && self.mtp_ready(), "decode_spec: MTP cache not in step with the trunk");
+        let mut out = vec![first];
+        let mut stats = SpecStats::default();
+        if max_new > 0 {
+            self.spec_decode(first, max_new + 1, &mut out, &mut on_token, &mut stats)?;
+        }
+        out.remove(0);
+        stats.tokens = out.len();
+        Ok((out, stats))
+    }
+
+    /// Prefills `ids` from an empty cache, then decodes up to `max_new`
+    /// tokens speculatively (module docs), calling `on_token` with each
+    /// (return `false` to stop). Falls back to plain decoding when
+    /// [`Self::spec_enabled`] is false.
+    pub fn generate_spec_streaming(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<super::Qwen4Output> {
+        if !self.spec_enabled() {
+            return self.generate_ids_streaming(ids, max_new, on_token);
+        }
+        self.reset()?;
+        self.clear_generated();
+        let t0 = Instant::now();
+        self.feed(ids)?;
+        let prompt_elapsed = t0.elapsed();
+        let t1 = Instant::now();
+        let mut out = Vec::with_capacity(max_new + VROWS);
+        let mut stats = SpecStats::default();
+        if max_new > 0 {
+            let first = self.next_token()?;
+            out.push(first);
+            let stop = !on_token(first) || self.cfg.stop_ids().contains(&first) || out.len() >= max_new;
+            if !stop {
+                self.spec_decode(first, max_new, &mut out, &mut on_token, &mut stats)?;
+            }
+        }
+        stats.tokens = out.len().saturating_sub(1);
+        if std::env::var("GROUT_QWEN4_SPEC_LOG").is_ok_and(|v| v == "1") {
+            eprintln!("qwen4: {} | policy {}", stats.line(), self.spec.as_ref().map_or(String::new(), |s| s.policy.table()));
+        }
+        Ok(super::Qwen4Output {
+            text: self.tokenizer.decode(&out, true).map_err(|e| anyhow!("detokenize failed: {e}"))?,
+            token_ids: out,
+            prompt_tokens: ids.len(),
+            prompt_elapsed,
+            decode_elapsed: t1.elapsed(),
+            spec: Some(stats),
+        })
+    }
+
+    /// The speculative decode loop from `anchor` (the token after the fed
+    /// history, already in `out`) until a stop id, `on_token` returning
+    /// false, or `max_new` tokens in `out`.
+    fn spec_decode(
+        &mut self,
+        mut anchor: u32,
+        max_new: usize,
+        out: &mut Vec<u32>,
+        on_token: &mut impl FnMut(u32) -> bool,
+        st: &mut SpecStats,
+    ) -> Result<()> {
+        // MTP row of the last fed position with the anchor: draft d_1.
+        self.mtp_step(anchor)?;
+        self.ring_enter()?;
+        let fixed = fixed_k();
+        let mode = index_mode();
+        let stops = self.cfg.stop_ids().to_vec();
+        if let Some(s) = self.spec.as_mut() {
+            s.policy.new_request();
+        }
+        if let Some(s) = self.spec.as_mut() {
+            s.lag = 0;
+        }
+        // When the last verify finished.
+        let mut last_done: Option<Instant> = None;
+        let trace = std::env::var("GROUT_QWEN4_SPEC_TRACE").is_ok_and(|v| v == "1");
+        loop {
+            let p = self.pos();
+            let room = self.max_seq.saturating_sub(p);
+            ensure!(room >= 1, "reached max_seq {} during generation", self.max_seq);
+            let pick = match fixed {
+                Some(k) => k,
+                None => self.spec.as_mut().context("no spec")?.policy.next_k(p).k,
+            };
+            let k = pick.min(room - 1).min(max_new.saturating_sub(out.len()).max(1) - 1).min(K_MAX);
+            let round_t0 = last_done.unwrap_or_else(Instant::now);
+            // 1. MTP rows of the stashed committed rows (with draft step 1
+            // from the last), draft steps 2..=k; wait for the drafts.
+            let ctx = ExecutionContext::new(self.stream.clone());
+            // A flush of more rows than one round commits (after plain
+            // rounds) is not a cost of this round's size.
+            let big_flush = k >= 1 && self.spec.as_ref().is_some_and(|s| s.lag > VROWS);
+            let ran = (|| -> Result<()> {
+                if k >= 1 || self.spec.as_ref().is_some_and(|s| s.lag + VROWS > STASH_ROWS) {
+                    self.stash_flush(&ctx, false)?;
+                }
+                self.spec_draft(&ctx, k, mode)
+            })();
+            let synced = self.sync();
+            drop(ctx);
+            ran?;
+            synced?;
+            let drafts: Vec<u32> = self.mtp.as_ref().context("no mtp")?.mtp.host_drafts(k).iter().map(|d| d.token).collect();
+            let t_draft = Instant::now();
+            // 2. Verify [anchor, d_1..d_k].
+            let mut tokens = Vec::with_capacity(k + 1);
+            tokens.push(anchor);
+            tokens.extend_from_slice(&drafts);
+            let ctx = ExecutionContext::new(self.stream.clone());
+            let ran = self.verify_enqueue(&ctx, &tokens);
+            let synced = self.sync();
+            let cur = ran?;
+            synced?;
+            let y = self.targets_host(k + 1)?;
+            let t_verify = Instant::now();
+            st.draft_s += (t_draft - round_t0).as_secs_f64();
+            st.verify_s += (t_verify - t_draft).as_secs_f64();
+            // 3. Accept: n drafts, emit y_0..y_n (stop ids / callback /
+            // max_new may cut the emission short).
+            let n = (0..k).take_while(|&i| drafts[i] == y[i]).count();
+            let mut emitted = 0;
+            let mut stop = false;
+            for &tok in &y[..=n] {
+                out.push(tok);
+                emitted += 1;
+                if !on_token(tok) || stops.contains(&tok) || out.len() >= max_new {
+                    stop = true;
+                    break;
+                }
+            }
+            // 4. Commit the rows the emitted tokens follow (`emitted` <= n + 1)
+            // and stash their MTP rows.
+            self.spec_commit(&tokens, emitted, &y[..emitted])?;
+            self.stash_push(cur, emitted)?;
+            st.observe(k, n);
+            if let Some(s) = self.spec.as_mut() {
+                s.policy.observe_accept(k, n);
+                // Round cost: last verify done -> this verify done (extend +
+                // draft + verify + host work).
+                if last_done.is_some() && !big_flush {
+                    s.policy.observe_cost(k, (t_verify - round_t0).as_secs_f64());
+                }
+            }
+            if trace {
+                eprintln!("spec-round {p} k {k} n {n} {:.3} ms", (t_verify - round_t0).as_secs_f64() * 1e3);
+            }
+            last_done = Some(t_verify);
+            drop(ctx);
+            if stop {
+                // Leave the MTP cache as a chunk would (rows through the
+                // second-last committed one, the last row's H pending), so a
+                // resume (server prefix cache) can speculate again.
+                let ctx = ExecutionContext::new(self.stream.clone());
+                let ran = self.stash_flush(&ctx, true);
+                let synced = self.sync();
+                drop(ctx);
+                ran?;
+                synced?;
+                break;
+            }
+            anchor = y[n];
+        }
+
+        Ok(())
+    }
+}

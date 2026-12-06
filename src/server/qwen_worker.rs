@@ -43,6 +43,8 @@ pub struct QwenWorkerConfig {
     pub prefix_cache: bool,
     /// Prefill one length per kernel regime at startup.
     pub prefill_warmup: bool,
+    /// MTP speculative decoding (`--mtp`; loads the draft layer).
+    pub mtp: bool,
 }
 
 /// The previous job's prompt and generated ids (ending in its stop token).
@@ -121,7 +123,7 @@ pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<usize>>();
     std::thread::Builder::new().name("qwen4-engine".into()).spawn(move || {
         crate::qwen4::memlog::mark_start();
-        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, crate::qwen4::engine::LoadOpts { qsa: cfg.qsa_fmt, ..crate::qwen4::engine::LoadOpts::default() }).and_then(|e| {
+        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, crate::qwen4::engine::LoadOpts { qsa: cfg.qsa_fmt, mtp: cfg.mtp, ..crate::qwen4::engine::LoadOpts::default() }).and_then(|e| {
             let tok = Arc::new(e.tokenizer().clone());
             let sp = QwenSpecial::from_tokenizer(&tok)?;
             Ok((e, tok, sp))
@@ -182,6 +184,16 @@ fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig) -> Result<()> {
     engine.generate_ids_streaming(&ids, 4, |_| true)?;
     engine.set_sampling(None);
     log.mark("sampled");
+    if engine.spec_enabled() {
+        // Verify graphs per row count and the MTP draft / extend shapes.
+        for k in 0..=crate::qwen4::mtp::K_MAX {
+            // SAFETY: the engine thread, before any request.
+            unsafe { std::env::set_var("GROUT_QWEN4_SPEC_K", k.to_string()) };
+            engine.generate_spec_streaming(&ids, 6, |_| true)?;
+        }
+        unsafe { std::env::remove_var("GROUT_QWEN4_SPEC_K") };
+        log.mark("spec");
+    }
     // Prefill kernels by chunk-length regime (dense: gemv at 1, row GEMM
     // to 16, cuBLAS above; MoE GEMV below 32 rows, grouped FP4 from 32):
     // one length per regime, so the suffixes the prefix cache leaves never
@@ -324,6 +336,7 @@ impl Worker {
         engine.clear_generated();
         let t1 = Instant::now();
         let mut out = Vec::new();
+        let spec = engine.spec_enabled() && engine.mtp_ready();
         while out.len() < job.max_new_tokens {
             let t = engine.next_token()?;
             out.push(t);
@@ -331,6 +344,15 @@ impl Worker {
             // stop string): stop generating.
             let open = job.events.send(Event::Token(t)).is_ok();
             if !open || self.sp.is_stop(t) || out.len() == job.max_new_tokens || engine.pos() >= engine.max_seq() {
+                break;
+            }
+            if spec {
+                // MTP speculative decoding for the rest of the reply.
+                let room = (job.max_new_tokens - out.len()).min(engine.max_seq() - engine.pos());
+                let events = &job.events;
+                let (more, st) = engine.decode_spec(t, room, |x| events.send(Event::Token(x)).is_ok())?;
+                out.extend(more);
+                eprintln!("grout-server: {}", st.line());
                 break;
             }
             engine.feed(&[t])?;

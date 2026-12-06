@@ -200,19 +200,20 @@ fn run_inkling(args: &Args) -> Result<()> {
 fn run_qwen4(args: &Args) -> Result<()> {
     use grout::qwen4::engine::{MAX_SEQ, T_MAX};
     let max_seq = args.max_seq_len.unwrap_or(MAX_SEQ);
-    // Qwen4: the MTP draft layer is off unless `--mtp` (no spec loop yet;
-    // `GROUT_QWEN4_MTP=1` also turns it on, `--no-mtp` wins).
+    // Qwen4: MTP speculative decoding is off unless `--mtp`
+    // (`GROUT_QWEN4_MTP=1` also turns it on, `--no-mtp` wins).
     let mut opts = grout::qwen4::engine::LoadOpts::from_env()?;
     opts.qsa = grout::qwen4::qsa::QsaFormat::resolve(args.kv_dtype.as_deref(), args.indexer_dtype.as_deref())?;
     opts.mtp = (opts.mtp || args.mtp) && !args.no_mtp;
     let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_MAX), opts)?;
+    engine.set_deterministic(args.deterministic);
     if args.sample {
         engine.set_sampling(Some(SamplingParams {
             temperature: args.temperature,
             top_k: args.top_k,
             top_p: args.top_p,
             min_p: args.min_p,
-            seed: args.seed,
+            seed: args.seed.or(args.deterministic.then_some(0)),
         }));
     }
     let prompt = if args.raw_prompt {
@@ -238,6 +239,9 @@ fn run_qwen4(args: &Args) -> Result<()> {
         out.prompt_elapsed.as_secs_f64(),
         out.decode_elapsed.as_secs_f64(),
     );
+    if let Some(st) = &out.spec {
+        println!("{}", st.line());
+    }
     Ok(())
 }
 

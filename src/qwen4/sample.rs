@@ -365,15 +365,30 @@ impl Sampler {
     /// Enqueues both stages: `logits` `[VOCAB_PAD]` f32, the token into
     /// `ids[0]` and `host_tok[0]`.
     pub fn launch(&self, ctx: &ExecutionContext, logits: &Tensor<f32>, step: &Tensor<i32>, ids: &Tensor<i32>) -> Result<()> {
+        self.launch_with(ctx, logits, step, ids, &self.host_view, &self.pres)
+    }
+
+    /// `launch` with another host word (`host_tok`, device-mapped) and
+    /// presence map `pres` (`[VOCAB_PAD]` i8, read and the pick written when
+    /// the penalty is on): verify rows (`verify::sample_rows`).
+    pub fn launch_with(
+        &self,
+        ctx: &ExecutionContext,
+        logits: &Tensor<f32>,
+        step: &Tensor<i32>,
+        ids: &Tensor<i32>,
+        host_tok: &Tensor<i32>,
+        pres: &Tensor<i8>,
+    ) -> Result<()> {
         unsafe {
-            q4pdl!(sample_cands(&*self.cand_v, &*self.cand_i, logits, &*self.pres, step, VOCAB as i32)
+            q4pdl!(sample_cands(&*self.cand_v, &*self.cand_i, logits, pres, step, VOCAB as i32)
                 .generics(vec![SAMPLE_K_MAX.to_string()])
                 .grid((SAMPLE_NB as u32, 1, 1)))
                 .execute(ctx)
         }
         .map_err(kerr("sample_cands"))?;
         unsafe {
-            q4pdl!(sample_final(ids, &*self.host_view, &*self.pres, &*self.cand_v, &*self.cand_i, step)
+            q4pdl!(sample_final(ids, host_tok, pres, &*self.cand_v, &*self.cand_i, step)
                 .generics(vec![
                     SAMPLE_NB_PAD.to_string(),
                     SAMPLE_K_MAX.to_string(),

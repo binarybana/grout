@@ -16,6 +16,8 @@
 //! - `moe`     (C): softmax top-8 router, NVFP4 experts, shared expert
 //! - `engine`  (lead): `Qwen4Engine`, the forward loop, sampling hook
 //! - `simt`    (K): cuda-oxide decode kernels (SIMT GEMVs, HC / MoE / inject fusion)
+//! - `verify`  (lead call sites, M2 kernels): multi-row speculative verify dispatch
+//! - `draft_policy` (lead): MTP draft depth per round
 //!
 //! Shared conventions (PLAN §4): single sequence; a chunk covers positions
 //! `pos0..pos0 + t`, `t <= t_max` (2048); activation buffers have `t_max`
@@ -42,6 +44,7 @@ macro_rules! q4pdl {
 
 pub mod config;
 pub mod dense;
+pub mod draft_policy;
 pub mod engine;
 pub mod engram;
 pub mod gdn;
@@ -55,6 +58,7 @@ pub mod sample;
 pub mod simt;
 pub mod simt_verify;
 pub mod sample_rows;
+pub mod verify;
 pub mod weights;
 
 pub use engine::Qwen4Engine;

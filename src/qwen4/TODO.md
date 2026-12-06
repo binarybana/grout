@@ -846,3 +846,140 @@ QSA t ≤ 4 is flat in rows on the GPU (55-65 µs per layer at 32K). The linear 
 - MoE at 16 rows is 4% slower than the tile path, but kept for per-row exactness.
 - The GDN multi-row path (A's `gdn_ring`) is the lead's to wire.
 - jit_seed.json needs the new cuTile variants: `qsa_*` at bt 4 for t ≤ 16, and `sample_rows`.
+
+### Phase S: MTP speculative decoding (lead, 2026-12-06, change `prxqvxsz` on `nvppknsp` (M2), workspace `grout-q4-spec`)
+- **Code.**
+  - `engine_spec.rs` (child module of `engine.rs`): the spec loop (`generate_spec_streaming`, `decode_spec` for the
+    server resume path, `verify_forced` / `verify_commit` for KL and tests), ring mode (`ring_enter` / `ring_leave`),
+    verify graphs, the MTP row stash and `SpecStats`.
+  - Verify head / selection: with M2's `q8` verify kernels (default with the PTX) `simt_verify::lm_head_rows` at row
+    stride `VOCAB_PAD` + `sample_rows::RowsSampler` (persistent buffers in `Spec`); `GROUT_QWEN4_SPEC_ROWS=0` or no
+    PTX: the generic `verify::lm_head` + per-row `verify::sample_rows`.
+  - `verify.rs`: call sites of the ring verify forward. M2's kernels dispatch inside `dense` / `hc` / `moe`, so these
+    reach them unchanged; the ring GDN / QSA arms call `simt_verify::linear_q8_inject_rows` for `t > 1` when
+    `inject` is on (M2's `vm.inject`).
+  - `draft_policy.rs`: port of Inkling's policy (adaptive k, plain runs + probes, `--deterministic` fixed table).
+    Probes cycle the draft depth (`PROBE_KS` = 3, 2, 1, 3, last first) so every window's own cost gets measured
+    (with only full-depth probes, k = 1/2 kept the prior shape and the policy under-picked them). `FIXED_MS`
+    re-baked with M2's kernels.
+  - Rings: `qsa.rs` `qsa_pool_ring` / `qsa_core_ring` / `tail_ring_{new,load,store}` (indexer-key tail ring, 20
+    rows); `ple.rs` `ple_conv_ring` / `ple_block_ring` / `ple_ring_{new,load,store}` (conv history ring, 25 rows);
+    A's `gdn_ring.rs` for GDN (state slots + conv ring), wired in `run_layers`' ring arms (M2's "wire the GDN ring":
+    done here).
+  - `sample.rs` `Sampler::launch_with` (explicit presence map / host word).
+  - Tools: `examples/qwen4_spec.rs` (greedy / sampled gate on `testdata/spec_prompts.json`, 18 prompts code/chat/
+    prose, divergence gap from plain decode's own logits; `--rollback N` exactness test; `--prompts FILE`,
+    `testdata/spec_prompts_llama.json` = llama.cpp's bench prompts), `examples/qwen4_spec_dist.rs` (chi-square
+    draws, port of `inkling_spec_dist`), `qwen4_kld --mode verify`, `qwen4_bench --spec` (plain vs spec ABBA on real
+    text at `-d` depths, `--classes code,prose,chat`; needs `--features benchmarks`).
+  - Flags: CLI `--mtp` now speculates (`--no-mtp`, `--deterministic`); server `--mtp` (off by default until
+    checkpoint S; warms the spec graphs at startup). Env: `GROUT_QWEN4_SPEC=0` (MTP loaded, no spec),
+    `GROUT_QWEN4_SPEC_K=0..3` (fixed depth), `GROUT_QWEN4_SPEC_GRAPH=0` (eager), `GROUT_QWEN4_SPEC_ROWS=0`,
+    `GROUT_QWEN4_MTP_SHARE=1` (index share drafts), `GROUT_QWEN4_SPEC_LOG=1` / `_TRACE=1`,
+    `GROUT_QWEN4_DETERMINISTIC=1`.
+  - `scripts/qwen4_jit_seed.sh` starts the server with `--mtp`, so the seed (94 entries) holds the verify / draft /
+    extend shapes at k = 0..3: M2's qsa 4-row tiles at t <= 16 and `qwen4_sample_rows_kernels`.
+- **Round.** At position P with anchor x_P (MTP rows through P-1 done, draft d_1 in slot 0): draft steps 2..k (graph
+  per (k, MTP parity)), sync, host engram gather, verify `[x_P, d_1..d_k]` = t = k+1 rows through the ring forward +
+  final mixer + lm_head on every row + per-row device selection (graph per t; one capture serves every position
+  because every ring kernel reads positions from the device StepParams), sync, accept n leading matches, commit n+1
+  rows (history, QSA len, presence; the rings need nothing), emit y_0..y_n. The MTP rows of the committed positions
+  `(H_i, y_i)` go to a stash and run at the start of the next speculative round (one extend over all stashed rows,
+  power-of-two chunks, graph per (rows, parity) up to 4 rows), so k = 0 rounds skip the MTP entirely. A stop leaves
+  the MTP cache as a chunk would (last row pending), so the server's prefix-cache resume speculates again.
+- **Rings / ring mode.** `ring_enter` (after prefill) copies the ping-pong GDN states, QSA ik_tails and PLE history
+  into position-indexed rings; `ring_leave` copies back before any other chunk (`forward_chunk`, `graph_step`,
+  probes). Rejected rows leave no trace: K/V, pooled keys and the NVFP4 / int8 / fp8 forms are position-indexed and
+  rewritten before any read. In ring mode at t = 1 the forward is the plain decode kernels, so k = 0 is bit-identical
+  to plain decode.
+- **Sampling (T > 0).** Point-mass drafts: row i draws y_i with plain decoding's noise (key = position) over the
+  filtered distribution and accepts iff y_i == d_{i+1}: exact rejection sampling. Presence: row i sees the map plus
+  d_1..d_i (M2's sampler reads `ids`; the generic path a scratch copy each row's pick lands in); the real map gets
+  the emitted tokens at commit.
+- **Gates on `nvppknsp` (M2 kernels on, the default; RTX 5090, 18 prompts x 256 tokens, thinking off).**
+  - k = 0 == plain greedy: **18/18 byte-identical** (nvfp4+fp8; f16 18/18 on the generic build).
+  - Rollback exactness (`--rollback 128`; A = [x, junk x3] commit 1, B = [x_i..x_i+3] commit 1, C = commit 1..4
+    cycling, row logits hashed): **0 mismatches of 2304 positions**, nvfp4+fp8 and f16.
+  - M2's `tests/qwen4_verify.rs`: 6 pass.
+  - MTP greedy (k = 3) vs plain greedy: 1/18 identical. 16 divergences pick plain's rank-2 token, one rank 3; gaps
+    0.005-2.7 (median ~0.35; generic verify kernels: 0.02-1.2). Not state corruption (rollback test), verify path
+    numerics (multi-row Q8 / MoE / HC kernels vs the t = 1 SIMT kernels):
+  - KL vs the fp32 emu reference (f16 KV, 1024 positions from 2048, 4-row verify chunks): M2 verify **6.58e-3 /
+    1.096e-2** (code / wt2), top-1 96.88 / 95.22%; generic verify 7.19e-3 / 8.86e-3; decode 7.51e-3 / 1.08e-2.
+    Gate (<= decode x 1.1): pass (wt2 1.015x).
+  - Acceptance, greedy, k = 3 (cumulative per depth): code **0.943/0.569/0.218** (conditional 0.943/0.603/0.383),
+    chat 0.743/0.368/0.116, prose 0.582/0.194/0.049. Gate 0.85/0.65: depth 1 passes on code, depth 2 does not (the
+    reference itself is 0.94/0.60/0.37 chained; M1's teacher-forced code numbers 0.844/0.568/0.342).
+  - `--deterministic` (CLI, `--mtp --sample` T 0.7 top-k 20, 200 tokens, two processes): identical output.
+  - MTP off: CLI output byte-identical to a `syloxylu` build (greedy and T = 1 top-k 20 seed 5, 300 tokens); g4
+    graph == eager 0 / 256 mismatching steps with the MTP off and on (checked on the generic build).
+  - Chi-square (`qwen4_spec_dist`, k = 3, nvfp4+fp8, first 8 tokens, `scripts/spec_dist_chi2.py`):
+    - T = 1 free prose, full vocab, 2000 + 2000 draws: p 0.52-0.94, joint p 0.48, **pass**; paired same-seed
+      plain == spec 91/100 through 8 tokens. T = 1 + presence 1.5 (300 draws): pass, joint p 0.40.
+    - Chat, T 0.7 / top-k 20 / top-p 0.8 / presence 1.5: **fails with M2's kernels** (positions 5-8 p < 1e-3,
+      paired 67/100), **passes with `GROUT_QWEN4_SIMT_VERIFY=0`** (p 0.48-0.91, paired 99/100; and it passed on
+      the generic build: p >= 0.16). Same failure with M2's sampler off (`GROUT_QWEN4_SPEC_ROWS=0`), without
+      presence, and without top-p, so it is the trunk kernels' numerics, not the selection: this prompt's first 4
+      tokens are near-deterministic, so all draws share one or two prefixes, and at that prefix the M2 verify logits
+      differ from decode enough to move ~6 points of probability (pos 7: plain 9% vs spec 3% for one token). An
+      exact test of the sampler needs the verify and decode logits to agree; this one isolates a numerics gap.
+      Bisect (300 draws each, one `GROUT_QWEN4_SIMT_VERIFY` switch at a time): `q8`, `hc`, `moe` and `inject` alone
+      each fail at position 7 (p < 1e-3, paired 67-91/100), and so does `all` at k = 1 (t = 2). Every M2 kernel
+      moves this one prefix; the rollback test shows verify rows are bit-identical whatever their position in the
+      chunk, so nothing leaks between rows. Next: dump decode vs verify logits at that prefix (max |dlogit|, top-p
+      set, MoE routing / QSA selection flips) to tell a fragile tie from a kernel that is systematically further
+      from decode (the greedy gaps grew too: max 2.7 vs 1.2 on the generic path), and add a chi-square prompt with
+      diverse prefixes so one prefix cannot dominate.
+- **Speed on `nvppknsp`, M2 kernels.** Per-round costs at d0 (ms, draft + verify): k0 3.3 (= plain), k1 0.44 +
+  3.97, k2 0.99 + 4.47, k3 1.33 + 4.93 (generic verify was 7.5-7.9 for every k).
+  - `qwen4_bench --spec -n 256 -r 2` (ABBA, code = repo Rust sources + a CSV task, prose = notes + a story task;
+    policy = re-baked `FIXED_MS`, a separate run, so plain is the range of both runs):
+
+    | test | plain t/s | spec policy | spec k = 3 |
+    |---|--:|--:|--:|
+    | code d0 | 317.0-319.8 | **448.9 (1.42x)**, 1.98 tok/round | 446.4 (1.40x) |
+    | prose d0 | 312.6-321.4 | **380.3 (1.22x)**, 1.71 | 290.0 (0.90x) |
+    | code d4K | 277.6-283.7 | **390.9 (1.41x)**, 2.01 | 372.3 (1.32x) |
+    | prose d4K | 278.3-284.6 | **327.2 (1.18x)**, 1.64 | 270.4 (0.95x) |
+    | code d32K | 281.4-282.6 | **402.6 (1.43x)**, 2.02 | 389.0 (1.38x) |
+    | prose d32K | 282.1-282.7 | **313.6 (1.11x)**, 1.61 | 267.3 (0.95x) |
+
+    Policy before the `FIXED_MS` re-bake (generic-kernel prior shape): code 1.37 / 1.41 / 1.50x, prose 0.96 /
+    1.15 / 1.16x at d0 / 4K / 32K.
+  - 18-prompt gate, k = 3, geomean: code 1.34x (414 vs 309 t/s), chat 1.11x, prose 0.90x.
+  - Like-for-like with the llama.cpp baseline (`~/.cache/llama.cpp/bench/server_spec.py` prompts: red-black tree code,
+    printing-press essay; thinking off, greedy, 512 tokens, 3 reps, 32K context; engine-level, `qwen4_spec --prompts
+    src/qwen4/testdata/spec_prompts_llama.json -n 512 --no-gap`). Draft acceptance = accepted / verified drafts
+    (llama's `draft_n_accepted / draft_n`):
+
+    | | code t/s | code acc | prose t/s | prose acc |
+    |---|--:|--:|--:|--:|
+    | grout plain | 317-320 | | 315-319 | |
+    | grout k = 2 (M2) | **460.3 (1.44x)** | 0.781 | 348.9 (1.09x) | 0.444 |
+    | grout k = 3 (M2) | 441.5 (1.39x) | 0.604 | 316.9 (1.00x) | 0.323 |
+    | grout policy (M2) | **457.5 (1.46x)** | 0.894 | **361.7 (1.16x)** | 0.613 |
+    | grout policy, old prior (M2) | 389.4 (1.23x) | | 349.3 (1.11x) | |
+    | grout k = 3, generic verify | 325.7 | 0.647 | 221.8 | 0.329 |
+    | llama.cpp plain | 211 | | 211 | |
+    | llama.cpp n1 / n2 / n3 | 271 / 298 / 305 | 0.94 / 0.76 / 0.64 | 239 / 238 / 223 | 0.66 / 0.48 / 0.35 |
+
+    Same draft acceptance as llama.cpp at every depth (the MTP layer matches). grout spec beats llama.cpp's best by
+    1.5x on code (460 vs 305) and 1.46x on prose (349 vs 239).
+  - Generic verify kernels (`GROUT_QWEN4_SIMT_VERIFY=0`, or no PTX): spec is 0.97-1.00x on code and the policy
+    0.89-0.93x on prose (bench numbers before the rebase onto M2); the spec path only pays with M2's kernels.
+- **Server.** `grout-server --mtp` (two-turn smoke on the generic build: greedy code request, then a streamed T 0.7
+  follow-up resumed from the prefix cache): both answer; the resumed request speculates (1.83 tok/round).
+- **Policy notes.** Rounds that flush more MTP rows than a round commits (a probe after a plain run) do not update
+  the cost model. The first flush of each size in a process pays its JIT (12-24 ms probe rounds); later ones cost a
+  normal round. The plain-run length survives `new_request`; it doubles while probes lose and resets when one wins.
+- **Open.**
+  1. Speed gate (>= 1.35x code, never < 1.0x prose): **met with the policy** (code 1.41-1.46x, prose 1.11-1.22x,
+     bench and llama prompts); fixed k = 3 is 0.90-0.95x on prose. Target 350 t/s at d0: met (449-458 code, 362-380
+     prose). The policy now mostly picks k = 1-2 (M2's k = 1 round is 4.4 ms vs 3.3 plain).
+  2. Chat chi-square with M2's kernels (above): verify numerics vs decode at one prefix; for M2 to chase (bisect
+     above). T = 1 (with and without presence) passes on M2.
+  3. Device-side accept / commit and a single graph for draft + verify (the plan's V0/V1 split) are not done: a round
+     is draft graph, sync (drafts to the host for the engram gather), verify graph, sync, host accept. Verify is
+     5.0-5.2 ms at t = 4 vs ~4.6 ms (1.42x a plain step) in M2's V(4) bench: head, sampler and ring overheads.
+  4. Depth-2 acceptance gate (0.65) is above what the MTP layer gives on the reference itself.
+  5. n-gram drafting is not ported.

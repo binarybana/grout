@@ -231,9 +231,11 @@ async fn run_qwen4(args: Args) -> Result<()> {
     use grout::qwen4::engine::{MAX_SEQ, T_MAX};
     use grout::server::qwen_http::{QwenServeConfig, SamplingOverrides, serve};
     anyhow::ensure!(!args.image, "--image is not supported for Qwen4 (text only)");
-    if args.mtp || args.deterministic {
-        eprintln!("grout-server: --mtp / --deterministic are Inkling options; ignored for Qwen4");
+    if args.deterministic {
+        eprintln!("grout-server: --deterministic: set GROUT_QWEN4_DETERMINISTIC=1 for Qwen4");
     }
+    // Qwen4 MTP speculative decoding is opt-in (`--mtp`) until checkpoint S.
+    let mtp = args.mtp && !args.no_mtp;
     let qsa_fmt = grout::qwen4::qsa::QsaFormat::resolve(args.kv_dtype.as_deref(), args.indexer_dtype.as_deref())?;
     serve(QwenServeConfig {
         addr: format!("{}:{}", args.host, args.port),
@@ -252,6 +254,7 @@ async fn run_qwen4(args: Args) -> Result<()> {
             min_p: args.min_p,
             presence_penalty: args.presence_penalty,
         },
+        mtp,
         model_dir: args.model,
     })
     .await

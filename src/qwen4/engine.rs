@@ -28,11 +28,13 @@
 use super::config::{EOS_TOKEN, HC, HIDDEN, IDX_PROJ_ROWS, LAYERS, PLE_LAYER, Qwen4Config, RESID, ROUTER_ROWS, VOCAB};
 use super::dense::{self, DEQUANT_ELEMS, linear_f16, linear_q8, linear_q8_slice};
 use super::engram::{EngramStore, TOKEN_BYTES};
+use super::gdn::ring::gdn_core_ring;
 use super::gdn::{GdnScratch, GdnState, gdn_block, gdn_core};
 use super::hc::{HcScratch, hc_inject, hc_pre};
 use super::moe::{MoeScratch, moe_block, moe_block_hooked};
-use super::ple::{PleScratch, PleState, ple_block};
-use super::qsa::{QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_block, qsa_core};
+use super::ple::{PleScratch, PleState, ple_block, ple_block_ring};
+use super::qsa::{QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_block, qsa_core, qsa_core_ring};
+use super::verify;
 use super::sample::{self, Sampler, VOCAB_PAD};
 use super::simt::{self, SimtScratch};
 use super::weights::{self, Mixer, ModelWeights};
@@ -59,6 +61,9 @@ pub use engine_mtp::LoadOpts;
 #[path = "engine_verify.rs"]
 mod engine_verify;
 pub use engine_verify::VerifyTiming;
+#[path = "engine_spec.rs"]
+mod engine_spec;
+pub use engine_spec::SpecStats;
 
 pub const T_MAX: usize = 2048;
 /// Default context (PLAN §1: 32K default, verified to 64K).
@@ -397,6 +402,8 @@ pub struct Qwen4Output {
     pub prompt_tokens: usize,
     pub prompt_elapsed: Duration,
     pub decode_elapsed: Duration,
+    /// Speculative decoding statistics (`generate_spec_streaming`).
+    pub spec: Option<SpecStats>,
 }
 
 impl Qwen4Output {
@@ -422,6 +429,9 @@ pub struct Qwen4Engine {
     gs: GraphState,
     /// The MTP draft layer (`--mtp`; `engine_mtp.rs`).
     mtp: Option<engine_mtp::MtpState>,
+    /// Speculative decoding state (rings, verify buffers, policy; with the
+    /// MTP layer; `engine_spec.rs`).
+    spec: Option<engine_spec::Spec>,
     cfg: Qwen4Config,
     model_dir: PathBuf,
     tokenizer: Tokenizer,
@@ -560,6 +570,7 @@ impl Qwen4Engine {
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
         let cu = stream.context();
         let mtp = engine_mtp::new_state(&stream, mtp_w, &w, max_seq, opts.hot_vocab)?;
+        let spec = if mtp.is_some() { Some(engine_spec::new_spec(&stream, cfg.num_gdn(), cfg.num_qsa())?) } else { None };
         let host = Host {
             ids: PinnedHostBuffer::zeroed(cu, t_max).map_err(pinned)?,
             emb: PinnedHostBuffer::zeroed(cu, t_max * TOKEN_BYTES).map_err(pinned)?,
@@ -570,6 +581,7 @@ impl Qwen4Engine {
             graphs: None,
             gs: GraphState { off: std::env::var("GROUT_QWEN4_GRAPHS").is_ok_and(|v| v == "0"), ..Default::default() },
             mtp,
+            spec,
             cfg,
             model_dir: model_dir.to_path_buf(),
             tokenizer,
@@ -697,6 +709,7 @@ impl Qwen4Engine {
     /// Empties every cache and recurrent state.
     pub fn reset(&mut self) -> Result<()> {
         self.leave_graph_mode()?;
+        self.ring_reset()?;
         for s in &mut self.gdn {
             s.reset(&self.stream)?;
         }
@@ -845,12 +858,17 @@ impl Qwen4Engine {
             prompt_tokens: ids.len(),
             prompt_elapsed,
             decode_elapsed: t1.elapsed(),
+            spec: None,
         })
     }
 
-    /// `generate_ids_streaming` on an already-rendered prompt.
+    /// Generates from an already-rendered prompt: speculatively when the
+    /// MTP layer is loaded ([`Self::spec_enabled`]), else plain.
     pub fn generate(&mut self, prompt: &str, max_new: usize) -> Result<Qwen4Output> {
         let ids = self.encode(prompt)?;
+        if self.spec_enabled() {
+            return self.generate_spec_streaming(&ids, max_new, |_| true);
+        }
         self.generate_ids_streaming(&ids, max_new, |_| true)
     }
 
@@ -880,6 +898,7 @@ impl Qwen4Engine {
         let mut host = PinnedHostBuffer::<f32>::zeroed(self.stream.context(), FEED_ROWS * VOCAB).map_err(pinned)?;
         let dev = Alloc::new(&self.stream).zeros::<f32>(&[FEED_ROWS, VOCAB])?;
         self.leave_graph_mode()?;
+        self.ring_leave()?;
         for chunk in tokens.chunks(self.t_max) {
             let (pos0, t) = (self.pos(), chunk.len());
             self.upload_inputs(chunk)?;
@@ -1023,6 +1042,7 @@ impl Qwen4Engine {
     /// One T = 1 step through the decode graphs (`DecodeGraphs`); returns
     /// without waiting (`next_token` / `logits` wait).
     fn graph_step(&mut self, tok: u32) -> Result<()> {
+        self.ring_leave()?;
         if self.graphs.is_none() {
             self.leave_graph_mode()?;
             self.capture_graphs()?;
@@ -1116,6 +1136,7 @@ impl Qwen4Engine {
         let (pos0, t) = (self.pos(), tokens.len());
         ensure!(t > 0 && t <= self.t_max, "chunk of {t} tokens (t_max {})", self.t_max);
         self.leave_graph_mode()?;
+        self.ring_leave()?;
         self.upload_inputs(tokens)?;
         let ctx = ExecutionContext::new(self.stream.clone());
         let head = probe.as_ref().is_none_or(|p| p.layers == LAYERS);
@@ -1161,8 +1182,12 @@ impl Qwen4Engine {
         mut cur: usize,
         mut probe: Option<&mut Probe>,
     ) -> Result<usize> {
-        let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, step, .. } = self;
+        let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, step, spec, .. } = self;
         let sp = &*step.dev;
+        // Ring mode (speculative verify, `engine_spec.rs`): GDN / QSA tail /
+        // PLE state in position-indexed rings, dense work through `verify`.
+        let ring = spec.as_ref().and_then(|s| s.rings());
+        ensure!(ring.is_none() || probe.is_none(), "probes do not run in ring mode");
         // One-token fused SIMT paths (simt.rs switches). Also under a probe
         // (X is still materialized after every half, so `on_x` sees it; a
         // `y_override` takes the unfused inject; a router hook takes the
@@ -1179,7 +1204,22 @@ impl Qwen4Engine {
         for (l, lw) in w.layers.iter().enumerate().skip(range.start).take(range.len()) {
             if l == PLE_LAYER {
                 let pw = lw.ple.as_ref().context("layer 1 has no PLE weights")?;
-                ple_block(ctx, pw, &b.x[cur], &b.x[cur ^ 1], &b.emb_fp8, engram.scale(), sp, t, ple, &sc.ple)?;
+                match &ring {
+                    Some(r) => ple_block_ring(
+                        ctx,
+                        pw,
+                        &b.x[cur],
+                        &b.x[cur ^ 1],
+                        &b.emb_fp8,
+                        engram.scale(),
+                        sp,
+                        t,
+                        r.ple,
+                        &sc.ple,
+                        verify::linear_f16,
+                    )?,
+                    None => ple_block(ctx, pw, &b.x[cur], &b.x[cur ^ 1], &b.emb_fp8, engram.scale(), sp, t, ple, &sc.ple)?,
+                }
                 cur ^= 1;
             }
             for half in [Half::Attn, Half::Mlp] {
@@ -1199,6 +1239,40 @@ impl Qwen4Engine {
                 let mut injected = false;
                 match (given, half, &lw.mixer) {
                     (Some(y), ..) => h2d(stream, &b.y, &y, t * HIDDEN)?,
+                    (None, Half::Attn, Mixer::Gdn(gw)) if ring.is_some() => {
+                        let gr = &ring.as_ref().context("ring")?.gdn[cfg.kind_index(l)];
+                        verify::linear_q8(ctx, &gw.proj, &b.m, t, &sc.gdn.proj)?;
+                        gdn_core_ring(ctx, gw.into(), &sc.gdn.proj, sp, t, gr, &sc.gdn)?;
+                        // `inject` is set for one row (`fl.inject`) or verify
+                        // rows (`vm.inject`, M2's multi-row kernels).
+                        if let Some(inj) = inject {
+                            if t == 1 {
+                                simt::gemv_q8_inject(ctx, &gw.out_proj, &sc.gdn.o16, Some(inj), None)?;
+                            } else {
+                                super::simt_verify::linear_q8_inject_rows(ctx, &gw.out_proj, &sc.gdn.o16, t, Some(inj), None)?;
+                            }
+                            injected = true;
+                        } else {
+                            verify::linear_q8(ctx, &gw.out_proj, &sc.gdn.o16, t, &b.y)?;
+                        }
+                    }
+                    (None, Half::Attn, Mixer::Qsa(qw)) if ring.is_some() => {
+                        let ki = cfg.kind_index(l);
+                        let tr = &ring.as_ref().context("ring")?.qsa[ki];
+                        verify::linear_q8(ctx, &qw.proj, &b.m, t, &sc.qsa.proj)?;
+                        verify::linear_f16(ctx, &qw.indexer, IDX_PROJ_ROWS, &b.m, t, &sc.qsa.idx)?;
+                        qsa_core_ring(ctx, &QsaNorms::from(qw), sp, pos0, t, &qsa[ki], tr, &sc.qsa)?;
+                        if let Some(inj) = inject {
+                            if t == 1 {
+                                simt::gemv_q8_inject(ctx, &qw.o_proj, &sc.qsa.o16, Some(inj), None)?;
+                            } else {
+                                super::simt_verify::linear_q8_inject_rows(ctx, &qw.o_proj, &sc.qsa.o16, t, Some(inj), None)?;
+                            }
+                            injected = true;
+                        } else {
+                            verify::linear_q8(ctx, &qw.o_proj, &sc.qsa.o16, t, &b.y)?;
+                        }
+                    }
                     (None, Half::Attn, Mixer::Gdn(gw)) => {
                         let st = &mut gdn[cfg.kind_index(l)];
                         if let Some(inj) = inject {
@@ -1250,6 +1324,7 @@ impl Qwen4Engine {
                             super::simt_verify::moe_rows(ctx, &lw.moe, &b.m, t, &sc.moe, None, inject)?;
                             injected = true;
                         }
+                        None if ring.is_some() => verify::moe_block(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y)?,
                         None => moe_block(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y)?,
                     },
                 }
@@ -1315,7 +1390,8 @@ fn need_bytes(cfg: &Qwen4Config, opts: &LoadOpts, max_seq: usize, t_max: usize) 
             + PleState::bytes()
             + StepBuf::bytes()
             + Sampler::bytes()
-            + engine_mtp::state_bytes(opts, max_seq),
+            + engine_mtp::state_bytes(opts, max_seq)
+            + if opts.mtp { engine_spec::bytes(cfg.num_gdn(), cfg.num_qsa()) } else { 0 },
     }
 }
 

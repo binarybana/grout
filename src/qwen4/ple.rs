@@ -248,9 +248,74 @@ pub mod qwen4_ple_kernels {
             }
         }
     }
+
+    /// `ple_conv` for speculative verify chunks (`t <= 16`) with the conv
+    /// history in the position-indexed ring `ring` (`[rr, RESID]`, the
+    /// `gvn` of position `p` in row `p % rr`, zeros before position 0):
+    /// lags before the chunk read positions `pos0 − 9 .. pos0 − 1` from the
+    /// ring, and every row's `gvn` is stored at row `(pos0 + t) % rr`
+    /// (rejected rows are rewritten before any read; `t + 9 <= rr`).
+    /// `pos0` / `t` from `step`. Grid: (T, 8192 / CH).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn ple_conv_ring<const CH: i32>(
+        xo: &Tensor<f32, { [-1, -1] }>,
+        xi: &Tensor<f32, { [-1, -1] }>,
+        gvn: &Tensor<f32, { [-1, -1] }>,
+        ring: &Tensor<f32, { [-1, -1] }>,
+        wl: &Tensor<f32, { [-1, -1] }>,
+        val: &Tensor<f32, { [-1, -1] }>,
+        gate: &Tensor<f32, { [-1, -1] }>,
+        scale: f32,
+        nc: i32,
+        rr: i32,
+        step: &Tensor<i32, { [-1] }>,
+    ) {
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { xo.set_token(gtok); xi.set_token(gtok); gvn.set_token(gtok); ring.set_token(gtok); val.set_token(gtok); gate.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
+        let pos0: i32 = sp_get(step, 0i32);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let c: i32 = pid.1;
+        let s: i32 = c / nc;
+        let vc: i32 = c - s * nc;
+        let gp = gvn.partition(const_shape![1, CH]);
+        let hp = ring.partition(const_shape![1, CH]);
+        let wp = wl.partition(const_shape![1, CH]);
+        // Oldest tap first, as `ple_conv`.
+        let mut acc: Tile<f32, { [1, CH] }> = constant(0.0f32, const_shape![1, CH]);
+        for k in 0i32..4i32 {
+            let lag: i32 = 3i32 - k;
+            let row: i32 = t - 3i32 * lag;
+            let mut xr: Tile<f32, { [1, CH] }> = constant(0.0f32, const_shape![1, CH]);
+            if row >= 0i32 {
+                xr = gp.load([row, c]);
+            } else {
+                let p: i32 = pos0 + row;
+                let r: i32 = ((p % rr) + rr) % rr;
+                xr = hp.load([r, c]);
+            }
+            let wv: Tile<f32, { [1, CH] }> = wp.load([lag, c]);
+            acc = acc + wv * xr;
+        }
+        let sl: Tile<f32, { [1, CH] }> = acc * sigmoid::<CH>(acc);
+        let gt: Tile<f32, { [1, 1] }> = gate.partition(const_shape![1, 1]).load([t, s]);
+        let g: f32 = tile_to_scalar(gt.reshape(const_shape![]));
+        let gb: Tile<f32, { [1, CH] }> = g.broadcast(const_shape![1, CH]);
+        let scb: Tile<f32, { [1, CH] }> = scale.broadcast(const_shape![1, CH]);
+        let vr: Tile<f32, { [1, CH] }> = val.partition(const_shape![1, CH]).load([t, vc]);
+        let gv: Tile<f32, { [1, CH] }> = gb * (vr * scb);
+        let xv: Tile<f32, { [1, CH] }> = xi.partition(const_shape![1, CH]).load([t, c]);
+        let y: Tile<f32, { [1, CH] }> = xv + (gv + sl);
+        let mut op = unsafe { xo.partition_full_mut(const_shape![1, CH]) };
+        op.store(y, [t, c]);
+        let x0: Tile<f32, { [1, CH] }> = gp.load([t, c]);
+        let mut rp = unsafe { ring.partition_full_mut(const_shape![1, CH]) };
+        rp.store(x0, [(pos0 + t) % rr, c]);
+    }
 }
 
-use qwen4_ple_kernels::{ple_conv, ple_dequant, ple_gate};
+use qwen4_ple_kernels::{ple_conv, ple_conv_ring, ple_dequant, ple_gate};
 
 /// Rows of conv history: `(PLE_CONV - 1) * PLE_DIL` = 9.
 pub const PLE_HIST: usize = (PLE_CONV - 1) * PLE_DIL;
@@ -401,6 +466,98 @@ pub fn ple_post(
     st: &mut PleState,
     sc: &PleScratch,
 ) -> Result<()> {
+    gate_launch(ctx, w, x_in, scale, t, sc)?;
+    let (old, new) = (&*st.hist[st.cur], &*st.hist[st.cur ^ 1]);
+    unsafe {
+        q4pdl!(ple_conv(x_out, x_in, &*sc.gvn, old, &*w.conv, &*sc.val, &*sc.s, new, scale, NC as i32, sp)
+            .generics(vec![CH.to_string()])
+            .grid((t as u32, (RESID / CH) as u32, 1)))
+            .execute(ctx)
+    }
+    .map_err(kerr("ple_conv"))?;
+    st.cur ^= 1;
+    Ok(())
+}
+
+/// Rows of the PLE conv-history ring of speculative verify chunks
+/// (`ple_post_ring`): 9 history rows + up to 16 chunk rows.
+pub const PLE_RING: usize = PLE_HIST + 16;
+
+/// A zeroed `[PLE_RING, RESID]` f32 history ring.
+pub fn ple_ring_new(stream: &Arc<Stream>) -> Result<D<f32>> {
+    Alloc::new(stream).zeros(&[PLE_RING, RESID])
+}
+
+pub fn ple_ring_bytes() -> usize {
+    nbytes::<f32>(PLE_RING * RESID)
+}
+
+fn ring_row_copies(st: &PleState, ring: &Tensor<f32>, pos0: usize) -> Vec<(u64, u64)> {
+    let row = (RESID * 4) as u64;
+    (0..PLE_HIST)
+        .map(|i| {
+            let r = (pos0 + PLE_RING * 4 + i - PLE_HIST) % PLE_RING;
+            (dptr(ring) + r as u64 * row, dptr(&st.hist[st.cur]) + i as u64 * row)
+        })
+        .collect()
+}
+
+/// `st`'s history (before position `pos0`) into `ring` (stream-ordered).
+pub fn ple_ring_load(stream: &Arc<Stream>, st: &PleState, ring: &Tensor<f32>, pos0: usize) -> Result<()> {
+    for (r, h) in ring_row_copies(st, ring, pos0) {
+        // SAFETY: one RESID row inside each live buffer; stream-ordered.
+        unsafe { cutile::cuda_core::memcpy_dtod_async::<u8>(r, h, RESID * 4, stream) }.map_err(|e| anyhow!("ple ring copy: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// `ring`'s history before `pos0` back into `st.hist[st.cur]`.
+pub fn ple_ring_store(stream: &Arc<Stream>, ring: &Tensor<f32>, st: &PleState, pos0: usize) -> Result<()> {
+    for (r, h) in ring_row_copies(st, ring, pos0) {
+        // SAFETY: as in `ple_ring_load`.
+        unsafe { cutile::cuda_core::memcpy_dtod_async::<u8>(h, r, RESID * 4, stream) }.map_err(|e| anyhow!("ple ring copy: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// `ple_block` on the history ring (speculative verify, `t <= 16`), with
+/// the f16 projection `proj` (as `ple_block_with`). Positions from `sp`;
+/// moves nothing (the commit advances `pos0`).
+#[allow(clippy::too_many_arguments)]
+pub fn ple_block_ring<P>(
+    ctx: &ExecutionContext,
+    w: &PleWeights,
+    x_in: &Tensor<f32>,
+    x_out: &Tensor<f32>,
+    emb_fp8: &Tensor<u8>,
+    scale: f32,
+    sp: &Tensor<i32>,
+    t: usize,
+    ring: &Tensor<f32>,
+    sc: &PleScratch,
+    mut proj: P,
+) -> Result<()>
+where
+    P: FnMut(&ExecutionContext, &Tensor<f16>, usize, &Tensor<f16>, usize, &Tensor<f32>) -> Result<()>,
+{
+    ensure!(t > 0 && t + PLE_HIST <= PLE_RING && t <= sc.emb.shape()[0] as usize, "ple ring: t = {t}");
+    ensure!(ring.shape() == [PLE_RING as i32, RESID as i32], "ple ring: {:?}", ring.shape());
+    ple_dequant_rows(ctx, emb_fp8, t, &sc.emb)?;
+    proj(ctx, &w.key, RESID, &sc.emb, t, &sc.key)?;
+    proj(ctx, &w.value, HIDDEN, &sc.emb, t, &sc.val)?;
+    gate_launch(ctx, w, x_in, scale, t, sc)?;
+    unsafe {
+        q4pdl!(ple_conv_ring(x_out, x_in, &*sc.gvn, ring, &*w.conv, &*sc.val, &*sc.s, scale, NC as i32, PLE_RING as i32, sp)
+            .generics(vec![CH.to_string()])
+            .grid((t as u32, (RESID / CH) as u32, 1)))
+            .execute(ctx)
+    }
+    .map_err(kerr("ple_conv_ring"))?;
+    Ok(())
+}
+
+/// `ple_gate` over rows `< t`.
+fn gate_launch(ctx: &ExecutionContext, w: &PleWeights, x_in: &Tensor<f32>, scale: f32, t: usize, sc: &PleScratch) -> Result<()> {
     unsafe {
         q4pdl!(ple_gate(
             &*sc.gvn,
@@ -420,14 +577,5 @@ pub fn ple_post(
         .execute(ctx)
     }
     .map_err(kerr("ple_gate"))?;
-    let (old, new) = (&*st.hist[st.cur], &*st.hist[st.cur ^ 1]);
-    unsafe {
-        q4pdl!(ple_conv(x_out, x_in, &*sc.gvn, old, &*w.conv, &*sc.val, &*sc.s, new, scale, NC as i32, sp)
-            .generics(vec![CH.to_string()])
-            .grid((t as u32, (RESID / CH) as u32, 1)))
-            .execute(ctx)
-    }
-    .map_err(kerr("ple_conv"))?;
-    st.cur ^= 1;
     Ok(())
 }

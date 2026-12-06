@@ -72,9 +72,9 @@ pub(super) struct MtpState {
     pub(super) mtp: Mtp,
     /// H of the last trunk row `[1, RESID]` f32 (its MTP row waits for the
     /// next token).
-    pending: D<f32>,
+    pub(super) pending: D<f32>,
     /// The cache stopped following the trunk (graph decode, partial probe).
-    stale: bool,
+    pub(super) stale: bool,
 }
 
 /// Loads the MTP weights (before the fit check, so `free` excludes them).
@@ -106,7 +106,7 @@ pub(super) fn new_state(stream: &Arc<Stream>, w: Option<MtpWeights>, tw: &ModelW
     Ok(Some(MtpState { mtp, pending, stale: false }))
 }
 
-fn io<'a>(b: &'a Buffers, sc: &'a Scratch, w: &'a ModelWeights) -> MtpIo<'a> {
+pub(super) fn io<'a>(b: &'a Buffers, sc: &'a Scratch, w: &'a ModelWeights) -> MtpIo<'a> {
     MtpIo {
         x: &b.x,
         m: &b.m,
@@ -124,16 +124,16 @@ fn io<'a>(b: &'a Buffers, sc: &'a Scratch, w: &'a ModelWeights) -> MtpIo<'a> {
 /// `[n]` i32 view of `ids` from element `off`.
 ///
 /// SAFETY: `off + n` must lie inside `ids`; the view must not outlive it.
-unsafe fn ids_from(ids: &Tensor<i32>, off: usize, n: usize) -> D<i32> {
+pub(super) unsafe fn ids_from(ids: &Tensor<i32>, off: usize, n: usize) -> D<i32> {
     Arc::new(unsafe { Tensor::borrow_raw_parts(dptr(ids) + (off * 4) as u64, ids.context().clone(), vec![n as i32], vec![1]) })
 }
 
-fn dtod(stream: &Arc<Stream>, dst: u64, src: u64, bytes: usize) -> Result<()> {
+pub(super) fn dtod(stream: &Arc<Stream>, dst: u64, src: u64, bytes: usize) -> Result<()> {
     // SAFETY: callers pass ranges inside live device buffers; stream-ordered.
     unsafe { memcpy_dtod_async::<u8>(dst, src, bytes, stream) }.map_err(|e| anyhow!("mtp D2D copy failed: {e:?}"))
 }
 
-const ROW: usize = RESID * 4;
+pub(super) const ROW: usize = RESID * 4;
 
 impl Qwen4Engine {
     /// The MTP rows of a finished trunk chunk (`H` in `b.x[cur]`, ids in

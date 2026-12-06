@@ -1,0 +1,20 @@
+[
+  ["code", "Write a Python function that parses a CSV file with a header row and returns a list of dicts. Include type hints and a docstring."],
+  ["code", "Implement a binary search tree in Rust with insert, contains and an in-order iterator. Include unit tests."],
+  ["code", "Write a bash script that finds the 10 largest files under a directory given as an argument and prints their sizes in human-readable form."],
+  ["code", "Write a SQL schema for a library (books, authors, members, loans) and a query that lists members with overdue loans, newest first."],
+  ["code", "Write a C function that reverses a singly linked list in place, then a main() that builds a list of 5 nodes, reverses it and prints it."],
+  ["code", "Write a TypeScript React component for a todo list with add, toggle and delete, using hooks. Keep it in one file."],
+  ["chat", "What are the main differences between TCP and UDP, and when would you use each?"],
+  ["chat", "Give me a 3-day itinerary for a first visit to Kyoto in autumn."],
+  ["chat", "Explain how vaccines train the immune system, for a 12-year-old."],
+  ["chat", "Summarize the causes of the French Revolution in five bullet points, one sentence each."],
+  ["chat", "Write a polite email declining a meeting invitation next Tuesday and proposing two other times."],
+  ["chat", "What is the difference between a Roth IRA and a traditional IRA? Give a short comparison table."],
+  ["prose", "Write a short story about a lighthouse keeper who finds a message in a bottle."],
+  ["prose", "Write a free-verse poem about autumn rain in a city."],
+  ["prose", "Describe the history of the printing press and its effect on European society."],
+  ["prose", "Write an essay on the role of failure in learning."],
+  ["prose", "Write a dialogue between a tired detective and a suspect who keeps changing the subject."],
+  ["prose", "Describe a walk through a busy night market from the point of view of a visitor who has never been there."]
+]
