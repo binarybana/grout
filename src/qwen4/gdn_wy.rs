@@ -374,6 +374,11 @@ pub mod qwen4_gdn_wy_kernels {
         v_tile0: i32,
         t_len: f32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { w.set_token(gtok); u.set_token(gtok); kd.set_token(gtok); egl.set_token(gtok); qkv.set_token(gtok); beta.set_token(gtok); g.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let c: i32 = pid.0;
@@ -474,6 +479,11 @@ pub mod qwen4_gdn_wy_kernels {
         nvc: i32,
         t_len: f32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { h.set_token(gtok); dl.set_token(gtok); s_new.set_token(gtok); s_old.set_token(gtok); qkv.set_token(gtok); w.set_token(gtok); u.set_token(gtok); kd.set_token(gtok); egl.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let j: i32 = pid.0;
@@ -549,6 +559,11 @@ pub mod qwen4_gdn_wy_kernels {
         nvc: i32,
         t_len: f32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { o.set_token(gtok); qkv.set_token(gtok); g.set_token(gtok); h.set_token(gtok); dl.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let t_len: i32 = convert_scalar(t_len);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let c: i32 = pid.0;
@@ -650,6 +665,11 @@ pub mod qwen4_gdn_wy_kernels {
         fast: i32,
         step: &Tensor<i32, { [-1] }>,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { qkv.set_token(gtok); beta.set_token(gtok); g.set_token(gtok); conv_new.set_token(gtok); proj.set_token(gtok); p1.set_token(gtok); p2.set_token(gtok); p3.set_token(gtok); conv_old.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let tb: i32 = pid.0;
@@ -782,6 +802,11 @@ pub mod qwen4_gdn_wy_kernels {
         eps: f32,
         step: &Tensor<i32, { [-1] }>,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { o16.set_token(gtok); o.set_token(gtok); proj.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let tb: i32 = pid.0;
@@ -899,7 +924,7 @@ fn wy_sub(
 ) -> Result<()> {
     let nch = n.div_ceil(WY_C);
     unsafe {
-        gdn_wy_chunk(
+        q4pdl!(gdn_wy_chunk(
             &*wy.w,
             &*wy.u,
             &*wy.kd,
@@ -912,13 +937,13 @@ fn wy_sub(
             hint_free(n),
         )
         .compile_options(opts("CHUNK", 2, 0))
-        .grid((nch as u32, GDN_V_HEADS as u32, 1))
+        .grid((nch as u32, GDN_V_HEADS as u32, 1)))
         .execute(ctx)
     }
     .map_err(kerr("gdn_wy_chunk"))?;
     let nvc = GDN_DV / WY_BV;
     unsafe {
-        gdn_wy_state(
+        q4pdl!(gdn_wy_state(
             &*wy.h,
             &*wy.d,
             s_new,
@@ -934,16 +959,16 @@ fn wy_sub(
         )
         .generics(vec![WY_BV.to_string()])
         .compile_options(opts("STATE", 0, 8))
-        .grid((GDN_V_HEADS as u32, nvc as u32, 1))
+        .grid((GDN_V_HEADS as u32, nvc as u32, 1)))
         .execute(ctx)
     }
     .map_err(kerr("gdn_wy_state"))?;
     let nvo = GDN_DV / WY_OUT_BV;
     unsafe {
-        gdn_wy_out(o, qkv, g, &*wy.h, &*wy.d, GDN_QK_HEADS as i32, nvo as i32, hint_free(n))
+        q4pdl!(gdn_wy_out(o, qkv, g, &*wy.h, &*wy.d, GDN_QK_HEADS as i32, nvo as i32, hint_free(n))
             .generics(vec![WY_OUT_BV.to_string()])
             .compile_options(opts("WOUT", 0, 0))
-            .grid((nch as u32, GDN_V_HEADS as u32, nvo as u32))
+            .grid((nch as u32, GDN_V_HEADS as u32, nvo as u32)))
             .execute(ctx)
     }
     .map_err(kerr("gdn_wy_out"))?;
@@ -982,7 +1007,7 @@ pub(super) fn prep_tb(
         if fast { rows_view(proj, TB - 1 - i, pad - TB) } else { rows_view(proj, 0, prow.min(1)) }
     });
     unsafe {
-        gdn_prep_tb(
+        q4pdl!(gdn_prep_tb(
             &*sc.qkv,
             &*sc.beta,
             &*sc.g,
@@ -1009,7 +1034,7 @@ pub(super) fn prep_tb(
             sp,
         )
         .compile_options(opts("PREP_TB", 2, 0))
-        .grid((t.div_ceil(TB) as u32, nqkv as u32 + 1, 1))
+        .grid((t.div_ceil(TB) as u32, nqkv as u32 + 1, 1)))
         .execute(ctx)
     }
     .map_err(kerr("gdn_prep_tb"))?;
@@ -1026,9 +1051,9 @@ pub(super) fn out_tb(
     sc: &GdnScratch,
 ) -> Result<()> {
     unsafe {
-        gdn_out_tb(&*sc.o16, &*sc.o, proj, w.norm, GDN_Z0 as i32, proj.shape()[1], RMS_EPS, sp)
+        q4pdl!(gdn_out_tb(&*sc.o16, &*sc.o, proj, w.norm, GDN_Z0 as i32, proj.shape()[1], RMS_EPS, sp)
             .compile_options(opts("OUT_TB", 2, 0))
-            .grid((t.div_ceil(TB) as u32, GDN_V_HEADS as u32, 1))
+            .grid((t.div_ceil(TB) as u32, GDN_V_HEADS as u32, 1)))
             .execute(ctx)
     }
     .map_err(kerr("gdn_out_tb"))?;

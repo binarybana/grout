@@ -643,3 +643,14 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   tileiras exit 5 with no message (use a masked reduce); `cargo build --features benchmarks --tests` builds test
   binaries under a different hash than `cargo test --no-run` (I ran a stale binary once).
 
+- **Lead: A (gdn, `myyrpkyz`) rebased onto `vmwkrxlr`, 2026-12-06.** Conflicts only in jit_prewarm (module count -> 15)
+  and this file. PDL on gdn.rs (`gdn_prep`, `gdn_scan`, `gdn_out`) and gdn_wy.rs (`gdn_wy_chunk/state/out`,
+  `gdn_prep_tb`, `gdn_out_tb`); norm / conv / a_log / dt_bias weights untokened. gdn_ring.rs stays unwired and
+  without PDL (Phase S). Decode still runs the one-row kernels (WY needs t >= 128, TB t >= 16). Gates: all qwen4
+  tests (gdn 9 + ignored g2/bench), lib 71 + seed checks; g4 graph == eager MTP off, MTP on, PDL off; with
+  `GROUT_QWEN4_GDN_WY=0 GROUT_QWEN4_GDN_TB=0` the KL dumps (wt2p, coded, wt16d) are byte-identical to the pre-merge
+  tip; PDL on == off byte-identical (wt2p, coded) with the defaults. Defaults (WY + TB) vs pre-merge, mean KL:
+  wt2p 1.106e-2 vs 1.217e-2, codep 9.29e-3 vs 9.10e-3 (= A's numbers), wt16p 1.163e-2 vs 1.206e-2, code16p 6.80e-3
+  vs 6.49e-3; free-running decode wt2d 1.079e-2 vs 9.02e-3, coded 3.54e-3 vs 4.35e-3, wt16d 1.055e-2 vs 1.066e-2,
+  code16d 6.69e-3 vs 7.20e-3: mixed sign, inside A's chunk-size control (scan c2048 vs c512 1.26e-2 / 9.95e-3) =
+  noise. jit_seed.json regenerated (65 entries).

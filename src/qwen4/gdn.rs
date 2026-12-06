@@ -74,6 +74,11 @@ pub mod qwen4_gdn_kernels {
         c0: i32,
         step: &Tensor<i32, { [-1] }>,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { qkv.set_token(gtok); beta.set_token(gtok); g.set_token(gtok); conv_new.set_token(gtok); proj.set_token(gtok); conv_old.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         // Chunk length from `StepParams.t` (word 1).
         let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
@@ -173,6 +178,11 @@ pub mod qwen4_gdn_kernels {
         nvc: i32,
         step: &Tensor<i32, { [-1] }>,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { o.set_token(gtok); s_new.set_token(gtok); s_old.set_token(gtok); qkv.set_token(gtok); beta.set_token(gtok); g.set_token(gtok); step.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let t_len: i32 = sp_get(step, 1i32);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let j: i32 = pid.0;
@@ -230,6 +240,11 @@ pub mod qwen4_gdn_kernels {
         z_tile0: i32,
         eps: f32,
     ) {
+        // PDL: activation (and StepParams) accesses are token-ordered after
+        // the wait; weights are not, so their loads may start early.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { o16.set_token(gtok); o.set_token(gtok); proj.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
         let h: i32 = pid.1;
@@ -435,7 +450,7 @@ pub fn gdn_core_mode(
         wy::prep_tb(ctx, w, proj, sp, t, &st.conv[cur], &st.conv[nxt], sc)?;
     } else {
     unsafe {
-        gdn_prep(
+        q4pdl!(gdn_prep(
             &*sc.qkv,
             &*sc.beta,
             &*sc.g,
@@ -455,7 +470,7 @@ pub fn gdn_core_mode(
             0,
             sp,
         )
-        .grid((t as u32, nqkv as u32 + 1, 1))
+        .grid((t as u32, nqkv as u32 + 1, 1)))
         .execute(ctx)
     }
     .map_err(kerr("gdn_prep"))?;
@@ -474,8 +489,8 @@ pub fn gdn_core_mode(
         wy::out_tb(ctx, w, proj, sp, t, sc)?;
     } else {
     unsafe {
-        gdn_out(&*sc.o16, &*sc.o, proj, w.norm, (GDN_Z0 / GDN_DV) as i32, RMS_EPS)
-            .grid((t as u32, GDN_V_HEADS as u32, 1))
+        q4pdl!(gdn_out(&*sc.o16, &*sc.o, proj, w.norm, (GDN_Z0 / GDN_DV) as i32, RMS_EPS)
+            .grid((t as u32, GDN_V_HEADS as u32, 1)))
             .execute(ctx)
     }
     .map_err(kerr("gdn_out"))?;
@@ -488,7 +503,7 @@ pub fn gdn_core_mode(
 fn scan(ctx: &ExecutionContext, sc: &GdnScratch, sp: &Tensor<i32>, s_old: &Tensor<f32>, s_new: &Tensor<f32>) -> Result<()> {
     let nvc = GDN_DV / SCAN_BV;
     unsafe {
-        gdn_scan(
+        q4pdl!(gdn_scan(
             &*sc.o,
             s_new,
             s_old,
@@ -501,7 +516,7 @@ fn scan(ctx: &ExecutionContext, sc: &GdnScratch, sp: &Tensor<i32>, s_old: &Tenso
             sp,
         )
         .generics(vec![SCAN_BV.to_string()])
-        .grid((GDN_V_HEADS as u32, nvc as u32, 1))
+        .grid((GDN_V_HEADS as u32, nvc as u32, 1)))
         .execute(ctx)
     }
     .map_err(kerr("gdn_scan"))?;
