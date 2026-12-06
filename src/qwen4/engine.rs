@@ -786,4 +786,31 @@ mod tests {
         assert!((gib(st) - 0.13).abs() < 0.02, "{}", gib(st));
         assert_eq!(cfg.num_gdn() + cfg.num_qsa(), LAYERS);
     }
+
+    /// Largest max_seq (multiple of 1024) passing `load_with`'s fit check
+    /// per QSA format, for `QWEN4_FREE_GIB` = the "free" of a real load's
+    /// log line (device free after the weights) and t_max 2048.
+    #[test]
+    #[ignore]
+    fn max_context_per_format() {
+        let cfg = Qwen4Config::parse(include_str!("testdata/config.json")).unwrap();
+        let free = (std::env::var("QWEN4_FREE_GIB").map_or(8.0, |v| v.parse::<f64>().unwrap()) * (1u64 << 30) as f64) as usize;
+        for (kv, ix) in [("f16", "f16"), ("int8", "f16"), ("nvfp4", "f16"), ("f16", "fp8"), ("nvfp4", "fp8")] {
+            let fmt = QsaFormat::resolve(Some(kv), Some(ix)).unwrap();
+            let need = |m: usize| {
+                Buffers::bytes(T_MAX)
+                    + Scratch::bytes(T_MAX, m)
+                    + cfg.num_gdn() * GdnState::bytes()
+                    + cfg.num_qsa() * QsaCache::bytes(m, fmt)
+                    + PleState::bytes()
+                    + StepBuf::bytes()
+                    + (RESERVE_MB << 20)
+            };
+            let mut m = 1024;
+            while need(m + 1024) <= free {
+                m += 1024;
+            }
+            eprintln!("{fmt}: {} B/token/layer, max_seq {m} ({}K) at {:.2} GiB free", fmt.bytes_per_token(), m / 1024, gib(free));
+        }
+    }
 }

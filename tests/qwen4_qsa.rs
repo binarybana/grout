@@ -1160,8 +1160,9 @@ fn quantized_kv_attention_matches_host() -> Result<()> {
         assert!(o.sel == base.sel, "{kv:?}: selection differs from the f16 cache's");
         let dq = dequant_cache(&g)?;
         let n = g.cache.len;
-        // Chunk start of position p (prefill chunks, then one per decode step).
-        let start = |p: usize| if p < 2048 { 0 } else if p < 2800 { 2048 } else { p };
+        // Chunk start of position p for the exact own-chunk copy: prefill
+        // chunks only (decode steps, t <= 4, read their own K/V from the cache).
+        let start = |p: usize| if p < 2048 { 0 } else if p < 2800 { 2048 } else { usize::MAX };
         let check: Vec<usize> = (2048..2800).step_by(9).chain(2795..2840).collect();
         let e = check_rows(&o.o, &check, |p| {
             let cs = if own { usize::MAX } else { start(p) };
@@ -1219,5 +1220,139 @@ fn fp8_pooled_keys_and_selection() -> Result<()> {
     let e = check_rows(&out.o, &check, |p| r.attend(p, &sel_row(&out.sel, p)));
     eprintln!("fp8 indexer outputs vs host over the GPU selection: rel-L2 {e:.2e}");
     assert!(e < 1e-3);
+    Ok(())
+}
+
+/// Decode (T=1) `qsa_core` at depth: random pooled keys / K/V, the cache
+/// length set to `depth` (no fill). Wall time of 200 back-to-back calls per
+/// config (launch-bound below ~30 µs); run under nsys for kernel times.
+/// `QSA_DEPTHS` (comma list, default 32768,131072,262144).
+#[test]
+#[ignore]
+fn qsa_decode_depth_timings() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let depths: Vec<usize> = std::env::var("QSA_DEPTHS")
+        .unwrap_or("32768,131072,262144".into())
+        .split(',')
+        .map(|x| x.parse().unwrap())
+        .collect();
+    let d = Data::new(16, 93, 1.5);
+    for &depth in &depths {
+        let max_seq = depth + 64;
+        // QSA_FMTS: ';'-separated "kv,indexer" pairs (default f16 and nvfp4:own+fp8).
+        let fmts: Vec<QsaFormat> = std::env::var("QSA_FMTS").map_or_else(
+            |_| vec![QsaFormat::default(), fmt(KvFormat::Nvfp4, true, true)],
+            |v| {
+                v.split(';')
+                    .map(|p| {
+                        let (kv, ix) = p.split_once(',').unwrap_or((p, "f16"));
+                        QsaFormat::resolve(Some(kv), Some(ix)).unwrap()
+                    })
+                    .collect()
+            },
+        );
+        for f in fmts {
+            let mut g = Gpu::with_fmt(&s, &d, 16, max_seq, f)?;
+            let groups = max_seq.div_ceil(4);
+            let pk = lcg(5, groups * 128, 1.0);
+            if f.indexer_fp8 {
+                g.cache.pooled8 = up(&s, pk.iter().map(|&x| e4m3_rne(x)).collect(), &[groups, 128])?;
+            } else {
+                g.cache.pooled = up(&s, pk.iter().map(|&x| f16::from_f32(x)).collect(), &[groups, 128])?;
+            }
+            g.load_rows(&d, 0, 1)?;
+            let sp = StepBuf::temp(&s, depth, 1)?;
+            let ctx = ExecutionContext::new(s.clone());
+            let norms = QsaNorms { q: &g.norms[0], k: &g.norms[1], iq: &g.norms[2], ik: &g.norms[3] };
+            let mut wall = vec![];
+            for rep in 0..3 {
+                let n = if rep == 0 { 5 } else { 200 };
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                let t0 = Instant::now();
+                for _ in 0..n {
+                    g.cache.len = depth;
+                    qsa_core(&ctx, &norms, &sp.dev, depth, 1, &mut g.cache, &g.sc, Selection::Auto)?;
+                }
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                wall.push(t0.elapsed().as_secs_f64() * 1e6 / n as f64);
+            }
+            eprintln!("decode T=1 @{depth} ({f}): {:.1} / {:.1} us per call (200 back to back)", wall[1], wall[2]);
+        }
+    }
+    Ok(())
+}
+
+/// Decode / verify selection (t <= 4: `qsa_topk_local` + `qsa_topk_merge`)
+/// at 16K and 64K visible groups against a host sort of the GPU's own
+/// scores (ties to the lowest id): random keys, 40 distinct keys (ties at
+/// the threshold), all-zero scores (every candidate survives: the merge's
+/// multi-tile path), and short rows (≤ 512 groups select all).
+#[test]
+fn decode_topk_matches_host_sort() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let d = Data::new(1, 1, 1.0);
+    for (max_seq, t) in [(65536usize, 4usize), (262_144, 1), (65536, 3)] {
+        let groups = max_seq / IDX_RATIO;
+        let pos0 = max_seq - t;
+        let mut g = Gpu::new(&s, &d, 16, max_seq)?;
+        for case in 0..4 {
+            let mut pk = lcg(800 + case, groups * 128, 1.0);
+            if case == 3 {
+                // Locality: scores grow with the group id (hot recent chunks).
+                for gi in 0..groups {
+                    let f = 0.25 + 3.0 * (gi as f32 / groups as f32).powi(4);
+                    pk[gi * 128..][..128].iter_mut().for_each(|x| *x *= f);
+                }
+            }
+            if case == 1 {
+                for gi in 0..groups {
+                    let src = (gi * 7919) % 40;
+                    let row: Vec<f32> = pk[src * 128..][..128].to_vec();
+                    pk[gi * 128..][..128].copy_from_slice(&row);
+                }
+            }
+            if case == 2 {
+                for gi in 0..groups {
+                    for c in 0..128 {
+                        pk[gi * 128 + c] = if c >= 64 { -0.5 } else { 0.0 };
+                    }
+                }
+            }
+            let iq: Vec<f32> = if case == 2 {
+                (0..16 * 512).map(|i| if i % 128 >= 64 { 0.5 } else { 0.0 }).collect()
+            } else {
+                lcg(900 + case, 16 * 512, 1.0)
+            };
+            g.cache.pooled = up(&s, pk.iter().map(|&x| f16::from_f32(x)).collect(), &[groups, 128])?;
+            g.sc.iq = up(&s, iq.iter().map(|&x| f16::from_f32(x)).collect(), &[16, 512])?;
+            let ctx = ExecutionContext::new(s.clone());
+            let sp = StepBuf::temp(&g.s, pos0, t)?;
+            qsa_select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
+            s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+            drop(ctx);
+            let sel = down(&s, &g.sc.sel)?;
+            let sc = down(&s, &g.sc.scores)?;
+            for r in 0..t {
+                let nv = (pos0 + r + 1) / 4;
+                let row = &sc[r * groups..][..nv];
+                let mut ids: Vec<usize> = (0..nv).collect();
+                ids.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+                ids.truncate(KQ);
+                ids.sort();
+                let got: Vec<usize> = sel[r * KQ..][..KQ].iter().map(|&x| x as usize).collect();
+                assert_eq!(got, ids, "max_seq {max_seq} case {case} row {r}: decode top-k differs from the host sort");
+            }
+            eprintln!("decode top-k max_seq {max_seq} t {t} case {case}: exact");
+        }
+        // Short context: <= 512 visible groups select all of them.
+        let sp = StepBuf::temp(&g.s, 1000, 1)?;
+        let ctx = ExecutionContext::new(s.clone());
+        qsa_select(&ctx, &sp.dev, 1000, 1, &g.cache, &g.sc)?;
+        s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+        drop(ctx);
+        let sel = down(&s, &g.sc.sel)?;
+        let want: Vec<i32> = (0..KQ as i32).map(|x| if x < 250 { x } else { -1 }).collect();
+        assert_eq!(&sel[..KQ], want.as_slice());
+    }
     Ok(())
 }
