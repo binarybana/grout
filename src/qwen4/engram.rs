@@ -196,6 +196,20 @@ impl EngramStore {
         });
     }
 
+    /// [`Self::gather`] for the token slots `range` of `ids` only (`out`
+    /// still `[ids.len(), 2048]`-shaped): a speculative round gathers each
+    /// token's rows as soon as the token is known.
+    pub fn gather_at(&self, ids: &[u32], hist: [u32; 2], range: std::ops::Range<usize>, out: &mut [u8]) {
+        assert!(range.end <= ids.len() && out.len() >= ids.len() * TOKEN_BYTES, "engram gather_at: {range:?} of {}", ids.len());
+        let start = range.start;
+        out[start * TOKEN_BYTES..range.end * TOKEN_BYTES].par_chunks_mut(TOKEN_BYTES).enumerate().for_each(|(i, tok)| {
+            let rows = self.rows_at(ids, hist, start + i);
+            tok.par_chunks_mut(ENGRAM_DIM).zip(rows.par_iter()).for_each(|(dst, &r)| {
+                dst.copy_from_slice(self.row_bytes(r));
+            });
+        });
+    }
+
     pub fn scale(&self) -> f32 {
         self.scale
     }

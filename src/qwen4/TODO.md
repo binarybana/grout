@@ -978,9 +978,7 @@ QSA t ≤ 4 is flat in rows on the GPU (55-65 µs per layer at 32K). The linear 
      prose). The policy now mostly picks k = 1-2 (M2's k = 1 round is 4.4 ms vs 3.3 plain).
   2. Chat chi-square with M2's kernels (above): verify numerics vs decode at one prefix; for M2 to chase (bisect
      above). T = 1 (with and without presence) passes on M2.
-  3. Device-side accept / commit and a single graph for draft + verify (the plan's V0/V1 split) are not done: a round
-     is draft graph, sync (drafts to the host for the engram gather), verify graph, sync, host accept. Verify is
-     5.0-5.2 ms at t = 4 vs ~4.6 ms (1.42x a plain step) in M2's V(4) bench: head, sampler and ring overheads.
+  3. Done 2026-12-06 (gated verify, below) except device-side accept / commit.
   4. Depth-2 acceptance gate (0.65) is above what the MTP layer gives on the reference itself.
   5. n-gram drafting is not ported.
 
@@ -1045,3 +1043,46 @@ set **both fail** (see the before table).
   or an LPR-16 T=1 GEMV for those shapes (it would change decode's bits too) are the next options.
 - 8-16 rows: XR = 8 variants (register pressure) if n-gram lands.
 - jit_seed / prewarm: no new cuTile kernels (the exact kernels are cuda-oxide PTX; `gemv_f16` is decode's).
+
+### Phase S follow-up: gated verify, one sync per round (lead, 2026-12-06, change on top of `prxqvxsz`)
+- **Server smoke (`--mtp`, merged stack):** two-turn resume (445 cached), T 0.7 chat, and a pi session (write + run
+  fib.py, 3 requests with tool calls, prefix cache reused) all correct. Server t/s (gated build): 421 / 459 / 358 on
+  the chat requests, 437-451 on pi's turns; 1.73-2.64 tok/round.
+- **Where a round's time went (nsys, k = 1, one code prompt):** 4.40 ms per round, 248 us of it GPU idle: 144 us
+  between the draft and the verify (sync, engram gather, uploads, 33 us `cuGraphLaunch` of the verify graph), 45 us
+  after the verify (host accept / commit). The engram gather is page faults on the mapped table: 355 us mean for 4
+  tokens at k = 3 (16 random rows per token, rejected drafts included).
+- **Gated verify** (`engine_spec.rs` `spec_round`): the verify is split into V0 (embed + layer 0, no engram input)
+  and V1 (PLE + layers 1.. + head + selection), one graph each per t. A round enqueues everything at once: MTP flush,
+  draft graph, anchor H2D + drafts D2D into `b.ids`, V0, `cuStreamWaitValue32` on a mapped host word (`Gate`), the
+  engram H2D, V1. The host gathers each token's engram rows as soon as it is known (anchor first; d_1 after the
+  flush's event; d_2.. by polling their mapped draft words, pre-set to -1) and then opens the gate; one stream sync
+  per round. Pitfalls: graph capture syncs the stream, so both halves are captured before the gate wait is enqueued
+  (the first version hung on its first capture); a flush of several extend chunks writes draft slot 0 once per
+  chunk, so d_1 waits for an event, not the word. Eager mode (`GROUT_QWEN4_SPEC_GRAPH=0`) stays ungated.
+  `GROUT_QWEN4_SPEC_TRACE=2` prints gather timings.
+- **Gates:** k = 0 == plain 18/18; rollback 0 / 2304 (nvfp4+fp8 and f16); k = 3 outputs identical to the ungated
+  build (same divergence points on all 18 prompts); g4 graph == eager 0 / 256 with MTP off and on; MTP-off CLI
+  byte-identical to `prxqvxsz` (greedy and T = 1 top-k 20 seed 5).
+- **Speed:** GPU idle per k = 1 round 248 -> ~110 us; verify ms/round (host view) 5.2 -> 4.6 at k = 3.
+  - 18-prompt gate, fixed k = 3: code 414 -> 440 t/s (1.44x), chat 342 -> 367, prose 279 -> 304 (1.00x).
+  - llama prompts, policy: code 457.5 -> 459.6 (1.47x), prose 361.7 -> 375.6 (1.20x).
+  - `qwen4_bench --spec`, policy:
+
+    | test | plain t/s | spec | before |
+    |---|--:|--:|--:|
+    | code d0 | 320.5 | 456.8 (1.43x) | 448.9 |
+    | prose d0 | 320.7 | 378.4 (1.18x) | 380.3 |
+    | code d4K | 284.3 | 399.1 (1.40x) | 390.9 |
+    | prose d4K | 284.0 | 333.3 (1.17x) | 327.2 |
+    | code d32K | 282.9 | 418.5 (1.48x) | 402.6 |
+    | prose d32K | 279.8 | 333.4 (1.19x) | 313.6 |
+- **Device-side accept / commit: not done.** The host needs n to enqueue the next round (the MTP extend's row count
+  is n + 1 and its graph is per row count), so a device accept would only move the host's compare loop. What is
+  left after the verify is ~40 us per k = 1 round (stash copies, MTP StepParams, extend launch; ~1%). Removing it
+  needs the next round enqueued before n is known: conditional graph nodes (SWITCH on n), or an MTP tail ring so a
+  fixed-shape extend over all t rows can run with junk past n (as the trunk rings do).
+- **Left at the gate:** at k = 3 the last draft's gather (cold rows, ~140 us) still outlasts V0 (~90 us) by ~100-250
+  us per round. Options: the hot vocabulary's rows pinned / prefetched, or V0 extended to layer 1's GDN part.
+- **Draft cost:** the full-vocab draft head is ~60% of an MTP step (0.41 vs 0.155 ms with M1's hot head, which
+  cost 2-8 pt acceptance); the policy now mostly picks k = 1-2, so a cheaper head would pay directly.

@@ -578,6 +578,25 @@ impl Mtp {
         Ok(())
     }
 
+    /// Marks draft slots `from..k` of the host words unwritten (-1) before a
+    /// round's drafting is enqueued ([`Self::poll_draft`]).
+    pub fn clear_host_drafts_from(&mut self, from: usize, k: usize) {
+        let h = self.host.as_mut_slice();
+        for w in &mut h[from..k] {
+            // SAFETY: plain store to a pinned word the device writes later
+            // in stream order (nothing in flight writes it now).
+            unsafe { std::ptr::write_volatile(w, -1) };
+        }
+    }
+
+    /// Draft step `i + 1`'s token once the device has written it (mapped
+    /// host word), else `None`.
+    pub fn poll_draft(&self, i: usize) -> Option<u32> {
+        // SAFETY: a device-written pinned word.
+        let v = unsafe { std::ptr::read_volatile(&self.host.as_slice()[i]) };
+        (v >= 0).then_some(v as u32)
+    }
+
     /// Draft tokens / confidences of steps 1..=k from the pinned host words
     /// (after the stream passed the launches).
     pub fn host_drafts(&self, k: usize) -> Vec<Draft> {
