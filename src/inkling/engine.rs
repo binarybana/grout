@@ -688,7 +688,7 @@ fn branches_on() -> bool {
 /// time per decode step. The engine owns all of those buffers for its whole
 /// lifetime and runs everything on one stream, so it does not need that
 /// tracking.
-pub(super) struct RawGraph {
+pub(crate) struct RawGraph {
     graph: cu_sys::CUgraph,
     exec: cu_sys::CUgraphExec,
 }
@@ -699,7 +699,7 @@ unsafe impl Sync for RawGraph {}
 
 impl RawGraph {
     /// Captures the work `record` enqueues on `stream`. The work does not run.
-    pub(super) fn capture(
+    pub(crate) fn capture(
         stream: &Arc<Stream>,
         record: impl FnOnce(&ExecutionContext) -> Result<()>,
     ) -> Result<Self> {
@@ -748,7 +748,7 @@ impl RawGraph {
 
     /// # Safety
     /// Every buffer the graph references must still be alive.
-    pub(super) unsafe fn launch(&self, stream: &Stream) -> Result<()> {
+    pub(crate) unsafe fn launch(&self, stream: &Stream) -> Result<()> {
         unsafe { cu_sys::cuGraphLaunch(self.exec, stream.cu_stream()).result() }
             .map_err(|e| anyhow!("graph launch failed: {e:?}"))
     }

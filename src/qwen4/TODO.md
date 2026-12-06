@@ -299,3 +299,17 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   device == host argmax on 3 prompts (128 tokens); all qwen4 tests + lib 68 pass; KL prefill bit-identical, decode
   wt2 9.415e-3 / code 3.754e-3 (StepParams 1.017e-2 / 3.738e-3, base 9.417e-3 / 3.433e-3). tg ABBA not clean (load
   avg 20 from other agents, eager decode is host-bound): redo with graphs.
+- **Decode CUDA graphs (graphs change, on the sampling change).** `engine.rs` `DecodeGraphs`: per state parity, `g0`
+  = embed + layer 0, `g1` = PLE + layers 1-39 + final mixer + lm_head + `sample` + `step_advance` (new 1-CTA
+  kernel: pos0/count += t, parity ^= 1, token = ids[0]); RawGraph (driver API, now `pub(crate)` in inkling). Host loop
+  (`graph_step`): wait `done` event of the previous g1 → if the fed token == the device-sampled one, the speculative
+  g0 (enqueued right after the previous g1, reading `ids[0]` on the device) is reused, else ids H2D + g0 → engram
+  gather on the host (overlaps g0) + H2D → g1 → record `done` → host mirror (all `cur` flip, QSA len + 1) → enqueue
+  g0 for the next token. Eager chunks / reset / sampling changes drop the graph state (`leave_graph_mode`); single
+  engram slot suffices (stream order). Capture 0.52 s at the first T=1 feed. Opt-out `GROUT_QWEN4_GRAPHS=0` /
+  `set_graphs`. Gates: `g4_graphs_match_eager` (tests/qwen4_engine.rs): logits + selected token bit-identical over
+  256 steps from 1,900 (crosses 2,051), greedy then T=1/top-k 20/top-p 0.95/presence 1.5, every 7th fed token
+  overridden; KL decode identical to eager (wt2 9.415e-3, code 3.754e-3), code 16K prefill 6.485e-3; all qwen4
+  tests pass. ABBA (B=baseline oyqmuzol, E=new eager, G=graphs; load avg ~21 from other agents, 3 pairs, tg128):
+  d0 B 66/104/119, E 108/100/96, G 162/176/176; d4096 B 75/106/111, E 120/87/104, G 181/173/172 t/s ⇒ graphs ≈
+  1.7x eager under host contention (re-measure quiet).

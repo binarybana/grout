@@ -35,12 +35,12 @@ use super::ple::{PleScratch, PleState, ple_block};
 use super::qsa::{QsaCache, QsaScratch, qsa_block};
 use super::sample::{self, Sampler, VOCAB_PAD};
 use super::weights::{self, Mixer, ModelWeights};
-use super::{Alloc, D, Q8Weight, StepBuf, dptr, nbytes, rows_view};
-use crate::inkling::engine::SamplingParams;
+use super::{Alloc, D, Q8Weight, StepBuf, StepParams, dptr, nbytes, rows_view};
+use crate::inkling::engine::{RawGraph, SamplingParams};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
-use cutile::cuda_core::{Context, PinnedHostBuffer, Stream, memcpy_dtoh_async, memcpy_htod_async};
+use cutile::cuda_core::{Context, Event, PinnedHostBuffer, Stream, memcpy_dtoh_async, memcpy_htod_async};
 use cutile::tensor::Tensor;
 use cutile::tile_kernel::TileKernel;
 use rand::SeedableRng;
@@ -111,7 +111,48 @@ pub mod qwen4_engine_kernels {
         let mut op = unsafe { out.partition_full_mut(const_shape![1, BR]) };
         op.store(y.reshape(const_shape![1, BR]), [0i32, pid.0]);
     }
+
+    /// End of the decode graph: advances `StepParams` past the step on the
+    /// device (`pos0 += t`, `count += t`, `parity ^= 1`, `token = ids[0]`,
+    /// the token `sample_final` just chose). One CTA; every stored word is
+    /// computed from the loaded tile (data-dependent, so loads precede the
+    /// store).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn step_advance(step: &Tensor<i32, { [-1] }>, ids: &Tensor<i32, { [-1] }>) {
+        let w: Tile<i32, { [32] }> = step.partition(const_shape![32]).load([0i32]);
+        let p0: Tile<i32, { [1] }> = step.partition(const_shape![1]).load([0i32]);
+        let pos0: i32 = tile_to_scalar(p0.reshape(const_shape![]));
+        let t1: Tile<i32, { [1] }> = step.partition(const_shape![1]).load([1i32]);
+        let t: i32 = tile_to_scalar(t1.reshape(const_shape![]));
+        let pa: Tile<i32, { [1] }> = step.partition(const_shape![1]).load([3i32]);
+        let parity: i32 = tile_to_scalar(pa.reshape(const_shape![]));
+        let tk: Tile<i32, { [1] }> = ids.partition(const_shape![1]).load([0i32]);
+        let tok: i32 = tile_to_scalar(tk.reshape(const_shape![]));
+        let lane: Tile<i32, { [32] }> = iota(const_shape![32]);
+        let c0: Tile<i32, { [32] }> = constant(0i32, const_shape![32]);
+        let v0: Tile<i32, { [32] }> = broadcast_scalar(pos0 + t, const_shape![32]);
+        let w: Tile<i32, { [32] }> = select(eq_tile(lane, c0), v0, w);
+        let c2: Tile<i32, { [32] }> = constant(2i32, const_shape![32]);
+        let v2: Tile<i32, { [32] }> = broadcast_scalar(pos0 + t + t, const_shape![32]);
+        let w: Tile<i32, { [32] }> = select(eq_tile(lane, c2), v2, w);
+        let c3: Tile<i32, { [32] }> = constant(3i32, const_shape![32]);
+        let v3: Tile<i32, { [32] }> = broadcast_scalar(1i32 - parity, const_shape![32]);
+        let w: Tile<i32, { [32] }> = select(eq_tile(lane, c3), v3, w);
+        let c9: Tile<i32, { [32] }> = constant(9i32, const_shape![32]);
+        let v9: Tile<i32, { [32] }> = broadcast_scalar(tok, const_shape![32]);
+        let w: Tile<i32, { [32] }> = select(eq_tile(lane, c9), v9, w);
+        let mut op = unsafe { step.partition_full_mut(const_shape![32]) };
+        op.store(w, [0i32]);
+    }
 }
+
+/// `step_advance` (one CTA): `StepParams` past a decode step on the device.
+pub fn step_advance(ctx: &ExecutionContext, step: &Tensor<i32>, ids: &Tensor<i32>) -> Result<()> {
+    unsafe { qwen4_engine_kernels::step_advance(step, ids).grid((1, 1, 1)).execute(ctx) }
+        .map_err(|e| anyhow!("kernel `step_advance` failed: {e:?}"))?;
+    Ok(())
+}
+
 
 /// `out[0, :rows] = w[:rows] · x[0]` (f16 weight, f32 out) with
 /// `gemv_f16`; `rows` a multiple of 8, K a multiple of 256. Owner: lead
@@ -258,6 +299,36 @@ struct Host {
     logits: PinnedHostBuffer<f32>,
 }
 
+/// T = 1 decode as two CUDA graphs per state parity (PLAN_NEXT §N.1.3):
+/// `g0` = embedding + layer 0 (GDN, no engram input), `g1` = PLE + layers
+/// 1..40 + final mixer + lm_head + device sampling + `step_advance`. The
+/// host gathers the engram row (it needs the token) while `g0` runs; `g0`
+/// for the next token is enqueued right after `g1`, reading the sampled id
+/// from `ids[0]` on the device (speculative: it only writes `cur ^ 1`
+/// state halves and activations, so a different fed token just reruns it).
+struct DecodeGraphs {
+    g0: [RawGraph; 2],
+    g1: [RawGraph; 2],
+    /// Recorded after each `g1`: the token and logits are ready, and the
+    /// host staging (ids, engram) copied before it can be rewritten.
+    done: Event,
+}
+
+#[derive(Default)]
+struct GraphState {
+    /// `GROUT_QWEN4_GRAPHS=0` / `set_graphs(false)`: eager decode.
+    off: bool,
+    /// The device `StepParams` hold `chunk(pos, 1)` for this `pos` (set by
+    /// `step_advance` or an upload; eager chunks clear it).
+    dev_pos: Option<usize>,
+    /// `g0` for position `pos` already ran on the device-sampled id.
+    spec_g0: Option<usize>,
+    /// A `g1` was launched and `done` not waited on yet.
+    inflight: bool,
+    /// The last `g1` sampled a token `next_token` has not returned yet.
+    tok_pending: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Qwen4Output {
     pub text: String,
@@ -278,6 +349,10 @@ impl Qwen4Output {
 }
 
 pub struct Qwen4Engine {
+    /// Decode graphs (captured at the first graph step; dropped first).
+    graphs: Option<DecodeGraphs>,
+    /// Graph-mode bookkeeping (`graph_step`).
+    gs: GraphState,
     cfg: Qwen4Config,
     model_dir: PathBuf,
     tokenizer: Tokenizer,
@@ -381,6 +456,8 @@ impl Qwen4Engine {
             logits: PinnedHostBuffer::zeroed(cu, VOCAB).map_err(pinned)?,
         };
         let mut engine = Self {
+            graphs: None,
+            gs: GraphState { off: std::env::var("GROUT_QWEN4_GRAPHS").is_ok_and(|v| v == "0"), ..Default::default() },
             cfg,
             model_dir: model_dir.to_path_buf(),
             tokenizer,
@@ -452,6 +529,19 @@ impl Qwen4Engine {
     /// words (uploaded with the next chunk or `next_token`).
     fn sync_sampling_words(&mut self) {
         sample::set_sampling_words(&mut self.step.host, self.sampling.as_ref(), self.seed, self.presence_penalty);
+        // The device words are stale: re-upload before the next graph step,
+        // and re-select a token a graph already sampled with the old ones.
+        self.gs.dev_pos = None;
+        self.gs.spec_g0 = None;
+        self.gs.tok_pending = false;
+    }
+
+    /// Decode graphs on or off (`GROUT_QWEN4_GRAPHS=0` sets the default
+    /// off). Off: every chunk runs eagerly.
+    pub fn set_graphs(&mut self, on: bool) -> Result<()> {
+        self.leave_graph_mode()?;
+        self.gs.off = !on;
+        Ok(())
     }
 
     /// Whether `next_token` selects on the device (greedy, or the
@@ -483,6 +573,7 @@ impl Qwen4Engine {
 
     /// Empties every cache and recurrent state.
     pub fn reset(&mut self) -> Result<()> {
+        self.leave_graph_mode()?;
         for s in &mut self.gdn {
             s.reset(&self.stream)?;
         }
@@ -518,6 +609,9 @@ impl Qwen4Engine {
             tokens.len(),
             self.max_seq
         );
+        if tokens.len() == 1 && !self.gs.off {
+            return self.graph_step(tokens[0]);
+        }
         for chunk in tokens.chunks(self.t_max) {
             self.forward_chunk(chunk, None)?;
         }
@@ -546,9 +640,22 @@ impl Qwen4Engine {
     /// Inkling's host `pick` (temperature, top-k, top-p, min-p) when
     /// sampling.
     pub fn next_token(&mut self) -> Result<u32> {
+        if std::mem::take(&mut self.gs.tok_pending) {
+            self.wait_graph()?;
+            if self.device_sampling() {
+                let tok = self.sampler.token();
+                self.generated.insert(tok);
+                return Ok(tok);
+            }
+        }
         if self.device_sampling() {
             ensure!(!self.history.is_empty(), "no logits before the first token");
+            // The host mirror describes the last chunk (its `count` keys the
+            // noise); it overwrites a graph's advanced words, and the sample
+            // replaces `ids[0]` under a speculative `g0`.
             self.step.upload(&self.stream)?;
+            self.gs.dev_pos = None;
+            self.gs.spec_g0 = None;
             let ctx = ExecutionContext::new(self.stream.clone());
             let ran = self.sampler.launch(&ctx, &self.b.logits_pad, &self.step.dev, &self.b.ids);
             let synced = self.sync();
@@ -648,6 +755,7 @@ impl Qwen4Engine {
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
         let mut host = PinnedHostBuffer::<f32>::zeroed(self.stream.context(), FEED_ROWS * VOCAB).map_err(pinned)?;
         let dev = Alloc::new(&self.stream).zeros::<f32>(&[FEED_ROWS, VOCAB])?;
+        self.leave_graph_mode()?;
         for chunk in tokens.chunks(self.t_max) {
             let (pos0, t) = (self.pos(), chunk.len());
             self.upload_inputs(chunk)?;
@@ -702,6 +810,148 @@ impl Qwen4Engine {
         self.stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))
     }
 
+    /// Waits for the last `g1` (token, logits, staging copies).
+    fn wait_graph(&mut self) -> Result<()> {
+        if std::mem::take(&mut self.gs.inflight) {
+            let g = self.graphs.as_ref().context("graph in flight without graphs")?;
+            g.done.synchronize().map_err(|e| anyhow!("decode graph wait failed: {e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Before eager work: wait for graphs in flight and forget the
+    /// device-side graph state (eager chunks upload their own `StepParams`
+    /// and ids).
+    fn leave_graph_mode(&mut self) -> Result<()> {
+        self.wait_graph()?;
+        let off = self.gs.off;
+        self.gs = GraphState { off, ..Default::default() };
+        Ok(())
+    }
+
+    /// Ping-pong parity shared by every state (all flip once per chunk).
+    fn parity(&self) -> usize {
+        let p = self.ple.cur;
+        debug_assert!(self.gdn.iter().all(|s| s.cur == p) && self.qsa.iter().all(|c| c.cur == p));
+        p
+    }
+
+    /// Sets every state's `cur` to `p` (capture), returning the old values.
+    fn set_parity(&mut self, p: usize) -> (Vec<usize>, Vec<(usize, usize)>, usize) {
+        let saved = (
+            self.gdn.iter().map(|s| s.cur).collect(),
+            self.qsa.iter().map(|c| (c.cur, c.len)).collect(),
+            self.ple.cur,
+        );
+        self.gdn.iter_mut().for_each(|s| s.cur = p);
+        self.qsa.iter_mut().for_each(|c| c.cur = p);
+        self.ple.cur = p;
+        saved
+    }
+
+    /// Captures `g0` / `g1` for both parities (`DecodeGraphs`). The host
+    /// state the block functions advance while recording is restored.
+    fn capture_graphs(&mut self) -> Result<()> {
+        let t0 = Instant::now();
+        let pos = self.pos();
+        let saved = self.set_parity(0);
+        let stream = self.stream.clone();
+        let mut g0 = Vec::new();
+        let mut g1 = Vec::new();
+        let res = (|| -> Result<()> {
+            for p in 0..2 {
+                self.set_parity(p);
+                self.qsa.iter_mut().for_each(|c| c.len = pos);
+                g0.push(RawGraph::capture(&stream, |ctx| {
+                    embed_rows(ctx, &self.w.embed, &self.b.ids, 1, &self.b.x[0])?;
+                    let cur = self.run_layers(ctx, pos, 1, 0..1, 0, None)?;
+                    ensure!(cur == 0, "layer 0 left X in b.x[{cur}]");
+                    Ok(())
+                })?);
+                self.set_parity(p);
+                self.qsa.iter_mut().for_each(|c| c.len = pos);
+                g1.push(RawGraph::capture(&stream, |ctx| {
+                    let cur = self.run_layers(ctx, pos, 1, 1..LAYERS, 0, None)?;
+                    self.head_last(ctx, cur, 1)?;
+                    self.sampler.launch(ctx, &self.b.logits_pad, &self.step.dev, &self.b.ids)?;
+                    step_advance(ctx, &self.step.dev, &self.b.ids)
+                })?);
+            }
+            Ok(())
+        })();
+        let (gc, qc, pc) = saved;
+        self.gdn.iter_mut().zip(gc).for_each(|(s, c)| s.cur = c);
+        self.qsa.iter_mut().zip(qc).for_each(|(s, (c, l))| (s.cur, s.len) = (c, l));
+        self.ple.cur = pc;
+        res?;
+        let done = self.stream.context().new_event_with_flags(None).map_err(|e| anyhow!("event create failed: {e:?}"))?;
+        let (Ok(g0), Ok(g1)) = (<[RawGraph; 2]>::try_from(g0), <[RawGraph; 2]>::try_from(g1)) else { unreachable!() };
+        self.graphs = Some(DecodeGraphs { g0, g1, done });
+        eprintln!("qwen4: decode graphs captured in {:.2}s", t0.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    /// One T = 1 step through the decode graphs (`DecodeGraphs`); returns
+    /// without waiting (`next_token` / `logits` wait).
+    fn graph_step(&mut self, tok: u32) -> Result<()> {
+        if self.graphs.is_none() {
+            self.leave_graph_mode()?;
+            self.capture_graphs()?;
+        }
+        let pos = self.pos();
+        let p = self.parity();
+        // The previous g1 has passed: host staging is free, `host_tok` valid.
+        self.wait_graph()?;
+        let reuse = self.gs.spec_g0 == Some(pos) && self.sampler.token() == tok;
+        if self.gs.dev_pos != Some(pos) {
+            self.step.set_chunk(&self.stream, pos, 1)?;
+            self.gs.dev_pos = Some(pos);
+        }
+        let g = self.graphs.as_ref().context("no decode graphs")?;
+        if !reuse {
+            self.host.ids.as_mut_slice()[0] = tok as i32;
+            // SAFETY: pinned source; the previous copy from it finished
+            // before `done` (waited above).
+            unsafe {
+                memcpy_htod_async(dptr(&self.b.ids), self.host.ids.as_ptr(), 1, &self.stream)
+                    .map_err(|e| anyhow!("ids H2D failed: {e:?}"))?;
+                g.g0[p].launch(&self.stream)?;
+            }
+        }
+        // Overlaps g0 on the device.
+        let hist = self.engram_hist();
+        self.engram.gather(&[tok], hist, &mut self.host.emb.as_mut_slice()[..TOKEN_BYTES]);
+        // SAFETY: as above; the engine owns every buffer the graphs use.
+        unsafe {
+            memcpy_htod_async(dptr(&self.b.emb_fp8), self.host.emb.as_ptr(), TOKEN_BYTES, &self.stream)
+                .map_err(|e| anyhow!("engram H2D failed: {e:?}"))?;
+            g.g1[p].launch(&self.stream)?;
+        }
+        g.done.record(&self.stream).map_err(|e| anyhow!("event record failed: {e:?}"))?;
+        self.gs.inflight = true;
+        self.gs.tok_pending = true;
+        // Host mirror of what the graph did to the states.
+        self.gdn.iter_mut().for_each(|s| s.cur ^= 1);
+        self.ple.cur ^= 1;
+        for c in &mut self.qsa {
+            c.cur ^= 1;
+            c.len += 1;
+        }
+        self.history.push(tok);
+        // `step_advance` moved the device words to `chunk(pos + 1, 1)`; the
+        // host mirror keeps `chunk(pos, 1)` (the eager re-select's noise key).
+        self.step.host = StepParams { pos0: pos as i32, t: 1, count: pos as i32 + 1, token: -1, ..self.step.host };
+        self.gs.dev_pos = Some(pos + 1);
+        self.gs.spec_g0 = None;
+        if self.device_sampling() && pos + 1 < self.max_seq {
+            let g = self.graphs.as_ref().context("no decode graphs")?;
+            // SAFETY: as above.
+            unsafe { g.g0[p ^ 1].launch(&self.stream)? };
+            self.gs.spec_g0 = Some(pos + 1);
+        }
+        Ok(())
+    }
+
     /// The two tokens before position `pos()`, oldest first, EOS-padded
     /// (`EngramStore` applies the EOS lookback rule).
     fn engram_hist(&self) -> [u32; 2] {
@@ -735,6 +985,7 @@ impl Qwen4Engine {
     fn forward_chunk(&mut self, tokens: &[u32], probe: Option<&mut Probe>) -> Result<()> {
         let (pos0, t) = (self.pos(), tokens.len());
         ensure!(t > 0 && t <= self.t_max, "chunk of {t} tokens (t_max {})", self.t_max);
+        self.leave_graph_mode()?;
         self.upload_inputs(tokens)?;
         let ctx = ExecutionContext::new(self.stream.clone());
         let head = probe.as_ref().is_none_or(|p| p.layers == LAYERS);
@@ -751,16 +1002,31 @@ impl Qwen4Engine {
     /// `LAYERS` (or `probe.layers`) layers. Returns the index of the `b.x`
     /// buffer holding the final X (H_mtp, P7).
     fn forward_body(&mut self, ctx: &ExecutionContext, pos0: usize, t: usize, mut probe: Option<&mut Probe>) -> Result<usize> {
-        let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, step, .. } = self;
         let layers = probe.as_ref().map_or(LAYERS, |p| p.layers);
-        step.set_chunk(stream, pos0, t)?;
-        let sp = &*step.dev;
-        let mut cur = 0;
-        embed_rows(ctx, &w.embed, &b.ids, t, &b.x[cur])?;
+        self.step.set_chunk(&self.stream, pos0, t)?;
+        embed_rows(ctx, &self.w.embed, &self.b.ids, t, &self.b.x[0])?;
         if let Some(p) = probe.as_deref_mut() {
-            (p.on_x)(None, pos0, &d2h(stream, &b.x[cur], t * RESID)?)?;
+            (p.on_x)(None, pos0, &d2h(&self.stream, &self.b.x[0], t * RESID)?)?;
         }
-        for (l, lw) in w.layers.iter().enumerate().take(layers) {
+        self.run_layers(ctx, pos0, t, 0..layers, 0, probe)
+    }
+
+    /// Layers `range` of a chunk on X in `b.x[cur]` (the device
+    /// `StepParams` must already describe the chunk). Returns the `b.x`
+    /// index holding the result. No host syncs unless `probe` is set
+    /// (graph-capturable at t = 1).
+    fn run_layers(
+        &mut self,
+        ctx: &ExecutionContext,
+        pos0: usize,
+        t: usize,
+        range: std::ops::Range<usize>,
+        mut cur: usize,
+        mut probe: Option<&mut Probe>,
+    ) -> Result<usize> {
+        let Self { cfg, w, engram, b, sc, gdn, qsa, ple, stream, step, .. } = self;
+        let sp = &*step.dev;
+        for (l, lw) in w.layers.iter().enumerate().skip(range.start).take(range.len()) {
             if l == PLE_LAYER {
                 let pw = lw.ple.as_ref().context("layer 1 has no PLE weights")?;
                 ple_block(ctx, pw, &b.x[cur], &b.x[cur ^ 1], &b.emb_fp8, engram.scale(), sp, t, ple, &sc.ple)?;
@@ -825,6 +1091,13 @@ impl Qwen4Engine {
         }
         self.sync()?;
         Ok(self.host.logits.as_slice())
+    }
+}
+
+impl Drop for Qwen4Engine {
+    fn drop(&mut self) {
+        // Graphs in flight use the buffers dropped after this.
+        let _ = self.stream.synchronize();
     }
 }
 

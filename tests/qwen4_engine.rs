@@ -19,12 +19,19 @@
 //!   Also the last row's logits vs `logits_last` (1538-token prompt),
 //!   through `logits()` and `feed_all_logits`.
 //!
+//! - `g4_graphs_match_eager`: decode through the CUDA graphs (N.1.3) vs
+//!   eager, bit for bit: logits and the device-selected token of 256 steps
+//!   from position 1,900 (crosses the QSA select-all regime at 2,051),
+//!   greedy then sampling (T 1, top-k 20, top-p 0.95, presence 1.5), with
+//!   every 7th fed token overridden (reruns the speculative `g0`).
+//!
 //! `GROUT_QWEN4_MODEL` (default the RadixArk dir) and `GROUT_QWEN4_REF`
 //! (default `/home/jason/src/hf_models/qwen4_ref`).
 
 use anyhow::{Result, anyhow, ensure};
 use grout::qwen4::Qwen4Engine;
 use grout::qwen4::config::{HC, HIDDEN, LAYERS, RESID, VOCAB};
+use grout::inkling::engine::SamplingParams;
 use grout::qwen4::engine::{Half, Probe};
 use safetensors::{Dtype, SafeTensors};
 use std::collections::HashMap;
@@ -295,5 +302,55 @@ fn g3_layerwise() -> Result<()> {
     let (_, _, kl_self) = logit_check("feed_all_logits vs logits()", &last, &e.logits()?);
     ok &= kl_self < 1e-4;
     ensure!(ok, "G3 / logits gate failed (see table)");
+    Ok(())
+}
+
+fn bits_hash(v: &[f32]) -> u64 {
+    v.iter().fold(0xcbf29ce484222325u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3))
+}
+
+#[test]
+#[ignore]
+fn g4_graphs_match_eager() -> Result<()> {
+    const START: usize = 1900;
+    const STEPS: usize = 256;
+    let mut e = load_engine(4096, 2048)?;
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/qwen4/engine.rs"))?;
+    let prompt: Vec<u32> = e.encode(&text)?.into_iter().take(START).collect();
+    ensure!(prompt.len() == START, "prompt too short");
+    let sampling = SamplingParams { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, seed: Some(7) };
+    // (logits hash, selected token, fed token) per step.
+    let run = |e: &mut Qwen4Engine, graphs: bool, forced: Option<&[(u64, u32, u32)]>| -> Result<(Vec<(u64, u32, u32)>, f64)> {
+        e.set_graphs(graphs)?;
+        e.set_sampling(None);
+        e.set_presence_penalty(0.0);
+        e.reset()?;
+        e.clear_generated();
+        e.feed(&prompt)?;
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+        for i in 0..STEPS {
+            if i == STEPS / 2 {
+                e.set_sampling(Some(sampling));
+                e.set_presence_penalty(1.5);
+            }
+            let h = bits_hash(&e.logits()?);
+            let tok = e.next_token()?;
+            let fed = match forced {
+                Some(f) => f[i].2,
+                None if i % 7 == 3 => (tok + 1) % VOCAB as u32,
+                None => tok,
+            };
+            out.push((h, tok, fed));
+            e.feed(&[fed])?;
+        }
+        Ok((out, t0.elapsed().as_secs_f64()))
+    };
+    let (eager, te) = run(&mut e, false, None)?;
+    let (graph, tg) = run(&mut e, true, Some(&eager))?;
+    println!("eager {te:.2}s, graphs {tg:.2}s for {STEPS} steps (with logits D2H each step)");
+    let bad: Vec<usize> = (0..STEPS).filter(|&i| eager[i].0 != graph[i].0 || eager[i].1 != graph[i].1).collect();
+    println!("mismatching steps: {} {:?}", bad.len(), &bad[..bad.len().min(16)]);
+    ensure!(bad.is_empty(), "graph decode differs from eager at {} of {STEPS} steps (first {})", bad.len(), bad[0]);
     Ok(())
 }
