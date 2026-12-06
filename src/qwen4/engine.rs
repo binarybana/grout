@@ -32,7 +32,7 @@ use super::gdn::{GdnScratch, GdnState, gdn_block, gdn_core};
 use super::hc::{HcScratch, hc_inject, hc_pre};
 use super::moe::{MoeScratch, moe_block, moe_block_hooked};
 use super::ple::{PleScratch, PleState, ple_block};
-use super::qsa::{QsaCache, QsaNorms, QsaScratch, Selection, qsa_block, qsa_core};
+use super::qsa::{QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_block, qsa_core};
 use super::sample::{self, Sampler, VOCAB_PAD};
 use super::simt::{self, SimtScratch};
 use super::weights::{self, Mixer, ModelWeights};
@@ -438,8 +438,15 @@ impl Qwen4Engine {
     /// chunks of up to `t_max` (rounded up to whole 16-row tiles). Fit
     /// check (PLAN_NEXT K.5): `MAX_SEQ_AUTO` takes the largest multiple of
     /// 16K that fits at `t_max`; an explicit `max_seq` that does not fit
-    /// halves the chunk down to 512, then fails with the numbers.
+    /// halves the chunk down to 512, then fails with the numbers. QSA cache
+    /// formats from `GROUT_QWEN4_KV` / `GROUT_QWEN4_INDEXER` (default f16 /
+    /// f16).
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
+        Self::load_with(model_dir, max_seq, t_max, QsaFormat::resolve(None, None)?)
+    }
+
+    /// `load` with explicit QSA cache formats (`--kv-dtype`, `--indexer-dtype`).
+    pub fn load_with(model_dir: &Path, max_seq: usize, t_max: usize, qsa_fmt: QsaFormat) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
         // The tokenizer (13 MB of JSON, ~0.3 s) parses on its own thread,
         // off the CUDA-init -> weight-stream critical path.
@@ -473,10 +480,10 @@ impl Qwen4Engine {
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
         let free = crate::inkling::dspark::device_free()? as usize;
         let cap = cfg.text.max_position_embeddings.max(AUTO_STEP);
-        let (max_seq, t_max) = fit(&cfg, max_seq, t_max, cap, free, reserve)?;
-        let need = need_bytes(&cfg, max_seq, t_max);
+        let (max_seq, t_max) = fit(&cfg, qsa_fmt, max_seq, t_max, cap, free, reserve)?;
+        let need = need_bytes(&cfg, qsa_fmt, max_seq, t_max);
         eprintln!(
-            "qwen4: fit: max_seq {max_seq}{}, chunk {t_max}{}: buffers {:.2} GiB (state+KV {:.2}), free {:.2} GiB, reserve {:.2}",
+            "qwen4: fit: max_seq {max_seq}{}, chunk {t_max}{}: buffers {:.2} GiB (state+KV {:.2}; QSA {qsa_fmt}), free {:.2} GiB, reserve {:.2}",
             if asked_seq == MAX_SEQ_AUTO { " (auto)" } else { "" },
             if t_max < asked_t { format!(" (stepped down from {asked_t})") } else { String::new() },
             gib(need.total()),
@@ -500,7 +507,7 @@ impl Qwen4Engine {
             simt::preload()?;
         }
         let gdn = (0..cfg.num_gdn()).map(|_| GdnState::new(&stream)).collect::<Result<_>>()?;
-        let qsa = (0..cfg.num_qsa()).map(|_| QsaCache::new(&stream, max_seq)).collect::<Result<_>>()?;
+        let qsa = (0..cfg.num_qsa()).map(|_| QsaCache::new(&stream, max_seq, qsa_fmt)).collect::<Result<_>>()?;
         let ple = PleState::new(&stream)?;
         let step = StepBuf::new(&stream)?;
         let sampler = Sampler::new(&stream)?;
@@ -563,6 +570,11 @@ impl Qwen4Engine {
     /// Prefill chunk (`t_max`) after the fit check.
     pub fn prefill_chunk(&self) -> usize {
         self.t_max
+    }
+
+    /// QSA cache formats (`load_with`).
+    pub fn qsa_format(&self) -> QsaFormat {
+        self.qsa.first().map(|c| c.fmt).unwrap_or_default()
     }
 
     /// Tokens currently in the caches.
@@ -1217,30 +1229,30 @@ impl Need {
     }
 }
 
-fn need_bytes(cfg: &Qwen4Config, max_seq: usize, t_max: usize) -> Need {
+fn need_bytes(cfg: &Qwen4Config, fmt: QsaFormat, max_seq: usize, t_max: usize) -> Need {
     Need {
         buffers: Buffers::bytes(t_max),
         scratch: Scratch::bytes(t_max, max_seq),
         state: cfg.num_gdn() * GdnState::bytes()
-            + cfg.num_qsa() * QsaCache::bytes(max_seq)
+            + cfg.num_qsa() * QsaCache::bytes(max_seq, fmt)
             + PleState::bytes()
             + StepBuf::bytes()
             + Sampler::bytes(),
     }
 }
 
-/// K.5: (`max_seq`, `t_max`) to allocate. `MAX_SEQ_AUTO`: the largest
+/// K.5: (`max_seq`, `t_max`) to allocate for QSA cache format `fmt`. `MAX_SEQ_AUTO`: the largest
 /// multiple of `AUTO_STEP` up to `cap` that fits at `t_max`; explicit:
 /// `t_max` halved down to `T_MIN` until it fits, else an error with the
 /// numbers.
-fn fit(cfg: &Qwen4Config, max_seq: usize, t_max: usize, cap: usize, free: usize, reserve: usize) -> Result<(usize, usize)> {
-    let fits = |ms: usize, tm: usize| need_bytes(cfg, ms, tm).total() + reserve <= free;
+fn fit(cfg: &Qwen4Config, fmt: QsaFormat, max_seq: usize, t_max: usize, cap: usize, free: usize, reserve: usize) -> Result<(usize, usize)> {
+    let fits = |ms: usize, tm: usize| need_bytes(cfg, fmt, ms, tm).total() + reserve <= free;
     if max_seq == MAX_SEQ_AUTO {
         let ms = (1..=cap / AUTO_STEP).rev().map(|k| k * AUTO_STEP).find(|&ms| fits(ms, t_max));
         return ms.map(|ms| (ms, t_max)).with_context(|| {
             format!(
                 "qwen4: not even {AUTO_STEP} tokens fit at chunk {t_max}: need {:.2} GiB + {:.2} reserve, {:.2} GiB free",
-                gib(need_bytes(cfg, AUTO_STEP, t_max).total()),
+                gib(need_bytes(cfg, fmt, AUTO_STEP, t_max).total()),
                 gib(reserve),
                 gib(free)
             )
@@ -1255,9 +1267,9 @@ fn fit(cfg: &Qwen4Config, max_seq: usize, t_max: usize, cap: usize, free: usize,
             anyhow::bail!(
                 "qwen4: max_seq {max_seq} needs {:.2} GiB + {:.2} reserve even at chunk {tm} ({:.2} GiB at chunk {t_max}), \
                  {:.2} GiB free; lower --max-seq-len or use `auto`",
-                gib(need_bytes(cfg, max_seq, tm).total()),
+                gib(need_bytes(cfg, fmt, max_seq, tm).total()),
                 gib(reserve),
-                gib(need_bytes(cfg, max_seq, t_max).total()),
+                gib(need_bytes(cfg, fmt, max_seq, t_max).total()),
                 gib(free)
             );
         }
@@ -1368,10 +1380,39 @@ mod tests {
     #[test]
     fn state_bytes_match_plan_budget() {
         let cfg = Qwen4Config::parse(include_str!("testdata/config.json")).unwrap();
-        let kv = cfg.num_qsa() * QsaCache::bytes(65_536);
+        let kv = cfg.num_qsa() * QsaCache::bytes(65_536, QsaFormat::default());
         assert!((gib(kv) - 1.29).abs() < 0.02, "{}", gib(kv));
         let st = cfg.num_gdn() * GdnState::bytes() + PleState::bytes();
         assert!((gib(st) - 0.13).abs() < 0.02, "{}", gib(st));
         assert_eq!(cfg.num_gdn() + cfg.num_qsa(), LAYERS);
+    }
+
+    /// Largest max_seq (multiple of 1024) passing `load_with`'s fit check
+    /// per QSA format, and what `--max-seq-len auto` picks, for
+    /// `QWEN4_FREE_GIB` = the "free" of a real load's log line (device free
+    /// after the weights) and t_max 2048.
+    #[test]
+    #[ignore]
+    fn max_context_per_format() {
+        let cfg = Qwen4Config::parse(include_str!("testdata/config.json")).unwrap();
+        let free = (std::env::var("QWEN4_FREE_GIB").map_or(8.0, |v| v.parse::<f64>().unwrap()) * (1u64 << 30) as f64) as usize;
+        let reserve = RESERVE_MB << 20;
+        let cap = cfg.text.max_position_embeddings.max(AUTO_STEP);
+        for (kv, ix) in [("f16", "f16"), ("int8", "f16"), ("nvfp4", "f16"), ("f16", "fp8"), ("nvfp4", "fp8")] {
+            let fmt = QsaFormat::resolve(Some(kv), Some(ix)).unwrap();
+            let fits = |m: usize| need_bytes(&cfg, fmt, m, T_MAX).total() + reserve <= free;
+            let mut m = 1024;
+            while fits(m + 1024) {
+                m += 1024;
+            }
+            let auto = fit(&cfg, fmt, MAX_SEQ_AUTO, T_MAX, cap, free, reserve).map_or(0, |r| r.0);
+            eprintln!(
+                "{fmt}: {} B/token/layer, max_seq {m} ({}K), auto {auto} ({}K) at {:.2} GiB free",
+                fmt.bytes_per_token(),
+                m / 1024,
+                auto / 1024,
+                gib(free)
+            );
+        }
     }
 }

@@ -449,3 +449,70 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   with them off), g4 graph == eager with K's fusions on and off, all qwen4 tests, lib 70. Not done: gdn.rs (A) and
   qsa.rs (B) — after their merges; perf not measured (quiet window). Tools: `~/.cache/grout-q4/tools/pdl_kernels.py`
   (prologue) and `pdl_launch.py` (launch wrapping) for those files.
+
+### B: QSA KV formats + N.6 decode selection (2026-12-06, changes `omwoszmy`, `lwxpnuzs`)
+- Formats (`QsaFormat`, `--kv-dtype f16|int8|nvfp4[:own]`, `--indexer-dtype f16|fp8`, env `GROUT_QWEN4_KV` /
+  `GROUT_QWEN4_INDEXER` for bench/kld/server; default f16). B/token/layer incl. pooled keys: f16 2112, int8 1120,
+  nvfp4 640, nvfp4+fp8 608 (K/V 2048 / 1056 / 576; pooled 64 f16 / 32 fp8). NVFP4 = vLLM `_store_qat_row` (16-value
+  blocks, e4m3 scale = amax/6, no global scale), int8 = Inkling's 64-channel rule, fp8 pooled = plain e4m3 RNE.
+  Write path bit-exact vs host (V bytes exact; K codes 0/262144 nvfp4, 4/524288 int8 = f64-vs-f32 RoPE midpoints).
+- `:own`: prefill chunks attend their own chunk's K/V from the quantized cache (vLLM); default (no `:own`) keeps an
+  exact f16 copy of the chunk (`QsaScratch::kvc`) and writes quantized. Decode/verify chunks (t <= 4) always read
+  their own K/V from the cache (`own_eff`; the ref's decode gate is `kvnvfp4own`), saving ~10 us/layer in attend.
+- KL, prefill chunk 2048, mean (vs emu ref | vs grout f16 c2048). Control = grout c512 vs c2048.
+  | 4K wt2 / code | f16 1.217e-2 / 9.10e-3 | nvfp4 1.339e-2 / 1.128e-2 (7.5e-3 / 5.7e-3) | nvfp4:own 2.35e-2 / 2.05e-2
+  (2.43e-2 / 1.94e-2) | int8 1.210e-2 / 9.18e-3 (5.3e-3 / 3.2e-3) | int8:own 1.174e-2 / 8.43e-3 | fp8 idx 1.186e-2 /
+  8.92e-3 (6.0e-3 / 3.1e-3) | control 1.22e-2 / 9.46e-3 |
+  | 16K wt2 / code | f16 1.206e-2 / 6.49e-3 | nvfp4 1.497e-2 / 1.099e-2 (1.38e-2 / 9.3e-3) | nvfp4:own 2.31e-2 /
+  1.64e-2 | int8 1.202e-2 / 6.60e-3 (9.9e-3 / 4.3e-3) | fp8 idx 1.207e-2 / 6.52e-3 | nvfp4+fp8 1.531e-2 | control
+  1.224e-2 (wt2) |
+  vs the ref agent's NVFP4-emulated refs: grout nvfp4 vs `kvnvfp4` 1.29e-2 (wt2 4K) / 1.02e-2 (code), grout nvfp4:own vs
+  `kvnvfp4own` 1.94e-2 / 1.80e-2 (f16 grout vs them: 2.37e-2 / 1.93e-2) = grout's NVFP4 matches the emulation about as
+  well as f16 matches f16. Gate (+5e-4 over f16 vs ref): int8 (both), fp8 indexer pass; nvfp4 fails (+1.2e-3..+4.5e-3
+  not-own, ~2x f16 with own) but not-own stays under the chunk control at 4K (7.5e-3 < 1.22e-2) and ~equal at 16K.
+  16K vs emulated refs: wt2 nvfp4 vs `kvnvfp4` 1.39e-2 (f16 vs it 1.56e-2), nvfp4:own vs `kvnvfp4own` 2.04e-2; code
+  9.2e-3 (f16 1.08e-2) / 1.46e-2. Code control (c512) 7.09e-3.
+  Decode (1024 steps after a 2048 prefill, 4K refs; decode reads its whole past incl. itself from the cache):
+  wt2 / code f16 vs emu 9.18e-3 / 6.32e-3, nvfp4 2.29e-2 / 1.57e-2, int8 1.05e-2 / 8.05e-3, fp8 idx 9.95e-3 / 6.87e-3;
+  vs `kvnvfp4own`: f16 2.28e-2 / 1.92e-2, nvfp4 2.04e-2 / 1.75e-2, nvfp4+fp8 1.99e-2 / 1.71e-2 (grout NVFP4 decode
+  matches the emulation better than f16 does).
+  64K grout-vs-grout (wikitext2, ref `qwen4_wt2_64k_grout_f16_c2048_k256`): c512 control 1.05e-2; int8 9.4e-3,
+  fp8 idx 9.9e-3, nvfp4 1.35e-2, nvfp4+fp8 1.37e-2, nvfp4:own 2.08e-2. Logs: ../hf_models/kld/results/qsa_kv/.
+- Max context (`engine::tests::max_context_per_format`, the load fit check incl. scratch + 768 MiB reserve, t_max
+  2048) at the measured 5.07 GiB free after weights (20.17 GiB weights; desktop holds 1.8 GiB): f16 150K, int8 284K,
+  nvfp4 497K, nvfp4+fp8 523K (f16+fp8 152K). Only depths <= 262K are exercised (decode top-k exact at 64K groups,
+  tg sweeps to 262K with nvfp4+fp8; f16 at 256K does not fit).
+- N.6 decode selection (t <= 4): `qsa_scores` (unchanged), then `qsa_topk_local` (grid rows x 2048-group chunks:
+  exact local top-512 + the chunk's 512th and r-th largest key, r = pow2 >= 1024/chunks) and `qsa_topk_merge` (one
+  CTA/row: lower bound L = max(max τ512, largest v with >= 512/r chunks' τr >= v), compacts candidates >= L in 2048
+  tiles, exact radix select, ordered output). Exact == host sort incl. ties / all-zero rows (multi-tile path) /
+  locality-skewed rows (`decode_topk_matches_host_sort`). Launch shapes depend on max_seq only. `GROUT_QWEN4_QSA_DTOPK=0`
+  = old single-CTA `qsa_topk`. Also: prep uses a 4-row tile and pool a 1-group tile for t <= 4.
+- Per-layer QSA decode kernels (nsys, T=1, random keys; before = `omwoszmy`): 128K f16 ~138 -> 48.5 us (prep 8.3->3.1,
+  pool 13.7->1.6, top-k ~95 -> local 10.0 + merge 12.8, scores 10.8, attend 8.2, merge 2.0); 256K f16 ~251 -> 63 us
+  (top-k ~200 -> 10 + 19.8; scores 18.3); 256K nvfp4+fp8 ~296 -> ~79 us (prep 30.8->6.5, attend 31->20.7).
+  Not at the 15 us/layer target: scores (10.8/18.3 us) and the two radix selects (8 serial 4-bit passes each,
+  ~8-10 us) are the floor of this design; next: fuse scores + local top-k (never write score rows), start the radix
+  at the common prefix of L and the max key, dequant-free NVFP4 attend (block-scaled mma) — attend is 8.2 us f16 vs
+  20.7 nvfp4 / 16.9 int8, the dequant is the cost (integer e2m1 assembly == hardware cvt speed).
+- tg128 at depth, nvfp4+fp8, `qwen4_bench --sweep`, ABBA new (`lwxpnuzs`) vs old (`omwoszmy`), eager: 32K 147-152
+  vs 132-139 t/s, 128K 144-154 vs 124-128, 256K 140-149 vs 108-111 (+34%): decode is now flat in depth. (An earlier
+  run under a CPU-saturating job on the host gave 50-70 t/s for both: decode is host-launch-bound when CPUs are busy.)
+  nsys at 128K: GPU kernel time ~5.8 ms/token, of which non-QSA ~4.8 ms (gemv_q8 2.8): the 200 t/s at 256K target
+  needs graphs plus non-QSA work, QSA is now ~0.6-0.8 ms/token at 256K.
+- Open: `ik_tail` ring for spec rollback not done; the depth test reuses one ExecutionContext (lease drift: use nsys
+  kernel times, not its wall numbers); (server flags: done in the lead's merge, below).
+- **Lead: merged B (qsa, `omwoszmy..lwxpnuzs`), 2026-12-06.** Conflicts only in engine.rs (load: B's `load_with(.., QsaFormat)` +
+  the K.5 fit check; `need_bytes` / `fit` now take the format, so `--max-seq-len auto` and the step-down follow it)
+  and this file. Server: `grout-server --kv-dtype` is now a string parsed per model (Inkling f16|int8, Qwen4
+  f16|int8|nvfp4[:own]), new `--indexer-dtype f16|fp8` (Qwen4; ignored with a log line for Inkling); QwenServeConfig /
+  QwenWorkerConfig carry `qsa_fmt`; `Qwen4Engine::qsa_format()`. CLI flags came with B. `max_context_per_format`
+  now uses `need_bytes` + `fit` and prints the `auto` pick: at 5.07 GiB free f16 160K, int8 304K, nvfp4 544K,
+  nvfp4+fp8 576K (cap = max_position_embeddings 1M); a server run at 6.00 GiB free took 736K with nvfp4+fp8 (warm,
+  graphs 13 + 529 nodes, 0.07 GiB free after warmup, greedy/sampled replies fine). Depths past 262K are untested
+  (B's tests stop at 64K groups). PDL on qsa.rs (all 8 kernels; norms / inv_freq untokened); `qsa_topk`'s local
+  `step` renamed `stride` (it shadowed the StepParams tensor: "cannot rebind a tensor after set_token").
+  Gates: all qwen4 tests incl. qsa ignored (g2 layer 3, timings), lib 70; g4 graph == eager (256 steps 1900 -> 2156)
+  for f16, nvfp4+fp8, int8:own+fp8, nvfp4 with PDL off; f16 KL dumps byte-identical to the pre-merge tip on wt2p codep
+  wt2d coded wt16p code16p wt16d code16d (dumps compared for all but codep/wt16p, whose numbers match); PDL on == off
+  byte-identical for f16 (coded, wt2p) and nvfp4 (coded). nvfp4 KL: wt2p 1.339e-2 (= B), coded 1.034e-2.

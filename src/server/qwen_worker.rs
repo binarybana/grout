@@ -37,6 +37,8 @@ pub struct QwenWorkerConfig {
     pub model_dir: PathBuf,
     pub max_seq: usize,
     pub prefill_chunk: usize,
+    /// QSA K/V and indexer-key formats (`--kv-dtype`, `--indexer-dtype`).
+    pub qsa_fmt: crate::qwen4::qsa::QsaFormat,
     /// Keep the caches between jobs (append-only resume).
     pub prefix_cache: bool,
     /// Prefill one length per kernel regime at startup.
@@ -119,7 +121,7 @@ pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<usize>>();
     std::thread::Builder::new().name("qwen4-engine".into()).spawn(move || {
         crate::qwen4::memlog::mark_start();
-        let loaded = Qwen4Engine::load(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk).and_then(|e| {
+        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, cfg.qsa_fmt).and_then(|e| {
             let tok = Arc::new(e.tokenizer().clone());
             let sp = QwenSpecial::from_tokenizer(&tok)?;
             Ok((e, tok, sp))
@@ -219,7 +221,7 @@ fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig) -> Result<()> {
     eprintln!("grout-server: warm in {:.1}s ({free:.2} GiB of device memory free)", t0.elapsed().as_secs_f64());
     let c = engine.config();
     let state = c.num_gdn() * crate::qwen4::gdn::GdnState::bytes()
-        + c.num_qsa() * crate::qwen4::qsa::QsaCache::bytes(engine.max_seq())
+        + c.num_qsa() * crate::qwen4::qsa::QsaCache::bytes(engine.max_seq(), engine.qsa_format())
         + crate::qwen4::ple::PleState::bytes();
     // The fit check may have changed both (`auto`, chunk step-down).
     let (t, ms) = (engine.prefill_chunk(), engine.max_seq());

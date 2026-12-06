@@ -45,12 +45,21 @@ struct Args {
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
-    /// Global-attention KV cache format: int8 (codes plus an f16 scale per
-    /// 64 values; about the accuracy of f16 on top of the Q8_0 weights) or
-    /// f16. Default: `GROUT_INKLING_KV` if set, else int8. Sliding-window
-    /// rings are always f16.
+    /// Global-attention KV cache format. Inkling: int8 (codes plus an f16
+    /// scale per 64 values; about the accuracy of f16 on top of the Q8_0
+    /// weights) or f16; default `GROUT_INKLING_KV` if set, else int8;
+    /// sliding-window rings are always f16. Qwen4 (QSA layers): f16, int8 or
+    /// nvfp4, optionally `:own` (the chunk's own rows also read back
+    /// quantized); default `GROUT_QWEN4_KV` if set, else f16. Per token and
+    /// QSA layer f16 2 KiB, int8 ~1 KiB, nvfp4 576 B, so `--max-seq-len auto`
+    /// reaches ~2x (int8) / ~3x (nvfp4) the f16 context.
     #[arg(long)]
-    kv_dtype: Option<KvDtype>,
+    kv_dtype: Option<String>,
+
+    /// Qwen4 pooled indexer keys: f16 or fp8 (e4m3). Default
+    /// `GROUT_QWEN4_INDEXER` if set, else f16.
+    #[arg(long)]
+    indexer_dtype: Option<String>,
 
     /// Prefill chunk size (tokens per forward pass; also sizes the activation
     /// buffers, about 2 GB at 4096). Default 4096 (Inkling), 2048 (Qwen4).
@@ -163,6 +172,9 @@ async fn main() -> Result<()> {
         seed: None,
     };
     let model_name = args.model_name.clone().unwrap_or_else(|| "inkling-2-mini".into());
+    if args.indexer_dtype.is_some() {
+        eprintln!("grout-server: --indexer-dtype is a Qwen4 option; ignored for Inkling");
+    }
     let max_seq_len = args.max_seq_len.filter(|&n| n != grout::qwen4::engine::MAX_SEQ_AUTO).unwrap_or(65536);
     let prefill_chunk = args.prefill_chunk.unwrap_or(4096);
 
@@ -171,7 +183,7 @@ async fn main() -> Result<()> {
             model_dir: args.model.clone(),
             max_seq: max_seq_len,
             prefill_chunk,
-            kv_dtype: KvDtype::resolve(args.kv_dtype)?,
+            kv_dtype: KvDtype::resolve(args.kv_dtype.as_deref().map(str::parse::<KvDtype>).transpose()?)?,
             mtp: MtpMode::from_flags(args.mtp, args.no_mtp),
             prefix_cache: !args.no_prefix_cache,
             deterministic: args.deterministic,
@@ -212,19 +224,21 @@ fn model_type(model_dir: &std::path::Path) -> Result<String> {
     Ok(v.get("model_type").and_then(|m| m.as_str()).unwrap_or("").to_string())
 }
 
-/// The Qwen4 server (`server::qwen_http`): text only, no draft head, f16 KV.
+/// The Qwen4 server (`server::qwen_http`): text only, no draft head; QSA cache format from `--kv-dtype` / `--indexer-dtype`.
 async fn run_qwen4(args: Args) -> Result<()> {
     use grout::qwen4::engine::{MAX_SEQ, T_MAX};
     use grout::server::qwen_http::{QwenServeConfig, SamplingOverrides, serve};
     anyhow::ensure!(!args.image, "--image is not supported for Qwen4 (text only)");
-    if args.mtp || args.kv_dtype.is_some() || args.deterministic {
-        eprintln!("grout-server: --mtp / --kv-dtype / --deterministic are Inkling options; ignored for Qwen4");
+    if args.mtp || args.deterministic {
+        eprintln!("grout-server: --mtp / --deterministic are Inkling options; ignored for Qwen4");
     }
+    let qsa_fmt = grout::qwen4::qsa::QsaFormat::resolve(args.kv_dtype.as_deref(), args.indexer_dtype.as_deref())?;
     serve(QwenServeConfig {
         addr: format!("{}:{}", args.host, args.port),
         model_name: args.model_name.clone().unwrap_or_else(|| "qwen4-35b-a3b".into()),
         max_seq: args.max_seq_len.unwrap_or(MAX_SEQ),
         prefill_chunk: args.prefill_chunk.unwrap_or(T_MAX),
+        qsa_fmt,
         prefix_cache: !args.no_prefix_cache,
         prefill_warmup: !args.skip_prefill_warmup,
         verbose: args.verbose,

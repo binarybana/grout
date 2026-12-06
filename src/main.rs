@@ -26,6 +26,17 @@ struct Args {
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
+    /// Qwen4 QSA K/V cache: f16, int8 or nvfp4, optionally `:own` (the
+    /// chunk's own rows also read back quantized). Default:
+    /// `GROUT_QWEN4_KV`, else f16.
+    #[arg(long)]
+    kv_dtype: Option<String>,
+
+    /// Qwen4 pooled indexer keys: f16 or fp8 (e4m3). Default:
+    /// `GROUT_QWEN4_INDEXER`, else f16.
+    #[arg(long)]
+    indexer_dtype: Option<String>,
+
     #[arg(long, default_value_t = false)]
     sample: bool,
 
@@ -185,7 +196,8 @@ fn run_inkling(args: &Args) -> Result<()> {
 fn run_qwen4(args: &Args) -> Result<()> {
     use grout::qwen4::engine::{MAX_SEQ, T_MAX};
     let max_seq = args.max_seq_len.unwrap_or(MAX_SEQ);
-    let mut engine = Qwen4Engine::load(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_MAX))?;
+    let fmt = grout::qwen4::qsa::QsaFormat::resolve(args.kv_dtype.as_deref(), args.indexer_dtype.as_deref())?;
+    let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_MAX), fmt)?;
     if args.sample {
         engine.set_sampling(Some(SamplingParams {
             temperature: args.temperature,

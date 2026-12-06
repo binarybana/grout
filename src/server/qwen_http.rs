@@ -636,6 +636,8 @@ pub struct QwenServeConfig {
     pub model_name: String,
     pub max_seq: usize,
     pub prefill_chunk: usize,
+    /// QSA K/V and indexer-key formats.
+    pub qsa_fmt: crate::qwen4::qsa::QsaFormat,
     pub prefix_cache: bool,
     pub prefill_warmup: bool,
     pub verbose: bool,
@@ -660,6 +662,7 @@ pub async fn serve(cfg: QwenServeConfig) -> Result<()> {
         model_dir: cfg.model_dir.clone(),
         max_seq: cfg.max_seq,
         prefill_chunk: cfg.prefill_chunk,
+        qsa_fmt: cfg.qsa_fmt,
         prefix_cache: cfg.prefix_cache,
         prefill_warmup: cfg.prefill_warmup,
     })?;

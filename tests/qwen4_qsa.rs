@@ -19,7 +19,7 @@ use grout::qwen4::config::{
     QSA_PROJ_ROWS, QSA_V0, rope_inv_freq,
 };
 use grout::qwen4::StepBuf;
-use grout::qwen4::qsa::{QsaCache, QsaNorms, QsaScratch, Selection, qsa_core, qsa_select, score_rows};
+use grout::qwen4::qsa::{KvFormat, QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_core, qsa_select, score_rows};
 use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::Instant;
@@ -212,6 +212,14 @@ impl Ref {
 
     /// Gated attention output of position p over `groups` + its tail.
     fn attend(&self, p: usize, groups: &[usize]) -> Vec<f64> {
+        self.attend_kv(p, groups, &|j, kh| {
+            (&self.k[(j * 2 + kh) * 256..][..256], &self.v[(j * 2 + kh) * 256..][..256])
+        })
+    }
+
+    /// `attend` with K / V rows of position j, kv head kh from `kv(j, kh)`.
+    #[allow(clippy::type_complexity)]
+    fn attend_kv<'a>(&self, p: usize, groups: &[usize], kv: &dyn Fn(usize, usize) -> (&'a [f64], &'a [f64])) -> Vec<f64> {
         let nv = (p + 1) / 4;
         let keys: Vec<usize> = groups.iter().flat_map(|&g| 4 * g..4 * g + 4).chain(4 * nv..=p).collect();
         let mut out = vec![0f64; QW];
@@ -220,13 +228,13 @@ impl Ref {
             let q = &self.q[(p * NUM_HEADS + h) * 256..][..256];
             let logits: Vec<f64> = keys
                 .iter()
-                .map(|&j| q.iter().zip(&self.k[(j * 2 + kh) * 256..][..256]).map(|(a, b)| a * b).sum::<f64>() / 16.0)
+                .map(|&j| q.iter().zip(kv(j, kh).0).map(|(a, b)| a * b).sum::<f64>() / 16.0)
                 .collect();
             let mx = logits.iter().cloned().fold(f64::MIN, f64::max);
             let w: Vec<f64> = logits.iter().map(|l| (l - mx).exp()).collect();
             let z: f64 = w.iter().sum();
             for d in 0..256 {
-                let o: f64 = keys.iter().zip(&w).map(|(&j, w)| w * self.v[(j * 2 + kh) * 256 + d]).sum::<f64>() / z;
+                let o: f64 = keys.iter().zip(&w).map(|(&j, w)| w * kv(j, kh).1[d]).sum::<f64>() / z;
                 let g = self.gate[p * QW + h * 256 + d];
                 out[h * 256 + d] = o / (1.0 + (-g).exp());
             }
@@ -257,9 +265,13 @@ struct ChunkOut {
 
 impl Gpu {
     fn new(s: &Arc<Stream>, d: &Data, t_max: usize, max_seq: usize) -> Result<Self> {
+        Self::with_fmt(s, d, t_max, max_seq, QsaFormat::default())
+    }
+
+    fn with_fmt(s: &Arc<Stream>, d: &Data, t_max: usize, max_seq: usize, fmt: QsaFormat) -> Result<Self> {
         Ok(Self {
             s: s.clone(),
-            cache: QsaCache::new(s, max_seq)?,
+            cache: QsaCache::new(s, max_seq, fmt)?,
             sc: QsaScratch::new(s, t_max, max_seq)?,
             norms: [
                 up(s, d.qn.clone(), &[HEAD_DIM])?,
@@ -314,12 +326,11 @@ impl Gpu {
     fn cache_bits(&self) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>, Vec<u32>)> {
         let (n, ms) = (self.cache.len, self.cache.max_seq());
         let bits = |v: Vec<f16>| v.into_iter().map(|x| x.to_bits()).collect::<Vec<u16>>();
-        let k = bits(down(&self.s, &self.cache.k)?);
-        let v = bits(down(&self.s, &self.cache.v)?);
-        let rows = |c: &[u16]| (0..2).flat_map(|h| c[h * ms * 256..][..n * 256].to_vec()).collect::<Vec<u16>>();
+        let kv = bits(down(&self.s, &self.cache.kv)?);
+        let rows = |w: usize| (0..2).flat_map(|h| kv[(w * 2 + h) * ms * 256..][..n * 256].to_vec()).collect::<Vec<u16>>();
         let pk = bits(down(&self.s, &self.cache.pooled)?)[..n / 4 * 128].to_vec();
         let tail = down(&self.s, &self.cache.ik_tail[self.cache.cur])?[..n % 4 * 128].iter().map(|x| x.to_bits()).collect();
-        Ok((rows(&k), rows(&v), pk, tail))
+        Ok((rows(0), rows(1), pk, tail))
     }
 }
 
@@ -439,7 +450,7 @@ fn rope_at_large_positions() -> Result<()> {
     s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
     drop(ctx);
     let invf = rope_inv_freq();
-    let kc = down(&s, &g.cache.k)?;
+    let kc = down(&s, &g.cache.kv)?;
     let pk = down(&s, &g.cache.pooled)?;
     let mut worst = 0f64;
     for i in 0..t {
@@ -858,7 +869,7 @@ fn g2_layer3_matches_reference() -> Result<()> {
     let Mixer::Qsa(w) = &lw.mixer else { anyhow::bail!("layer 3 is not QSA") };
     let t_max = 2048;
     let max_seq = n.next_multiple_of(1024);
-    let mut cache = QsaCache::new(&s, max_seq)?;
+    let mut cache = QsaCache::new(&s, max_seq, QsaFormat::default())?;
     let sc = QsaScratch::new(&s, t_max, max_seq)?;
     let y = up(&s, vec![0f32; t_max * HIDDEN], &[t_max, HIDDEN])?;
     let (mut y_all, mut sel_all, mut sparse_rows) = (vec![], vec![], vec![]);
@@ -898,6 +909,450 @@ fn g2_layer3_matches_reference() -> Result<()> {
     assert!(e <= 3e-3 && cos >= 0.9999);
     if total > 0 {
         assert!(agree as f64 >= 0.995 * total as f64);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- KV formats
+
+const E2M1: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+
+/// Value of an e4m3fn byte.
+fn e4m3_value(b: u8) -> f64 {
+    let s = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let e = ((b >> 3) & 0xf) as i32;
+    let m = (b & 7) as f64;
+    s * if e == 0 { m / 8.0 * 2f64.powi(-6) } else { (1.0 + m / 8.0) * 2f64.powi(e - 7) }
+}
+
+/// e4m3fn byte of `x`: round to nearest even, saturating at 448.
+fn e4m3_rne(x: f32) -> u8 {
+    let sign = if x.is_sign_negative() { 0x80 } else { 0 };
+    let a = x.abs() as f64;
+    let lo = (0..=0x7eu8).rev().find(|&b| e4m3_value(b) <= a).unwrap_or(0);
+    if lo == 0x7e {
+        return sign | lo;
+    }
+    let hi = lo + 1;
+    let (dl, dh) = (a - e4m3_value(lo), e4m3_value(hi) - a);
+    sign | if dl < dh || (dl == dh && lo % 2 == 0) { lo } else { hi }
+}
+
+/// vLLM `_store_qat_row` of 16 values: (4-bit codes, scale byte).
+fn nvfp4_host(x: &[f32]) -> ([u8; 16], u8) {
+    let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let s = (amax * (1.0f32 / 6.0f32)).clamp(2f32.powi(-9), 448.0);
+    let sb = e4m3_rne(s);
+    let sf = e4m3_value(sb) as f32;
+    let mut c = [0u8; 16];
+    for (i, &v) in x.iter().enumerate() {
+        let a = v.abs();
+        let n = (a > 0.25 * sf) as u8
+            + (a >= 0.75 * sf) as u8
+            + (a > 1.25 * sf) as u8
+            + (a >= 1.75 * sf) as u8
+            + (a > 2.5 * sf) as u8
+            + (a >= 3.5 * sf) as u8
+            + (a > 5.0 * sf) as u8;
+        c[i] = n | if v.is_sign_negative() { 8 } else { 0 };
+    }
+    (c, sb)
+}
+
+/// int8 rows of 64: (codes, f16 scale) as the kernel's exact rule.
+fn int8_host(x: &[f32]) -> (Vec<i8>, f16) {
+    let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let d16 = f16::from_f32(amax / 127.0);
+    let d = d16.to_f64();
+    let q = x.iter().map(|&v| if d > 0.0 { (v as f64 / d).round().clamp(-127.0, 127.0) as i8 } else { 0 }).collect();
+    (q, d16)
+}
+
+/// Dequantized `[4, n, 256]` K/V (block w*2 + kvh) of a quantized cache.
+fn dequant_cache(g: &Gpu) -> Result<Vec<f64>> {
+    let (n, ms) = (g.cache.len, g.cache.max_seq());
+    let mut out = vec![0f64; 4 * n * 256];
+    match g.cache.fmt.kv {
+        KvFormat::Int8 => {
+            let c = down(&g.s, &g.cache.kv8)?;
+            let d = down(&g.s, &g.cache.kv8s)?;
+            for b in 0..4 {
+                for p in 0..n {
+                    for i in 0..256 {
+                        out[(b * n + p) * 256 + i] =
+                            r16(c[(b * ms + p) * 256 + i] as f64 * d[(b * ms + p) * 4 + i / 64].to_f64());
+                    }
+                }
+            }
+        }
+        KvFormat::Nvfp4 => {
+            let c = down(&g.s, &g.cache.kv4)?;
+            let sc = down(&g.s, &g.cache.kv4s)?;
+            for b in 0..4 {
+                for p in 0..n {
+                    for i in 0..256 {
+                        let byte = c[(b * ms + p) * 128 + i / 2];
+                        let code = if i % 2 == 0 { byte & 15 } else { byte >> 4 };
+                        let mag = E2M1[(code & 7) as usize] * e4m3_value(sc[(b * ms + p) * 16 + i / 16]);
+                        out[(b * n + p) * 256 + i] = if code & 8 != 0 { -mag } else { mag };
+                    }
+                }
+            }
+        }
+        KvFormat::F16 => anyhow::bail!("not quantized"),
+    }
+    Ok(out)
+}
+
+fn fmt(kv: KvFormat, own: bool, indexer_fp8: bool) -> QsaFormat {
+    QsaFormat { kv, own, indexer_fp8 }
+}
+
+/// V rows (raw projection f32, written by `qsa_prep` without further
+/// arithmetic) with rounding-boundary cases; the cache bytes must equal a
+/// host encoding bit for bit. K (normed + roped on the GPU in f32) is
+/// checked against a host encoding of the host's K up to boundary flips.
+#[test]
+fn kv_quant_rounding_matches_exact_host() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let n = 1024;
+    let mut d = Data::new(n, 5, 1.0);
+    let noise = lcg(9, n * 512, 1.0);
+    for kv in [KvFormat::Nvfp4, KvFormat::Int8] {
+        let blk = if kv == KvFormat::Nvfp4 { 16 } else { 64 };
+        // V columns QSA_V0 .. QSA_V0 + 512 of every row, in blocks.
+        for p in 0..n {
+            for b in 0..512 / blk {
+                let gi = p * (512 / blk) + b;
+                let r = &noise[gi * blk % (n * 512 - blk)..][..blk];
+                let scale = 2f32.powi((gi % 48) as i32 - 30);
+                let x = &mut d.proj[p * PR + QSA_V0 + b * blk..][..blk];
+                match gi % 9 {
+                    0 if gi % 81 == 0 => x.iter_mut().for_each(|v| *v = 0.0),
+                    1 if gi % 27 == 1 => x.iter_mut().zip(r).for_each(|(v, &n)| *v = if n < 0.0 { -0.0 } else { 0.0 }),
+                    2..=5 => {
+                        // amax first, then values on the decision boundaries
+                        // of its scale (exact, -1 ulp, +1 ulp).
+                        let amax = scale * (1.0 + r[0].abs());
+                        x[0] = if r[1] < 0.0 { -amax } else { amax };
+                        let step = if kv == KvFormat::Nvfp4 {
+                            e4m3_value(e4m3_rne((amax * (1.0f32 / 6.0)).clamp(2f32.powi(-9), 448.0))) as f32
+                        } else {
+                            f16::from_f32(amax / 127.0).to_f32()
+                        };
+                        const MID: [f32; 7] = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0];
+                        for j in 1..blk {
+                            let m = if kv == KvFormat::Nvfp4 { MID[j % 7] } else { ((j as f32 * 3.97) % 126.0).floor() + 0.5 };
+                            let v = m * step;
+                            let v = match gi % 9 {
+                                _ if v == 0.0 => v,
+                                2 | 3 => v,
+                                4 => f32::from_bits(v.to_bits() - 1),
+                                _ => f32::from_bits(v.to_bits() + 1),
+                            };
+                            x[j] = if r[j] < 0.0 { -v } else { v };
+                        }
+                    }
+                    6 if kv == KvFormat::Nvfp4 => {
+                        // amax * (1/6) on an e4m3 rounding midpoint.
+                        let e = (gi % 14) as u8 + 9;
+                        let mid = ((e4m3_value(e) + e4m3_value(e + 1)) / 2.0) as f32;
+                        let mut amax = mid * 6.0;
+                        for k in -8i32..=8 {
+                            let a = f32::from_bits((mid * 6.0).to_bits().wrapping_add_signed(k));
+                            if a * (1.0f32 / 6.0) == mid {
+                                amax = a;
+                                break;
+                            }
+                        }
+                        x.iter_mut().zip(r).for_each(|(v, &n)| *v = n * amax * 0.9);
+                        x[gi % blk] = amax;
+                    }
+                    _ => x.iter_mut().zip(r).for_each(|(v, &n)| *v = n * scale),
+                }
+            }
+        }
+        for own in [true, false] {
+            let mut g = Gpu::with_fmt(&s, &d, n, n, fmt(kv, own, false))?;
+            g.run(&d, &[n], Selection::Auto)?;
+            let ms = g.cache.max_seq();
+            let r = Ref::new(&d, false);
+            // Host bytes of one 256-value row: (codes, scales) flattened.
+            let host_row = |x: &[f32]| -> (Vec<u8>, Vec<u8>) {
+                if kv == KvFormat::Nvfp4 {
+                    let (mut c, mut sc) = (vec![], vec![]);
+                    for b in x.chunks_exact(16) {
+                        let (q, sb) = nvfp4_host(b);
+                        c.extend((0..8).map(|i| q[2 * i] | (q[2 * i + 1] << 4)));
+                        sc.push(sb);
+                    }
+                    (c, sc)
+                } else {
+                    let (mut c, mut sc) = (vec![], vec![]);
+                    for b in x.chunks_exact(64) {
+                        let (q, d16) = int8_host(b);
+                        c.extend(q.iter().map(|&v| v as u8));
+                        sc.extend(d16.to_bits().to_le_bytes());
+                    }
+                    (c, sc)
+                }
+            };
+            let (codes, scales): (Vec<u8>, Vec<u8>) = if kv == KvFormat::Nvfp4 {
+                (down(&s, &g.cache.kv4)?, down(&s, &g.cache.kv4s)?)
+            } else {
+                (
+                    down(&s, &g.cache.kv8)?.iter().map(|&v| v as u8).collect(),
+                    down(&s, &g.cache.kv8s)?.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect(),
+                )
+            };
+            let (cw, sw) = if kv == KvFormat::Nvfp4 { (128, 16) } else { (256, 8) };
+            let (mut kbad, mut ktot) = (0usize, 0usize);
+            for p in 0..n {
+                for kh in 0..2 {
+                    let vin = &d.proj[p * PR + QSA_V0 + kh * 256..][..256];
+                    let kin: Vec<f32> = r.k[(p * 2 + kh) * 256..][..256].iter().map(|&x| x as f32).collect();
+                    for (w, x) in [(0usize, &kin[..]), (1, vin)] {
+                        let row = (w * 2 + kh) * ms + p;
+                        let (hc, hs) = host_row(x);
+                        let (gc, gs) = (&codes[row * cw..][..cw], &scales[row * sw..][..sw]);
+                        if w == 1 {
+                            assert_eq!(gs, hs.as_slice(), "{kv:?} own={own}: V scales of row {p} head {kh}");
+                            assert_eq!(gc, hc.as_slice(), "{kv:?} own={own}: V codes of row {p} head {kh}");
+                        } else {
+                            ktot += cw;
+                            kbad += gc.iter().zip(&hc).filter(|(a, b)| a != b).count();
+                        }
+                    }
+                }
+            }
+            eprintln!("{kv:?} own={own}: V bytes exact; K code bytes differing from a host encoding of f64 K: {kbad}/{ktot}");
+            assert!((kbad as f64) < 2e-3 * ktot as f64);
+        }
+    }
+    Ok(())
+}
+
+/// Quantized caches end to end (sparse regime, 2048 + 752 rows, then 40
+/// T=1 decode steps): the selection equals the f16 cache's (the indexer
+/// does not read K/V); outputs match host attention over the dequantized
+/// cache bytes (`own`) or, for `own == false`, over exact keys of the
+/// query's own chunk and dequantized earlier keys.
+#[test]
+fn quantized_kv_attention_matches_host() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let d = Data::new(2840, 33, 2.0);
+    let r = Ref::new(&d, false);
+    let r16k = Ref::new(&d, true);
+    let chunks: Vec<usize> = [2048, 752].into_iter().chain(std::iter::repeat_n(1, 40)).collect();
+    let run = |f: QsaFormat| -> Result<(Gpu, ChunkOut)> {
+        let mut g = Gpu::with_fmt(&s, &d, 2048, 4096, f)?;
+        let mut o = g.run(&d, &chunks[..2], Selection::Auto)?;
+        g.sc = QsaScratch::new(&s, 16, 4096)?;
+        g.t_max = 16;
+        let od = g.run(&d, &chunks[2..], Selection::Auto)?;
+        o.o.extend(od.o);
+        o.sel.extend(od.sel);
+        Ok((g, o))
+    };
+    let (_, base) = run(QsaFormat::default())?;
+    for (kv, own) in [(KvFormat::Nvfp4, true), (KvFormat::Nvfp4, false), (KvFormat::Int8, true), (KvFormat::Int8, false)] {
+        let (g, o) = run(fmt(kv, own, false))?;
+        assert!(o.sel == base.sel, "{kv:?}: selection differs from the f16 cache's");
+        let dq = dequant_cache(&g)?;
+        let n = g.cache.len;
+        // Chunk start of position p for the exact own-chunk copy: prefill
+        // chunks only (decode steps, t <= 4, read their own K/V from the cache).
+        let start = |p: usize| if p < 2048 { 0 } else if p < 2800 { 2048 } else { usize::MAX };
+        let check: Vec<usize> = (2048..2800).step_by(9).chain(2795..2840).collect();
+        let e = check_rows(&o.o, &check, |p| {
+            let cs = if own { usize::MAX } else { start(p) };
+            r.attend_kv(p, &sel_row(&o.sel, p), &|j, kh| {
+                if j >= cs {
+                    (&r16k.k[(j * 2 + kh) * 256..][..256], &r16k.v[(j * 2 + kh) * 256..][..256])
+                } else {
+                    (&dq[(kh * n + j) * 256..][..256], &dq[((2 + kh) * n + j) * 256..][..256])
+                }
+            })
+        });
+        let eb = rel_l2(
+            &o.o[2048 * QW..].iter().map(|&x| x as f64).collect::<Vec<_>>(),
+            &base.o[2048 * QW..].iter().map(|&x| x as f64).collect::<Vec<_>>(),
+        );
+        eprintln!("{kv:?} own={own}: outputs vs host over the cache's values rel-L2 {e:.2e}; vs f16 cache {eb:.2e}");
+        assert!(e < 1e-3, "rel-L2 {e}");
+    }
+    Ok(())
+}
+
+/// fp8 (e4m3) pooled indexer keys: bytes are the RNE e4m3 of the pooled key
+/// (vs the host's f64 key: equal except near rounding midpoints); the
+/// selection equals a host top-k of f16 iq × the GPU's e4m3 keys up to near
+/// ties; outputs match host attention over the GPU selection.
+#[test]
+fn fp8_pooled_keys_and_selection() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let d = Data::new(2800, 31, 2.0);
+    let mut g = Gpu::with_fmt(&s, &d, 2048, 4096, fmt(KvFormat::F16, true, true))?;
+    let out = g.run(&d, &[2048, 752], Selection::Auto)?;
+    let r = Ref::new(&d, false);
+    let mut r8 = Ref::new(&d, true);
+    let pk8 = down(&s, &g.cache.pooled8)?;
+    let ng = d.n / 4;
+    let mut bad = 0;
+    for i in 0..ng * 128 {
+        let want = e4m3_rne(r.pk[i] as f32);
+        if pk8[i] != want {
+            // Only a value within 1e-4 (relative) of a rounding midpoint may differ.
+            let (a, b) = (e4m3_value(pk8[i]), e4m3_value(want));
+            let mid = (a + b) / 2.0;
+            assert!((r.pk[i] - mid).abs() <= 1e-4 * mid.abs().max(1e-3), "pooled[{i}] {} vs host {}", a, r.pk[i]);
+            bad += 1;
+        }
+    }
+    eprintln!("fp8 pooled keys: {bad}/{} bytes differ from the f64 host (midpoint flips)", ng * 128);
+    r8.pk = pk8[..ng * 128].iter().map(|&b| e4m3_value(b)).collect();
+    let rows: Vec<usize> = (2048..2800).collect();
+    let stats: Vec<(usize, f64)> = rows.par_iter().map(|&p| sel_vs_host(&sel_row(&out.sel, p), &r8.scores(p))).collect();
+    let (mis, worst) = stats.iter().fold((0, 0f64), |a, s| (a.0 + s.0, a.1.max(s.1)));
+    eprintln!("fp8 selection vs host over the e4m3 keys: {mis} groups differ (worst gap {worst:.1e})");
+    assert!(worst < 1e-5);
+    let check: Vec<usize> = rows.iter().cloned().step_by(5).collect();
+    let e = check_rows(&out.o, &check, |p| r.attend(p, &sel_row(&out.sel, p)));
+    eprintln!("fp8 indexer outputs vs host over the GPU selection: rel-L2 {e:.2e}");
+    assert!(e < 1e-3);
+    Ok(())
+}
+
+/// Decode (T=1) `qsa_core` at depth: random pooled keys / K/V, the cache
+/// length set to `depth` (no fill). Wall time of 200 back-to-back calls per
+/// config (launch-bound below ~30 µs); run under nsys for kernel times.
+/// `QSA_DEPTHS` (comma list, default 32768,131072,262144).
+#[test]
+#[ignore]
+fn qsa_decode_depth_timings() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let depths: Vec<usize> = std::env::var("QSA_DEPTHS")
+        .unwrap_or("32768,131072,262144".into())
+        .split(',')
+        .map(|x| x.parse().unwrap())
+        .collect();
+    let d = Data::new(16, 93, 1.5);
+    for &depth in &depths {
+        let max_seq = depth + 64;
+        // QSA_FMTS: ';'-separated "kv,indexer" pairs (default f16 and nvfp4:own+fp8).
+        let fmts: Vec<QsaFormat> = std::env::var("QSA_FMTS").map_or_else(
+            |_| vec![QsaFormat::default(), fmt(KvFormat::Nvfp4, true, true)],
+            |v| {
+                v.split(';')
+                    .map(|p| {
+                        let (kv, ix) = p.split_once(',').unwrap_or((p, "f16"));
+                        QsaFormat::resolve(Some(kv), Some(ix)).unwrap()
+                    })
+                    .collect()
+            },
+        );
+        for f in fmts {
+            let mut g = Gpu::with_fmt(&s, &d, 16, max_seq, f)?;
+            let groups = max_seq.div_ceil(4);
+            let pk = lcg(5, groups * 128, 1.0);
+            if f.indexer_fp8 {
+                g.cache.pooled8 = up(&s, pk.iter().map(|&x| e4m3_rne(x)).collect(), &[groups, 128])?;
+            } else {
+                g.cache.pooled = up(&s, pk.iter().map(|&x| f16::from_f32(x)).collect(), &[groups, 128])?;
+            }
+            g.load_rows(&d, 0, 1)?;
+            let sp = StepBuf::temp(&s, depth, 1)?;
+            let ctx = ExecutionContext::new(s.clone());
+            let norms = QsaNorms { q: &g.norms[0], k: &g.norms[1], iq: &g.norms[2], ik: &g.norms[3] };
+            let mut wall = vec![];
+            for rep in 0..3 {
+                let n = if rep == 0 { 5 } else { 200 };
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                let t0 = Instant::now();
+                for _ in 0..n {
+                    g.cache.len = depth;
+                    qsa_core(&ctx, &norms, &sp.dev, depth, 1, &mut g.cache, &g.sc, Selection::Auto)?;
+                }
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                wall.push(t0.elapsed().as_secs_f64() * 1e6 / n as f64);
+            }
+            eprintln!("decode T=1 @{depth} ({f}): {:.1} / {:.1} us per call (200 back to back)", wall[1], wall[2]);
+        }
+    }
+    Ok(())
+}
+
+/// Decode / verify selection (t <= 4: `qsa_topk_local` + `qsa_topk_merge`)
+/// at 16K and 64K visible groups against a host sort of the GPU's own
+/// scores (ties to the lowest id): random keys, 40 distinct keys (ties at
+/// the threshold), all-zero scores (every candidate survives: the merge's
+/// multi-tile path), and short rows (≤ 512 groups select all).
+#[test]
+fn decode_topk_matches_host_sort() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let d = Data::new(1, 1, 1.0);
+    for (max_seq, t) in [(65536usize, 4usize), (262_144, 1), (65536, 3)] {
+        let groups = max_seq / IDX_RATIO;
+        let pos0 = max_seq - t;
+        let mut g = Gpu::new(&s, &d, 16, max_seq)?;
+        for case in 0..4 {
+            let mut pk = lcg(800 + case, groups * 128, 1.0);
+            if case == 3 {
+                // Locality: scores grow with the group id (hot recent chunks).
+                for gi in 0..groups {
+                    let f = 0.25 + 3.0 * (gi as f32 / groups as f32).powi(4);
+                    pk[gi * 128..][..128].iter_mut().for_each(|x| *x *= f);
+                }
+            }
+            if case == 1 {
+                for gi in 0..groups {
+                    let src = (gi * 7919) % 40;
+                    let row: Vec<f32> = pk[src * 128..][..128].to_vec();
+                    pk[gi * 128..][..128].copy_from_slice(&row);
+                }
+            }
+            if case == 2 {
+                for gi in 0..groups {
+                    for c in 0..128 {
+                        pk[gi * 128 + c] = if c >= 64 { -0.5 } else { 0.0 };
+                    }
+                }
+            }
+            let iq: Vec<f32> = if case == 2 {
+                (0..16 * 512).map(|i| if i % 128 >= 64 { 0.5 } else { 0.0 }).collect()
+            } else {
+                lcg(900 + case, 16 * 512, 1.0)
+            };
+            g.cache.pooled = up(&s, pk.iter().map(|&x| f16::from_f32(x)).collect(), &[groups, 128])?;
+            g.sc.iq = up(&s, iq.iter().map(|&x| f16::from_f32(x)).collect(), &[16, 512])?;
+            let ctx = ExecutionContext::new(s.clone());
+            let sp = StepBuf::temp(&g.s, pos0, t)?;
+            qsa_select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
+            s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+            drop(ctx);
+            let sel = down(&s, &g.sc.sel)?;
+            let sc = down(&s, &g.sc.scores)?;
+            for r in 0..t {
+                let nv = (pos0 + r + 1) / 4;
+                let row = &sc[r * groups..][..nv];
+                let mut ids: Vec<usize> = (0..nv).collect();
+                ids.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+                ids.truncate(KQ);
+                ids.sort();
+                let got: Vec<usize> = sel[r * KQ..][..KQ].iter().map(|&x| x as usize).collect();
+                assert_eq!(got, ids, "max_seq {max_seq} case {case} row {r}: decode top-k differs from the host sort");
+            }
+            eprintln!("decode top-k max_seq {max_seq} t {t} case {case}: exact");
+        }
+        // Short context: <= 512 visible groups select all of them.
+        let sp = StepBuf::temp(&g.s, 1000, 1)?;
+        let ctx = ExecutionContext::new(s.clone());
+        qsa_select(&ctx, &sp.dev, 1000, 1, &g.cache, &g.sc)?;
+        s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+        drop(ctx);
+        let sel = down(&s, &g.sc.sel)?;
+        let want: Vec<i32> = (0..KQ as i32).map(|x| if x < 250 { x } else { -1 }).collect();
+        assert_eq!(&sel[..KQ], want.as_slice());
     }
     Ok(())
 }
