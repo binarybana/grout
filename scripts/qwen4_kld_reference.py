@@ -21,6 +21,8 @@ KL(P_ref || Q) = sum_{j in top-k} p_j (log p_j - log q_j) + p_rest (log p_rest -
 `--emulate q8,f16 --weights radixark` is the correctness reference (G4); `--weights bf16` the quality reference
 (G5). `--score-against REF` scores this run against an earlier dump in Python (attribution of each rounding).
 `--dump-x FILE` also writes the layerwise residuals X.{l} at 64 sampled + the last 64 positions (G3).
+`--kv nvfp4[:own]` / `--gdn-state bf16|f32-recurrent` emulate the planned NVFP4 K/V cache and bf16 GDN state (see
+qwen4_reference.py); the references are `kld/qwen4_*_emu_{kvnvfp4,kvnvfp4own,gdnbf16}_k256.safetensors`.
 
     systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 -- flock /tmp/ram.lock \
       uv run scripts/qwen4_kld_reference.py --weights radixark --emulate q8,f16 \
@@ -75,13 +77,16 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--weights", choices=["bf16", "radixark"], default="radixark")
     p.add_argument("--model", type=Path)
-    p.add_argument("--emulate", default="", help="q8[:gdn,qsa,hc,shared,head],f16 (see qwen4_reference.py)")
+    p.add_argument("--emulate", default="", help="q8[:gdn,qsa,hc,shared,head,mtp],f16 (see qwen4_reference.py)")
     p.add_argument("--text-file", required=True)
     p.add_argument("--tokens", type=int, default=4096)
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--topk", type=int, default=256)
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--qsa-impl", choices=["auto", "hf", "chunked"], default="auto")
+    p.add_argument("--kv", default="f16", help="QSA K/V format: f16 | nvfp4 (earlier chunks) | nvfp4:own (all)")
+    p.add_argument("--kv-chunk", type=int, default=2048, help="prefill chunk for --kv nvfp4")
+    p.add_argument("--gdn-state", default="f32", help="GDN state: f32 (chunked) | f32-recurrent | bf16")
     p.add_argument("--out", type=Path)
     p.add_argument("--score-against", type=Path)
     p.add_argument("--dump-x", type=Path)
@@ -89,11 +94,13 @@ def main() -> None:
     if not args.out and not args.score_against:
         p.error("give --out and/or --score-against")
 
-    ref = ref_mod.Reference(args.weights, args.model, args.emulate, args.threads, args.qsa_impl)
+    ref = ref_mod.Reference(args.weights, args.model, args.emulate, args.threads, args.qsa_impl,
+                           kv=args.kv, kv_chunk=args.kv_chunk, gdn_state=args.gdn_state)
     ids = ref_mod.tokenizer_for(ref.dir).encode(open(args.text_file, encoding="utf-8").read(), add_special_tokens=False).ids
     ids = ids[args.offset : args.offset + args.tokens]
     T = len(ids)
-    print(f"{T} tokens, top-{args.topk}, weights {args.weights}, emulate {ref.emu}", flush=True)
+    print(f"{T} tokens, top-{args.topk}, weights {args.weights}, emulate {ref.emu}, kv {ref.kv}, gdn state {ref.gdn_state}",
+          flush=True)
     against = None
     if args.score_against:
         against = load_file(str(args.score_against))
@@ -134,6 +141,7 @@ def main() -> None:
         report(torch.cat(kls), torch.cat(agrees), next_lp[: max(n - 1, 0)], against["next_logprob"][: max(n - 1, 0)])
     meta = {"weights": args.weights, "emulate": str(ref.emu), "text_file": str(args.text_file), "offset": str(args.offset),
             "tokens": str(T), "topk": str(k), "generator": "scripts/qwen4_kld_reference.py",
+            "kv": str(ref.kv), "gdn_state": ref.gdn_state,
             "range_stats": json.dumps(ref.stats)}
     qsa = {l: v for l, v in ref.stats.items() if "v_absmax" in v}
     print("QSA K/V absmax per layer: " + ", ".join(f"{l}: {v['k_absmax']:.1f}/{v['v_absmax']:.1f}" for l, v in qsa.items()))
