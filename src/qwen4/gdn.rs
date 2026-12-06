@@ -254,6 +254,14 @@ pub mod qwen4_gdn_kernels {
 
 pub use qwen4_gdn_kernels::{gdn_out, gdn_prep, gdn_scan};
 
+/// Chunked-WY prefill scan (`gdn_wy.rs`).
+#[path = "gdn_wy.rs"]
+pub mod wy;
+
+/// Slot / position rings for speculative verify (`gdn_ring.rs`).
+#[path = "gdn_ring.rs"]
+pub mod ring;
+
 /// v columns per `gdn_scan` CTA (grid 32 × 128 / `SCAN_BV`).
 pub const SCAN_BV: usize = 32;
 
@@ -301,6 +309,8 @@ pub struct GdnScratch {
     /// Scan output `[t_max, GDN_Z]` f32, gated-normed into `o16`.
     pub o: D<f32>,
     pub o16: D<f16>,
+    /// Chunked-WY scratch (`wy`).
+    pub wy: wy::WyScratch,
 }
 
 impl GdnScratch {
@@ -313,13 +323,16 @@ impl GdnScratch {
             g: a.zeros(&[t_max, GDN_V_HEADS])?,
             o: a.zeros(&[t_max, GDN_Z])?,
             o16: a.zeros(&[t_max, GDN_Z])?,
+            wy: wy::WyScratch::new(&mut a, t_max)?,
         };
         debug_assert_eq!(a.bytes, Self::bytes(t_max, max_seq));
         Ok(s)
     }
 
     pub fn bytes(t_max: usize, _max_seq: usize) -> usize {
-        nbytes::<f32>(t_max * (GDN_PROJ_ROWS + GDN_QKV + 2 * GDN_V_HEADS + GDN_Z)) + nbytes::<f16>(t_max * GDN_Z)
+        nbytes::<f32>(t_max * (GDN_PROJ_ROWS + GDN_QKV + 2 * GDN_V_HEADS + GDN_Z))
+            + nbytes::<f16>(t_max * GDN_Z)
+            + wy::WyScratch::bytes(t_max)
     }
 }
 
@@ -381,6 +394,31 @@ pub fn gdn_core(
     st: &mut GdnState,
     sc: &GdnScratch,
 ) -> Result<()> {
+    gdn_core_mode(ctx, w, proj, sp, t, st, sc, ScanMode::Auto)
+}
+
+/// Which recurrence `gdn_core_mode` runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanMode {
+    /// WY for `t >= wy::wy_min_t()` (env, default 128) when it fits, else scan.
+    Auto,
+    /// Sequential `gdn_scan` (the reference).
+    Scan,
+    /// Chunked WY (falls back to the scan if `t` doesn't fit 64-row chunks).
+    Wy,
+}
+
+/// `gdn_core` with an explicit scan choice.
+pub fn gdn_core_mode(
+    ctx: &ExecutionContext,
+    w: GdnCoreWeights<'_>,
+    proj: &Tensor<f32>,
+    sp: &Tensor<i32>,
+    t: usize,
+    st: &mut GdnState,
+    sc: &GdnScratch,
+    mode: ScanMode,
+) -> Result<()> {
     if t == 0 {
         return Ok(());
     }
@@ -388,6 +426,14 @@ pub fn gdn_core(
     ensure!(t <= t_max && t <= proj.shape()[0] as usize, "gdn: chunk of {t} rows > scratch {t_max}");
     let (cur, nxt) = (st.cur, st.cur ^ 1);
     let nqkv = GDN_QKV / GDN_DK;
+    // Token-blocked prep / out (`wy::tb_ok`) from 16 rows; decode-sized
+    // chunks keep the one-row kernels (2.3 + 1.3 µs vs 5.0 + 2.5 µs at t = 1).
+    // Their l2 / gated norms sum in another order than the one-row kernels'
+    // (q / k a few f32 ulp apart; `g1_chunk_split`).
+    let tb = wy::tb_ok(sc, t) && t >= wy::TB;
+    if tb {
+        wy::prep_tb(ctx, w, proj, sp, t, &st.conv[cur], &st.conv[nxt], sc)?;
+    } else {
     unsafe {
         gdn_prep(
             &*sc.qkv,
@@ -413,12 +459,39 @@ pub fn gdn_core(
         .execute(ctx)
     }
     .map_err(kerr("gdn_prep"))?;
+    }
+    let use_wy = match mode {
+        ScanMode::Auto => t >= wy::wy_min_t(),
+        ScanMode::Scan => false,
+        ScanMode::Wy => true,
+    } && wy::wy_fits(sc, t);
+    if use_wy {
+        wy::gdn_wy_scan(ctx, sc, &st.s[cur], &st.s[nxt], t)?;
+    } else {
+        scan(ctx, sc, sp, &st.s[cur], &st.s[nxt])?;
+    }
+    if tb {
+        wy::out_tb(ctx, w, proj, sp, t, sc)?;
+    } else {
+    unsafe {
+        gdn_out(&*sc.o16, &*sc.o, proj, w.norm, (GDN_Z0 / GDN_DV) as i32, RMS_EPS)
+            .grid((t as u32, GDN_V_HEADS as u32, 1))
+            .execute(ctx)
+    }
+    .map_err(kerr("gdn_out"))?;
+    }
+    st.cur = nxt;
+    Ok(())
+}
+
+/// The sequential `gdn_scan` launch.
+fn scan(ctx: &ExecutionContext, sc: &GdnScratch, sp: &Tensor<i32>, s_old: &Tensor<f32>, s_new: &Tensor<f32>) -> Result<()> {
     let nvc = GDN_DV / SCAN_BV;
     unsafe {
         gdn_scan(
             &*sc.o,
-            &*st.s[nxt],
-            &*st.s[cur],
+            s_new,
+            s_old,
             &*sc.qkv,
             &*sc.beta,
             &*sc.g,
@@ -432,12 +505,5 @@ pub fn gdn_core(
         .execute(ctx)
     }
     .map_err(kerr("gdn_scan"))?;
-    unsafe {
-        gdn_out(&*sc.o16, &*sc.o, proj, w.norm, (GDN_Z0 / GDN_DV) as i32, RMS_EPS)
-            .grid((t as u32, GDN_V_HEADS as u32, 1))
-            .execute(ctx)
-    }
-    .map_err(kerr("gdn_out"))?;
-    st.cur = nxt;
     Ok(())
 }

@@ -588,3 +588,58 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   mtp_code1536_emu_xnvfp4 reproduce M1's numbers exactly (step-1 top-1 99.94%, KL 1.47e-6, acceptance exact
   0.844/0.568/0.342, share 0.844/0.568/0.370, hot -2.1 pt). jit_seed.json regenerated (59 entries; the server does
   not load MTP, so qwen4_mtp_kernels are not seeded).
+
+### A: chunked-WY GDN prefill + verify rings (2026-12-06, change `myyrpkyz` on `vqrtwopn`)
+- **Where the 85 ms/chunk went** (nsys, T=2048, per layer): `gdn_prep` 1.21 ms (one-row CTAs, ~140 GB/s),
+  `gdn_scan` 1.17 ms, `gdn_out` 0.41 ms. New 16-row token-blocked `gdn_prep_tb` / `gdn_out_tb` (`gdn_wy.rs`, aligned
+  lag tiles via row-offset views of `proj`, occupancy 2): 0.15 + 0.08 ms. They run for t >= 16 only: at t = 1 they
+  cost 5.0 + 2.5 µs vs 2.3 + 1.3 µs, so decode keeps the one-row kernels (`GROUT_QWEN4_GDN_TB=0` = all one-row).
+- **WY scan** (`gdn_wy_scan`, Auto for t >= 128 = the bench crossover, `GROUT_QWEN4_GDN_WY=0` opt-out,
+  `GROUT_QWEN4_GDN_WY_MIN`, `ScanMode` / `gdn_core_mode` for tests): per 64-row chunk and v-head `gdn_wy_chunk`
+  builds A = β(KKᵀ)⊙e^{G_i−G_j} (strict lower), (I+A)⁻¹ by forward substitution on the four 16×16 diagonal blocks +
+  two block merges, w = Inv(βe^G⊙K), u = Inv(β⊙V); `gdn_wy_state<32>` (32×4 CTAs, sequential over chunks) does
+  h_c = S, Δ = u − wS, S = e^{G_63}S + (e^{G_63−G}⊙K)ᵀΔ; `gdn_wy_out<64>` (parallel) o = (e^G⊙Q)h + (QKᵀ⊙M)Δ. All
+  matmuls f16 hi/lo 3-term MMA (k fixed scale 4096, others dynamic). g clamped at −80 and split hi/lo (multiple of
+  2^-10 + rest) so the prefix sums don't lose ulp(|G|) (S error 2e-5 → 2e-7 at large decays). Sub-batches of 1024
+  rows (`GROUT_QWEN4_GDN_WY_SUB`) cap scratch at ~83 MiB. Per-kernel compile options via
+  `GROUT_QWEN4_GDN_OPT_<CHUNK|STATE|WOUT|PREP_TB|OUT_TB>=occ[,warps]`.
+- **Timing** (`bench_core`, core only, wall incl. sync; scan = sequential scan + TB prep/out): t=128 0.100 / 0.099
+  ms, 512 0.342 / 0.265, 1024 0.681 / 0.479, 2048 1.408 / 0.960 (lead's all-one-row path: 2.8 ms). nsys at 2048:
+  prep_tb 157 µs, chunk 2×147, state 2×87, wy_out 2×129, out_tb 76 µs. Far from the ≤ 0.5 ms target: the chunk
+  kernel is latency-bound (512 CTAs at 255 regs, 1 CTA/SM, ~50 µs each; one v-head per CTA beat two heads sharing
+  KKᵀ), and the design moves ~430 MB/layer at f32 (w, u, Δ, h). Next: fuse wy_out into the state kernel's
+  neighbourhood or store h/Δ as f16 pairs only where precision allows; bf16 w/u fail the 1e-5 S gate.
+- **Full prefill** (`qwen4_bench -p 2048,8192 -n 0 -r 5`, d0, two rounds, load avg 19-31 from other agents, so
+  ±5-10%): lead-equivalent (`GROUT_QWEN4_GDN_WY=0 GROUT_QWEN4_GDN_TB=0`) pp2048 5,456 / 5,521, pp8192 5,820 / 5,888;
+  TB only (`WY=0`) 6,885 / 6,490, 7,251 / 5,773; default (TB + WY) **6,775 / 7,106, 7,487 / 7,587** t/s, i.e.
+  ~373 → ~295 ms per 2048 chunk (−78 ms; the GDN core alone went 30 × 2.8 → 30 × 0.96 ms = −55 ms, the rest is noise
+  or L2 effects). An earlier contended run gave scan 11.5K / WY 15.5K pp2048 — compare only within a run.
+- **Gates.** G1 (`tests/qwen4_gdn.rs`): WY vs f64 at t ∈ {1, 2, 17, 63, 64, 65, 200, 1000, 2048} o 3.6e-7, S
+  2.4e-7, o16 2.1e-4 (scan: 1.9e-7 / 2.0e-7); WY splits vs whole o 1.0e-7, S 1.3e-7; 16K tokens WY vs scan S 1.0e-6,
+  o 8.7e-7; edge decay/beta pass. G2 real weights L0/L2 (T=1538 incl. 64 decode steps): scan and WY both rel-L2
+  2.43e-4 / 2.66e-4, cos 1.0000000; WY vs scan y 7.5e-6 / 1.7e-5. Full model (`qwen4_kld`, 4K, emu refs): KL(scan
+  c2048 ‖ WY c2048) wt2 1.189e-2 / code 8.37e-3 ≤ control KL(scan c2048 ‖ scan c512) 1.263e-2 / 9.95e-3; vs emu ref
+  scan 1.138e-2 / 8.92e-3, WY 1.106e-2 / 9.29e-3 (lead's pre-TB build 1.217e-2 / 9.10e-3: routing chaos).
+  Forced routing (`qwen4_numerics --tokens 2048 --gdn-a scan --gdn-b wy --force-b a`, wt2): KL(A ‖ B) 4.40e-4,
+  top-1 99.02% vs control scan c2048 ‖ scan c512 4.69e-4 / 99.32% (NUMERICS grouped bound 1e-3).
+- **`g1_chunk_split_bit_identical` → `g1_chunk_split`:** with TB prep/out for t >= 16 and the one-row kernels
+  below, the q/k l2-norm reductions sum in another order: q/k differ by ≤ 3 f32 ulp in split pieces < 16 rows,
+  o16 by 1 f16 ulp in 3 of 8M values. v, S and conv stay bit-identical; the test now asserts that plus the ulp
+  bounds. (TB at every length would keep bit-identity but costs +3.9 µs/layer at decode.) With WY on (Auto), prefill
+  splits were never bit-identical anyway (WY vs scan rounding ~1e-7).
+- **Verify rings (`gdn_ring.rs`, Task 2).** `GdnRing { s: [slots·32, 128, 128], conv: [19, 8192] }`, slots = max
+  rows + 1 (MTP k=3: 5 slots = 10 MiB/layer; 16-row n-gram: 17 = 34 MiB/layer, 1 GiB over 30 layers). Both rings
+  are indexed by `StepParams.pos0` only: the state after p tokens is slot p % slots, conv input of position p is row
+  p % 19; `gdn_core_ring` / `gdn_block_ring` (`gdn_prep_ring` + `gdn_scan_ring<32>` storing S after every row +
+  `gdn_out`) read pos0/t from `sp` and write slots pos0+1..pos0+t and conv rows pos0..pos0+t−1 (rejected rows are
+  overwritten before use). **Commit = `pos0 += accepted` (and `count`) — `gdn_slot` / `conv_len` (words 4/5) are
+  not needed;** plain decode through the rings needs no parity (one graph). `ring_load` / `ring_store` convert
+  from/to `GdnState` at host-known pos0 (stream-ordered dtod copies). Gate `g1_ring_verify`: random rounds of t ≤ 4
+  and ≤ 16 rows with random accept counts and garbage rejected rows, 263 accepted rows each: o16, final S and conv
+  bit-identical to one-token plain steps. Not wired into the engine (Phase S lead): it needs one `GdnRing` per GDN
+  layer, `ring_load` after each prefill, `ring_store` before the next prefill.
+- Pitfalls: cuTile const-generic inference breaks when helper generics share names with `mma`'s M/N/K or each other,
+  or with tuple-returning generic helpers (use unique names, single returns); `scan_sum` inside a dynamic `for` makes
+  tileiras exit 5 with no message (use a masked reduce); `cargo build --features benchmarks --tests` builds test
+  binaries under a different hash than `cargo test --no-run` (I ran a stale binary once).
+

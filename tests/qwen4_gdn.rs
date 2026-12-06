@@ -2,7 +2,8 @@
 //!
 //! G1 (synthetic): `gdn_core` (conv + silu + l2norm + beta/g → scan →
 //! gated norm) for T ∈ {1, 2, 63, 64, 65, 1000, 2048}, starting from zero and
-//! from a random carried state; chunk splitting bit-identical to one call;
+//! from a random carried state; chunk splitting vs one call; the WY path
+//! (`g1_wy_*`) and the speculative-verify rings (`g1_ring_verify`);
 //! decay to zero (g → −∞) and beta ∈ {0, 1}. `gdn_block` end to end (with
 //! Q8_0 projections through `dense::linear_q8`).
 //!
@@ -19,7 +20,7 @@ use cutile::cuda_core::{Context, Stream};
 use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use grout::qwen4::config::{GDN_PROJ_ROWS, GDN_QKV, GDN_V_HEADS, GDN_Z, HIDDEN};
 use grout::qwen4::StepBuf;
-use grout::qwen4::gdn::{GdnCoreWeights, GdnScratch, GdnState, gdn_block, gdn_core};
+use grout::qwen4::gdn::{GdnCoreWeights, GdnScratch, GdnState, ScanMode, gdn_block, gdn_core_mode};
 use grout::qwen4::weights::GdnWeights;
 use grout::qwen4::{Q8Weight, rows_view};
 use rayon::prelude::*;
@@ -282,10 +283,10 @@ impl Rig {
         Ok(())
     }
 
-    fn core(&mut self, w: &DevW, proj: &Tensor<f32>, t: usize) -> Result<()> {
+    fn core(&mut self, w: &DevW, proj: &Tensor<f32>, t: usize, mode: ScanMode) -> Result<()> {
         let ctx = ExecutionContext::new(self.s.clone());
         let sp = StepBuf::temp(&self.s, 0, t)?;
-        gdn_core(&ctx, w.core(), proj, &sp.dev, t, &mut self.st, &self.sc)?;
+        gdn_core_mode(&ctx, w.core(), proj, &sp.dev, t, &mut self.st, &self.sc, mode)?;
         self.s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         Ok(())
     }
@@ -303,9 +304,18 @@ fn round_state(h: &HostGdn) -> HostGdn {
 
 /// Runs one chunk on device and host, checks every output; returns the
 /// worst (o16, S) rel-L2.
-fn check_chunk(rig: &mut Rig, dw: &DevW, hw: &HostW, host: &mut HostGdn, proj: &[f32], t: usize, tag: &str) -> Result<(f64, f64)> {
+fn check_chunk(
+    rig: &mut Rig,
+    dw: &DevW,
+    hw: &HostW,
+    host: &mut HostGdn,
+    proj: &[f32],
+    t: usize,
+    tag: &str,
+    mode: ScanMode,
+) -> Result<(f64, f64)> {
     let pd = up(&rig.s, proj.to_vec(), &[t, GDN_PROJ_ROWS])?;
-    rig.core(dw, &pd, t)?;
+    rig.core(dw, &pd, t, mode)?;
     let want = host.run(hw, proj, t);
     let n = |cols: usize| t * cols;
     let qkv = down(&rig.s, &rig.sc.qkv)?;
@@ -349,14 +359,24 @@ fn check_chunk(rig: &mut Rig, dw: &DevW, hw: &HostW, host: &mut HostGdn, proj: &
 /// length on top of a random carried state (S and conv history).
 #[test]
 fn g1_lengths() -> Result<()> {
+    lengths(ScanMode::Scan, &[1, 2, 63, 64, 65, 1000, 2048])
+}
+
+/// The chunked-WY path at every length (incl. partial and single-row chunks).
+#[test]
+fn g1_wy_lengths() -> Result<()> {
+    lengths(ScanMode::Wy, &[1, 2, 17, 63, 64, 65, 200, 1000, 2048])
+}
+
+fn lengths(mode: ScanMode, lens: &[usize]) -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let mut rig = Rig::new(s)?;
     let hw = HostW::random(7);
     let dw = DevW::new(&rig.s, &hw)?;
-    for (i, &t) in [1usize, 2, 63, 64, 65, 1000, 2048].iter().enumerate() {
+    for (i, &t) in lens.iter().enumerate() {
         rig.st.reset(&rig.s)?;
         let mut host = HostGdn::zero();
-        check_chunk(&mut rig, &dw, &hw, &mut host, &rand_proj(100 + i as u32, t), t, "zero ")?;
+        check_chunk(&mut rig, &dw, &hw, &mut host, &rand_proj(100 + i as u32, t), t, "zero ", mode)?;
         // Random carried state.
         let mut host = HostGdn {
             s: lcg(200 + i as u32, NV * SH, 0.5).iter().map(|&x| x as f64).collect(),
@@ -364,15 +384,18 @@ fn g1_lengths() -> Result<()> {
         };
         rig.load_state(&host)?;
         host = round_state(&host);
-        check_chunk(&mut rig, &dw, &hw, &mut host, &rand_proj(400 + i as u32, t), t, "carry")?;
+        check_chunk(&mut rig, &dw, &hw, &mut host, &rand_proj(400 + i as u32, t), t, "carry", mode)?;
     }
     Ok(())
 }
 
 /// G1: a 2048-token sequence as one call vs split 1 + 7 + 56 + 1 + 1 + 64 +
-/// 127 + 1 + 1000 + 790: outputs, S and conv history bit-identical.
+/// 127 + 1 + 1000 + 790 on the sequential scan: S, conv history and v
+/// bit-identical; q / k within a few f32 ulp and o16 within 1 f16 ulp (pieces
+/// under 16 rows use the one-row prep / out kernels, whose norm reductions
+/// sum in another order).
 #[test]
-fn g1_chunk_split_bit_identical() -> Result<()> {
+fn g1_chunk_split() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let mut rig = Rig::new(s)?;
     let hw = HostW::random(11);
@@ -381,30 +404,142 @@ fn g1_chunk_split_bit_identical() -> Result<()> {
     let proj = rand_proj(500, total);
     let pd = up(&rig.s, proj.clone(), &[total, GDN_PROJ_ROWS])?;
     rig.st.reset(&rig.s)?;
-    rig.core(&dw, &pd, total)?;
+    rig.core(&dw, &pd, total, ScanMode::Scan)?;
     let whole_o16: Vec<f32> = down16(&rig.s, &rig.sc.o16)?[..total * GDN_Z].to_vec();
+    let whole_qkv: Vec<f32> = down(&rig.s, &rig.sc.qkv)?[..total * GDN_QKV].to_vec();
+    let whole_o: Vec<f32> = down(&rig.s, &rig.sc.o)?[..total * GDN_Z].to_vec();
     let (whole_s, whole_conv) = rig.state()?;
 
     let splits = [1usize, 7, 56, 1, 1, 64, 127, 1, 1000, 790];
     assert_eq!(splits.iter().sum::<usize>(), total);
     rig.st.reset(&rig.s)?;
     let mut o16 = Vec::new();
+    let (mut qkv, mut o) = (Vec::new(), Vec::new());
     let mut r0 = 0;
     for &n in &splits {
         // SAFETY: `pd` outlives the view.
         let view = unsafe { rows_view(&pd, r0, n) };
-        rig.core(&dw, &view, n)?;
+        rig.core(&dw, &view, n, ScanMode::Scan)?;
         o16.extend_from_slice(&down16(&rig.s, &rig.sc.o16)?[..n * GDN_Z]);
+        qkv.extend_from_slice(&down(&rig.s, &rig.sc.qkv)?[..n * GDN_QKV]);
+        o.extend_from_slice(&down(&rig.s, &rig.sc.o)?[..n * GDN_Z]);
         r0 += n;
     }
     let (split_s, split_conv) = rig.state()?;
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     let o_diff = whole_o16.iter().zip(&o16).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
     let s_diff = whole_s.iter().zip(&split_s).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-    println!("split vs whole: o16 {o_diff} differing values, S {s_diff}, conv equal {}", whole_conv == split_conv);
-    assert!(bits(&whole_o16) == bits(&o16), "o16 differs in {o_diff} values");
+    let nd = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    println!(
+        "split vs whole: qkv {} o {} o16 {o_diff} differing values, S {s_diff}, conv equal {}",
+        nd(&whole_qkv, &qkv),
+        nd(&whole_o, &o),
+        whole_conv == split_conv
+    );
+    // Pieces under 16 rows take the one-row prep / out kernels, the rest
+    // the 16-row ones; their q / k l2-norm reductions (and the gated norm's)
+    // sum in a different order, so q / k differ by a few f32 ulp in those
+    // rows. S, conv history and v stay bit-identical; o16 within 1 f16 ulp.
+    let ulp32 = |a: &[f32], b: &[f32]| {
+        a.iter().zip(b).map(|(x, y)| (x.to_bits() as i64 - y.to_bits() as i64).abs()).max().unwrap_or(0)
+    };
+    let ulp16 = whole_o16
+        .iter()
+        .zip(&o16)
+        .map(|(a, b)| (f16::from_f32(*a).to_bits() as i32 - f16::from_f32(*b).to_bits() as i32).abs())
+        .max()
+        .unwrap_or(0);
+    let uq = ulp32(&whole_qkv, &qkv);
+    println!("  max ulp: qkv {uq} (f32), o {} (f32), o16 {ulp16} (f16); o rel-L2 {:.2e}", ulp32(&whole_o, &o), {
+        let w: Vec<f64> = whole_o.iter().map(|&x| x as f64).collect();
+        rel_l2(&o, &w)
+    });
+    let v_diff = (0..total)
+        .flat_map(|r| (GDN_QKV / 2..GDN_QKV).map(move |c| r * GDN_QKV + c))
+        .filter(|&i| whole_qkv[i].to_bits() != qkv[i].to_bits())
+        .count();
+    assert!(v_diff == 0, "v differs in {v_diff} values");
+    assert!(uq <= 8 && ulp16 <= 1, "qkv {uq} ulp, o16 {ulp16} ulp");
     assert!(bits(&whole_s) == bits(&split_s), "S differs in {s_diff} values");
     assert!(bits(&whole_conv) == bits(&split_conv), "conv state differs");
+    Ok(())
+}
+
+/// G1, WY: a 2048-token sequence as one WY call vs split 1 + 7 + 56 + 1 + 1 +
+/// 64 + 127 + 1 + 1000 + 790, once with every piece on the WY path and once
+/// in `Auto` (short pieces on the scan): `o` and S within 1e-5 rel-L2 of the
+/// one-shot run, conv history exact.
+#[test]
+fn g1_wy_chunk_split() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let mut rig = Rig::new(s)?;
+    let hw = HostW::random(11);
+    let dw = DevW::new(&rig.s, &hw)?;
+    let total = 2048;
+    let proj = rand_proj(500, total);
+    let pd = up(&rig.s, proj.clone(), &[total, GDN_PROJ_ROWS])?;
+    rig.st.reset(&rig.s)?;
+    rig.core(&dw, &pd, total, ScanMode::Wy)?;
+    let whole_o: Vec<f64> = down(&rig.s, &rig.sc.o)?[..total * GDN_Z].iter().map(|&x| x as f64).collect();
+    let (whole_s, whole_conv) = rig.state()?;
+    let whole_s: Vec<f64> = whole_s.iter().map(|&x| x as f64).collect();
+    let splits = [1usize, 7, 56, 1, 1, 64, 127, 1, 1000, 790];
+    for mode in [ScanMode::Wy, ScanMode::Auto] {
+        rig.st.reset(&rig.s)?;
+        let mut o = Vec::new();
+        let mut r0 = 0;
+        for &n in &splits {
+            // SAFETY: `pd` outlives the view.
+            let view = unsafe { rows_view(&pd, r0, n) };
+            rig.core(&dw, &view, n, mode)?;
+            o.extend_from_slice(&down(&rig.s, &rig.sc.o)?[..n * GDN_Z]);
+            r0 += n;
+        }
+        let (split_s, split_conv) = rig.state()?;
+        let e_o = rel_l2(&o, &whole_o);
+        let e_s = rel_l2(&split_s, &whole_s);
+        println!("WY split ({mode:?}) vs WY whole: o {e_o:.2e} S {e_s:.2e}");
+        assert!(e_o <= 1e-5 && e_s <= 1e-5, "{mode:?}: o {e_o:e} S {e_s:e}");
+        assert!(split_conv == whole_conv, "conv state differs");
+    }
+    Ok(())
+}
+
+/// WY vs the sequential scan over 8 chained 2048-row chunks (16K tokens)
+/// with slow decays (A_log small, `a` biased low) so the state carries far:
+/// per-chunk `o` and the final S within 1e-5.
+#[test]
+fn g1_wy_long_vs_scan() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let mut a = Rig::new(s.clone())?;
+    let mut b = Rig::new(s.clone())?;
+    let mut hw = HostW::random(23);
+    hw.a_log.iter_mut().for_each(|x| *x = (*x - 2.0).min(0.5));
+    let dw = DevW::new(&s, &hw)?;
+    a.st.reset(&s)?;
+    b.st.reset(&s)?;
+    let mut worst = 0f64;
+    for k in 0..8u32 {
+        let mut proj = rand_proj(1100 + k, T_MAX);
+        for r in 0..T_MAX {
+            proj[r * GDN_PROJ_ROWS + 12320..][..NV].iter_mut().for_each(|x| *x = *x * 0.5 - 4.0);
+        }
+        let pd = up(&s, proj, &[T_MAX, GDN_PROJ_ROWS])?;
+        a.core(&dw, &pd, T_MAX, ScanMode::Scan)?;
+        b.core(&dw, &pd, T_MAX, ScanMode::Wy)?;
+        let oa: Vec<f64> = down(&s, &a.sc.o)?.iter().map(|&x| x as f64).collect();
+        let ob = down(&s, &b.sc.o)?;
+        let e = rel_l2(&ob, &oa);
+        worst = worst.max(e);
+        println!("chunk {k}: o WY vs scan {e:.2e}");
+    }
+    let (sa, _) = a.state()?;
+    let (sb, _) = b.state()?;
+    let sa: Vec<f64> = sa.iter().map(|&x| x as f64).collect();
+    let e_s = rel_l2(&sb, &sa);
+    let n_s: f64 = sa.iter().map(|x| x * x).sum::<f64>().sqrt();
+    println!("16K tokens: S WY vs scan {e_s:.2e} (|S| {n_s:.1}), worst o {worst:.2e}");
+    assert!(worst <= 1e-5 && e_s <= 1e-5, "o {worst:e} S {e_s:e}");
     Ok(())
 }
 
@@ -414,6 +549,15 @@ fn g1_chunk_split_bit_identical() -> Result<()> {
 /// chunks with a random carried state.
 #[test]
 fn g1_edge_decay_beta() -> Result<()> {
+    edge_decay_beta(ScanMode::Scan)
+}
+
+#[test]
+fn g1_wy_edge_decay_beta() -> Result<()> {
+    edge_decay_beta(ScanMode::Wy)
+}
+
+fn edge_decay_beta(mode: ScanMode) -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let mut rig = Rig::new(s)?;
     let mut hw = HostW::random(13);
@@ -447,7 +591,7 @@ fn g1_edge_decay_beta() -> Result<()> {
                 }
             }
         }
-        check_chunk(&mut rig, &dw, &hw, &mut host, &proj, t, "edge ")?;
+        check_chunk(&mut rig, &dw, &hw, &mut host, &proj, t, "edge ", mode)?;
     }
     // Heads with g = −inf and beta = 0 must end with S == 0 exactly.
     let (s_dev, _) = rig.state()?;
@@ -531,16 +675,95 @@ fn bench_core() -> Result<()> {
     let hw = HostW::random(19);
     let dw = DevW::new(&s, &hw)?;
     let pd = up(&s, rand_proj(1000, T_MAX), &[T_MAX, GDN_PROJ_ROWS])?;
-    for (t, reps) in [(1usize, 200usize), (2048, 10)] {
-        rig.core(&dw, &pd, t)?; // JIT + warm
-        let mut times = Vec::new();
-        for _ in 0..reps {
-            let t0 = Instant::now();
-            rig.core(&dw, &pd, t)?;
-            times.push(t0.elapsed().as_secs_f64() * 1e3);
+    // `GDN_BENCH_T=2048` / `GDN_BENCH_MODES=wy` narrow the sweep.
+    let ts: Vec<usize> = std::env::var("GDN_BENCH_T")
+        .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or_else(|_| vec![1, 16, 64, 128, 512, 2048]);
+    let modes: Vec<ScanMode> = match std::env::var("GDN_BENCH_MODES").as_deref() {
+        Ok("wy") => vec![ScanMode::Wy],
+        Ok("scan") => vec![ScanMode::Scan],
+        _ => vec![ScanMode::Scan, ScanMode::Wy],
+    };
+    for t in ts {
+        let reps = if t >= 512 { 20 } else { 100 };
+        for &mode in &modes {
+            rig.core(&dw, &pd, t, mode)?; // JIT + warm
+            let mut times = Vec::new();
+            for _ in 0..reps {
+                let t0 = Instant::now();
+                rig.core(&dw, &pd, t, mode)?;
+                times.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("gdn_core {mode:?} t={t}: median {:.3} ms (min {:.3})", times[reps / 2], times[0]);
         }
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        println!("gdn_core t={t}: median {:.3} ms (min {:.3})", times[reps / 2], times[0]);
+    }
+    Ok(())
+}
+
+/// Ring path (`gdn::ring`, speculative verify): rounds of `t` rows of which
+/// the first `a` are the true sequence and the rest garbage, then `pos0 +=
+/// a`. Accepted rows' o16 and the final state / conv history must be
+/// bit-identical to the plain path fed only the true rows (one-token
+/// steps). Also covers a load at an arbitrary position and the store back.
+#[test]
+fn g1_ring_verify() -> Result<()> {
+    use grout::qwen4::gdn::ring::{GdnRing, gdn_core_ring, ring_load, ring_store};
+    let Some(s) = gpu() else { return Ok(()) };
+    let hw = HostW::random(21);
+    let dw = DevW::new(&s, &hw)?;
+    for max_rows in [4usize, 16] {
+        let total = 300;
+        let pre = 37;
+        let truth = rand_proj(700 + max_rows as u32, total);
+        let mut reference = Rig::new(s.clone())?;
+        let ringed = Rig::new(s.clone())?;
+        let ring = GdnRing::new(&s, max_rows)?;
+        ring.reset(&s)?;
+        // Prefill `pre` rows on the plain path, then hand the state over.
+        let pd = up(&s, truth[..pre * GDN_PROJ_ROWS].to_vec(), &[pre, GDN_PROJ_ROWS])?;
+        reference.core(&dw, &pd, pre, ScanMode::Scan)?;
+        ring_load(&s, &reference.st, &ring, pre)?;
+        let mut pos0 = pre;
+        let mut rng = 12345u32;
+        let mut next = |n: usize| {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (rng >> 8) as usize % n
+        };
+        let (mut rounds, mut rows_checked, mut o_diff) = (0, 0, 0usize);
+        while pos0 < total {
+            let t = 1 + next(max_rows);
+            let a = (1 + next(t)).min(total - pos0);
+            let mut rows = truth[pos0 * GDN_PROJ_ROWS..(pos0 + a) * GDN_PROJ_ROWS].to_vec();
+            rows.extend(rand_proj(9000 + rounds, t - a));
+            let pd = up(&s, rows, &[t, GDN_PROJ_ROWS])?;
+            let ctx = ExecutionContext::new(s.clone());
+            let sp = StepBuf::temp(&s, pos0, t)?;
+            gdn_core_ring(&ctx, dw.core(), &pd, &sp.dev, t, &ring, &ringed.sc)?;
+            s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+            drop(ctx);
+            let got = down16(&s, &ringed.sc.o16)?;
+            for r in 0..a {
+                let one = up(&s, truth[(pos0 + r) * GDN_PROJ_ROWS..][..GDN_PROJ_ROWS].to_vec(), &[1, GDN_PROJ_ROWS])?;
+                reference.core(&dw, &one, 1, ScanMode::Scan)?;
+                let want = down16(&s, &reference.sc.o16)?;
+                o_diff += (0..GDN_Z).filter(|&i| want[i].to_bits() != got[r * GDN_Z + i].to_bits()).count();
+                rows_checked += 1;
+            }
+            pos0 += a;
+            rounds += 1;
+        }
+        // Store the ring into a fresh state and compare.
+        ring_store(&s, &ring, &ringed.st, pos0)?;
+        s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+        let (ws, wc) = reference.state()?;
+        let (gs, gc) = ringed.state()?;
+        let s_diff = ws.iter().zip(&gs).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let c_diff = wc.iter().zip(&gc).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        println!(
+            "ring max_rows {max_rows}: {rounds} rounds, {rows_checked} rows: o16 {o_diff} differing, S {s_diff}, conv {c_diff}"
+        );
+        assert!(o_diff == 0 && s_diff == 0 && c_diff == 0, "ring path not bit-identical");
     }
     Ok(())
 }
@@ -562,7 +785,8 @@ fn st_f32(v: &safetensors::tensor::TensorView<'_>) -> Vec<f32> {
 /// reference's op dumps (`src/qwen4/REFERENCE.md` in the reference
 /// workspace): `f16(attn.m)` → `gdn_block` (real `dense::linear_q8`) → y vs
 /// `attn.y_m16`, gate rel-L2 ≤ 3e-3 and cosine ≥ 0.9999. One prefill chunk
-/// of T − 64 rows plus 64 single-token decode steps.
+/// of T − 64 rows plus 64 single-token decode steps, with the prefill on the
+/// sequential scan and on the chunked WY path (also compared to each other).
 ///
 /// `GROUT_QWEN4_MODEL` = the RadixArk checkpoint dir, `GROUT_QWEN4_REF` = an
 /// op-dump dir (`.../qwen4_ref/ops_wt1538_emu`) or its parent (then
@@ -598,40 +822,51 @@ fn g2_layers_0_2() -> Result<()> {
 
         let md = up(&s, m16, &[t, HIDDEN])?;
         let yd = up(&s, vec![0f32; T_MAX * HIDDEN], &[T_MAX, HIDDEN])?;
-        let mut rig = Rig::new(s.clone())?;
-        let mut y = Vec::with_capacity(t * HIDDEN);
-        let pre = t.saturating_sub(64);
-        let mut r0 = 0;
-        let t0 = Instant::now();
-        for n in std::iter::once(pre).chain(std::iter::repeat_n(1, t - pre)) {
-            // SAFETY: `md` outlives the view.
-            let view = unsafe { rows_view(&md, r0, n) };
-            let ctx = ExecutionContext::new(s.clone());
-            let sp = StepBuf::temp(&s, 0, n)?;
-            gdn_block(&ctx, w, &view, &sp.dev, n, &mut rig.st, &rig.sc, &yd)?;
-            s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
-            drop(ctx);
-            y.extend_from_slice(&down(&s, &yd)?[..n * HIDDEN]);
-            r0 += n;
+        let mut ys: Vec<Vec<f32>> = Vec::new();
+        for wy_on in [false, true] {
+            grout::qwen4::gdn::wy::set_wy_min_t(if wy_on { 64 } else { usize::MAX });
+            let mut rig = Rig::new(s.clone())?;
+            let mut y = Vec::with_capacity(t * HIDDEN);
+            let pre = t.saturating_sub(64);
+            let mut r0 = 0;
+            let t0 = Instant::now();
+            for n in std::iter::once(pre).chain(std::iter::repeat_n(1, t - pre)) {
+                // SAFETY: `md` outlives the view.
+                let view = unsafe { rows_view(&md, r0, n) };
+                let ctx = ExecutionContext::new(s.clone());
+                let sp = StepBuf::temp(&s, 0, n)?;
+                gdn_block(&ctx, w, &view, &sp.dev, n, &mut rig.st, &rig.sc, &yd)?;
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                drop(ctx);
+                y.extend_from_slice(&down(&s, &yd)?[..n * HIDDEN]);
+                r0 += n;
+            }
+            let run_s = t0.elapsed().as_secs_f64();
+            let e = rel_l2(&y, &y_ref);
+            let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+            for (&a, &b) in y.iter().zip(&y_ref) {
+                ab += a as f64 * b;
+                aa += a as f64 * a as f64;
+                bb += b * b;
+            }
+            let cos = ab / (aa * bb).sqrt();
+            let mut rows: Vec<f64> = (0..t).map(|r| rel_l2(&y[r * HIDDEN..][..HIDDEN], &y_ref[r * HIDDEN..][..HIDDEN])).collect();
+            let dec = rel_l2(&y[pre * HIDDEN..], &y_ref[pre * HIDDEN..]);
+            rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let tag = if wy_on { "wy  " } else { "scan" };
+            println!(
+                "L{l} {tag} T={t}: y rel-L2 {e:.2e} cos {cos:.7} | per-row median {:.2e} max {:.2e} | decode tail {dec:.2e} ({run_s:.1}s)",
+                rows[t / 2],
+                rows[t - 1]
+            );
+            assert!(e <= 3e-3 && cos >= 0.9999, "L{l} {tag}: rel-L2 {e:e} cos {cos}");
+            ys.push(y);
         }
-        let run_s = t0.elapsed().as_secs_f64();
-        let e = rel_l2(&y, &y_ref);
-        let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
-        for (&a, &b) in y.iter().zip(&y_ref) {
-            ab += a as f64 * b;
-            aa += a as f64 * a as f64;
-            bb += b * b;
-        }
-        let cos = ab / (aa * bb).sqrt();
-        let mut rows: Vec<f64> = (0..t).map(|r| rel_l2(&y[r * HIDDEN..][..HIDDEN], &y_ref[r * HIDDEN..][..HIDDEN])).collect();
-        let dec = rel_l2(&y[pre * HIDDEN..], &y_ref[pre * HIDDEN..]);
-        rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        println!(
-            "L{l} T={t}: y rel-L2 {e:.2e} cos {cos:.7} | per-row median {:.2e} max {:.2e} | decode tail {dec:.2e} ({run_s:.1}s)",
-            rows[t / 2],
-            rows[t - 1]
-        );
-        assert!(e <= 3e-3 && cos >= 0.9999, "L{l}: rel-L2 {e:e} cos {cos}");
+        let yw: Vec<f64> = ys[1].iter().map(|&x| x as f64).collect();
+        let e = rel_l2(&ys[0], &yw);
+        println!("L{l}: WY vs scan y rel-L2 {e:.2e}");
+        assert!(e <= 1e-4, "L{l}: WY vs scan {e:e}");
     }
+    grout::qwen4::gdn::wy::set_wy_min_t(128);
     Ok(())
 }

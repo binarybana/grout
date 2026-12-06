@@ -66,6 +66,28 @@ struct Args {
     /// Only run A.
     #[arg(long)]
     skip_b: bool,
+    /// GDN prefill recurrence for run A / B: `auto` (env), sequential `scan`,
+    /// or chunked `wy` (`gdn::wy::set_wy_min_t`).
+    #[arg(long, value_enum, default_value = "auto")]
+    gdn_a: Gdn,
+    #[arg(long, value_enum, default_value = "auto")]
+    gdn_b: Gdn,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Gdn {
+    Auto,
+    Scan,
+    Wy,
+}
+
+fn set_gdn(g: Gdn, auto: usize) {
+    use grout::qwen4::gdn::wy::set_wy_min_t;
+    set_wy_min_t(match g {
+        Gdn::Auto => auto,
+        Gdn::Scan => usize::MAX,
+        Gdn::Wy => 1,
+    });
 }
 
 struct Reference {
@@ -315,6 +337,8 @@ fn main() -> Result<()> {
         Force::Ref => Some(ref_routes.context("--force-a ref needs --trace")?),
         Force::A => anyhow::bail!("--force-a a makes no sense"),
     };
+    let auto = grout::qwen4::gdn::wy::wy_min_t();
+    set_gdn(args.gdn_a, auto);
     let t0 = Instant::now();
     let a = run(&mut e, ids, args.chunk_a, tgt_a, &r, None)?;
     println!("run A (chunk {}, force {}) {:.1}s", args.chunk_a, args.force_a.to_possible_value().unwrap().get_name(), t0.elapsed().as_secs_f64());
@@ -326,6 +350,7 @@ fn main() -> Result<()> {
             Force::A => Some(a.used.as_slice()),
             Force::Ref => Some(ref_routes.context("--force-b ref needs --trace")?),
         };
+        set_gdn(args.gdn_b, auto);
         let t0 = Instant::now();
         let b = run(&mut e, ids, args.chunk_b, tgt_b, &r, Some(&a.dists))?;
         println!("run B (chunk {}, force {}) {:.1}s", args.chunk_b, args.force_b.to_possible_value().unwrap().get_name(), t0.elapsed().as_secs_f64());
