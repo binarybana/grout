@@ -33,3 +33,17 @@ Plan: `PLAN.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the en
 - `Qwen4Engine::generate_ids_streaming` always resets; append-only resume is Phase 3.
 
 ## Findings
+
+### MoE (C, 2026-12-05)
+- Routing confirmed against transformers `Qwen4MoeTextTopKRouter`/`SparseMoeBlock`: fp32 softmax over 256, top-8,
+  renorm (`norm_topk_prob` default true; absent from config.json), no scale/bias; shared = `σ(gate·m) · MLP(m)`, added
+  after the routed sum. `route_top8` picks by logit (same order as probs), exact ties to the lower id, weights =
+  softmax over the 8 chosen logits (equal to renormalized probs; no 256-wide exp).
+- GEMV path (exact decode, f16 SwiGLU act): rel-L2 ~2e-4 vs host f64. Grouped two-term-FP4 path: ~1.5e-2 vs GEMV/host,
+  ≤1.1e-4 vs a host that emulates its rounding (so the 1.5e-2 is pure activation rounding: ~1% per FP4-rounded expert
+  input, twice). Default switch at t >= 32 (`GROUT_QWEN4_MOE_GROUPED_MIN`); watch G4a prefill-vs-decode KL.
+- cuTile: a `store_ptr_tko` scatter of a [64,128] f32 tile per CTA made `moe_down_fp4` 18x slower (3.4 ms/layer at
+  T=2048). Padded-order bf16 store + scalar-indexed row loads in `moe_combine_padded` instead (0.17 ms).
+- Timings (one layer, MoE kernels only, router/shared projections excluded): T=1 GEMV 25 us; T=16 GEMV 221 /
+  grouped 209 us; T=2048 grouped 0.79 ms (up_fp4 ~385 TFLOP/s), GEMV 24 ms. GEMV tiles: Inkling's 64x256 / 128x64 are
+  optimal (64x128 up is 4x slower). Scratch at t_max 2048: ~292 MB (expert outputs 134 MB, FP4 planes 95 MB).
