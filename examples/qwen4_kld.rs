@@ -80,6 +80,11 @@ struct Args {
     /// Write per-position `pos,kl,top1,ref_p1` CSV here.
     #[arg(long)]
     dump: Option<PathBuf>,
+    /// Images of an image-prompt reference (`scripts/qwen4_vision_reference.py`
+    /// `kld.safetensors`), in order: loads the vision tower and queues them
+    /// for the reference's `<|image_pad|>` runs.
+    #[arg(long)]
+    image: Vec<PathBuf>,
 }
 
 struct Reference {
@@ -262,8 +267,25 @@ fn main() -> Result<()> {
     let max_seq = (t + 64).next_multiple_of(1024);
     let mut opts = f16_opts()?;
     opts.mtp |= args.mode == Mode::Verify;
+    let images = args
+        .image
+        .iter()
+        .map(|p| grout::qwen4::vision::prepare_image(&std::fs::read(p)?, grout::qwen4::vision::MAX_PIXELS))
+        .collect::<Result<Vec<_>>>()?;
+    if !images.is_empty() {
+        let need = images.iter().map(|i| i.grid.tokens()).max().unwrap_or(0);
+        opts.vision_tokens = need.max(grout::qwen4::engine::VISION_TOKENS_DEFAULT);
+    }
     let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.chunk, opts)?;
     engine.reset()?;
+    if !images.is_empty() {
+        let runs = grout::qwen4::engine::pad_runs(&r.ids);
+        ensure!(runs.len() == images.len(), "reference has {} image runs, {} --image given", runs.len(), images.len());
+        for ((_, n), im) in runs.iter().zip(&images) {
+            ensure!(*n == im.grid.tokens(), "image run of {n} tokens vs grid {}x{}", im.grid.rows(), im.grid.cols());
+        }
+        engine.queue_images(images)?;
+    }
 
     let start = Instant::now();
     let mut scores: Vec<Score> = Vec::with_capacity(t);

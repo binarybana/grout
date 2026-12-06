@@ -427,6 +427,9 @@ pub struct Mtp {
     pub len: usize,
     /// Host mirror of the extend rows' `StepParams`.
     ext: StepParams,
+    /// M-RoPE words (`StepParams::img_end`, `rope_delta`) the trunk's
+    /// chunks carry, copied into the extend rows (`engine_vision.rs`).
+    pub mrope: [i32; 2],
 }
 
 impl Mtp {
@@ -459,6 +462,7 @@ impl Mtp {
             host_view,
             len: 0,
             ext: StepParams::chunk(0, 0),
+            mrope: [0, 0],
         })
     }
 
@@ -490,7 +494,8 @@ impl Mtp {
     /// Uploads the extend rows' `StepParams` (`n` rows at `pos0`; host,
     /// stream-ordered, pageable source: not inside a capture).
     pub fn set_rows(&mut self, stream: &Arc<Stream>, pos0: usize, n: usize) -> Result<()> {
-        self.ext = StepParams::chunk(pos0, n);
+        let [img_end, rope_delta] = self.mrope;
+        self.ext = StepParams { img_end, rope_delta, ..StepParams::chunk(pos0, n) };
         let w = self.ext.words();
         // SAFETY: `sp` holds 4 * SP_WORDS i32; pageable source staged.
         unsafe { memcpy_htod_async(dptr(&self.sp), w.as_ptr(), SP_WORDS, stream) }.map_err(|e| anyhow!("MTP StepParams H2D failed: {e:?}"))

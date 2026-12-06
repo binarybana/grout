@@ -226,11 +226,10 @@ fn model_type(model_dir: &std::path::Path) -> Result<String> {
     Ok(v.get("model_type").and_then(|m| m.as_str()).unwrap_or("").to_string())
 }
 
-/// The Qwen4 server (`server::qwen_http`): text only, no draft head; QSA cache format from `--kv-dtype` / `--indexer-dtype`.
+/// The Qwen4 server (`server::qwen_http`): QSA cache format from `--kv-dtype` / `--indexer-dtype`; images with `--image` (`GROUT_IMAGE_MAX_TOKENS`, default 1024).
 async fn run_qwen4(args: Args) -> Result<()> {
     use grout::qwen4::engine::{MAX_SEQ, T_MAX};
     use grout::server::qwen_http::{QwenServeConfig, SamplingOverrides, serve};
-    anyhow::ensure!(!args.image, "--image is not supported for Qwen4 (text only)");
     if args.deterministic {
         eprintln!("grout-server: --deterministic: set GROUT_QWEN4_DETERMINISTIC=1 for Qwen4");
     }
@@ -255,6 +254,7 @@ async fn run_qwen4(args: Args) -> Result<()> {
             presence_penalty: args.presence_penalty,
         },
         mtp,
+        vision_tokens: if args.image { grout::server::image::max_image_tokens() } else { 0 },
         model_dir: args.model,
     })
     .await

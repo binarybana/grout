@@ -244,7 +244,9 @@ impl Qwen4Engine {
     /// changing anything (callers that must know which prompt tokens are fed
     /// again, e.g. images).
     pub fn resume_point(&self, ids: &[u32]) -> Resume {
-        plan_resume(&self.history, &self.snapshot_positions(), ids)
+        let snaps = self.snapshot_positions();
+        // Images: same tokens are not the same image (`engine_vision.rs`).
+        self.vision_clamp_resume(ids, plan_resume(&self.history, &snaps, ids), &snaps)
     }
 
     /// The live halves of every snapshotted state, in snapshot order.
@@ -408,6 +410,7 @@ impl Qwen4Engine {
             off += n as u64;
         }
         self.history.truncate(pos);
+        self.vision_truncate(pos);
         let h = &mut self.step.host;
         (h.pos0, h.t, h.count, h.token) = (step.0, step.1, step.2, -1);
         self.gs.dev_pos = None;
@@ -438,6 +441,7 @@ impl Qwen4Engine {
         }
         let restore_ms = t0.elapsed().as_secs_f64() * 1e3;
         let start = self.pos();
+        self.vision_skip_cached(start);
         let mut cuts: Vec<(usize, bool)> = if self.snap.max > 0 {
             marks
                 .iter()

@@ -36,6 +36,9 @@ pub struct QwenJob {
     pub presence_penalty: f32,
     pub events: mpsc::UnboundedSender<Event>,
     pub queued: Instant,
+    /// The prompt's images (header-probed grid + encoded file), in the
+    /// order of the `<|image_pad|>` runs of `ids` (vision agent V).
+    pub images: Vec<(crate::qwen4::vision::ImageGrid, Arc<Vec<u8>>)>,
 }
 
 pub struct QwenWorkerConfig {
@@ -50,6 +53,9 @@ pub struct QwenWorkerConfig {
     pub prefill_warmup: bool,
     /// MTP speculative decoding (`--mtp`; loads the draft layer).
     pub mtp: bool,
+    /// Image input: vision tower for images of up to this many LM tokens
+    /// (`--image`; 0 = text only).
+    pub vision_tokens: usize,
 }
 
 /// The previous job's prompt and generated ids (ending in its stop token).
@@ -194,7 +200,7 @@ pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
         crate::qwen4::memlog::mark_start();
         // Prefix snapshots with the prefix cache (`GROUT_QWEN4_SNAPSHOTS`, 0 = off).
         let snapshots = if cfg.prefix_cache { crate::qwen4::engine::snapshots_from_env(crate::qwen4::engine::SNAPSHOTS_DEFAULT) } else { 0 };
-        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, crate::qwen4::engine::LoadOpts { qsa: cfg.qsa_fmt, mtp: cfg.mtp, snapshots, ..crate::qwen4::engine::LoadOpts::default() }).and_then(|e| {
+        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, crate::qwen4::engine::LoadOpts { qsa: cfg.qsa_fmt, mtp: cfg.mtp, snapshots, vision_tokens: cfg.vision_tokens, ..crate::qwen4::engine::LoadOpts::default() }).and_then(|e| {
             let tok = Arc::new(e.tokenizer().clone());
             let sp = QwenSpecial::from_tokenizer(&tok)?;
             Ok((e, tok, sp))
@@ -278,6 +284,10 @@ fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig, marks: &MarkIds) -> 
         }
         log.mark("snapshots");
     }
+    if engine.vision_enabled() {
+        warm_vision(engine)?;
+        log.mark("image");
+    }
     // Prefill kernels by chunk-length regime (dense: gemv at 1, row GEMM
     // to 16, cuBLAS above; MoE GEMV below 32 rows, grouped FP4 from 32):
     // one length per regime, so the suffixes the prefix cache leaves never
@@ -328,6 +338,25 @@ fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig, marks: &MarkIds) -> 
         + crate::qwen4::ple::PleScratch::bytes(t, ms);
     crate::qwen4::memlog::load_report(state, scratch);
     Ok(())
+}
+
+/// One small synthetic image prompt: the vision kernels and an M-RoPE
+/// prefill + decode (vision agent V).
+fn warm_vision(engine: &mut Qwen4Engine) -> Result<()> {
+    use crate::qwen4::vision::{self, IMAGE_PAD, VISION_END, VISION_START};
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(256, 256, image::Rgb([120, 140, 160])))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let img = vision::prepare_image(&png, vision::max_pixels_for(engine.vision_max_tokens().unwrap_or(64)))?;
+    let mut ids = engine.encode("<|im_start|>user\n")?;
+    ids.push(VISION_START);
+    ids.extend(std::iter::repeat_n(IMAGE_PAD, img.grid.tokens()));
+    ids.push(VISION_END);
+    ids.extend(engine.encode("What color is this?<|im_end|>\n<|im_start|>assistant\n<think></think>")?);
+    engine.clear_pending_images();
+    engine.queue_images(vec![img])?;
+    engine.generate_ids_streaming(&ids, 4, |_| true)?;
+    engine.warm_vision_encoder()
 }
 
 /// Per-step warmup time and JIT compiles, printed when `GROUT_WARMUP_LOG=1`.
@@ -414,6 +443,14 @@ impl Worker {
         self.last = None;
         let ids = plan.ids;
         let t0 = Instant::now();
+        // Images (vision agent V): the prompt's images by `<|image_pad|>`
+        // run; the engine skips the ones its caches already hold (same
+        // slot and bytes) and decodes + encodes the rest as it feeds.
+        if engine.vision_enabled() {
+            engine.set_prompt_images(&ids, job.images.clone())?;
+        } else {
+            anyhow::ensure!(job.images.is_empty(), "image input needs grout-server --image");
+        }
         let cached = if self.prefix_cache {
             let done = engine.prefill_prompt(&ids, &snap_marks(&ids, &self.marks))?;
             if done.resume != plan.resume {

@@ -1204,3 +1204,70 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   pinned mark: full re-prefill, inherent); snapshots past a restore point are dropped (K/V rewritten), so a branch
   back restores the common prefix, not the old branch's end; the vision agent must keep pending images across the
   `reset()` inside `prefill_prompt` and skip cached images via `resume_point(ids).cached()`.
+
+### V: image input (F.1; 2026-12-06, change `qtmturps` on `pwsqrpsk` (G), workspace `grout-q4-vision`)
+- **Reference** (`scripts/qwen4_vision_reference.py`, fp32 transformers, `@torch.no_grad()`; dumps under
+  `hf_models/qwen4_ref/`): vision rope theta confirmed 10000 (`{'rope_theta': 10000.0, 'rope_type': 'axial'}`); text
+  M-RoPE theta 1e7, interleaved `mrope_section` [11, 11, 10] (j % 3 == 1 and j < 33 → H, j % 3 == 2 and j < 30 → W,
+  else T). Qwen3-VL-style tower: 27 pre-LN blocks, 1152 hidden, 16 × 72 heads, gelu_tanh MLP 4304, learned 48×48
+  pos_embed (bilinear align_corners, 4 taps), 2D axial NeoX rope; merger LN → [N, 4608] → fc1 + erf GELU → fc2 →
+  2048. No deepstack.
+- **Preprocessing** (`vision.rs`): smart_resize factor 32 (Python round), min 65536 px, max = min(16.7M, max_tokens
+  × 1024); CatmullRom resize, alpha on white, (v − 127.5) / 127.5, merge-block patch order. Bit-exact vs the
+  reference on both test images.
+- **Encoder** (`vision_encoder.rs`): f16 weights (bf16 → f16 with a range check, 1.27 GiB incl. activations for
+  1024-token images, loads in 1.4-3.6 s), cuBLAS GEMMs (qkv / fc1 in 1024-row chunks) + 4 small cuTile kernels
+  (`vis_ln`, `vis_bias_act`, `vis_add`, `vis_rope`). Attention = `fmha_prefill_causal_mapped` non-causal at head dim
+  128: the qkv weight rows / proj weight columns are padded per head half (lanes 0..36, 64..100), so no gather or
+  compaction. Fresh `ExecutionContext` per encode. Gate (`examples/qwen4_vision_check.rs`): per-block rel-L2 1.5e-4
+  → 2.5e-3, merger rel-L2 1.9e-3 / 4.1e-3, cosine 0.999998 / 0.999991. Encode 13 ms (300 tokens), 39 ms (800).
+- **M-RoPE through QSA** (`qsa::mrope_posf`): `StepParams` words 18 / 19 = `img_end` (slot after the last image)
+  and `rope_delta` (text rotary position − slot past it); `QsaScratch::rope` = 32 axis words + (T, H, W, 0) per
+  slot below `img_end` (`enable_mrope(max_seq)` only with vision, `mrope_bytes` in the fit check). q / k, the
+  indexer q and the pooled keys (group's first token) all read it; slots ≥ `img_end` use `slot + delta`. Text only:
+  both words 0 → `itof(p)` per frequency, bit for bit the old RoPE. Graph-safe (device `StepParams`, no recapture);
+  the MTP layer gets the same words (`Mtp::mrope`). Decode ABBA (512 tokens, plain text): base 296.3 vs new 303.1
+  t/s (means of 4): no cost.
+- **Engine** (`engine_vision.rs`, child of `engine.rs`): images are queued (`queue_images`, CLI) or attached to the
+  prompt (`set_prompt_images(ids, [(grid, bytes)])`, server: decoded lazily when fed); each is a run of
+  `grid.tokens()` `<|image_pad|>` ids (`expand_image_pads`). The chunk reaching a run encodes it, uploads its table
+  rows and overwrites those rows' embeddings in all 4 streams (`vision_inject`); ids stay 248056 (PLE / engram hash
+  the pad id, as transformers). Pending images survive `reset()`. Snapshots: `resume_point` clamps G's plan
+  (`vision_clamp_resume`): no restore/append point inside an image, and an image whose bytes changed at the same
+  slot forces a restore before it; `restore` truncates the spans (`img_end` / `delta` come back from the last
+  surviving span: M-RoPE state lives in the spans, not the snapshot); `prefill_prompt` skips images below the
+  resume point (`vision_skip_cached`).
+- **CLI / server**: `grout --image a.png --image b.png` (Qwen4; images before the prompt), `--image-max-tokens`.
+  grout-server `--image` enables Qwen4 vision (`data:` URLs only; max tokens `GROUT_IMAGE_MAX_TOKENS`, default
+  1024); warmup encodes one image through a prompt + one per token-count divisibility class (the first 7×11 image
+  after an 8×8-only warmup stalled 1.7 s in the JIT on a cold disk cache).
+- **Gates**:
+  - Image KL vs the fp32 emu reference (f16 QSA): one image, rows after it mean 4.35e-2 / median 3.0e-3 / top-1
+    97.3% (row 317 = `<|vision_end|>` is an outlier at 2.09, same top-1); two images mean 3.73e-2 / median 2.6e-3 /
+    top-1 93.8%; pad rows median ~0.07, top-1 ~86% (not predicted). Decode after an image (graphs) KL 7.07e-3,
+    top-1 96.1%, ppl 2.236 vs ref 2.217 (text decode gate ~7.5e-3).
+  - Text-only vs the base build: KL CSVs (prefill code 4K, decode 256) byte-identical; CLI greedy and T=1 seeded
+    300-token replies identical; `g4_graphs_match_eager` 0 / 256 mismatches (before and after the rebase).
+  - `tests/qwen4_vision.rs`: `image_graphs_match_eager` 0 mismatches; `image_split_feed_matches_whole` (image split
+    across chunks) KL 2.4e-5, top-1 1919 / 1919. G's `tests/qwen4_snap.rs`: 4 pass on the rebased tree.
+  - Server (`~/.cache/grout-q4/vision/server_test.sh` + `server_client.py`, `GROUT_MEMLOG=1`, plain and `--mtp`,
+    9 turns, all pass): image A; + image B appended (only B encoded); regenerate (snapshot restore at 1271, no
+    encode, same reply); B → B' (same size, other pixels: engine restores at 325 before B, encodes B'; the server's
+    token-only plan logs `planned Restore(1271), engine did Restore(325)`); text follow-up (append); a different
+    first image (reset); text only (reset); two images in one message; http URL → 400. MEMLOG growth since warmup
+    +0 / +2 MiB over 8 requests. MTP: acceptance 0.59-0.76 on image turns, replies identical to plain greedy.
+  - CLI: two images with `--mtp`, 1137-token prompt at 6.9K t/s, 376 t/s decode.
+- **Hunks in G's files** (keep on merge): `engine_snap.rs` (`resume_point` wraps `plan_resume` in
+  `vision_clamp_resume`; `restore` calls `vision_truncate`; `prefill_prompt` calls `vision_skip_cached`),
+  `qwen_worker.rs` (`QwenJob.images`, `QwenWorkerConfig.vision_tokens`, `LoadOpts.vision_tokens`, `warm_vision` in
+  warmup, `generate` → `set_prompt_images`), `qwen_http.rs` (`QwenState` / `QwenServeConfig.vision_tokens`,
+  `Prepared.images`, image parts in `prepare`, job images), `server_main.rs` (Qwen4 `--image` no longer rejected).
+- **Open**:
+  - The MTP layer's input embedding at image rows is the pad embedding, not the image features (vLLM feeds the
+    features); acceptance looked fine (0.6-0.77), but it is a deviation.
+  - Vision weights stay f16 (1.15 GiB): Q8_0 would need fc2's K = 4304 padded (not a multiple of 32).
+  - A snapshot mark inside an image is never used (the clamp moves to the image start).
+  - Row-317 (`<|vision_end|>`) KL outlier: same top-1, not investigated.
+  - The server's plan (`plan_resume`, tokens only) can't see changed pixels: harmless (the engine's resume wins,
+    the line is just logged).
+  - Video (temporal patches > 1, timestamps) not done.

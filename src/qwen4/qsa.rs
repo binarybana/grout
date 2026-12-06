@@ -378,6 +378,13 @@ pub struct QsaScratch {
     pub o16: D<f16>,
     /// RoPE inverse frequencies `[ROPE_DIM / 2]` f32 (`config::rope_inv_freq`).
     pub inv_freq: D<f32>,
+    /// M-RoPE table (`mrope_posf`, owner: vision agent V): i32 words 0..32 =
+    /// the position axis of each rotary frequency (interleaved
+    /// `mrope_section` [11, 11, 10]: j % 3 == 1 → H, j % 3 == 2 and j < 30
+    /// → W, else T), then (T, H, W, 0) per cache slot below
+    /// `StepParams::img_end`. Text only: just the 32 axis words + 1 slot
+    /// ([`Self::enable_mrope`] sizes it for `max_seq` slots).
+    pub rope: D<i32>,
     /// Split-K partials for `t <= SHORT_T_MAX`: row `(t * 2 + kvh) * SPLITS +
     /// s`; acc `[rows, 8, HEAD_DIM]`, running max / sum `[rows, 8]`.
     pub part_acc: D<f32>,
@@ -410,6 +417,7 @@ impl QsaScratch {
             sel: a.zeros(&[t_max, IDX_TOPK])?,
             o16: a.zeros(&[t_max, NUM_HEADS * HEAD_DIM])?,
             inv_freq: a.upload(rope_inv_freq().to_vec(), &[ROPE_DIM / 2])?,
+            rope: a.upload(mrope_table(1), &[MROPE_AXES + 4])?,
             part_acc: a.zeros(&[PART_ROWS, GQA, HEAD_DIM])?,
             part_m: a.zeros(&[PART_ROWS, GQA])?,
             part_l: a.zeros(&[PART_ROWS, GQA])?,
@@ -429,6 +437,7 @@ impl QsaScratch {
             t_max * (QSA_PROJ_ROWS + IDX_PROJ_ROWS)
                 + score_rows(t_max, max_seq) * max_seq.div_ceil(IDX_RATIO)
                 + ROPE_DIM / 2
+                + MROPE_AXES + 4
                 + PART_ROWS * GQA * (HEAD_DIM + 2),
         ) + nbytes::<f16>(t_max * (2 * NUM_HEADS * HEAD_DIM + IDX_HEADS * IDX_DIM + 4 * HEAD_DIM))
             + nbytes::<i32>(t_max * IDX_TOPK)
@@ -438,6 +447,41 @@ impl QsaScratch {
     fn t_max(&self) -> usize {
         self.q.shape()[0] as usize
     }
+
+    /// Sizes the M-RoPE table for `slots` cache slots (image input; the
+    /// default holds 1). Device bytes added: [`Self::mrope_bytes`].
+    pub fn enable_mrope(&mut self, stream: &Arc<Stream>, slots: usize) -> Result<()> {
+        self.rope = Alloc::new(stream).upload(mrope_table(slots), &[MROPE_AXES + 4 * slots])?;
+        Ok(())
+    }
+
+    /// Extra device bytes of `enable_mrope(slots)`.
+    pub fn mrope_bytes(slots: usize) -> usize {
+        nbytes::<i32>(4 * slots.saturating_sub(1))
+    }
+}
+
+/// Words before the per-slot entries of `QsaScratch::rope`.
+pub const MROPE_AXES: usize = ROPE_DIM / 2;
+
+/// Position axis (0 T, 1 H, 2 W) of rotary frequency `j` (interleaved
+/// M-RoPE, `mrope_section` [11, 11, 10]; transformers
+/// `Qwen4MoeTextRotaryEmbedding.recomposition_frequencies`).
+pub const fn mrope_axis(j: usize) -> i32 {
+    match j % 3 {
+        1 if j < 3 * 11 => 1,
+        2 if j < 3 * 10 => 2,
+        _ => 0,
+    }
+}
+
+/// The axis words followed by `slots` zeroed slot entries.
+fn mrope_table(slots: usize) -> Vec<i32> {
+    let mut v = vec![0i32; MROPE_AXES + 4 * slots];
+    for (j, a) in v[..MROPE_AXES].iter_mut().enumerate() {
+        *a = mrope_axis(j);
+    }
+    v
 }
 
 /// The four norm weights QSA applies on the device (`+1` folded).
@@ -588,7 +632,7 @@ pub fn qsa_core_ring(
     let new_groups = (pos0 + t) / IDX_RATIO - pos0 / IDX_RATIO;
     let bg = if t <= SHORT_T_MAX { 1 } else { IDX_RATIO };
     unsafe {
-        q4pdl!(qsa_pool_ring(&*cache.pooled, &*cache.pooled8, ring, &*sc.idx, n.ik, &*sc.inv_freq, sp, TAIL_RING as i32)
+        q4pdl!(qsa_pool_ring(&*cache.pooled, &*cache.pooled8, ring, &*sc.idx, n.ik, &*sc.inv_freq, &*sc.rope, sp, TAIL_RING as i32)
             .generics(vec![bg.to_string(), (IDX_RATIO * bg).to_string(), (cache.fmt.indexer_fp8 as i32).to_string()])
             .grid((new_groups.div_ceil(bg).max(1) as u32, 1, 1)))
             .execute(ctx)
@@ -621,6 +665,7 @@ pub fn qsa_prep_launch(
             &*sc.idx,
             n.ik,
             &*sc.inv_freq,
+            &*sc.rope,
             sp,
         )
         .generics(vec![bg.to_string(), (IDX_RATIO * bg).to_string(), (cache.fmt.indexer_fp8 as i32).to_string()])
@@ -652,6 +697,7 @@ fn prep_kernel(ctx: &ExecutionContext, n: &QsaNorms, sp: &Tensor<i32>, t: usize,
             n.k,
             n.iq,
             &*sc.inv_freq,
+            &*sc.rope,
             sp,
             cache.max_seq() as i32,
             0,
@@ -836,14 +882,15 @@ pub mod qwen4_qsa_kernels {
     }
 
     /// NeoX RoPE of one 64-dim block: `x1` = dims 0..32, `x2` = 32..64.
+    /// `posf[r, 0, j]` is row r's position for frequency j (M-RoPE picks
+    /// the T, H or W position per frequency; text rows have all three equal).
     fn rope_pair<const BT: i32>(
         x1: Tile<f32, { [BT, 1, 32] }>,
         x2: Tile<f32, { [BT, 1, 32] }>,
-        posf: Tile<f32, { [BT, 1, 1] }>,
+        posf: Tile<f32, { [BT, 1, 32] }>,
         invf: Tile<f32, { [1, 1, 32] }>,
     ) -> Tile<f32, { [BT, 2, 32] }> {
-        let th: Tile<f32, { [BT, 1, 32] }> =
-            posf.broadcast(const_shape![BT, 1, 32]) * invf.broadcast(const_shape![BT, 1, 32]);
+        let th: Tile<f32, { [BT, 1, 32] }> = posf * invf.broadcast(const_shape![BT, 1, 32]);
         let c: Tile<f32, { [BT, 1, 32] }> = cos(th);
         let s: Tile<f32, { [BT, 1, 32] }> = sin(th);
         let y1: Tile<f32, { [BT, 1, 32] }> = x1 * c - x2 * s;
@@ -870,7 +917,7 @@ pub mod qwen4_qsa_kernels {
     fn norm_rope_256<const BT: i32>(
         x: Tile<f32, { [BT, 256] }>,
         w: Tile<f32, { [1, 256] }>,
-        posf: Tile<f32, { [BT, 1, 1] }>,
+        posf: Tile<f32, { [BT, 1, 32] }>,
         invf: Tile<f32, { [1, 1, 32] }>,
     ) -> Tile<f32, { [BT, 256] }> {
         let xn: Tile<f32, { [BT, 256] }> = rms_rows::<BT, 256>(x, w, 0.00390625f32);
@@ -892,7 +939,7 @@ pub mod qwen4_qsa_kernels {
     fn norm_rope_128<const BT: i32>(
         x: Tile<f32, { [BT, 128] }>,
         w: Tile<f32, { [1, 128] }>,
-        posf: Tile<f32, { [BT, 1, 1] }>,
+        posf: Tile<f32, { [BT, 1, 32] }>,
         invf: Tile<f32, { [1, 1, 32] }>,
     ) -> Tile<f32, { [BT, 128] }> {
         let xn: Tile<f32, { [BT, 128] }> = rms_rows::<BT, 128>(x, w, 0.0078125f32);
@@ -909,6 +956,45 @@ pub mod qwen4_qsa_kernels {
     fn load_invf(inv_freq: &Tensor<f32, { [-1] }>) -> Tile<f32, { [1, 1, 32] }> {
         let f: Tile<f32, { [32] }> = inv_freq.partition(const_shape![32]).load([0i32]);
         f.reshape(const_shape![1, 1, 32])
+    }
+
+    /// M-RoPE positions `[BT, 1, 32]` (f32) of the cache slots `p`, per
+    /// rotary frequency (`QsaScratch::rope`: words 0..32 = the axis of each
+    /// frequency, 0 T / 1 H / 2 W; slot s's (T, H, W) at word 32 + 4s).
+    /// Slots below `StepParams::img_end` (word 18) read the table; later
+    /// slots are text at `s + rope_delta` (word 19) on all three axes. With
+    /// no image (both words 0) every frequency gets `itof(s)`: the plain
+    /// RoPE, bit for bit.
+    fn mrope_posf<const BT: i32>(
+        rope: &Tensor<i32, { [-1] }>,
+        step: &Tensor<i32, { [-1] }>,
+        p: Tile<i32, { [BT] }>,
+    ) -> Tile<f32, { [BT, 1, 32] }> {
+        let img_end: i32 = sp_get(step, 18i32);
+        let delta: i32 = sp_get(step, 19i32);
+        let pt: Tile<i32, { [BT] }> = p + broadcast_scalar(delta, const_shape![BT]);
+        let in_tab: Tile<bool, { [BT] }> = lt_tile(p, broadcast_scalar(img_end, const_shape![BT]));
+        // Row r of the [*, 4] view is word 4r: slot s at row s + 8.
+        let trow: Tile<i32, { [BT] }> = p + constant(8i32, const_shape![BT]);
+        let tab: Tile<i32, { [BT, 4] }> = gather_rows::<i32, BT, 4>(rope.as_ptr(), trow, in_tab);
+        let z: Tile<i32, { [] }> = scalar_to_tile(0i32);
+        let ct: Tile<i32, { [BT, 1] }> = extract(tab, [z, scalar_to_tile(0i32)]);
+        let ch: Tile<i32, { [BT, 1] }> = extract(tab, [z, scalar_to_tile(1i32)]);
+        let cw: Tile<i32, { [BT, 1] }> = extract(tab, [z, scalar_to_tile(2i32)]);
+        let pt2: Tile<i32, { [BT, 1] }> = pt.reshape(const_shape![BT, 1]);
+        let in2: Tile<bool, { [BT, 1] }> = in_tab.reshape(const_shape![BT, 1]);
+        let ft: Tile<f32, { [BT, 1] }> = itof(select(in2, ct, pt2), rounding::NearestEven);
+        let fh: Tile<f32, { [BT, 1] }> = itof(select(in2, ch, pt2), rounding::NearestEven);
+        let fw: Tile<f32, { [BT, 1] }> = itof(select(in2, cw, pt2), rounding::NearestEven);
+        let axis: Tile<i32, { [32] }> = rope.partition(const_shape![32]).load([0i32]);
+        let ax: Tile<i32, { [BT, 1, 32] }> = axis.reshape(const_shape![1, 1, 32]).broadcast(const_shape![BT, 1, 32]);
+        let one: Tile<i32, { [BT, 1, 32] }> = constant(1i32, const_shape![BT, 1, 32]);
+        let two: Tile<i32, { [BT, 1, 32] }> = constant(2i32, const_shape![BT, 1, 32]);
+        let bt: Tile<f32, { [BT, 1, 32] }> = ft.reshape(const_shape![BT, 1, 1]).broadcast(const_shape![BT, 1, 32]);
+        let bh: Tile<f32, { [BT, 1, 32] }> = fh.reshape(const_shape![BT, 1, 1]).broadcast(const_shape![BT, 1, 32]);
+        let bw: Tile<f32, { [BT, 1, 32] }> = fw.reshape(const_shape![BT, 1, 1]).broadcast(const_shape![BT, 1, 32]);
+        let th: Tile<f32, { [BT, 1, 32] }> = select(eq_tile(ax, one), bh, bt);
+        select(eq_tile(ax, two), bw, th)
     }
 
     /// Masked scatter of a `[R, C]` tile to `base[row[r] * C + c]`.
@@ -1162,6 +1248,7 @@ pub mod qwen4_qsa_kernels {
         k_norm: &Tensor<f32, { [-1] }>,
         iq_norm: &Tensor<f32, { [-1] }>,
         inv_freq: &Tensor<f32, { [-1] }>,
+        rope: &Tensor<i32, { [-1] }>,
         step: &Tensor<i32, { [-1] }>,
         max_seq: i32,
         zero: i32,
@@ -1169,7 +1256,7 @@ pub mod qwen4_qsa_kernels {
         // PDL: activation (and StepParams) accesses are token-ordered after
         // the wait; weights are not, so their loads may start early.
         let gtok: Token = unsafe { gdc_wait_tko(None) };
-        unsafe { q_out.set_token(gtok); iq_out.set_token(gtok); kv.set_token(gtok); kv8.set_token(gtok); kv8s.set_token(gtok); kv4.set_token(gtok); kv4s.set_token(gtok); kvc.set_token(gtok); proj.set_token(gtok); idx.set_token(gtok); step.set_token(gtok); }
+        unsafe { q_out.set_token(gtok); iq_out.set_token(gtok); kv.set_token(gtok); kv8.set_token(gtok); kv8s.set_token(gtok); kv4.set_token(gtok); kv4s.set_token(gtok); kvc.set_token(gtok); proj.set_token(gtok); idx.set_token(gtok); rope.set_token(gtok); step.set_token(gtok); }
         let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         // `StepParams` words 0 (pos0) and 1 (t).
         let pos0: i32 = sp_get(step, 0i32);
@@ -1182,8 +1269,7 @@ pub mod qwen4_qsa_kernels {
         let rows: Tile<i32, { [BT] }> = iota(const_shape![BT]);
         let rows: Tile<i32, { [BT] }> = rows + broadcast_scalar(tb * BT, const_shape![BT]);
         let p: Tile<i32, { [BT] }> = rows + broadcast_scalar(pos0, const_shape![BT]);
-        let pf: Tile<f32, { [BT] }> = itof(p, rounding::NearestEven);
-        let posf: Tile<f32, { [BT, 1, 1] }> = pf.reshape(const_shape![BT, 1, 1]);
+        let posf: Tile<f32, { [BT, 1, 32] }> = mrope_posf::<BT>(rope, step, p);
         let invf: Tile<f32, { [1, 1, 32] }> = load_invf(inv_freq);
         if j < 16i32 {
             let x: Tile<f32, { [BT, 256] }> = proj.partition(const_shape![BT, 256]).load([tb, 2i32 * j]);
@@ -1295,12 +1381,13 @@ pub mod qwen4_qsa_kernels {
         idx: &Tensor<f32, { [-1, -1] }>,
         ik_norm: &Tensor<f32, { [-1] }>,
         inv_freq: &Tensor<f32, { [-1] }>,
+        rope: &Tensor<i32, { [-1] }>,
         step: &Tensor<i32, { [-1] }>,
     ) {
         // PDL: activation (and StepParams) accesses are token-ordered after
         // the wait; weights are not, so their loads may start early.
         let gtok: Token = unsafe { gdc_wait_tko(None) };
-        unsafe { pooled.set_token(gtok); pooled8.set_token(gtok); tail_new.set_token(gtok); tail_old.set_token(gtok); idx.set_token(gtok); step.set_token(gtok); }
+        unsafe { pooled.set_token(gtok); pooled8.set_token(gtok); tail_new.set_token(gtok); tail_old.set_token(gtok); idx.set_token(gtok); rope.set_token(gtok); step.set_token(gtok); }
         let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pos0: i32 = sp_get(step, 0i32);
         let t_len: i32 = sp_get(step, 1i32);
@@ -1323,11 +1410,11 @@ pub mod qwen4_qsa_kernels {
         let gi: Tile<i32, { [BG] }> = iota(const_shape![BG]);
         let gg: Tile<i32, { [BG] }> = gi + broadcast_scalar(g0, const_shape![BG]);
         let gpos: Tile<i32, { [BG] }> = gg * constant(4i32, const_shape![BG]);
-        let gposf: Tile<f32, { [BG] }> = itof(gpos, rounding::NearestEven);
+        let gposf: Tile<f32, { [BG, 1, 32] }> = mrope_posf::<BG>(rope, step, gpos);
         let y: Tile<f32, { [BG, 128] }> = norm_rope_128::<BG>(
             mean,
             w.reshape(const_shape![1, 128]),
-            gposf.reshape(const_shape![BG, 1, 1]),
+            gposf,
             load_invf(inv_freq),
         );
         let gv: Tile<bool, { [BG] }> = lt_tile(gg, broadcast_scalar(g_end, const_shape![BG]));
@@ -1425,11 +1512,12 @@ pub mod qwen4_qsa_kernels {
         idx: &Tensor<f32, { [-1, -1] }>,
         ik_norm: &Tensor<f32, { [-1] }>,
         inv_freq: &Tensor<f32, { [-1] }>,
+        rope: &Tensor<i32, { [-1] }>,
         step: &Tensor<i32, { [-1] }>,
         rr: i32,
     ) {
         let gtok: Token = unsafe { gdc_wait_tko(None) };
-        unsafe { pooled.set_token(gtok); pooled8.set_token(gtok); ring.set_token(gtok); idx.set_token(gtok); step.set_token(gtok); }
+        unsafe { pooled.set_token(gtok); pooled8.set_token(gtok); ring.set_token(gtok); idx.set_token(gtok); rope.set_token(gtok); step.set_token(gtok); }
         let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pos0: i32 = sp_get(step, 0i32);
         let t_len: i32 = sp_get(step, 1i32);
@@ -1451,11 +1539,11 @@ pub mod qwen4_qsa_kernels {
         let gi: Tile<i32, { [BG] }> = iota(const_shape![BG]);
         let gg: Tile<i32, { [BG] }> = gi + broadcast_scalar(g0, const_shape![BG]);
         let gpos: Tile<i32, { [BG] }> = gg * constant(4i32, const_shape![BG]);
-        let gposf: Tile<f32, { [BG] }> = itof(gpos, rounding::NearestEven);
+        let gposf: Tile<f32, { [BG, 1, 32] }> = mrope_posf::<BG>(rope, step, gpos);
         let y: Tile<f32, { [BG, 128] }> = norm_rope_128::<BG>(
             mean,
             w.reshape(const_shape![1, 128]),
-            gposf.reshape(const_shape![BG, 1, 1]),
+            gposf,
             load_invf(inv_freq),
         );
         let gv: Tile<bool, { [BG] }> = lt_tile(gg, broadcast_scalar(g_end, const_shape![BG]));

@@ -67,6 +67,9 @@ pub use engine_spec::SpecStats;
 #[path = "engine_snap.rs"]
 mod engine_snap;
 pub use engine_snap::{PREFIX_MARK_MIN, Prefilled, Resume, SNAPSHOTS_DEFAULT, SnapMark, plan_resume, snapshots_from_env};
+#[path = "engine_vision.rs"]
+mod engine_vision;
+pub use engine_vision::{ImageSpan, VISION_TOKENS_DEFAULT, expand_image_pads, pad_runs};
 
 pub const T_MAX: usize = 2048;
 /// Default context (PLAN §1: 32K default, verified to 64K).
@@ -469,6 +472,8 @@ pub struct Qwen4Engine {
     verify_bufs: Option<engine_verify::VerifyBufs>,
     /// Prefix snapshots (`engine_snap.rs`).
     snap: engine_snap::Snaps,
+    /// Image input (`engine_vision.rs`; `LoadOpts::vision_tokens`).
+    vision: Option<engine_vision::VisionState>,
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
@@ -517,6 +522,10 @@ impl Qwen4Engine {
         let mtp_w = engine_mtp::load_weights(model_dir, &opts, &stream)?;
         let tokenizer = tokenizer.join().map_err(|_| anyhow!("tokenizer thread panicked"))??;
         let engram = EngramStore::open(model_dir, &cfg)?;
+        // The vision tower and its activations are allocated before the fit
+        // check measures free memory (like the MTP weights); `need_bytes`
+        // adds the M-RoPE table.
+        let vision = engine_vision::load(model_dir, &stream, opts.vision_tokens)?;
 
         // Fit check before allocating anything sized by max_seq.
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
@@ -553,7 +562,13 @@ impl Qwen4Engine {
         let sc = Scratch {
             hc: HcScratch::new(&stream, t_max, max_seq)?,
             gdn: GdnScratch::new(&stream, t_max, max_seq)?,
-            qsa: QsaScratch::new(&stream, t_max, max_seq)?,
+            qsa: {
+                let mut q = QsaScratch::new(&stream, t_max, max_seq)?;
+                if vision.is_some() {
+                    q.enable_mrope(&stream, max_seq)?;
+                }
+                q
+            },
             moe: MoeScratch::new(&stream, t_max, max_seq)?,
             ple: PleScratch::new(&stream, t_max, max_seq)?,
             simt: SimtScratch::new(&stream)?,
@@ -612,6 +627,7 @@ impl Qwen4Engine {
             rng: StdRng::from_entropy(),
             verify_bufs: None,
             snap,
+            vision,
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         engine.sync_sampling_words();
@@ -723,6 +739,7 @@ impl Qwen4Engine {
         self.qsa.iter_mut().for_each(QsaCache::reset);
         self.ple.reset(&self.stream)?;
         self.mtp_reset();
+        self.vision_reset();
         self.history.clear();
         self.snap.drop_after(0);
         self.sync()
@@ -754,7 +771,7 @@ impl Qwen4Engine {
             tokens.len(),
             self.max_seq
         );
-        if tokens.len() == 1 && !self.gs.off {
+        if tokens.len() == 1 && !self.gs.off && !(self.vision.is_some() && tokens[0] == super::vision::IMAGE_PAD) {
             return self.graph_step(tokens[0]);
         }
         for chunk in tokens.chunks(self.t_max) {
@@ -874,10 +891,16 @@ impl Qwen4Engine {
     /// MTP layer is loaded ([`Self::spec_enabled`]), else plain.
     pub fn generate(&mut self, prompt: &str, max_new: usize) -> Result<Qwen4Output> {
         let ids = self.encode(prompt)?;
+        self.generate_ids(&ids, max_new)
+    }
+
+    /// [`Self::generate`] from token ids (image prompts: pad runs expanded,
+    /// images queued with [`Self::queue_images`]).
+    pub fn generate_ids(&mut self, ids: &[u32], max_new: usize) -> Result<Qwen4Output> {
         if self.spec_enabled() {
-            return self.generate_spec_streaming(&ids, max_new, |_| true);
+            return self.generate_spec_streaming(ids, max_new, |_| true);
         }
-        self.generate_ids_streaming(&ids, max_new, |_| true)
+        self.generate_ids_streaming(ids, max_new, |_| true)
     }
 
     /// Feeds `tokens` (chunked by `t_max`) and calls `on_rows(pos, logits)`
@@ -1169,8 +1192,10 @@ impl Qwen4Engine {
     /// buffer holding the final X (H_mtp, P7).
     fn forward_body(&mut self, ctx: &ExecutionContext, pos0: usize, t: usize, mut probe: Option<&mut Probe>) -> Result<usize> {
         let layers = probe.as_ref().map_or(LAYERS, |p| p.layers);
+        self.vision_chunk(pos0, t)?;
         self.step.set_chunk(&self.stream, pos0, t)?;
         embed_rows(ctx, &self.w.embed, &self.b.ids, t, &self.b.x[0])?;
+        self.vision_inject(pos0, t)?;
         if let Some(p) = probe.as_deref_mut() {
             (p.on_x)(None, pos0, &d2h(&self.stream, &self.b.x[0], t * RESID)?)?;
         }
@@ -1400,7 +1425,8 @@ fn need_bytes(cfg: &Qwen4Config, opts: &LoadOpts, max_seq: usize, t_max: usize) 
             + Sampler::bytes()
             + engine_mtp::state_bytes(opts, max_seq)
             + if opts.mtp { engine_spec::bytes(cfg.num_gdn(), cfg.num_qsa()) } else { 0 }
-            + if opts.snapshots > 0 { engine_snap::snapshot_bytes(cfg.num_gdn(), cfg.num_qsa(), opts.mtp) } else { 0 },
+            + if opts.snapshots > 0 { engine_snap::snapshot_bytes(cfg.num_gdn(), cfg.num_qsa(), opts.mtp) } else { 0 }
+            + if opts.vision_tokens > 0 { QsaScratch::mrope_bytes(max_seq) } else { 0 },
     }
 }
 

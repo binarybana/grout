@@ -108,6 +108,8 @@ pub struct QwenState {
     /// Effort when a request sets neither an effort nor `enable_thinking`.
     pub default_effort: Option<String>,
     pub verbose: bool,
+    /// Image input: largest image in LM tokens (0 = text only; `--image`).
+    pub vision_tokens: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -181,6 +183,8 @@ fn error(status: StatusCode, msg: &str, code: Option<&str>) -> Response {
 /// A validated request, ready to queue.
 struct Prepared {
     ids: Vec<u32>,
+    /// Images in `<|image_pad|>` run order (vision agent V).
+    images: Vec<(crate::qwen4::vision::ImageGrid, Arc<Vec<u8>>)>,
     max_new_tokens: usize,
     sampling: Option<SamplingParams>,
     presence_penalty: f32,
@@ -247,16 +251,33 @@ fn prepare(st: &QwenState, req: &QwenRequest) -> Result<Prepared, Response> {
     if req.messages.is_empty() {
         return Err(bad("messages must not be empty"));
     }
+    let image_part = |ty: &str| matches!(ty, "image_url" | "input_image" | "image");
     for m in &req.messages {
         if let Some(JsonValue::Array(parts)) = m.get("content") {
             for p in parts {
                 let ty = p.get("type").and_then(JsonValue::as_str).unwrap_or("text");
-                if !p.is_string() && !matches!(ty, "text" | "input_text") {
-                    return Err(bad(format!("content part type `{ty}` is not supported (grout's Qwen4 server is text-only)")));
+                if !p.is_string() && !matches!(ty, "text" | "input_text") && !(st.vision_tokens > 0 && image_part(ty)) {
+                    let why = if image_part(ty) { "start grout-server with --image for image input" } else { "text and images only" };
+                    return Err(bad(format!("content part type `{ty}` is not supported ({why})")));
                 }
             }
         }
     }
+    // Images: bytes from data URLs, grids from the headers (decoded on the
+    // engine thread only if the prefix cache does not hold them).
+    let images: Vec<(crate::qwen4::vision::ImageGrid, Arc<Vec<u8>>)> = if st.vision_tokens > 0 {
+        let max_px = crate::qwen4::vision::max_pixels_for(st.vision_tokens);
+        crate::server::image::collect_images(&req.messages)
+            .map_err(|e| bad(e.0))?
+            .into_iter()
+            .map(|b| {
+                let g = crate::qwen4::vision::probe_image(&b, max_px).map_err(|e| bad(format!("image could not be read: {e:#}")))?;
+                Ok((g, Arc::new(b)))
+            })
+            .collect::<Result<_, Response>>()?
+    } else {
+        Vec::new()
+    };
     let opts = req.chat_options(st.default_effort.as_deref()).map_err(bad)?;
     let tools_off = matches!(&req.tool_choice, Some(JsonValue::String(s)) if s == "none");
     let tools = req.tools.as_deref().filter(|t| !t.is_empty() && !tools_off);
@@ -265,6 +286,8 @@ fn prepare(st: &QwenState, req: &QwenRequest) -> Result<Prepared, Response> {
         .chat
         .encode_segments(&segs)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, &format!("tokenization failed: {e:#}"), None))?;
+    let grids: Vec<_> = images.iter().map(|(g, _)| *g).collect();
+    let ids = crate::qwen4::engine::expand_image_pads(&ids, &grids).map_err(|e| bad(format!("{e:#}")))?;
     let bytes = segs.iter().map(|s| s.text.len()).sum();
     if st.verbose {
         let text: String = segs.iter().map(|s| s.text.as_str()).collect();
@@ -294,6 +317,7 @@ fn prepare(st: &QwenState, req: &QwenRequest) -> Result<Prepared, Response> {
     let presence_penalty = req.presence_penalty.unwrap_or(d.presence_penalty).clamp(-2.0, 2.0);
     Ok(Prepared {
         ids,
+        images,
         max_new_tokens,
         sampling,
         presence_penalty,
@@ -366,6 +390,7 @@ async fn chat_completions(State(st): State<Arc<QwenState>>, body: axum::body::By
         presence_penalty: p.presence_penalty,
         events: ev_tx,
         queued: Instant::now(),
+        images: p.images,
     };
     if st.jobs.lock().unwrap().send(job).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "engine thread is not running", None);
@@ -646,6 +671,8 @@ pub struct QwenServeConfig {
     pub overrides: SamplingOverrides,
     /// MTP speculative decoding (`--mtp`).
     pub mtp: bool,
+    /// Image input (`--image`): largest image in LM tokens, 0 = text only.
+    pub vision_tokens: usize,
 }
 
 /// Loads the model, warms it up and serves until Ctrl-C.
@@ -668,6 +695,7 @@ pub async fn serve(cfg: QwenServeConfig) -> Result<()> {
         prefix_cache: cfg.prefix_cache,
         prefill_warmup: cfg.prefill_warmup,
         mtp: cfg.mtp,
+        vision_tokens: cfg.vision_tokens,
     })?;
     eprintln!(
         "grout-server: Qwen4 sampling defaults: thinking {:?}; non-thinking {:?}; default effort {}",
@@ -689,6 +717,7 @@ pub async fn serve(cfg: QwenServeConfig) -> Result<()> {
         defaults,
         default_effort,
         verbose: cfg.verbose,
+        vision_tokens: cfg.vision_tokens,
     });
     let listener =
         tokio::net::TcpListener::bind(&cfg.addr).await.with_context(|| format!("failed to bind {}", cfg.addr))?;

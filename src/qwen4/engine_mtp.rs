@@ -48,6 +48,10 @@ pub struct LoadOpts {
     /// 0 = off; else one ~64 MiB device staging buffer (fit check) and up
     /// to this many ~64 MiB pinned host slots. Default 0 (grout-server: 6).
     pub snapshots: usize,
+    /// Image input: load the vision tower with activations for images of
+    /// up to this many LM tokens (`--image` / server vision; 0 = off,
+    /// `engine_vision.rs`).
+    pub vision_tokens: usize,
 }
 
 impl LoadOpts {
@@ -60,6 +64,7 @@ impl LoadOpts {
             mtp_experts: MtpExpertFmt::from_env(),
             hot_vocab: on("GROUT_QWEN4_MTP_HOT"),
             snapshots: super::engine_snap::snapshots_from_env(0),
+            vision_tokens: 0,
         })
     }
 }
@@ -68,7 +73,7 @@ impl LoadOpts {
 /// if turned on), no hot vocabulary.
 impl Default for LoadOpts {
     fn default() -> Self {
-        Self { qsa: QsaFormat::default(), mtp: false, mtp_experts: MtpExpertFmt::Nvfp4, hot_vocab: false, snapshots: 0 }
+        Self { qsa: QsaFormat::default(), mtp: false, mtp_experts: MtpExpertFmt::Nvfp4, hot_vocab: false, snapshots: 0, vision_tokens: 0 }
     }
 }
 

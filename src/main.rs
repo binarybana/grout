@@ -111,6 +111,16 @@ struct Args {
     /// `GROUT_INKLING_DETERMINISTIC=1`.
     #[arg(long)]
     deterministic: bool,
+
+    /// Qwen4: an image file (PNG, JPEG, GIF, WebP) placed before the
+    /// prompt text; repeatable. Loads the vision tower (~1.3 GiB).
+    #[arg(long)]
+    image: Vec<PathBuf>,
+
+    /// Qwen4: largest image in LM tokens (32 x 32 pixels each); larger
+    /// images are downscaled. Default 1024.
+    #[arg(long)]
+    image_max_tokens: Option<usize>,
 }
 
 fn model_type(model_dir: &Path) -> Result<String> {
@@ -205,6 +215,19 @@ fn run_qwen4(args: &Args) -> Result<()> {
     let mut opts = grout::qwen4::engine::LoadOpts::from_env()?;
     opts.qsa = grout::qwen4::qsa::QsaFormat::resolve(args.kv_dtype.as_deref(), args.indexer_dtype.as_deref())?;
     opts.mtp = (opts.mtp || args.mtp) && !args.no_mtp;
+    let max_tokens = args.image_max_tokens.unwrap_or(grout::qwen4::engine::VISION_TOKENS_DEFAULT);
+    let images = args
+        .image
+        .iter()
+        .map(|p| {
+            let bytes = std::fs::read(p).with_context(|| format!("failed to read {}", p.display()))?;
+            grout::qwen4::vision::prepare_image(&bytes, grout::qwen4::vision::max_pixels_for(max_tokens))
+                .with_context(|| format!("image {}", p.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !images.is_empty() {
+        opts.vision_tokens = max_tokens;
+    }
     let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_MAX), opts)?;
     engine.set_deterministic(args.deterministic);
     if args.sample {
@@ -219,15 +242,29 @@ fn run_qwen4(args: &Args) -> Result<()> {
     let prompt = if args.raw_prompt {
         args.prompt.clone()
     } else {
-        engine.render_prompt(&args.prompt, &args.reasoning_effort)
+        // Images first, then the text (one `<|image_pad|>` per image,
+        // expanded below; `--raw-prompt` must carry its own placeholders).
+        let marks: String = images.iter().map(|_| "<|vision_start|><|image_pad|><|vision_end|>").collect();
+        engine.render_prompt(&format!("{marks}{}", args.prompt), &args.reasoning_effort)
     };
+    let grids: Vec<_> = images.iter().map(|i| i.grid).collect();
+    let ids = grout::qwen4::engine::expand_image_pads(&engine.encode(&prompt)?, &grids)?;
     println!("Loaded Qwen4 from {}", engine.model_dir().display());
     println!("Prompt: {}", short_prompt(&args.prompt));
+    for (p, g) in args.image.iter().zip(&grids) {
+        println!("Image: {} ({}x{} patches, {} tokens)", p.display(), g.gh, g.gw, g.tokens());
+    }
     println!("Generating {} tokens...", args.max_new_tokens);
     for _ in 0..args.warmup_reps {
-        let _ = engine.generate(&prompt, args.max_new_tokens.min(8))?;
+        if !images.is_empty() {
+            engine.queue_images(images.clone())?;
+        }
+        let _ = engine.generate_ids(&ids, args.max_new_tokens.min(8))?;
     }
-    let out = engine.generate(&prompt, args.max_new_tokens)?;
+    if !images.is_empty() {
+        engine.queue_images(images.clone())?;
+    }
+    let out = engine.generate_ids(&ids, args.max_new_tokens)?;
     println!();
     println!("{}", out.text);
     println!(

@@ -59,6 +59,8 @@ pub mod simt;
 pub mod simt_verify;
 pub mod sample_rows;
 pub mod verify;
+pub mod vision;
+pub mod vision_encoder;
 pub mod weights;
 
 pub use engine::Qwen4Engine;
@@ -178,7 +180,9 @@ pub unsafe fn rows_view<T: cutile::DType>(t: &Tensor<T>, row0: usize, rows: usiz
 /// | 15 | `top_p` | f32 bits: nucleus mass (1 = off) |
 /// | 16 | `min_p` | f32 bits: min-p (0 = off) |
 /// | 17 | `presence` | f32 bits: presence penalty |
-/// | 18..32 | – | reserved (Phase S: per-row accept / draft fields) |
+/// | 18 | `img_end` | M-RoPE (images): cache slots below this take their rotary (T, H, W) positions from `QsaScratch::rope`; 0 = none |
+/// | 19 | `rope_delta` | M-RoPE: slots `>= img_end` are text at rotary position `slot + rope_delta` (≤ 0 after an image) |
+/// | 20..32 | – | reserved |
 ///
 /// The host writes the whole struct (stream-ordered, pageable source) before
 /// every eager chunk; the decode graph's last kernel advances `pos0` /
@@ -204,7 +208,9 @@ pub struct StepParams {
     pub top_p: f32,
     pub min_p: f32,
     pub presence: f32,
-    pub reserved: [i32; SP_WORDS - 18],
+    pub img_end: i32,
+    pub rope_delta: i32,
+    pub reserved: [i32; SP_WORDS - 20],
 }
 
 pub const SP_WORDS: usize = 32;
@@ -226,6 +232,8 @@ pub const SP_INV_TEMP: usize = 14;
 pub const SP_TOP_P: usize = 15;
 pub const SP_MIN_P: usize = 16;
 pub const SP_PRESENCE: usize = 17;
+pub const SP_IMG_END: usize = 18;
+pub const SP_ROPE_DELTA: usize = 19;
 /// `flags` bits.
 pub const SP_FLAG_SAMPLE: u32 = 1;
 pub const SP_FLAG_PRESENCE: u32 = 2;
