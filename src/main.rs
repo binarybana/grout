@@ -82,6 +82,7 @@ struct Args {
     /// DSpark draft head (`mtp.safetensors`), greedy or plain temperature
     /// sampling (exact rejection sampling); ignored with top-k / top-p /
     /// min-p. On by default when the file exists and fits in device memory.
+    /// Qwen4: loads the MTP draft layer (off by default; no spec loop yet).
     #[arg(long, overrides_with = "no_mtp")]
     mtp: bool,
 
@@ -185,7 +186,11 @@ fn run_inkling(args: &Args) -> Result<()> {
 fn run_qwen4(args: &Args) -> Result<()> {
     use grout::qwen4::engine::{MAX_SEQ, T_MAX};
     let max_seq = args.max_seq_len.unwrap_or(MAX_SEQ);
-    let mut engine = Qwen4Engine::load(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_MAX))?;
+    // Qwen4: the MTP draft layer is off unless `--mtp` (no spec loop yet;
+    // `GROUT_QWEN4_MTP=1` also turns it on, `--no-mtp` wins).
+    let mut opts = grout::qwen4::engine::LoadOpts::from_env();
+    opts.mtp = (opts.mtp || args.mtp) && !args.no_mtp;
+    let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_MAX), opts)?;
     if args.sample {
         engine.set_sampling(Some(SamplingParams {
             temperature: args.temperature,

@@ -177,13 +177,13 @@ const RUN_MAX: u64 = 512 << 20;
 
 /// The mmap'd checkpoint files (never read through except for small
 /// host-converted tensors and headers).
-struct Files {
+pub(super) struct Files {
     paths: Vec<PathBuf>,
     maps: Vec<Mmap>,
 }
 
 impl Files {
-    fn open(dir: &Path) -> Result<Self> {
+    pub(super) fn open(dir: &Path) -> Result<Self> {
         let index_path = dir.join("model.safetensors.index.json");
         let index: crate::config::SafetensorsIndex = serde_json::from_str(
             &std::fs::read_to_string(&index_path).with_context(|| format!("failed to read {}", index_path.display()))?,
@@ -207,17 +207,17 @@ impl Files {
 
 /// Device bytes by category (memory report).
 #[derive(Default, Debug)]
-struct Bytes {
-    experts: usize,
-    q8: usize,
-    lm_head: usize,
-    embed: usize,
-    f16: usize,
-    f32: usize,
+pub(super) struct Bytes {
+    pub(super) experts: usize,
+    pub(super) q8: usize,
+    pub(super) lm_head: usize,
+    pub(super) embed: usize,
+    pub(super) f16: usize,
+    pub(super) f32: usize,
 }
 
 impl Bytes {
-    fn total(&self) -> usize {
+    pub(super) fn total(&self) -> usize {
         self.experts + self.q8 + self.lm_head + self.embed + self.f16 + self.f32
     }
 }
@@ -303,20 +303,20 @@ fn bf16_to_f32(view: &TensorView) -> Result<Vec<f32>> {
     })
 }
 
-struct Loader<'a> {
+pub(super) struct Loader<'a> {
     files: &'a Files,
     views: HashMap<String, TensorView<'a>>,
-    stream: &'a Arc<Stream>,
-    jobs: Vec<Job>,
-    bytes: Bytes,
+    pub(super) stream: &'a Arc<Stream>,
+    pub(super) jobs: Vec<Job>,
+    pub(super) bytes: Bytes,
     /// Expert byte scatters per file, grouped into runs by `finish`.
     scatters: Vec<Vec<Scatter>>,
     /// Temporary device tensors, dropped after the upload has synced.
-    keep: Vec<Box<dyn std::any::Any>>,
+    pub(super) keep: Vec<Box<dyn std::any::Any>>,
 }
 
 impl<'a> Loader<'a> {
-    fn new(files: &'a Files, stream: &'a Arc<Stream>, want: impl Fn(&str) -> bool) -> Result<Self> {
+    pub(super) fn new(files: &'a Files, stream: &'a Arc<Stream>, want: impl Fn(&str) -> bool) -> Result<Self> {
         let mut views = HashMap::new();
         for (p, m) in files.paths.iter().zip(&files.maps) {
             let st = SafeTensors::deserialize(m).with_context(|| format!("failed to parse {}", p.display()))?;
@@ -337,7 +337,7 @@ impl<'a> Loader<'a> {
         })
     }
 
-    fn view(&self, name: &str, dtype: Dtype, shape: &[usize]) -> Result<&TensorView<'a>> {
+    pub(super) fn view(&self, name: &str, dtype: Dtype, shape: &[usize]) -> Result<&TensorView<'a>> {
         let v = self.views.get(name).with_context(|| format!("tensor `{name}` not found in checkpoint"))?;
         ensure!(
             v.dtype() == dtype && v.shape() == shape,
@@ -349,7 +349,7 @@ impl<'a> Loader<'a> {
     }
 
     /// (file index, byte offset) of a view's data.
-    fn locate(&self, v: &TensorView) -> Result<(usize, u64)> {
+    pub(super) fn locate(&self, v: &TensorView) -> Result<(usize, u64)> {
         let a = v.data().as_ptr() as usize;
         self.files
             .maps
@@ -361,7 +361,7 @@ impl<'a> Loader<'a> {
     }
 
     /// An uninitialized device tensor (stream-ordered).
-    fn alloc<T: cutile::DType>(&mut self, shape: &[usize]) -> Result<D<T>> {
+    pub(super) fn alloc<T: cutile::DType>(&mut self, shape: &[usize]) -> Result<D<T>> {
         let bytes = shape.iter().product::<usize>() * size_of::<T>();
         let ptr = unsafe { cutile::cuda_core::malloc_async(bytes, self.stream) }
             .map_err(|e| anyhow!("device alloc of {bytes} bytes failed: {e:?}"))?;
@@ -374,13 +374,13 @@ impl<'a> Loader<'a> {
     }
 
     /// A zero-filled device tensor.
-    fn zeros<T: cutile::DType>(&mut self, shape: &[usize]) -> Result<D<T>> {
+    pub(super) fn zeros<T: cutile::DType>(&mut self, shape: &[usize]) -> Result<D<T>> {
         let t = self.alloc::<T>(shape)?;
         super::zero(self.stream, &t)?;
         Ok(t)
     }
 
-    fn upload<T: cutile::DType + DeviceCopy + Send + Sync + Clone + 'static>(
+    pub(super) fn upload<T: cutile::DType + DeviceCopy + Send + Sync + Clone + 'static>(
         &mut self,
         host: Vec<T>,
         shape: &[usize],
@@ -394,7 +394,7 @@ impl<'a> Loader<'a> {
 
     /// A bf16 vector as f32, `+1` folded in if `plus_one` (zero-centred
     /// RMSNorm weights).
-    fn f32(&mut self, name: &str, len: usize, plus_one: bool) -> Result<D<f32>> {
+    pub(super) fn f32(&mut self, name: &str, len: usize, plus_one: bool) -> Result<D<f32>> {
         let mut v = bf16_to_f32(self.view(name, Dtype::BF16, &[len])?)?;
         if plus_one {
             v.iter_mut().for_each(|x| *x += 1.0);
@@ -421,7 +421,7 @@ impl<'a> Loader<'a> {
     /// conversion; rows past the parts are zero). Fails if a value
     /// overflows f16 (the Phase 0 inventory found none; values below the
     /// f16 normal range lose at most 3e-8).
-    fn f16_host(&mut self, parts: &[&str], total_rows: usize, cols: usize) -> Result<D<f16>> {
+    pub(super) fn f16_host(&mut self, parts: &[&str], total_rows: usize, cols: usize) -> Result<D<f16>> {
         let mut out = vec![f16::ZERO; total_rows * cols];
         let mut row = 0;
         for name in parts {
@@ -519,7 +519,7 @@ impl<'a> Loader<'a> {
 
     /// Q8_0 `[total_rows, cols]`: the parts' rows stacked in order, rows
     /// past them zero (`q = 0, s = 0`).
-    fn q8(&mut self, parts: &[&str], total_rows: usize, cols: usize, head: bool) -> Result<Q8Weight> {
+    pub(super) fn q8(&mut self, parts: &[&str], total_rows: usize, cols: usize, head: bool) -> Result<Q8Weight> {
         ensure!(cols % Q8_BLOCK == 0, "q8 cols {cols}");
         let pad = {
             let sum: usize = parts.iter().map(|n| self.views.get(*n).map_or(0, |v| v.shape()[0])).sum();
@@ -544,7 +544,7 @@ impl<'a> Loader<'a> {
     /// are converted into a temporary `[gate; up]` and then interleaved by
     /// two strided device copies, attached to whichever conversion the
     /// (file-ordered) upload runs last.
-    fn q8_interleaved(&mut self, gate: &str, up: &str, rows: usize, cols: usize) -> Result<Q8Weight> {
+    pub(super) fn q8_interleaved(&mut self, gate: &str, up: &str, rows: usize, cols: usize) -> Result<Q8Weight> {
         let q = self.alloc::<i8>(&[2 * rows, cols])?;
         let s = self.alloc::<f16>(&[2 * rows, cols / Q8_BLOCK])?;
         let tq = self.alloc::<i8>(&[2 * rows, cols])?;
@@ -571,7 +571,7 @@ impl<'a> Loader<'a> {
         Ok(Q8Weight { q, s, rows: 2 * rows, cols })
     }
 
-    fn hc(&mut self, pre: &str, inject: bool) -> Result<HcWeights> {
+    pub(super) fn hc(&mut self, pre: &str, inject: bool) -> Result<HcWeights> {
         let norm = self.f32(&format!("{pre}.hc_norm.weight"), RESID, true)?;
         let down = format!("{pre}.input_mix_weight_down.weight");
         let inj = format!("{pre}.block_inject_weight.weight");
@@ -614,7 +614,7 @@ impl<'a> Loader<'a> {
         })
     }
 
-    fn qsa(&mut self, lp: &str) -> Result<QsaWeights> {
+    pub(super) fn qsa(&mut self, lp: &str) -> Result<QsaWeights> {
         let a = format!("{lp}.self_attn");
         let names = [
             (format!("{a}.q_proj.weight"), 2 * NUM_HEADS * HEAD_DIM),
@@ -651,7 +651,7 @@ impl<'a> Loader<'a> {
         Ok(())
     }
 
-    fn scalar(&self, name: &str) -> Result<f32> {
+    pub(super) fn scalar(&self, name: &str) -> Result<f32> {
         let v = self.view(name, Dtype::F32, &[])?;
         Ok(f32::from_le_bytes(v.data()[..4].try_into()?))
     }
@@ -759,7 +759,7 @@ impl<'a> Loader<'a> {
 
     /// Groups the expert scatters into file runs, adds their jobs, runs the
     /// upload and frees the temporaries.
-    fn finish(mut self, what: &str, t0: Instant) -> Result<Bytes> {
+    pub(super) fn finish(mut self, what: &str, t0: Instant) -> Result<Bytes> {
         let stream = self.stream.clone();
         let mut runs = 0usize;
         let mut run_bytes = 0u64;

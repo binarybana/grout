@@ -449,3 +449,55 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
   with them off), g4 graph == eager with K's fusions on and off, all qwen4 tests, lib 70. Not done: gdn.rs (A) and
   qsa.rs (B) — after their merges; perf not measured (quiet window). Tools: `~/.cache/grout-q4/tools/pdl_kernels.py`
   (prologue) and `pdl_launch.py` (launch wrapping) for those files.
+
+### M1: MTP draft layer (S.1/S.2; 2026-12-06, change `pkpqruxs`, workspace `grout-q4-mtp`)
+- **Code.** `mtp.rs` (loader, `Mtp` runtime, hot head), `mtp_kernels.rs` (module `qwen4_mtp_kernels`, in
+  `jit_prewarm`), `engine_mtp.rs` (child module of `engine.rs`: `LoadOpts`, prefill hook, pub API),
+  `tests/qwen4_mtp.rs`, `examples/qwen4_mtp.rs` (gates A-E), `examples/qwen4_hot_vocab.rs` + `hot_vocab.bits`.
+  Flags: `--mtp/--no-mtp` (Qwen4: load only), `GROUT_QWEN4_MTP=1`, `GROUT_QWEN4_MTP_EXPERTS=q8|nvfp4`,
+  `GROUT_QWEN4_MTP_HOT=1`.
+- **Loader.** The non-expert weights use the trunk formats (Q8_0, f16 router/indexer, f32 norms +1). The BF16
+  experts are quantized at load by `nvfp4_amax` + `nvfp4_quant` (per expert and projection; trunk `Nvfp4Experts`
+  layout, so every trunk MoE kernel runs them). This is bit-exact against a host port of `nvfp4_quantize_weight`:
+  gs bits, e4m3 scales, codes, -0 and midpoints (`tests/qwen4_mtp.rs`). NVFP4 weights take 0.48 GiB; the Q8
+  fallback takes 0.85 GiB (`mtp_q8_up/down` GEMVs). Load takes 0.3 s warm. The state at max_seq is
+  `QsaCache::bytes + ~1.2 MB`, plus 66 MB for the hot head, and it is included in the fit check and the
+  `qwen4: fit:` line.
+- **Rows and the API.**
+  - Row j = (H_j, x_{j+1}) at position j. `forward_chunk` runs the MTP rows after `head_last` and keeps the last
+    H pending.
+  - `mtp_step(next)` runs the pending row and drafts step 1. `mtp_draft(k, Exact|Share)` runs chained steps
+    2..k. Draft rows write K/V and pooled keys past `len` and use their indexer tails from private buffers, so
+    the cache is untouched and rollback is free.
+  - Lower level: `Mtp::{set_rows, extend, draft, host_drafts}`, with device `draft_ids`/`draft_conf` and pinned
+    host words. These are graph-capturable (`mtp_bench`).
+  - Graph decode (`graph_step`) and partial probes mark the MTP stale until `reset`. The spec loop must drive the
+    MTP itself.
+- **Gates** (code1536 dumps with x_nvfp4 / x_q8 / wt1536 x_nvfp4):
+  - Prefill-row H' rel err: median 5.3e-4 at T=1 (GEMV MoE). It is 5.3e-3 on the chunked path; that is the
+    grouped MoE's FP4 activations, and `GROUPED_MIN=1e6` gives 6.7e-4.
+  - One reference row per dump is off by 8e-2 to 1.6e-1 on every path (rows 586/1191/1343). Not investigated.
+  - Step-1 top-1: 99.94% nvfp4 and 100% q8/wt (1600 rows). KL(top16) is about 1.5e-6.
+  - Per-depth KL(top256) for exact nvfp4: 5e-7, 1.3e-2, 4e-3. Depths ≥ 2 are dominated by the one start whose
+    d1 differs.
+  - Teacher-forced acceptance equals the reference exactly: nvfp4 0.844/0.568/0.342 (exact) and
+    0.844/0.568/0.370 (share); q8 0.844/0.556/0.370. NVFP4 and Q8 experts are therefore within 0 pt of their
+    references.
+  - Own trunk (`--own`): 0.833/0.580/0.370.
+  - code3072 against the bf16-expert reference: nvfp4 top-1 96.6%, H' err 6.7e-2 (the NVFP4 rounding itself);
+    acceptance 0.797/0.423/0.182 vs 0.797/0.423/0.205.
+- **Hot head fails its gate (≤ 1 pt).**
+  - The hot set is 32K tokens. Hot minus full acceptance: code1536 -2.1/0/0 pt, wt1536 -3.1/-3.6/-2.5,
+    code3072 0/0/-2.3.
+  - Token miss rate on the gate texts: 1.2% code, 7.8% wikitext. The local corpora (2 MB, 24.5K distinct
+    tokens) are too small. The extra code/doc trees add little, and a 32K set cannot cover prose.
+  - `hot_vocab.bits` uses tier 1 = corpora counts, tier 2 = extra trees, tier 3 = low ids. Off by default.
+  - Options: a larger set (64K is ~0.2 ms), model-derived counts (trunk argmax over a big corpus), or a
+    full-head fallback when the hot confidence is low.
+- **Timing** (graph; eager is +2-8%): extend 1 row + draft(k), 5090, pos 1600, NVFP4.
+  - Full head: 0.41 / 0.82 / 1.23 ms for k = 1/2/3. Hot head: 0.155 / 0.31 / 0.46 ms.
+  - The full lm_head (0.5 GB of Q8) is ~60% of a step. Exact and share cost the same. Q8 experts are +6%.
+- **Pitfalls hit.**
+  - `constant(..)` passed inline as an argument needs a typed `let`.
+  - 1-D `reduce_*` over axis 0 returns rank 0: reshape to `[1, N]` and reduce axis 1.
+  - The `weights.rs` Loader items are now `pub(super)` so `mtp.rs` can reuse them.

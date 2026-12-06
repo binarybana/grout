@@ -53,6 +53,10 @@ use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
 
 /// Default prefill chunk (rows of every activation buffer).
+#[path = "engine_mtp.rs"]
+mod engine_mtp;
+pub use engine_mtp::LoadOpts;
+
 pub const T_MAX: usize = 2048;
 /// Default context (PLAN §1: 32K default, verified to 64K).
 pub const MAX_SEQ: usize = 32_768;
@@ -400,6 +404,8 @@ pub struct Qwen4Engine {
     embed_host: Option<PinnedHostBuffer<f16>>,
     /// Graph-mode bookkeeping (`graph_step`).
     gs: GraphState,
+    /// The MTP draft layer (`--mtp`; `engine_mtp.rs`).
+    mtp: Option<engine_mtp::MtpState>,
     cfg: Qwen4Config,
     model_dir: PathBuf,
     tokenizer: Tokenizer,
@@ -440,6 +446,11 @@ impl Qwen4Engine {
     /// 16K that fits at `t_max`; an explicit `max_seq` that does not fit
     /// halves the chunk down to 512, then fails with the numbers.
     pub fn load(model_dir: &Path, max_seq: usize, t_max: usize) -> Result<Self> {
+        Self::load_with(model_dir, max_seq, t_max, LoadOpts::from_env())
+    }
+
+    /// [`Self::load`] with explicit options (MTP draft layer).
+    pub fn load_with(model_dir: &Path, max_seq: usize, t_max: usize, opts: LoadOpts) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
         // The tokenizer (13 MB of JSON, ~0.3 s) parses on its own thread,
         // off the CUDA-init -> weight-stream critical path.
@@ -466,6 +477,7 @@ impl Qwen4Engine {
         let mut w = weights::load(model_dir, &cfg, &stream)?;
         eprintln!("qwen4: weights loaded in {:.1}s ({:.2} GiB)", t0.elapsed().as_secs_f64(), gib(w.bytes));
         let embed_host = embed_to_host(&stream, &mut w)?;
+        let mtp_w = engine_mtp::load_weights(model_dir, &opts, &stream)?;
         let tokenizer = tokenizer.join().map_err(|_| anyhow!("tokenizer thread panicked"))??;
         let engram = EngramStore::open(model_dir, &cfg)?;
 
@@ -473,14 +485,19 @@ impl Qwen4Engine {
         let reserve = std::env::var("GROUT_QWEN4_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(RESERVE_MB) << 20;
         let free = crate::inkling::dspark::device_free()? as usize;
         let cap = cfg.text.max_position_embeddings.max(AUTO_STEP);
-        let (max_seq, t_max) = fit(&cfg, max_seq, t_max, cap, free, reserve)?;
-        let need = need_bytes(&cfg, max_seq, t_max);
+        let (max_seq, t_max) = fit(&cfg, max_seq, t_max, cap, free, reserve, &opts)?;
+        let need = need_bytes(&cfg, max_seq, t_max, &opts);
         eprintln!(
-            "qwen4: fit: max_seq {max_seq}{}, chunk {t_max}{}: buffers {:.2} GiB (state+KV {:.2}), free {:.2} GiB, reserve {:.2}",
+            "qwen4: fit: max_seq {max_seq}{}, chunk {t_max}{}: buffers {:.2} GiB (state+KV {:.2}{}), free {:.2} GiB, reserve {:.2}",
             if asked_seq == MAX_SEQ_AUTO { " (auto)" } else { "" },
             if t_max < asked_t { format!(" (stepped down from {asked_t})") } else { String::new() },
             gib(need.total()),
             gib(need.state),
+            mtp_w.as_ref().map_or(String::new(), |m| format!(
+                "; MTP weights {:.2} (already loaded) + state {:.2}",
+                gib(m.bytes),
+                gib(engine_mtp::state_bytes(&opts, max_seq))
+            )),
             gib(free),
             gib(reserve)
         );
@@ -506,6 +523,7 @@ impl Qwen4Engine {
         let sampler = Sampler::new(&stream)?;
         let pinned = |e| anyhow!("pinned host alloc failed: {e:?}");
         let cu = stream.context();
+        let mtp = engine_mtp::new_state(&stream, mtp_w, &w, max_seq, opts.hot_vocab)?;
         let host = Host {
             ids: PinnedHostBuffer::zeroed(cu, t_max).map_err(pinned)?,
             emb: PinnedHostBuffer::zeroed(cu, t_max * TOKEN_BYTES).map_err(pinned)?,
@@ -515,6 +533,7 @@ impl Qwen4Engine {
             embed_host,
             graphs: None,
             gs: GraphState { off: std::env::var("GROUT_QWEN4_GRAPHS").is_ok_and(|v| v == "0"), ..Default::default() },
+            mtp,
             cfg,
             model_dir: model_dir.to_path_buf(),
             tokenizer,
@@ -641,6 +660,7 @@ impl Qwen4Engine {
         }
         self.qsa.iter_mut().for_each(QsaCache::reset);
         self.ple.reset(&self.stream)?;
+        self.mtp_reset();
         self.history.clear();
         self.sync()
     }
@@ -974,6 +994,7 @@ impl Qwen4Engine {
             self.step.set_chunk(&self.stream, pos, 1)?;
             self.gs.dev_pos = Some(pos);
         }
+        self.mtp_stale();
         let g = self.graphs.as_ref().context("no decode graphs")?;
         if !reuse {
             self.host.ids.as_mut_slice()[0] = tok as i32;
@@ -1056,7 +1077,14 @@ impl Qwen4Engine {
         self.upload_inputs(tokens)?;
         let ctx = ExecutionContext::new(self.stream.clone());
         let head = probe.as_ref().is_none_or(|p| p.layers == LAYERS);
-        let ran = self.forward_body(&ctx, pos0, t, probe).and_then(|cur| if head { self.head_last(&ctx, cur, t) } else { Ok(()) });
+        let ran = self.forward_body(&ctx, pos0, t, probe).and_then(|cur| {
+            if !head {
+                self.mtp_stale();
+                return Ok(());
+            }
+            self.head_last(&ctx, cur, t)?;
+            self.mtp_after_chunk(&ctx, cur, pos0, t)
+        });
         let synced = self.sync();
         drop(ctx);
         ran?;
@@ -1217,7 +1245,7 @@ impl Need {
     }
 }
 
-fn need_bytes(cfg: &Qwen4Config, max_seq: usize, t_max: usize) -> Need {
+fn need_bytes(cfg: &Qwen4Config, max_seq: usize, t_max: usize, opts: &LoadOpts) -> Need {
     Need {
         buffers: Buffers::bytes(t_max),
         scratch: Scratch::bytes(t_max, max_seq),
@@ -1225,7 +1253,8 @@ fn need_bytes(cfg: &Qwen4Config, max_seq: usize, t_max: usize) -> Need {
             + cfg.num_qsa() * QsaCache::bytes(max_seq)
             + PleState::bytes()
             + StepBuf::bytes()
-            + Sampler::bytes(),
+            + Sampler::bytes()
+            + engine_mtp::state_bytes(opts, max_seq),
     }
 }
 
@@ -1233,14 +1262,23 @@ fn need_bytes(cfg: &Qwen4Config, max_seq: usize, t_max: usize) -> Need {
 /// multiple of `AUTO_STEP` up to `cap` that fits at `t_max`; explicit:
 /// `t_max` halved down to `T_MIN` until it fits, else an error with the
 /// numbers.
-fn fit(cfg: &Qwen4Config, max_seq: usize, t_max: usize, cap: usize, free: usize, reserve: usize) -> Result<(usize, usize)> {
-    let fits = |ms: usize, tm: usize| need_bytes(cfg, ms, tm).total() + reserve <= free;
+#[allow(clippy::too_many_arguments)]
+fn fit(
+    cfg: &Qwen4Config,
+    max_seq: usize,
+    t_max: usize,
+    cap: usize,
+    free: usize,
+    reserve: usize,
+    opts: &LoadOpts,
+) -> Result<(usize, usize)> {
+    let fits = |ms: usize, tm: usize| need_bytes(cfg, ms, tm, opts).total() + reserve <= free;
     if max_seq == MAX_SEQ_AUTO {
         let ms = (1..=cap / AUTO_STEP).rev().map(|k| k * AUTO_STEP).find(|&ms| fits(ms, t_max));
         return ms.map(|ms| (ms, t_max)).with_context(|| {
             format!(
                 "qwen4: not even {AUTO_STEP} tokens fit at chunk {t_max}: need {:.2} GiB + {:.2} reserve, {:.2} GiB free",
-                gib(need_bytes(cfg, AUTO_STEP, t_max).total()),
+                gib(need_bytes(cfg, AUTO_STEP, t_max, opts).total()),
                 gib(reserve),
                 gib(free)
             )
@@ -1255,9 +1293,9 @@ fn fit(cfg: &Qwen4Config, max_seq: usize, t_max: usize, cap: usize, free: usize,
             anyhow::bail!(
                 "qwen4: max_seq {max_seq} needs {:.2} GiB + {:.2} reserve even at chunk {tm} ({:.2} GiB at chunk {t_max}), \
                  {:.2} GiB free; lower --max-seq-len or use `auto`",
-                gib(need_bytes(cfg, max_seq, tm).total()),
+                gib(need_bytes(cfg, max_seq, tm, opts).total()),
                 gib(reserve),
-                gib(need_bytes(cfg, max_seq, t_max).total()),
+                gib(need_bytes(cfg, max_seq, t_max, opts).total()),
                 gib(free)
             );
         }
