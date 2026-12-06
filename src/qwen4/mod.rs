@@ -53,6 +53,8 @@ pub mod ple;
 pub mod qsa;
 pub mod sample;
 pub mod simt;
+pub mod simt_verify;
+pub mod sample_rows;
 pub mod weights;
 
 pub use engine::Qwen4Engine;

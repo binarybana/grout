@@ -254,6 +254,11 @@ where
     P: FnMut(&ExecutionContext, &Q8Weight, &Tensor<f16>, usize, &Tensor<f32>) -> Result<()>,
 {
     ensure!(t > 0 && t <= sc.xn.shape()[0] as usize, "hc_pre: t = {t}");
+    // Verify-sized chunks: the 2-launch multi-row mixer (M2,
+    // `GROUT_QWEN4_SIMT_VERIFY` `hc`); same outputs (m, inj, xn, lo).
+    if t > 1 && super::simt_verify::mode().hc && super::simt_verify::hc_rows_fit(sc, t) {
+        return super::simt_verify::hc_mix_rows(ctx, w, x, t, sc, m, inj);
+    }
     ensure!(w.down_inject.rows == HC_DI_ROWS && w.down_inject.cols == RESID, "hc down_inject shape");
     ensure!(w.up.rows == RESID && w.up.cols == HC_RANK, "hc up shape");
     launch_norm(ctx, &w.norm, x, t, &sc.xn)?;

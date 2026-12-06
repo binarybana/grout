@@ -367,6 +367,16 @@ fn moe_block_inner(
     router_hook: Option<&mut dyn FnMut(&Tensor<f32>) -> Result<()>>,
 ) -> Result<()> {
     ensure!((1..=sc.t_max).contains(&t), "moe_block: t = {t} outside 1..={}", sc.t_max);
+    // Verify-sized chunks: the 3-launch multi-row block (M2,
+    // `GROUT_QWEN4_SIMT_VERIFY` `moe`; `sc.act` rows `9r..9r+9`).
+    if path == MoePath::Auto
+        && router_hook.is_none()
+        && t > 1
+        && super::simt_verify::mode().moe
+        && super::simt_verify::moe_rows_fit(sc, t)
+    {
+        return super::simt_verify::moe_rows(ctx, w, m, t, sc, Some(y), None);
+    }
     dense.linear_f16(ctx, &w.router, ROUTER_ROWS, m, t, &sc.logits)?;
     if let Some(h) = router_hook {
         h(&sc.logits)?;

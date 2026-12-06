@@ -19,6 +19,7 @@ mod moe_mma;
 mod verify;
 mod q8d;
 mod qwen4;
+mod qwen4_verify;
 
 #[cuda_module]
 mod kernels {

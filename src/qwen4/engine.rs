@@ -56,6 +56,9 @@ use tokenizers::Tokenizer;
 #[path = "engine_mtp.rs"]
 mod engine_mtp;
 pub use engine_mtp::LoadOpts;
+#[path = "engine_verify.rs"]
+mod engine_verify;
+pub use engine_verify::VerifyTiming;
 
 pub const T_MAX: usize = 2048;
 /// Default context (PLAN §1: 32K default, verified to 64K).
@@ -449,6 +452,8 @@ pub struct Qwen4Engine {
     /// penalty).
     generated: HashSet<u32>,
     rng: StdRng,
+    /// Verify-block buffers (`engine_verify.rs`), created on first use.
+    verify_bufs: Option<engine_verify::VerifyBufs>,
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
@@ -543,6 +548,10 @@ impl Qwen4Engine {
         if fl.gemv || fl.moe_gemv || fl.hc || fl.inject || fl.moe {
             simt::preload()?;
         }
+        if *super::simt_verify::mode() != super::simt_verify::Mode::NONE {
+            eprintln!("{}", super::simt_verify::describe());
+            super::simt_verify::preload(&ExecutionContext::new(stream.clone()))?;
+        }
         let gdn = (0..cfg.num_gdn()).map(|_| GdnState::new(&stream)).collect::<Result<_>>()?;
         let qsa = (0..cfg.num_qsa()).map(|_| QsaCache::new(&stream, max_seq, qsa_fmt)).collect::<Result<_>>()?;
         let ple = PleState::new(&stream)?;
@@ -583,6 +592,7 @@ impl Qwen4Engine {
             presence_penalty: 0.0,
             generated: HashSet::new(),
             rng: StdRng::from_entropy(),
+            verify_bufs: None,
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         engine.sync_sampling_words();
@@ -1160,6 +1170,12 @@ impl Qwen4Engine {
         // (`qwen4_numerics --chunk-b 1`) measure the decode kernels.
         let fl = *simt::flags();
         let dec = t == 1;
+        // Verify-sized chunks (2..=16 rows, M2's `simt_verify`): the inject
+        // in the producer's epilogue (GDN/QSA out_proj, MoE down) and the
+        // 3-launch MoE; `hc_pre` / `linear_q8` / `moe_block` dispatch the
+        // other multi-row kernels themselves.
+        let vm = *super::simt_verify::mode();
+        let rows = t > 1 && t <= super::simt_verify::ROWS_MAX;
         for (l, lw) in w.layers.iter().enumerate().skip(range.start).take(range.len()) {
             if l == PLE_LAYER {
                 let pw = lw.ple.as_ref().context("layer 1 has no PLE weights")?;
@@ -1178,7 +1194,8 @@ impl Qwen4Engine {
                     None => None,
                 };
                 // Inject in the producer's epilogue (X[cur] → X[cur ^ 1]).
-                let inject = (dec && fl.inject).then(|| (dptr(&b.x[cur]), dptr(&b.x[cur ^ 1]), &*b.inj));
+                let inject = ((dec && fl.inject) || (rows && vm.inject))
+                    .then(|| (dptr(&b.x[cur]), dptr(&b.x[cur ^ 1]), &*b.inj));
                 let mut injected = false;
                 match (given, half, &lw.mixer) {
                     (Some(y), ..) => h2d(stream, &b.y, &y, t * HIDDEN)?,
@@ -1187,7 +1204,11 @@ impl Qwen4Engine {
                         if let Some(inj) = inject {
                             linear_q8(ctx, &gw.proj, &b.m, t, &sc.gdn.proj)?;
                             gdn_core(ctx, gw.into(), &sc.gdn.proj, sp, t, st, &sc.gdn)?;
-                            simt::gemv_q8_inject(ctx, &gw.out_proj, &sc.gdn.o16, Some(inj), None)?;
+                            if dec {
+                                simt::gemv_q8_inject(ctx, &gw.out_proj, &sc.gdn.o16, Some(inj), None)?;
+                            } else {
+                                super::simt_verify::linear_q8_inject_rows(ctx, &gw.out_proj, &sc.gdn.o16, t, Some(inj), None)?;
+                            }
                             injected = true;
                         } else {
                             gdn_block(ctx, gw, &b.m, sp, t, st, &sc.gdn, &b.y)?
@@ -1200,7 +1221,11 @@ impl Qwen4Engine {
                             linear_q8(ctx, &qw.proj, &b.m, t, &sc.qsa.proj)?;
                             linear_f16(ctx, &qw.indexer, IDX_PROJ_ROWS, &b.m, t, &sc.qsa.idx)?;
                             qsa_core(ctx, &QsaNorms::from(qw), sp, pos0, t, cache, &sc.qsa, Selection::Auto)?;
-                            simt::gemv_q8_inject(ctx, &qw.o_proj, &sc.qsa.o16, Some(inj), None)?;
+                            if dec {
+                                simt::gemv_q8_inject(ctx, &qw.o_proj, &sc.qsa.o16, Some(inj), None)?;
+                            } else {
+                                super::simt_verify::linear_q8_inject_rows(ctx, &qw.o_proj, &sc.qsa.o16, t, Some(inj), None)?;
+                            }
                             injected = true;
                         } else {
                             qsa_block(ctx, qw, &b.m, sp, pos0, t, cache, &sc.qsa, &b.y)?
@@ -1220,6 +1245,10 @@ impl Qwen4Engine {
                         None if dec && fl.moe => {
                             simt::moe_fused(ctx, &lw.moe, &b.m, &sc.moe, &sc.simt, &b.y, inject)?;
                             injected = inject.is_some();
+                        }
+                        None if rows && vm.moe && inject.is_some() && super::simt_verify::moe_rows_fit(&sc.moe, t) => {
+                            super::simt_verify::moe_rows(ctx, &lw.moe, &b.m, t, &sc.moe, None, inject)?;
+                            injected = true;
                         }
                         None => moe_block(ctx, &lw.moe, &b.m, t, &sc.moe, &b.y)?,
                     },

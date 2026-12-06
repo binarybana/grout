@@ -1356,3 +1356,120 @@ fn decode_topk_matches_host_sort() -> Result<()> {
     }
     Ok(())
 }
+
+/// Phase S verify blocks (agent M2): a chunk of `t` rows at `pos0` (t <= 4:
+/// the split decode path; 8 / 16: n-gram blocks, the prefill path) against
+/// `t` sequential T = 1 decode steps over the same positions, in the f16
+/// cache and the default NVFP4 K/V + fp8 indexer. Chunks cross 4-token group
+/// boundaries (the pooled key closes inside a block). Every block size up
+/// to `SHORT_T_MAX` (split attend, own K/V read back from the cache) must
+/// match decode exactly: cache bytes, selection, outputs.
+#[test]
+fn verify_blocks_match_sequential_decode() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let d = Data::new(2700, 61, 3.0);
+    let blocks: [usize; 12] = [2, 3, 4, 1, 4, 3, 2, 4, 8, 16, 3, 4];
+    let n_dec: usize = blocks.iter().sum();
+    for f in [QsaFormat::F16, QsaFormat::NVFP4_FP8] {
+        let run = |chunks: &[usize]| -> Result<(Gpu, ChunkOut)> {
+            let mut g = Gpu::with_fmt(&s, &d, 2048, 4096, f)?;
+            let _ = g.run(&d, &[2048, 531], Selection::Auto)?; // 2579: odd, mid-group
+            g.sc = QsaScratch::new(&s, 16, 4096)?;
+            g.t_max = 16;
+            let o = g.run(&d, chunks, Selection::Auto)?;
+            Ok((g, o))
+        };
+        let (gd, od) = run(&vec![1; n_dec])?;
+        let (gv, ov) = run(&blocks)?;
+        assert_eq!(gd.cache.len, gv.cache.len);
+        if f.kv == KvFormat::F16 {
+            assert!(gd.cache_bits()? == gv.cache_bits()?, "{f}: cache differs");
+        } else {
+            let n = gd.cache.len;
+            let b = |g: &Gpu| -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+                let ms = g.cache.max_seq();
+                let kv4 = down(&g.s, &g.cache.kv4)?;
+                let kv4s = down(&g.s, &g.cache.kv4s)?;
+                let pk8 = down(&g.s, &g.cache.pooled8)?[..n / 4 * 128].to_vec();
+                let rows = |v: &[u8], w: usize| (0..4).flat_map(|h| v[h * ms * w..][..n * w].to_vec()).collect::<Vec<u8>>();
+                Ok((rows(&kv4, 128), rows(&kv4s, 16), pk8))
+            };
+            assert!(b(&gd)? == b(&gv)?, "{f}: cache bytes differ");
+        }
+        let mut row0 = 0;
+        let mut worst_small = 0f64;
+        let mut worst_big = 0f64;
+        for &t in &blocks {
+            for i in row0..row0 + t {
+                let p = 2579 + i;
+                assert_eq!(sel_row(&od.sel, i), sel_row(&ov.sel, i), "{f}: t={t} row {i} (pos {p}) selection");
+                let (a, b) = (&od.o[i * QW..(i + 1) * QW], &ov.o[i * QW..(i + 1) * QW]);
+                let e = rel_l2(&b.iter().map(|&x| x as f64).collect::<Vec<_>>(), &a.iter().map(|&x| x as f64).collect::<Vec<_>>());
+                if t <= 4 {
+                    worst_small = worst_small.max(e);
+                } else {
+                    worst_big = worst_big.max(e);
+                }
+            }
+            row0 += t;
+        }
+        eprintln!("{f}: verify blocks vs sequential decode: t<=4 rel-L2 {worst_small:.2e}, t in (8, 16) {worst_big:.2e}");
+        assert!(worst_small == 0.0, "{f}: t <= 4 rows differ from decode ({worst_small:e})");
+        assert!(worst_big == 0.0, "{f}: t > 4 rows differ from decode ({worst_big:e})");
+    }
+    Ok(())
+}
+
+/// Verify-block QSA cost at depth (agent M2): `qsa_core` for t rows at
+/// `depth` (random pooled keys and K/V, cache length set, no fill), wall
+/// time of 200 back-to-back calls, f16 and NVFP4 + fp8. `QSA_DEPTHS`
+/// (default 4096,32768,131072), `QSA_ROWS` (default 1,2,3,4,8,16).
+#[test]
+#[ignore]
+fn qsa_verify_depth_timings() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let env = |k: &str, d: &str| -> Vec<usize> {
+        std::env::var(k).unwrap_or(d.into()).split(',').map(|x| x.parse().unwrap()).collect()
+    };
+    let depths = env("QSA_DEPTHS", "4096,32768,131072");
+    let rows = env("QSA_ROWS", "1,2,3,4,8,16");
+    let d = Data::new(16, 93, 1.5);
+    eprintln!("| depth | format | {} |", rows.iter().map(|r| format!("t={r} us")).collect::<Vec<_>>().join(" | "));
+    for &depth in &depths {
+        let max_seq = depth + 64;
+        for f in [QsaFormat::F16, QsaFormat::NVFP4_FP8] {
+            let mut g = Gpu::with_fmt(&s, &d, 16, max_seq, f)?;
+            let groups = max_seq.div_ceil(4);
+            let pk = lcg(5, groups * 128, 1.0);
+            if f.indexer_fp8 {
+                g.cache.pooled8 = up(&s, pk.iter().map(|&x| e4m3_rne(x)).collect(), &[groups, 128])?;
+            } else {
+                g.cache.pooled = up(&s, pk.iter().map(|&x| f16::from_f32(x)).collect(), &[groups, 128])?;
+            }
+            g.load_rows(&d, 0, 16)?;
+            let ctx = ExecutionContext::new(s.clone());
+            let norms = QsaNorms { q: &g.norms[0], k: &g.norms[1], iq: &g.norms[2], ik: &g.norms[3] };
+            let mut cells = vec![];
+            for &t in &rows {
+                let sp = StepBuf::temp(&s, depth, t)?;
+                let mut best = f64::MAX;
+                for rep in 0..3 {
+                    let n = if rep == 0 { 5 } else { 200 };
+                    s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                    let t0 = Instant::now();
+                    for _ in 0..n {
+                        g.cache.len = depth;
+                        qsa_core(&ctx, &norms, &sp.dev, depth, t, &mut g.cache, &g.sc, Selection::Auto)?;
+                    }
+                    s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                    if rep > 0 {
+                        best = best.min(t0.elapsed().as_secs_f64() * 1e6 / n as f64);
+                    }
+                }
+                cells.push(format!("{best:.1}"));
+            }
+            eprintln!("| {depth} | {f} | {} |", cells.join(" | "));
+        }
+    }
+    Ok(())
+}

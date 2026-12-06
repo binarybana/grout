@@ -18,7 +18,7 @@ use cuda_device::{device, kernel, ptx_asm, thread};
 
 /// The four int8 values of `w` as f32 (byte 0 first).
 #[inline(always)]
-fn i8x4_f32(w: u32) -> [f32; 4] {
+pub(crate) fn i8x4_f32(w: u32) -> [f32; 4] {
     [
         ((w << 24) as i32 >> 24) as f32,
         ((w << 16) as i32 >> 24) as f32,
@@ -29,7 +29,7 @@ fn i8x4_f32(w: u32) -> [f32; 4] {
 
 /// `dot_i8x4`'s FMA chain on pre-converted weights.
 #[inline(always)]
-fn dot4(w: [f32; 4], xa: u32, xb: u32, acc: f32) -> f32 {
+pub(crate) fn dot4(w: [f32; 4], xa: u32, xb: u32, acc: f32) -> f32 {
     let (x0, x1) = cvt_f32x2_f16x2(xa);
     let (x2, x3) = cvt_f32x2_f16x2(xb);
     let acc = w[0].mul_add(x0, acc);
@@ -169,7 +169,7 @@ q8_rows_variant!(gemm_q8_rows_l8_nb4_r16, 8, 4, 16);
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-unsafe fn ldg_nc_v2(p: *const u8) -> [u32; 2] {
+pub(crate) unsafe fn ldg_nc_v2(p: *const u8) -> [u32; 2] {
     let (a, b): (u32, u32);
     unsafe {
         cuda_device::ptx_asm!(
@@ -185,7 +185,7 @@ unsafe fn ldg_nc_v2(p: *const u8) -> [u32; 2] {
 /// Two int8 values (bytes `sel` of `w ^ 0x80808080`, by `prmt` selector)
 /// as an exact f16x2: `0x64XX` is `1024 + XX`, minus 1152.
 #[inline(always)]
-fn i8x2_f16x2(wx: u32, sel: u32) -> u32 {
+pub(crate) fn i8x2_f16x2(wx: u32, sel: u32) -> u32 {
     let r: u32;
     let d: u32;
     unsafe {
@@ -198,7 +198,7 @@ fn i8x2_f16x2(wx: u32, sel: u32) -> u32 {
 /// A fragments of the two MMAs of one block from the 8 bytes `[w0, w1]` of
 /// row g and `[v0, v1]` of row g + 8.
 #[inline(always)]
-fn a_frags(wa: [u32; 2], wb: [u32; 2]) -> [[u32; 4]; 2] {
+pub(crate) fn a_frags(wa: [u32; 2], wb: [u32; 2]) -> [[u32; 4]; 2] {
     let mut f = [[0u32; 4]; 2];
     #[allow(clippy::needless_range_loop)]
     for j in 0..2 {

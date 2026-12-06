@@ -2,7 +2,9 @@
 //!
 //! `linear_q8` dispatch (Inkling's `dense()` without PDL): `t == 1` →
 //! the SIMT GEMV (`simt::gemv_q8`, `GROUT_QWEN4_SIMT_GEMV`) or `gemv_q8`;
-//! `t <= 16` → `gemm_q8_rows` (whole 8/16-row tiles); else `q8_dequant`
+//! `t <= 16` → the multi-row verify kernels (`simt_verify::q8_rows_choice`,
+//! `GROUT_QWEN4_SIMT_VERIFY` `q8`) or `gemm_q8_rows` (whole 8/16-row
+//! tiles); else `q8_dequant`
 //! into a dequant scratch → cuBLAS f32-acc
 //! (`cublas::gemm_f16_f32out_raw`). `linear_f16`: `t == 1` → the lead's
 //! `engine::gemv_f16` (Phase N, `GROUT_QWEN4_GEMV_F16=0` reverts), else
@@ -122,6 +124,12 @@ pub fn linear_q8(ctx: &ExecutionContext, w: &Q8Weight, x: &Tensor<f16>, t: usize
         }
         .map_err(kerr("gemv_q8"))?;
         return Ok(());
+    }
+    if t <= ROWS_MAX && t <= super::simt_verify::ROWS_MAX && super::simt_verify::mode().q8 {
+        let kern = super::simt_verify::q8_rows_choice(m, k, t);
+        if kern != super::simt_verify::Q8RowsKernel::Tile {
+            return super::simt_verify::linear_q8_rows(ctx, kern, w, x, t, out);
+        }
     }
     if t <= ROWS_MAX {
         let nr = if t <= 8 { 8 } else { 16 };

@@ -736,3 +736,113 @@ prefill to the depth. pp has 2 ABBA rounds = 4 runs per arm; the cell is the med
   - At 832: auto 685,056, 385 MiB free after warmup, and a 94.8K-token request adds +2 MiB.
 - **Gates.** All qwen4 tests and lib (16 qwen4 incl. ignored), g4 graph == eager with the new default (MTP off and on),
   and g2/g3 (pinned f16). jit_seed.json was regenerated (65 entries, default-format kernels).
+
+### M2: multi-row verify kernels (S.3; 2026-12-06, change `nvppknsp` on `syloxylu`, workspace `grout-q4-verify`)
+
+Everything below is under `GROUT_QWEN4_SIMT_VERIFY` (default `all` when the cuda-oxide PTX is present; `0` / `none`
+reverts to the tile path; or a comma list of `q8,hc,moe,inject`). `GROUT_QWEN4_Q8V=tile|fma|mma` forces one dense
+family for A/B testing.
+
+**Kernels.** In `oxide-kernels/src/qwen4_verify.rs` (cuda-oxide), host side in `src/qwen4/simt_verify.rs`. The
+multi-row kernels are K's one-token kernels with the row folded into the grid, so each row is bit-identical to the
+T=1 fused path. Expert dedup is left to L2: the CTAs of one weight block run side by side, so DRAM reads each distinct
+expert once.
+- **Dense Q8 (`linear_q8_rows`, via `dense::linear_q8` for 2 ≤ t ≤ 16).** Inkling's `gemm_q8_mma` (tensor cores, flat
+  in rows) or FMA `gemm_q8_rows`, picked per shape by `q8_rows_choice` (table in its doc comment).
+- **`linear_q8_inject_rows`: out_proj + inject epilogue.** `q4v_q8_mma_inj_*`, or `q4v_q8_rows_ld_*` (FMA) at
+  1-2 rows: X' = X + inj ⊗ y, with no y and no `hc_inject` launch.
+- **`hc_mix_rows`: HC mixer in 2 launches** (`q4v_hc_down_k` split-K, then `q4v_hc_up_mix_k`), via `hc::hc_pre` for
+  t > 1. It uses `hc.d` as `[4t, 264]` parts; `hc_rows_fit` gates it, otherwise the tile path runs.
+- **`moe_rows`: MoE in 3 launches.**
+  - `q4v_router_k`: weights in registers, looped over rows; the last CTA does top-8, one warp per row.
+  - `q4v_moe_up_k`: 8 experts + shared per row.
+  - `q4v_moe_down_k`: fixed-order combine + inject.
+  - Reached via `moe::moe_block` and run_layers (with inject); `moe_rows_fit` gates it.
+- **`lm_head_rows`: lm_head into `[rows, ldo]` logits** (`ldo = VOCAB_PAD` for the sampler). FMA up to 4 rows, MMA
+  beyond.
+- **`sample_rows::RowsSampler`: multi-row device sampler.**
+  - Grid (NB, rows) + (rows). Row j samples with the noise position `pos0 + j + 1`, i.e. a plain step's.
+  - Presence penalty = the map plus the chunk's drafts `ids[1..=j]`. The map is not updated: the spec loop marks
+    accepted tokens.
+  - Tokens go to `out[j]` and pinned `host_tok[j]`.
+  - cuTile module `qwen4_sample_rows_kernels`: not in `jit_prewarm` / `jit_seed.json` yet (lead).
+- **Engine (`engine_verify.rs`).**
+  - `head_rows` (final mixer + lm_head over rows 0..t).
+  - `bench_verify` (a graph-captured verify block, state restored).
+  - `verify_logits`.
+  - run_layers: inject fused for 1 < t ≤ 16 (GDN/QSA out_proj, MoE).
+- **QSA (`qsa.rs`, B's file; `SHORT_T_MAX = 16`).** Verify-sized chunks (t ≤ 16) now use:
+  - split attend (was t ≤ 4);
+  - 4-row prep tiles and 1-group pool tiles;
+  - own K/V read back from the cache (`own_eff`). With the exact own-chunk copy, 8/16-row NVFP4 blocks differed from
+    decode by 1.5e-2 rel-L2.
+
+  Selection stays dtopk for t ≤ 4 and `qsa_topk` above that. Unsplit attend at t = 8 was 213 µs per layer vs 26 µs
+  split.
+
+**Exactness.** `tests/qwen4_verify.rs` (6 tests + ignored `verify_chain_timings`) and
+`tests/qwen4_qsa.rs::verify_blocks_match_sequential_decode`, all pass:
+- **Dense rows, lm_head and inject y** are within 0.9-1.8e-7 of a host f64 reference over the quantized weights, at
+  every shape and t. The tile `gemm_q8_rows` is 2.0-2.7e-4 off (it rounds), so tile comparisons are informational
+  only. Inject X' is exact from the kernel's own y.
+- **HC rows and MoE rows** (ids, weights, router logits, y, X') are bit-identical per row to K's `simt::hc_mix` /
+  `simt::moe_fused`. MoE routing equals the tile path's.
+- **The row sampler** equals the plain `Sampler` row by row for greedy, full-vocab Gumbel, top-k/p/min-p, and
+  presence with drafts, over 2 seeds.
+- **QSA blocks of 2/3/4/8/16 rows vs sequential T=1 decode** (f16 and NVFP4 + fp8): bit-identical cache bytes,
+  selection and outputs. The other QSA tests all pass.
+- **End to end (`qwen4_verify_bench --check R`):** verify row j against plain-decode logits after feeding tokens
+  0..=j.
+  - The 1-row control is bit-identical.
+  - Multi-row blocks differ by 1-8e-2 rel-L2 (random-token blocks; 4 rows at 32K: 5e-2, argmax 4/4; 16 rows at 4K:
+    8.1e-2, argmax 15/16). Small kernel-order differences (dense, GDN multi-row) amplify over 40 layers.
+  - The pre-existing tile path deviates more: 8.7e-2 at 4 rows, 1.6e-1 / 15/16 at 16.
+  - Spec == plain therefore holds token for token only up to near-ties.
+
+**Bug found on the way (affects any code that captures graphs; lead, note for the spec loop).** A per-call
+temporary (the verify logits buffer) made the next decode-graph capture fail intermittently with "invalid argument",
+each time at a different launch (SIMT GEMV, `gdn_scan`, ...).
+- `CUDA_LOG_FILE` showed the real error: `cuMemFreeAsync` of that buffer → "does not refer to an active allocation".
+- Cause: cuda-core's `Allocation::drop` defers the free to a completion worker thread (`completion::defer` →
+  `free_async` on the allocation's stream). When that lands while the main thread captures the same stream, the
+  free fails. The error is recorded on the context and returned by the next launch.
+- Fix: no allocations per verify call. `VerifyBufs` (logits `[16, VOCAB_PAD]` + `RowsSampler`) is created once in
+  the engine. Rule: never drop a stream-ordered tensor shortly before capturing on its stream.
+
+**Whole verify step** (`examples/qwen4_verify_bench`: embed + 40 layers + head over all rows + the row sampler, graph
+replay, nvfp4 + fp8; V(1) = a plain step with the plain head + sampler):
+
+| rows | d4096 before | d4096 now | d32K before | d32K now | now / V(1) at 32K |
+|--:|--:|--:|--:|--:|--:|
+| 1 | 3.447 | 3.457 | 3.458 | 3.469 | 1.000 |
+| 2 | 7.354 | 3.912 | 7.421 | 3.952 | **1.139** |
+| 3 | 7.643 | 4.459 | 7.749 | 4.563 | 1.315 |
+| 4 | 7.570 | 4.877 | 7.628 | 4.934 | **1.422** |
+| 8 | 15.344 | 6.570 | 10.909 | 6.731 | 1.940 |
+| 16 | 17.685 | 10.550 | 13.347 | 10.749 | 3.098 |
+
+Times are ms. "Before" is the untouched path (arm `GROUT_QWEN4_SIMT_VERIFY=0`, before the QSA t ≤ 16 change). Targets
+are V(2) ≤ 1.15 and V(4) ≤ 1.45: both met at 4K (1.131 / 1.411) and 32K. "Now" at 32K includes the QSA split and
+the FMA inject. Graph nodes go from 1098-1218 to 554-577.
+
+**Per chain** (µs/layer, `verify_chain_timings`, L2 not defeated; existing t-row path / verify / rows × T=1 fused):
+
+| chain | 2 | 4 | 8 | 16 |
+|---|--:|--:|--:|--:|
+| HC mixer | 32.6 / 7.2 / 11.4 | 32.8 / 9.8 / 22.8 | 32.9 / 17.2 / 45.6 | 38.4 / 32.7 / 91.1 |
+| out_proj + inject | 14.6 / 7.2 / 13.8 | 14.6 / 8.4 / 27.6 | 16.3 / 8.7 / 55.2 | 17.3 / 13.2 / 110.3 |
+| MoE + inject | 43.1 / 26.2 / 39.6 | 55.0 / 43.1 / 79.1 | 81.8 / 75.9 / 158.2 | 124.0 / 129.5 / 316.4 |
+
+**Profile** (nsys, graph nodes, d4096, before the QSA change; µs per step). The remaining t = 4 cost over t = 1:
+- MoE up +375 and down +220: distinct experts are about 1.75× at 2 rows and 3× at 4.
+- HC +416.
+- out_proj inject +164.
+- GDN proj MMA +70.
+
+QSA t ≤ 4 is flat in rows on the GPU (55-65 µs per layer at 32K). The linear growth in the eager
+`qsa_verify_depth_timings` wall time is host launch cost.
+
+**Open (for the lead / next):**
+- MoE at 16 rows is 4% slower than the tile path, but kept for per-row exactness.
+- The GDN multi-row path (A's `gdn_ring`) is the lead's to wire.
+- jit_seed.json needs the new cuTile variants: `qsa_*` at bt 4 for t ≤ 16, and `sample_rows`.

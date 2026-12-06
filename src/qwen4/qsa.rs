@@ -79,9 +79,15 @@ pub const TOPK_BN: usize = 2048;
 /// Groups per `qsa_attend` step (`ATTEND_BN = 4 × ATTEND_NG` keys).
 pub const ATTEND_NG: usize = 16;
 pub const ATTEND_BN: usize = IDX_RATIO * ATTEND_NG;
-/// Key-list splits for short chunks (`t <= SPLIT_T_MAX`), merged by `qsa_merge`.
+/// Key-list splits for short chunks (`t <= SHORT_T_MAX`), merged by `qsa_merge`.
 pub const SPLITS: usize = 16;
+/// Rows of the decode / verify selection path (`qsa_topk_local` + merge).
 pub const SPLIT_T_MAX: usize = 4;
+/// Verify-sized chunks (decode, MTP and n-gram blocks, agent M2): split
+/// attend, 4-row prep tiles, 1-group pool tiles, and own K/V read back from
+/// the cache, so every row equals a plain decode step at its position. At
+/// t = 8 the unsplit prefill attend cost 213 us per layer vs 26 split.
+pub const SHORT_T_MAX: usize = 16;
 /// Decode / verify selection (`t <= SPLIT_T_MAX`): groups per
 /// `qsa_topk_local` chunk and candidates kept per chunk.
 pub const DTOPK_BN: usize = 2048;
@@ -349,7 +355,7 @@ pub fn score_rows(t_max: usize, max_seq: usize) -> usize {
 }
 
 const GQA: usize = NUM_HEADS / NUM_KV_HEADS;
-const PART_ROWS: usize = SPLIT_T_MAX * NUM_KV_HEADS * SPLITS;
+const PART_ROWS: usize = SHORT_T_MAX * NUM_KV_HEADS * SPLITS;
 
 /// Per-call scratch shared by the 10 QSA layers. Fields are B's to change;
 /// keep `new` / `bytes`.
@@ -372,7 +378,7 @@ pub struct QsaScratch {
     pub o16: D<f16>,
     /// RoPE inverse frequencies `[ROPE_DIM / 2]` f32 (`config::rope_inv_freq`).
     pub inv_freq: D<f32>,
-    /// Split-K partials for `t <= SPLIT_T_MAX`: row `(t * 2 + kvh) * SPLITS +
+    /// Split-K partials for `t <= SHORT_T_MAX`: row `(t * 2 + kvh) * SPLITS +
     /// s`; acc `[rows, 8, HEAD_DIM]`, running max / sum `[rows, 8]`.
     pub part_acc: D<f32>,
     pub part_m: D<f32>,
@@ -528,9 +534,9 @@ pub fn qsa_prep_launch(
     cache: &QsaCache,
     sc: &QsaScratch,
 ) -> Result<()> {
-    // Decode / verify rows (t <= 4) use a 4-row tile: the 16-row tile
+    // Decode / verify rows (t <= 16) use a 4-row tile: the 16-row tile
     // spends 4-16x the work on masked rows (NVFP4 encode spills at 16).
-    let bt = if t <= SPLIT_T_MAX { SPLIT_T_MAX } else { PREP_BT };
+    let bt = if t <= SHORT_T_MAX { SPLIT_T_MAX } else { PREP_BT };
     unsafe {
         q4pdl!(qsa_prep(
             &*sc.q,
@@ -557,8 +563,8 @@ pub fn qsa_prep_launch(
     }
     .map_err(kerr("qsa_prep"))?;
     let new_groups = (pos0 + t) / IDX_RATIO - pos0 / IDX_RATIO;
-    // t <= 4 closes at most one group: a 1-group tile (one CTA either way).
-    let bg = if t <= SPLIT_T_MAX { 1 } else { POOL_BG };
+    // Verify chunks close at most 5 groups: 1-group tiles.
+    let bg = if t <= SHORT_T_MAX { 1 } else { POOL_BG };
     unsafe {
         q4pdl!(qsa_pool(
             &*cache.pooled,
@@ -663,11 +669,13 @@ pub fn qsa_scores_launch(
 }
 
 /// Whether chunk rows read their own chunk's K/V from the (quantized)
-/// cache. Decode / verify chunks (t <= SPLIT_T_MAX) always do, as vLLM's
+/// cache. Decode / verify chunks (t <= SHORT_T_MAX) always do, as vLLM's
 /// decode does (the ref's `kvnvfp4own` gate): the exact-copy path only
 /// matters for prefill chunks and costs ~10 us/layer in decode attend.
+/// (M2: with the exact copy, 8/16-row NVFP4 verify blocks differed from
+/// decode by 1.5e-2 rel-L2.)
 fn own_eff(cache: &QsaCache, t: usize) -> bool {
-    cache.fmt.own || t <= SPLIT_T_MAX
+    cache.fmt.own || t <= SHORT_T_MAX
 }
 
 /// Gathered attention + output gate into `sc.o16` rows `0..t`. `dense`:
@@ -682,7 +690,7 @@ pub fn qsa_attend_launch(
     sc: &QsaScratch,
     dense: bool,
 ) -> Result<()> {
-    let splits = if t <= SPLIT_T_MAX { SPLITS } else { 1 };
+    let splits = if t <= SHORT_T_MAX { SPLITS } else { 1 };
     unsafe {
         q4pdl!(qsa_attend(
             &*sc.o16,
