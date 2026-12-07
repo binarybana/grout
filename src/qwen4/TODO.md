@@ -1471,3 +1471,26 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
 
     The integration base is slower than the pre-rebase base (8.7K vs 9.7K at pp2048): MTP on by default runs the
     draft layer on every prefill chunk, and the machine was busier (load 6-12).
+
+### V2: vision loose ends (2026-12-06, workspace `grout-q4-vis2`, on `msmpspvp`)
+
+- **`<|vision_end|>` KL outlier (row 317 of V's one-image ref): legitimate, not a bug.** With the W4A16 default the
+  row is at KL 1.00 vs the fp32 emu ref (2.09 under W4A4), same top-1 (`<think>` 0.930 ours / 0.586 ref; the ref
+  spreads 0.084 on "E" and 0.136 tail mass). Checks:
+  - Inputs match the reference: its `position_ids[:, 317]` = (37, 37, 37) = grout's `slot + rope_delta` (317 − 280);
+    the image rows are (17, 17 + row, 17 + col) in both (`get_rope_index`: only `<|image_pad|>` is mm type 1, so
+    `<|vision_start|>` / `<|vision_end|>` are ordinary text positions); PLE / engram hash the pad id in both (stock
+    `ple_input_ids = input_ids`); the reference has no special case for that token. vision_inject covers slots
+    17..317 exactly.
+  - The row is chaotic under perturbations that change no math (grout vs grout, `qwen4_kld --save-ref` now takes
+    `--image`; one image, f16 vision): KL(chunk 2048 ‖ chunk 256) at row 317 = **1.89** (top-1 flips to the code fence
+    0.121 / `<think>` 0.110), chunk 128 → `<think>` 0.997 (KL 0.18), the reference's own merger features injected
+    instead of ours (rel-L2 1.9e-3) → "0" 0.206 (KL 3.24). Vs the ref the row reads 1.00 / 1.32 / 3.09 / 1.97 for
+    chunk 2048 / 256 / 128 / ref features. Every other text row after the image stays ≤ 0.36 in all of them
+    (median 2-3e-3): the row after an image (what follows the picture) is the ill-conditioned one, and our KL there
+    is inside grout's own chunk noise.
+  - Side finding (A's area, not changed): the chunked-WY GDN prefill couples rows inside a 64-row WY chunk at the
+    rounding level (operands scaled by `1024 / max|x|` over the chunk before the f16 hi/lo split), so the 17 rows
+    *before* the image change when only the image features change (row 0 KL 9e-7 vs 3e-7; near-tie rows 10 / 12
+    swing 0.18 / 0.29 → 0.15 / 0.07). `GROUT_QWEN4_GDN_WY=0` makes them identical; the other opt-outs (FA, W4A16,
+    HC fuse) do not. Exact in math, so only noise, but chunk-boundary-dependent comparisons see it.

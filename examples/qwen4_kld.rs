@@ -191,7 +191,10 @@ fn save_reference(args: &Args, out: &PathBuf) -> Result<()> {
         }
         (None, Some(r)) => {
             let ids = load_reference(r)?.ids;
-            (Qwen4Engine::load_with(&args.model, (ids.len() + 64).next_multiple_of(1024), args.chunk, f16_opts()?)?, ids)
+            let (opts, images) = image_opts(args, f16_opts()?)?;
+            let mut engine = Qwen4Engine::load_with(&args.model, (ids.len() + 64).next_multiple_of(1024), args.chunk, opts)?;
+            queue_images(&mut engine, &ids, images)?;
+            (engine, ids)
         }
         (None, None) => anyhow::bail!("--save-ref needs --text-file or --ref"),
     };
@@ -199,6 +202,7 @@ fn save_reference(args: &Args, out: &PathBuf) -> Result<()> {
     let vocab = VOCAB;
     let (mut topk_ids, mut topk_lp) = (vec![0i32; t * k], vec![0f32; t * k]);
     let (mut tail, mut next_lp) = (vec![0f32; t], vec![0f32; t - 1]);
+    // Queued images survive the reset.
     engine.reset()?;
     let start = Instant::now();
     engine.feed_all_logits(&ids, &mut |pos, rows| {
@@ -247,6 +251,37 @@ fn save_reference(args: &Args, out: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// `--image`: the prepared images and `opts` with the vision tower on.
+fn image_opts(
+    args: &Args,
+    mut opts: grout::qwen4::engine::LoadOpts,
+) -> Result<(grout::qwen4::engine::LoadOpts, Vec<grout::qwen4::vision::PreparedImage>)> {
+    let images = args
+        .image
+        .iter()
+        .map(|p| grout::qwen4::vision::prepare_image(&std::fs::read(p)?, grout::qwen4::vision::MAX_PIXELS))
+        .collect::<Result<Vec<_>>>()?;
+    if !images.is_empty() {
+        let need = images.iter().map(|i| i.grid.tokens()).max().unwrap_or(0);
+        opts.vision_tokens = need.max(grout::qwen4::engine::VISION_TOKENS_DEFAULT);
+    }
+    Ok((opts, images))
+}
+
+/// Resets `engine` and queues `images` for the `<|image_pad|>` runs of `ids`.
+fn queue_images(engine: &mut Qwen4Engine, ids: &[u32], images: Vec<grout::qwen4::vision::PreparedImage>) -> Result<()> {
+    engine.reset()?;
+    if images.is_empty() {
+        return Ok(());
+    }
+    let runs = grout::qwen4::engine::pad_runs(ids);
+    ensure!(runs.len() == images.len(), "reference has {} image runs, {} --image given", runs.len(), images.len());
+    for ((_, n), im) in runs.iter().zip(&images) {
+        ensure!(*n == im.grid.tokens(), "image run of {n} tokens vs grid {}x{}", im.grid.rows(), im.grid.cols());
+    }
+    engine.queue_images(images)
+}
+
 /// Load options with the QSA format pinned to f16 / f16 (the KL gates'
 /// format) unless `GROUT_QWEN4_KV` / `GROUT_QWEN4_INDEXER` set one; the
 /// engine default is nvfp4 + fp8.
@@ -269,25 +304,9 @@ fn main() -> Result<()> {
     if args.mode == Mode::Verify {
         opts.mtp = grout::qwen4::engine::MtpMode::On;
     }
-    let images = args
-        .image
-        .iter()
-        .map(|p| grout::qwen4::vision::prepare_image(&std::fs::read(p)?, grout::qwen4::vision::MAX_PIXELS))
-        .collect::<Result<Vec<_>>>()?;
-    if !images.is_empty() {
-        let need = images.iter().map(|i| i.grid.tokens()).max().unwrap_or(0);
-        opts.vision_tokens = need.max(grout::qwen4::engine::VISION_TOKENS_DEFAULT);
-    }
+    let (opts, images) = image_opts(&args, opts)?;
     let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.chunk, opts)?;
-    engine.reset()?;
-    if !images.is_empty() {
-        let runs = grout::qwen4::engine::pad_runs(&r.ids);
-        ensure!(runs.len() == images.len(), "reference has {} image runs, {} --image given", runs.len(), images.len());
-        for ((_, n), im) in runs.iter().zip(&images) {
-            ensure!(*n == im.grid.tokens(), "image run of {n} tokens vs grid {}x{}", im.grid.rows(), im.grid.cols());
-        }
-        engine.queue_images(images)?;
-    }
+    queue_images(&mut engine, &r.ids, images)?;
 
     let start = Instant::now();
     let mut scores: Vec<Score> = Vec::with_capacity(t);
