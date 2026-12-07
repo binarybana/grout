@@ -371,7 +371,22 @@ impl Scratch {
 struct Host {
     ids: PinnedHostBuffer<i32>,
     emb: PinnedHostBuffer<u8>,
+    /// The next chunk's engram rows, gathered while the GPU runs this one
+    /// (`feed`; swapped with `emb`, see `staged`).
+    emb_next: PinnedHostBuffer<u8>,
     logits: PinnedHostBuffer<f32>,
+}
+
+/// A `*mut u8` staging slice handed to the prefetch thread (the pinned
+/// buffer outlives the scoped thread; nothing else touches it meanwhile).
+struct SendSlice(*mut u8, usize);
+unsafe impl Send for SendSlice {}
+
+/// Whether `feed` gathers chunk N + 1's engram rows on a host thread while
+/// the GPU runs chunk N (PLAN_NEXT §P.5; `GROUT_QWEN4_ENGRAM_PIPE=0`: off).
+fn engram_pipe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_QWEN4_ENGRAM_PIPE").map_or(true, |v| v != "0"))
 }
 
 /// T = 1 decode as two CUDA graphs per state parity (PLAN_NEXT §N.1.3):
@@ -461,7 +476,7 @@ pub struct Qwen4Engine {
     tokenizer: Tokenizer,
     stream: Arc<Stream>,
     w: ModelWeights,
-    engram: EngramStore,
+    engram: Arc<EngramStore>,
     b: Buffers,
     sc: Scratch,
     /// Per GDN layer (`cfg.kind_index(l)`), per QSA layer, and the PLE conv.
@@ -497,6 +512,9 @@ pub struct Qwen4Engine {
     timing: ChunkTiming,
     /// `engram_preload`: a token sequence from position 0 and its engram bytes.
     engram_pre: Option<(Vec<u32>, Vec<u8>)>,
+    /// `host.emb` already holds the engram rows of these tokens after this
+    /// history (prefetched by the previous chunk of a `feed`).
+    staged: Option<(Vec<u32>, [u32; 2])>,
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
@@ -553,7 +571,7 @@ impl Qwen4Engine {
             Err(e) => return Err(e),
         };
         let tokenizer = tokenizer.join().map_err(|_| anyhow!("tokenizer thread panicked"))??;
-        let engram = EngramStore::open(model_dir, &cfg)?;
+        let engram = Arc::new(EngramStore::open(model_dir, &cfg)?);
         // The vision tower and its activations are allocated before the fit
         // check measures free memory (like the MTP weights); `need_bytes`
         // adds the M-RoPE table.
@@ -674,6 +692,7 @@ impl Qwen4Engine {
         let host = Host {
             ids: PinnedHostBuffer::zeroed(cu, t_max).map_err(pinned)?,
             emb: PinnedHostBuffer::zeroed(cu, t_max * TOKEN_BYTES).map_err(pinned)?,
+            emb_next: PinnedHostBuffer::zeroed(cu, t_max * TOKEN_BYTES).map_err(pinned)?,
             logits: PinnedHostBuffer::zeroed(cu, VOCAB).map_err(pinned)?,
         };
         let timing_ev = [cu.new_event().map_err(ev_err)?, cu.new_event().map_err(ev_err)?];
@@ -711,6 +730,7 @@ impl Qwen4Engine {
             timing_ev,
             timing: ChunkTiming::default(),
             engram_pre: None,
+            staged: None,
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         engine.sync_sampling_words();
@@ -857,8 +877,10 @@ impl Qwen4Engine {
         if tokens.len() == 1 && !self.gs.off && !(self.vision.is_some() && tokens[0] == super::vision::IMAGE_PAD) {
             return self.graph_step(tokens[0]);
         }
-        for chunk in tokens.chunks(self.t_max) {
-            self.forward_chunk(chunk, None)?;
+        let chunks: Vec<&[u32]> = tokens.chunks(self.t_max).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let next = chunks.get(i + 1).filter(|_| engram_pipe()).copied();
+            self.forward_chunk_next(chunk, None, next)?;
         }
         Ok(())
     }
@@ -1256,6 +1278,10 @@ impl Qwen4Engine {
         }
         let hist = self.engram_hist();
         let pos0 = self.history.len();
+        let staged = self.staged.take();
+        if staged.is_some_and(|(ids, h)| ids == tokens && h == hist) {
+            return self.copy_inputs(t);
+        }
         let dst = &mut self.host.emb.as_mut_slice()[..t * TOKEN_BYTES];
         // Rows depend on the token and the two before it only.
         let pre = self.engram_pre.as_ref().filter(|(ids, _)| {
@@ -1265,6 +1291,11 @@ impl Qwen4Engine {
             Some((_, bytes)) => dst.copy_from_slice(&bytes[pos0 * TOKEN_BYTES..(pos0 + t) * TOKEN_BYTES]),
             None => self.engram.gather(tokens, hist, dst),
         }
+        self.copy_inputs(t)
+    }
+
+    /// Stream-ordered copies of the staged ids and engram rows of `t` tokens.
+    fn copy_inputs(&mut self, t: usize) -> Result<()> {
         // SAFETY: pinned sources and device buffers outlive the copies; the
         // chunk syncs before the staging buffers are rewritten.
         unsafe {
@@ -1280,6 +1311,13 @@ impl Qwen4Engine {
     /// partial probe), sync. A fresh `ExecutionContext` per chunk (a
     /// long-lived one accumulates leases).
     fn forward_chunk(&mut self, tokens: &[u32], probe: Option<&mut Probe>) -> Result<()> {
+        self.forward_chunk_next(tokens, probe, None)
+    }
+
+    /// [`Self::forward_chunk`]; with `next`, the engram rows of the chunk
+    /// that follows are gathered into `host.emb_next` on a host thread while
+    /// this one runs (then staged for it).
+    fn forward_chunk_next(&mut self, tokens: &[u32], probe: Option<&mut Probe>, next: Option<&[u32]>) -> Result<()> {
         let (pos0, t) = (self.pos(), tokens.len());
         ensure!(t > 0 && t <= self.t_max, "chunk of {t} tokens (t_max {})", self.t_max);
         self.leave_graph_mode()?;
@@ -1287,6 +1325,53 @@ impl Qwen4Engine {
         let t0 = Instant::now();
         self.upload_inputs(tokens)?;
         let gather_s = t0.elapsed().as_secs_f64();
+        // The next chunk's history: the last two tokens before it.
+        let next_hist = next.map(|_| {
+            let mut h = self.engram_hist().to_vec();
+            h.extend_from_slice(tokens);
+            [h[h.len() - 2], h[h.len() - 1]]
+        });
+        std::thread::scope(|scope| -> Result<()> {
+            let pre = next.zip(next_hist).map(|(nx, hist)| {
+                let eng = self.engram.clone();
+                let n = nx.len();
+                let dst = SendSlice(self.host.emb_next.as_mut_slice().as_mut_ptr(), n * TOKEN_BYTES);
+                let ids = nx.to_vec();
+                scope.spawn(move || {
+                    let dst = dst;
+                    // SAFETY: `emb_next` holds t_max rows (n <= t_max); its
+                    // last H2D copy finished (the previous chunk synced) and
+                    // only this thread writes it until the join below.
+                    let out = unsafe { std::slice::from_raw_parts_mut(dst.0, dst.1) };
+                    eng.gather(&ids, hist, out);
+                    (ids, hist)
+                })
+            });
+            let ran = self.forward_launch_sync(tokens, probe, pos0, t, t0, gather_s);
+            if let Some(h) = pre {
+                let w = Instant::now();
+                let staged = h.join().map_err(|_| anyhow!("engram prefetch thread panicked"))?;
+                self.timing.gather_s += w.elapsed().as_secs_f64();
+                if ran.is_ok() {
+                    std::mem::swap(&mut self.host.emb, &mut self.host.emb_next);
+                    self.staged = Some(staged);
+                }
+            }
+            ran
+        })
+    }
+
+    /// The device part of a chunk whose inputs are uploaded: forward, head,
+    /// MTP, sync, timing, history.
+    fn forward_launch_sync(
+        &mut self,
+        tokens: &[u32],
+        probe: Option<&mut Probe>,
+        pos0: usize,
+        t: usize,
+        t0: Instant,
+        gather_s: f64,
+    ) -> Result<()> {
         let ev = |e| anyhow!("event record failed: {e:?}");
         self.timing_ev[0].record(&self.stream).map_err(ev)?;
         let ctx = ExecutionContext::new(self.stream.clone());

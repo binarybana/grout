@@ -488,8 +488,13 @@ impl Qwen4Engine {
     /// decode graphs, which leave the MTP layer behind).
     fn feed_eager(&mut self, tokens: &[u32]) -> Result<()> {
         ensure!(self.pos() + tokens.len() <= self.max_seq, "context overflow");
-        for chunk in tokens.chunks(self.t_max) {
-            self.forward_chunk(chunk, None)?;
+        // Engram rows of the next chunk gathered during this one (exact; a
+        // staged gather is used only by the very next upload, and only if its
+        // tokens and 2-token history match).
+        let chunks: Vec<&[u32]> = tokens.chunks(self.t_max).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let next = chunks.get(i + 1).filter(|_| super::engram_pipe()).copied();
+            self.forward_chunk_next(chunk, None, next)?;
         }
         Ok(())
     }
