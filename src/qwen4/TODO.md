@@ -1368,3 +1368,70 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   - **Text server smoke:** two-turn resume (445 cached), T 0.7 chat and a pi session.
   - **`--image --max-seq-len auto`:** MTP stays on at 240,640 tokens (`--no-mtp`: 416,768). Warmup (vision encoder + both spec heads) +622 MiB, 293 MiB left (reserve 832).
   - **JIT seed:** regenerated (V's M-RoPE made 14 QSA entries stale; 90 entries, `qwen4_seed_is_current` passes). The seed script still starts the server without `--image`, so vision kernels are not seeded.
+
+### P: prefill speed (Phase P, 2026-12-06, changes `smowmrmv` -> `uvytzvqn` -> `xszmkvqr` -> `nortovmy` -> `tpnrpqvm` -> `vuvsmtux`, workspace `grout-q4-prefill`)
+
+- **Bench** (`smowmrmv`): `qwen4_bench --text a,b,c` times real text (wikitext2 + rust_long + grout_code, encoded and
+  concatenated), `--engram-mem` gathers the stream's engram rows into host memory once (without it pp65536 swung 28%:
+  64K tokens touch ~4 GiB of page cache at a 4 KiB page per 128 B row). Columns: wall t/s ± std, spread, GPU t/s
+  (CUDA events per chunk, `Qwen4Engine::chunk_timing`), engram gather ms/chunk, per-rep values; load / io-pressure
+  lines before and after. Run-to-run spread <= 0.5% at pp2048 / pp65536, <= 3% at pp16384.
+- **Profile (base, nsys, one 2048 chunk):** d0 210 ms = qsa_attend 86 (one token x one kv head per CTA, mma N = 8,
+  every token re-reads and re-dequantizes its keys), cuBLAS dense 32.5, GDN 31.3, MoE 28.5, HC 15.7, other 9, dequant
+  3.1; 32K 294 ms with qsa_attend 168. So P.4 (attention) came first, not the MoE.
+- **QSA FA** (`uvytzvqn`, `qsa_fa.rs`, `GROUT_QWEN4_QSA_FA=0`): 8 tokens x 8 q heads = 64 MMA rows per CTA, grid
+  (T/8, 2 kv heads), BN 64 key tiles, online softmax. Dense path (`(pos0+t)/4 <= 512`): causal over aligned tiles with
+  partition loads (cache tiles below `pos0`, `kvc` own-chunk tiles when `pos0 % 64 == 0`). Sparse: a bitmap union of
+  the 8 tokens' top-512 groups (`qsa_union_scatter`, atomic OR) compacted in order with per-group token masks
+  (`qsa_union_compact`), one step per 16 groups, then one exact tail step (`4·n_vis(row) ..= pos`). Swept BQ 4/8/16 x
+  BN 32/64/128 and occupancy 2: 8 x 64 wins (BQ 16 -12% at 32K, BN 128 -9%, BQ 4 collapses). Chunk at d0 210 -> 131
+  ms, 32K 294 -> 187 ms (qsa_attend_fa 9.2 / 59.5 ms).
+- **HC inject + next norm** (`xszmkvqr`, `GROUT_QWEN4_HC_FUSE_NORM=0`): bit-identical (KL equal to all digits);
+  inject 6.7 + norm 5.6 -> 8.6 ms. The rest of HC is at DRAM bandwidth (inject 1.8 TB/s, norm 1.45), mix reads L2.
+- **Engram pipelining** (`nortovmy`, `GROUT_QWEN4_ENGRAM_PIPE=0`): `feed` gathers chunk N+1 on a scoped thread into a
+  second pinned buffer during chunk N. Exact (CLI output identical on/off). Warm page cache: gather wait 0.8 -> 0.1
+  ms/chunk, +1%; it matters for cold first prompts (~140 ms/chunk gathers). `feed_all_logits` (KL tool) does not pipe.
+- **MoE (d) FP8 x FP4 is not buildable on sm_120**: the mixed `mxf8f6f4` MMA takes ue8m0 scales per 32; NVFP4 weights
+  have e4m3 per 16, so the weight scales cannot go into the MMA. Built (b) **W4A16** instead (`tpnrpqvm`,
+  `GROUT_QWEN4_MOE_W4A16=1`, opt-in): in-tile E2M1 -> f16 dequant x e4m3 scale (exact), rows of `m` gathered by a
+  padded-row map, f16 MMA f32 acc, f32 rows to `combine`. Numerics at GEMV level: forced KL 1.68e-6 (W4A4 2.82e-4),
+  chunk A || B 1.08e-6, L39 X 7.8e-4; free-running wt2/code 4K 7.05e-3 / 5.87e-3, 16K 7.92e-3 / 4.34e-3 (W4A4
+  1.152e-2 / 9.10e-3 / 1.187e-2 / 6.87e-3), i.e. inside the 1.1e-2 gate. Speed: pp2048 12.9K vs 15.3K t/s, MoE ~2x
+  W4A4's time (bar 1.3x), so W4A4 stays default. Dequant variants: E2M1 -> f16 direct 12.37K, via f32 12.19K, bit
+  trick on bytes 11.58K; tiles up 256x128 / down 128x128 best. If the lead prefers the KL gate over 17% of prefill,
+  flipping the default is one env line.
+- **Chunk from the fit check** (`vuvsmtux`): `T_AUTO` (CLI default) takes 4096 when an explicit `max_seq` fits at
+  it, else 2048; `auto` context keeps 2048 (memory goes to context). +3-4% at 16K / 32K-deep, +4.5% on an 8.9K CLI
+  prompt, for +0.96 GiB scratch. KL at chunk 4096 <= chunk 2048's. Server (`run_qwen4.sh` passes 2048) and benches
+  unchanged.
+- **Gates.** `qwen4_qsa` 14 pass (twice), `qwen4_moe` 3, `qwen4_hc_ple` 5 (one earlier run hung in
+  `hc_inject_matches_host` to the 900 s timeout; the rerun and the single test pass in < 7 s; not reproduced), g4 graph
+  == eager pass. KL vs fp32 emu (new / base, chunk 2048): wt2 4K 1.152e-2 / 1.106e-2, code 4K 9.10e-3 / 9.29e-3, wt2
+  16K 1.187e-2 / 1.163e-2, code 16K 6.87e-3 / 6.80e-3; base c512 control 1.075e-2 / 6.90e-3. Grout-vs-grout
+  KL(base || new) 1.03e-2 (wt2 4K) / 5.2e-3 (code 16K) is below the chunk noise KL(base c2048 || c512) 1.18e-2 /
+  6.6e-3. Forced (2K, dense QSA, new default): ref || A 2.82e-4, A || B 4.78e-4, L39 1.08e-2 (pass). Decode KL wt2 /
+  code 9.39e-3 / 3.65e-3 (base 1.079e-2 / 3.54e-3). All opt-outs set: CLI output byte-identical to the base build
+  (8949-token prompt, greedy and T = 1 top-k 20 seed 5). With the defaults the decode text differs from base
+  because the prompt's prefill changed (any prompt > 16 tokens takes the new attention); the decode kernels are not
+  touched.
+- **Before / after** (ABBA vs a frozen base `qwen4_bench`, `--engram-mem`, chunk 2048, mean of the 2 arms, load 2-8,
+  io full 13-63%):
+
+  | test | base t/s | new t/s | x |
+  |---|---:|---:|---:|
+  | pp2048 | 9,682 | 15,484 | 1.60 |
+  | pp16384 | 7,168 | 12,544 | 1.75 |
+  | pp65536 | 6,864 | 11,256 | 1.64 |
+  | pp262144 | 6,309 | 8,855 (8,308 / 9,402) | 1.40 |
+  | pp2048 @ d32768 | 6,832 | 10,732 | 1.57 |
+  | pp2048 @ d262144 | 5,894 | 7,989 (7,545 / 8,434) | 1.36 |
+
+  The 256K arms of the new build differ by 11-13% between runs (each run's reps agree to 1%); base did the same
+  once (5,546 / 6,014 in one run). Targets (10K d0 / 7K 32K / 3K 256K) met.
+- **Next:** at 32K the sparse FA is 59.5 of 187 ms per chunk; it is latency-bound on the pointer-gathered union
+  keys (~17 ms of MMA work), with 512 CTAs in ~3 waves. Options: split each block's union across 2 CTAs + merge,
+  or register double-buffering of the next step's keys. The indexer grows with depth: scores + top-k 6.7 ms at 32K,
+  **55 ms at 256K** (one 2048 chunk at d262144 = 242 ms: qsa_attend_fa 70, qsa_topk 29, qsa_scores 26, union 4, GDN
+  43, cuBLAS 33, MoE 29, HC 12), so P.3 (tensor-core scores on fp8 pooled keys + streaming top-k) is the next item
+  for long contexts. JIT seed: 14 of 94 entries stale (hc / moe module hashes, new FA kernels); regenerate at
+  integration (`scripts/qwen4_jit_seed.sh`).
