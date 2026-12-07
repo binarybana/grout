@@ -4,7 +4,8 @@
 # src/jit_prewarm.rs). Starts grout-server with an empty manifest and the seed
 # off, lets it warm up (greedy, sampled, prefill ladder, and with --mtp the
 # speculative verify / draft / extend shapes at k = 0..3), sends one chat
-# request and stops it; then again with --image (the vision encoder, and the
+# request and one ~9K-token prompt (its later chunks see more than 2048
+# indexer groups: the streaming QSA indexer, qsa_idx.rs) and stops it; then again with --image (the vision encoder, and the
 # QSA kernels' M-RoPE table variants, whose shape differs from the text-only
 # one) and one image request, recording into the same manifest. Writes every
 # kernel the two runs compiled, one entry per line.
@@ -46,6 +47,10 @@ chat() {
 
 serve
 chat <<<'{"model":"q","messages":[{"role":"user","content":"Write a haiku about GPUs."}],"max_tokens":32,"stream":true}'
+# ~9K tokens: chunks whose last row sees > 2048 groups (8192 tokens) take the
+# streaming indexer selection (the prefill ladder stops at 2100 tokens).
+long=$(python3 -c 'print("The quick brown fox jumps over the lazy dog while the agent reads files. " * 600)')
+chat <<<'{"model":"q","messages":[{"role":"user","content":"'"$long"'How many times does the fox jump?"}],"max_tokens":4,"stream":true}'
 stop
 # Image run: a 7x11-token PNG (the warmup covers the other size classes).
 serve --image
