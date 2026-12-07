@@ -68,7 +68,8 @@ struct Args {
 
     /// Inkling and Qwen4: prefill chunk size (tokens per forward pass; also
     /// sizes the activation buffers, about 2 GB at 4096 for Inkling).
-    /// Default 4096 (Inkling), 2048 (Qwen4).
+    /// Default 4096 (Inkling); Qwen4: 4096 when an explicit context fits at
+    /// it, else 2048 (`GROUT_QWEN4_AUTO_CHUNK=0`: 2048).
     #[arg(long)]
     prefill_chunk: Option<usize>,
 
@@ -209,7 +210,7 @@ fn run_inkling(args: &Args) -> Result<()> {
 }
 
 fn run_qwen4(args: &Args) -> Result<()> {
-    use grout::qwen4::engine::{MAX_SEQ, T_MAX};
+    use grout::qwen4::engine::{MAX_SEQ, T_AUTO};
     let max_seq = args.max_seq_len.unwrap_or(MAX_SEQ);
     // Qwen4: MTP speculative decoding is on when the draft layer fits
     // (`--mtp` requires it, `--no-mtp` turns it off; else
@@ -231,7 +232,7 @@ fn run_qwen4(args: &Args) -> Result<()> {
     if !images.is_empty() {
         opts.vision_tokens = max_tokens;
     }
-    let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_MAX), opts)?;
+    let mut engine = Qwen4Engine::load_with(&args.model, max_seq, args.prefill_chunk.unwrap_or(T_AUTO), opts)?;
     engine.set_deterministic(args.deterministic);
     if args.sample {
         engine.set_sampling(Some(SamplingParams {

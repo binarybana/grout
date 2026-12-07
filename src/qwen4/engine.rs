@@ -72,6 +72,14 @@ mod engine_vision;
 pub use engine_vision::{ImageSpan, VISION_TOKENS_DEFAULT, expand_image_pads, pad_runs};
 
 pub const T_MAX: usize = 2048;
+/// `t_max` for [`Qwen4Engine::load`] meaning "from the fit check" (P.6):
+/// [`T_BIG`] when an explicit `max_seq` fits at it, else [`T_MAX`] (and
+/// `MAX_SEQ_AUTO` always takes `T_MAX`: memory goes to context first).
+/// `GROUT_QWEN4_AUTO_CHUNK=0`: always `T_MAX`.
+pub const T_AUTO: usize = usize::MAX;
+/// The larger prefill chunk: +3-4% prefill throughput at 16K / 32K deep
+/// (RTX 5090) for ~0.96 GiB more scratch.
+pub const T_BIG: usize = 4096;
 /// Default context (PLAN §1: 32K default, verified to 64K).
 pub const MAX_SEQ: usize = 32_768;
 /// `max_seq` for [`Qwen4Engine::load`] meaning "the largest multiple of
@@ -550,6 +558,8 @@ impl Qwen4Engine {
         // the checked-in seed), compiled while the weights load.
         crate::jit_prewarm::start(crate::jit_prewarm::Model::Qwen4);
         ensure!(t_max > 0, "t_max must be positive");
+        let auto_t = t_max == T_AUTO;
+        let t_max = if auto_t { T_MAX } else { t_max };
         let (asked_seq, asked_t) = (max_seq, t_max.next_multiple_of(16));
         let t_max = asked_t;
         let cfg = Qwen4Config::from_model_dir(model_dir)?;
@@ -586,6 +596,14 @@ impl Qwen4Engine {
         let mut free = crate::inkling::dspark::device_free()? as usize;
         let cap = auto_cap(&cfg);
         let mut opts = LoadOpts { mtp: if mtp_w.is_some() { MtpMode::On } else { MtpMode::Off }, ..opts };
+        // P.6: the larger prefill chunk when an explicit context fits at it
+        // with everything loaded so far (MTP layer, vision, snapshot staging);
+        // otherwise the MTP fallback below runs at the asked chunk as before.
+        let big = auto_t
+            && max_seq != MAX_SEQ_AUTO
+            && std::env::var("GROUT_QWEN4_AUTO_CHUNK").map_or(true, |v| v != "0")
+            && need_bytes(&cfg, &opts, max_seq, T_BIG).total() + reserve <= free;
+        let t_max = if big { T_BIG } else { t_max };
         let mut fitted = None;
         if let Some(mw) = &mtp_w {
             match fit(&cfg, &opts, max_seq, t_max, cap, free, reserve) {
