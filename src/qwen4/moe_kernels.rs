@@ -743,6 +743,215 @@ pub mod qwen4_moe_kernels {
         let mut op = unsafe { y.partition_full_mut(const_shape![1, CH]) };
         op.store(out.reshape(const_shape![1, CH]), [t, c]);
     }
+
+    // ---- W4A16 grouped path (PLAN_NEXT §P.2 (b), agent P) ----------------
+
+    /// Padded-row map of token t's 8 assignments: `rowmap[pos[t, k]] = 8t + k`
+    /// (dead padded rows keep the −1 the host memset), and `pos[t, k]`.
+    /// Grid: (T,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_rowmap<const TG: i32>(
+        rowmap: &Tensor<i32, { [-1] }>,
+        pos: &Tensor<i32, { [-1, -1] }>,
+        idx: &Tensor<i32, { [-1, -1] }>,
+        rank: &Tensor<i32, { [-1, -1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let dst: Tile<i32, { [8] }> = moe_token_rows::<TG>(idx, rank, plan, t);
+        let lane: Tile<i32, { [8] }> = iota(const_shape![8]);
+        let a: Tile<i32, { [8] }> = lane + broadcast_scalar(t * 8i32, const_shape![8]);
+        let b: PointerTile<*mut i32, { [] }> = pointer_to_tile(cast_mut(rowmap.as_ptr()));
+        let b1: PointerTile<*mut i32, { [1] }> = b.reshape(const_shape![1]);
+        let b8: PointerTile<*mut i32, { [8] }> = b1.broadcast(const_shape![8]);
+        let pc: PointerTile<*mut i32, { [8] }> = addptr_tile(b8, dst);
+        // SAFETY: padded rows < pad_rows, distinct per assignment.
+        let _s: Token = unsafe { store_ptr_tko(pc, a, ordering::Relaxed, Some(scope::Device), None, None, Latency::<0>) };
+        let mut pp = unsafe { pos.partition_full_mut(const_shape![1, 8]) };
+        pp.store(dst.reshape(const_shape![1, 8]), [t, 0i32]);
+    }
+
+    /// NVFP4 weight tile `[BR, BK]` (row tile `rt`, K step `kk`) dequantized
+    /// to f16 without the per-expert global scale (exact: e2m1 × e4m3 fits f16).
+    fn w4_tile_f16<const BR: i32, const BK: i32, const BKP: i32, const BKS: i32, const DQ: i32>(
+        w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        wb: &Tensor<u8, { [-1, -1] }>,
+        ws: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        rt: i32,
+        kk: i32,
+    ) -> Tile<f16, { [BR, BK] }> {
+        let zf: Tile<f32, { [BR, BK] }> = constant(0.0f32, const_shape![BR, BK]);
+        let mut w16: Tile<f16, { [BR, BK] }> = convert_tile(zf);
+        if DQ == 0i32 {
+            let wr: Tile<f4e2m1fnx2, { [BR, BKP] }> = w.partition(const_shape![BR, BKP]).load([rt, kk]);
+            let wv: Tile<f4e2m1fn, { [BR, BK] }> = wr.unpack(const_shape![BR, BK]);
+            let wf: Tile<f32, { [BR, BK] }> = convert_tile(wv);
+            w16 = convert_tile(wf);
+        }
+        if DQ == 1i32 {
+            let wr: Tile<f4e2m1fnx2, { [BR, BKP] }> = w.partition(const_shape![BR, BKP]).load([rt, kk]);
+            let wv: Tile<f4e2m1fn, { [BR, BK] }> = wr.unpack(const_shape![BR, BK]);
+            w16 = convert_tile(wv);
+        }
+        if DQ == 2i32 {
+            // Nibble n = s e e m as f16 bits ((n & 7) << 9) | ((n & 8) << 12)
+            // is the E2M1 value x 2^-14 (exact; subnormal for e = 0).
+            let c: Tile<u8, { [BR, BKP] }> = wb.partition(const_shape![BR, BKP]).load([rt, kk]);
+            let x: Tile<i32, { [BR, BKP] }> = exti(c);
+            let c15: Tile<i32, { [BR, BKP] }> = constant(15i32, const_shape![BR, BKP]);
+            let c4: Tile<i32, { [BR, BKP] }> = constant(4i32, const_shape![BR, BKP]);
+            let lo: Tile<i32, { [BR, BKP] }> = x & c15;
+            let hi: Tile<i32, { [BR, BKP] }> = (x >> c4) & c15;
+            let n: Tile<i32, { [BR, BKP, 2] }> =
+                cat(lo.reshape(const_shape![BR, BKP, 1]), hi.reshape(const_shape![BR, BKP, 1]), 2i32);
+            let n: Tile<i32, { [BR, BK] }> = n.reshape(const_shape![BR, BK]);
+            let k7: Tile<i32, { [BR, BK] }> = constant(7i32, const_shape![BR, BK]);
+            let k8: Tile<i32, { [BR, BK] }> = constant(8i32, const_shape![BR, BK]);
+            let k9: Tile<i32, { [BR, BK] }> = constant(9i32, const_shape![BR, BK]);
+            let k12: Tile<i32, { [BR, BK] }> = constant(12i32, const_shape![BR, BK]);
+            let bits: Tile<i32, { [BR, BK] }> = ((n & k7) << k9) | ((n & k8) << k12);
+            let b16: Tile<i16, { [BR, BK] }> = trunci(bits, overflow::NoUnsignedWrap);
+            let tiny: Tile<f16, { [BR, BK] }> = bitcast(b16);
+            let p14f: Tile<f32, { [BR, BK] }> = constant(16384.0f32, const_shape![BR, BK]);
+            let p14: Tile<f16, { [BR, BK] }> = convert_tile(p14f);
+            w16 = tiny * p14;
+        }
+        let sc: Tile<f8e4m3fn, { [BR, BKS] }> = ws.partition(const_shape![BR, BKS]).load([rt, kk]);
+        let sf: Tile<f32, { [BR, BKS] }> = convert_tile(sc);
+        let s16: Tile<f16, { [BR, BKS] }> = convert_tile(sf);
+        let w3: Tile<f16, { [BR, BKS, 16] }> = w16.reshape(const_shape![BR, BKS, 16]);
+        let s3: Tile<f16, { [BR, BKS, 16] }> = s16.reshape(const_shape![BR, BKS, 1]).broadcast(const_shape![BR, BKS, 16]);
+        (w3 * s3).reshape(const_shape![BR, BK])
+    }
+
+    /// Token ids (`rowmap >> 3`) of padded rows `p·TG ..` and their liveness.
+    fn tile_tokens<const TG: i32>(rowmap: &Tensor<i32, { [-1] }>, p: i32) -> (Tile<i32, { [TG] }>, Tile<bool, { [TG] }>) {
+        let a: Tile<i32, { [TG] }> = rowmap.partition(const_shape![TG]).load([p]);
+        let zero: Tile<i32, { [TG] }> = constant(0i32, const_shape![TG]);
+        let c3: Tile<i32, { [TG] }> = constant(3i32, const_shape![TG]);
+        let live: Tile<bool, { [TG] }> = ge_tile(a, zero);
+        (select(live, a >> c3, zero), live)
+    }
+
+    /// NVFP4 gate_up × f16 activations (rows gathered from `m` by
+    /// `rowmap`) on the f16 tensor cores, f32 accumulate, `g13[e, r & 1]`,
+    /// SwiGLU, f16 rows in padded order (as `moe_up_fp4`).
+    /// Grid: (max_tiles, 1024 / BR).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_up_w4a16<const BR: i32, const HBR: i32, const BK: i32, const BKP: i32, const BKS: i32, const TG: i32, const DQ: i32>(
+        h: &Tensor<f16, { [-1, -1] }>,
+        m: &Tensor<f16, { [-1, -1] }>,
+        rowmap: &Tensor<i32, { [-1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+        w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        wb: &Tensor<u8, { [-1, -1] }>,
+        ws: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        g13: &Tensor<f32, { [-1, -1] }>,
+        row_tiles_per_expert: i32,
+        k_tiles: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let p: i32 = pid.0;
+        let (e, _first, _cnt): (i32, i32, i32) = moe_tile_expert(plan, p);
+        if e < 256i32 {
+            let rt: i32 = e * row_tiles_per_expert + pid.1;
+            let (tok, live): (Tile<i32, { [TG] }>, Tile<bool, { [TG] }>) = tile_tokens::<TG>(rowmap, p);
+            let col: Tile<i32, { [BK] }> = iota(const_shape![BK]);
+            let col2: Tile<i32, { [TG, BK] }> = col.reshape(const_shape![1, BK]).broadcast(const_shape![TG, BK]);
+            let row2: Tile<i32, { [TG, BK] }> =
+                (tok * broadcast_scalar(2048i32, const_shape![TG])).reshape(const_shape![TG, 1]).broadcast(const_shape![TG, BK]);
+            let live2: Tile<bool, { [TG, BK] }> = live.reshape(const_shape![TG, 1]).broadcast(const_shape![TG, BK]);
+            let mb: PointerTile<*const f16, { [] }> = pointer_to_tile(m.as_ptr());
+            let mb1: PointerTile<*const f16, { [1, 1] }> = mb.reshape(const_shape![1, 1]);
+            let mb2: PointerTile<*const f16, { [TG, BK] }> = mb1.broadcast(const_shape![TG, BK]);
+            let zf: Tile<f32, { [TG, BK] }> = constant(0.0f32, const_shape![TG, BK]);
+            let z16: Tile<f16, { [TG, BK] }> = convert_tile(zf);
+            let mut acc: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
+            for kk in 0i32..k_tiles {
+                let wt: Tile<f16, { [BR, BK] }> = w4_tile_f16::<BR, BK, BKP, BKS, DQ>(w, wb, ws, rt, kk);
+                let off: Tile<i32, { [TG, BK] }> = row2 + col2 + broadcast_scalar(kk * BK, const_shape![TG, BK]);
+                let pc: PointerTile<*const f16, { [TG, BK] }> = addptr_tile(mb2, off);
+                // SAFETY: live rows are tokens < T of `m`.
+                let (x, _t): (Tile<f16, { [TG, BK] }>, Token) =
+                    unsafe { load_ptr_tko(pc, ordering::Relaxed, Some(scope::Device), Some(live2), None, None, Latency::<0>) };
+                let x: Tile<f16, { [TG, BK] }> = select(live2, x, z16);
+                acc = mma(wt, x.transpose(), acc);
+            }
+            let acc3: Tile<f32, { [HBR, 2, TG] }> = acc.reshape(const_shape![HBR, 2, TG]);
+            let g2: Tile<f32, { [1, 2] }> = g13.partition(const_shape![1, 2]).load([e, 0i32]);
+            let g3: Tile<f32, { [1, 2, 1] }> = g2.reshape(const_shape![1, 2, 1]);
+            let acc3: Tile<f32, { [HBR, 2, TG] }> = acc3 * g3.broadcast(const_shape![HBR, 2, TG]);
+            let colg: Tile<i32, { [2] }> = iota(const_shape![2]);
+            let colg: Tile<i32, { [1, 2, 1] }> = colg.reshape(const_shape![1, 2, 1]);
+            let colg: Tile<i32, { [HBR, 2, TG] }> = colg.broadcast(const_shape![HBR, 2, TG]);
+            let zero_i: Tile<i32, { [HBR, 2, TG] }> = constant(0i32, const_shape![HBR, 2, TG]);
+            let zero3: Tile<f32, { [HBR, 2, TG] }> = constant(0.0f32, const_shape![HBR, 2, TG]);
+            let is_gate: Tile<bool, { [HBR, 2, TG] }> = eq_tile(colg, zero_i);
+            let gg: Tile<f32, { [HBR, TG] }> = reduce_sum(select(is_gate, acc3, zero3), 1i32);
+            let uu: Tile<f32, { [HBR, TG] }> = reduce_sum(select(is_gate, zero3, acc3), 1i32);
+            let one: Tile<f32, { [HBR, TG] }> = constant(1.0f32, const_shape![HBR, TG]);
+            let zero: Tile<f32, { [HBR, TG] }> = constant(0.0f32, const_shape![HBR, TG]);
+            let sig: Tile<f32, { [HBR, TG] }> = true_div(one, one + exp(zero - gg));
+            let y: Tile<f32, { [HBR, TG] }> = gg * sig * uu;
+            let y: Tile<f32, { [TG, HBR] }> = y.transpose();
+            let y16: Tile<f16, { [TG, HBR] }> = convert_tile(y);
+            let mut hp = unsafe { h.partition_full_mut(const_shape![TG, HBR]) };
+            hp.store(y16, [p, pid.1]);
+        }
+    }
+
+    /// NVFP4 down × the f16 SwiGLU rows (padded order) on the f16 tensor
+    /// cores, × `g2[e]`, f32 rows scattered to `out[8t + k]` (the GEMV path's
+    /// layout, for `moe_combine`). Grid: (max_tiles, hidden / BR).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn moe_down_w4a16<const BR: i32, const BK: i32, const BKP: i32, const BKS: i32, const TG: i32, const DQ: i32>(
+        out: &Tensor<f32, { [-1, -1] }>,
+        h: &Tensor<f16, { [-1, -1] }>,
+        rowmap: &Tensor<i32, { [-1] }>,
+        plan: &Tensor<i32, { [-1, -1] }>,
+        w: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        wb: &Tensor<u8, { [-1, -1] }>,
+        ws: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        g: &Tensor<f32, { [-1] }>,
+        row_tiles_per_expert: i32,
+        k_tiles: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let p: i32 = pid.0;
+        let (e, _first, _cnt): (i32, i32, i32) = moe_tile_expert(plan, p);
+        if e < 256i32 {
+            let rt: i32 = e * row_tiles_per_expert + pid.1;
+            let hp = h.partition(const_shape![TG, BK]);
+            let mut acc: Tile<f32, { [BR, TG] }> = constant(0.0f32, const_shape![BR, TG]);
+            for kk in 0i32..k_tiles {
+                let wt: Tile<f16, { [BR, BK] }> = w4_tile_f16::<BR, BK, BKP, BKS, DQ>(w, wb, ws, rt, kk);
+                let x: Tile<f16, { [TG, BK] }> = hp.load([p, kk]);
+                acc = mma(wt, x.transpose(), acc);
+            }
+            let gf_t: Tile<f32, { [1] }> = g.partition(const_shape![1]).load([e]);
+            let gf: f32 = tile_to_scalar(gf_t.reshape(const_shape![]));
+            let acc: Tile<f32, { [BR, TG] }> = acc * broadcast_scalar(gf, const_shape![BR, TG]);
+            let y: Tile<f32, { [TG, BR] }> = acc.transpose();
+            let a: Tile<i32, { [TG] }> = rowmap.partition(const_shape![TG]).load([p]);
+            let zero: Tile<i32, { [TG] }> = constant(0i32, const_shape![TG]);
+            let live: Tile<bool, { [TG] }> = ge_tile(a, zero);
+            let a: Tile<i32, { [TG] }> = select(live, a, zero);
+            let col: Tile<i32, { [BR] }> = iota(const_shape![BR]);
+            let off: Tile<i32, { [TG, BR] }> = (a * broadcast_scalar(2048i32, const_shape![TG]))
+                .reshape(const_shape![TG, 1])
+                .broadcast(const_shape![TG, BR])
+                + (col + broadcast_scalar(pid.1 * BR, const_shape![BR])).reshape(const_shape![1, BR]).broadcast(const_shape![TG, BR]);
+            let live2: Tile<bool, { [TG, BR] }> = live.reshape(const_shape![TG, 1]).broadcast(const_shape![TG, BR]);
+            let ob: PointerTile<*mut f32, { [] }> = pointer_to_tile(cast_mut(out.as_ptr()));
+            let ob1: PointerTile<*mut f32, { [1, 1] }> = ob.reshape(const_shape![1, 1]);
+            let ob2: PointerTile<*mut f32, { [TG, BR] }> = ob1.broadcast(const_shape![TG, BR]);
+            let pc: PointerTile<*mut f32, { [TG, BR] }> = addptr_tile(ob2, off);
+            // SAFETY: live rows are assignments 8t + k < 8T of `out`.
+            let _s: Token =
+                unsafe { store_ptr_tko(pc, y, ordering::Relaxed, Some(scope::Device), Some(live2), None, Latency::<0>) };
+        }
+    }
 }
 
 pub use qwen4_moe_kernels::*;

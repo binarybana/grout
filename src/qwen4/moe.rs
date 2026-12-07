@@ -23,7 +23,7 @@ pub mod kernels;
 
 use self::kernels::{
     moe_combine, moe_combine_padded, moe_count, moe_down_fp4, moe_down_gemv, moe_pack_fp4, moe_plan, moe_quant_fp4_rb, moe_up_fp4,
-    moe_up_gemv, route_top8, shared_swiglu,
+    moe_down_w4a16, moe_rowmap, moe_up_gemv, moe_up_w4a16, route_top8, shared_swiglu,
 };
 use super::config::{HIDDEN, MOE_INTER, NUM_EXPERTS, ROUTER_ROWS, ROUTER_SHARED, SHARED_INTER, TOP_K};
 use super::weights::{MoeWeights, Nvfp4Experts};
@@ -232,6 +232,8 @@ pub struct MoeScratch {
     rank: D<i32>,
     plan: D<i32>,
     pos: D<i32>,
+    /// W4A16 path: assignment `8t + k` of each padded row (−1: padding).
+    rowmap: D<i32>,
     up: Fp4Planes,
     down: Fp4Planes,
 }
@@ -265,6 +267,7 @@ impl MoeScratch {
             rank: a.zeros(&[t_max, TOP_K])?,
             plan: a.zeros(&[3, NUM_EXPERTS])?,
             pos: a.zeros(&[t_max, TOP_K])?,
+            rowmap: a.zeros(&[pr])?,
             up: Fp4Planes::new(&mut a, pr, HIDDEN)?,
             down: Fp4Planes::new(&mut a, pr, MOE_INTER)?,
         };
@@ -277,7 +280,7 @@ impl MoeScratch {
         let pr = pad_rows(t_max);
         nbytes::<f32>(r16 * (ROUTER_ROWS + 2 * SHARED_INTER + HIDDEN) + t_max * TOP_K)
             + out_bytes(t_max)
-            + nbytes::<i32>(3 * t_max * TOP_K + NUM_EXPERTS + 3 * NUM_EXPERTS)
+            + nbytes::<i32>(3 * t_max * TOP_K + NUM_EXPERTS + 3 * NUM_EXPERTS + pr)
             + nbytes::<f16>(pr * MOE_INTER + r16 * SHARED_INTER)
             + Fp4Planes::bytes(pr, HIDDEN)
             + Fp4Planes::bytes(pr, MOE_INTER)
@@ -300,6 +303,14 @@ unsafe fn raw_view<T: cutile::DType>(owner: &Tensor<u8>, shape: &[usize]) -> D<T
     }
     let sh: Vec<i32> = shape.iter().map(|&d| d as i32).collect();
     Arc::new(unsafe { Tensor::borrow_raw_parts(dptr(owner), owner.context().clone(), sh, strides) })
+}
+
+/// `[rows, cols]` u8 view of a packed FP4 tensor (one byte per pair).
+///
+/// SAFETY: the view must not outlive `w`.
+unsafe fn byte_view(w: &Tensor<f4e2m1fnx2>) -> D<u8> {
+    let sh: Vec<i32> = w.shape().iter().map(|&d| d as i32).collect();
+    Arc::new(unsafe { Tensor::borrow_raw_parts(dptr(w), w.context().clone(), sh.clone(), vec![sh[1], 1]) })
 }
 
 fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
@@ -387,7 +398,10 @@ fn moe_block_inner(
         MoePath::Gemv => false,
         MoePath::Grouped => true,
     };
-    if grouped {
+    let w4a16 = grouped && path == MoePath::Auto && w4a16_enabled();
+    if w4a16 {
+        experts_w4a16(ctx, &w.experts, m, t, sc)?;
+    } else if grouped {
         experts_grouped(ctx, &w.experts, m, t, sc)?;
     } else if super::simt::flags().moe_gemv {
         super::simt::experts_gemv(ctx, &w.experts, m, t, sc)?;
@@ -398,7 +412,7 @@ fn moe_block_inner(
     unsafe { q4pdl!(shared_swiglu(&*sc.sh_act, &*sc.sh_gu).grid((t as u32, 1, 1))).execute(ctx) }
         .map_err(kerr("shared_swiglu"))?;
     dense.linear_q8(ctx, &w.shared_down, &sc.sh_act, t, &sc.sh_out)?;
-    if grouped { combine_padded(ctx, sc, t, y) } else { combine(ctx, sc, t, y) }
+    if grouped && !w4a16 { combine_padded(ctx, sc, t, y) } else { combine(ctx, sc, t, y) }
 }
 
 /// Top-8 routing of rows `< t` of `sc.logits` into `sc.topk_idx` / `topk_w`.
@@ -475,6 +489,89 @@ pub fn experts_gemv(ctx: &ExecutionContext, ex: &Nvfp4Experts, m: &Tensor<f16>, 
 
 /// Routed experts on the block-scaled FP4 tensor cores, plan built on the
 /// device (no host sync): `sc.pad_out` rows `sc.pos[..t]`.
+/// Prefill experts as W4A16 (PLAN_NEXT §P.2 (b)): NVFP4 weights dequantized
+/// to f16 in-tile, f16 activations gathered by row, f16 tensor cores, f32
+/// accumulate (`GROUT_QWEN4_MOE_W4A16=1`, opt-in).
+pub fn w4a16_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_QWEN4_MOE_W4A16").is_ok_and(|v| v == "1"))
+}
+
+/// W4A16 tile shapes (`GROUT_QWEN4_MOE_W4A16_{UP,DOWN}_{BR,BK}`); best of
+/// a sweep at pp2048: up 256 x 128, down 128 x 128.
+fn w4a16_tiles() -> (usize, usize, usize, usize) {
+    static T: OnceLock<(usize, usize, usize, usize)> = OnceLock::new();
+    *T.get_or_init(|| {
+        (
+            env_usize("GROUT_QWEN4_MOE_W4A16_UP_BR", 256),
+            env_usize("GROUT_QWEN4_MOE_W4A16_UP_BK", 128),
+            env_usize("GROUT_QWEN4_MOE_W4A16_DOWN_BR", 128),
+            env_usize("GROUT_QWEN4_MOE_W4A16_DOWN_BK", 128),
+        )
+    })
+}
+
+/// Grouped experts on the W4A16 kernels: count / plan as `experts_grouped`,
+/// then `moe_rowmap`, `moe_up_w4a16` (into `sc.act`), `moe_down_w4a16`
+/// (into `sc.expert_out` rows `8t + k`, for `combine`).
+pub fn experts_w4a16(ctx: &ExecutionContext, ex: &Nvfp4Experts, m: &Tensor<f16>, t: usize, sc: &MoeScratch) -> Result<()> {
+    let tg = MOE_TG;
+    let tiles = max_tiles(t);
+    let (ubr, ubk, dbr, dbk) = w4a16_tiles();
+    let up_rows = 2 * MOE_INTER / ubr;
+    let down_rows = HIDDEN / dbr;
+    let stream = ctx.get_cuda_stream();
+    // Dequant variant (`GROUT_QWEN4_MOE_W4A16_DQ`): 0 E2M1 -> f32 -> f16,
+    // 1 (default) E2M1 -> f16, 2 bit trick on the packed bytes; all exact
+    // (pp2048 12.19K / 12.37K / 11.58K t/s at 128x64 tiles).
+    let dq = env_usize("GROUT_QWEN4_MOE_W4A16_DQ", 1);
+    // SAFETY: byte views of the packed weights, which `ex` keeps alive.
+    let (w13b, w2b) = unsafe { (byte_view(&ex.w13), byte_view(&ex.w2)) };
+    unsafe {
+        cutile::cuda_core::memset_d8_async(dptr(&sc.counts), 0, nbytes::<i32>(NUM_EXPERTS), stream)
+            .map_err(|e| anyhow!("memset failed: {e:?}"))?;
+        cutile::cuda_core::memset_d8_async(dptr(&sc.rowmap), 0xff, nbytes::<i32>(tiles * tg), stream)
+            .map_err(|e| anyhow!("memset failed: {e:?}"))?;
+        moe_count(&*sc.rank, &*sc.counts, &*sc.topk_idx).grid((t as u32, 1, 1)).execute(ctx)
+    }
+    .map_err(kerr("moe_count"))?;
+    unsafe { moe_plan(&*sc.plan, &*sc.counts).generics(gnr(&[tg])).grid((1, 1, 1)).execute(ctx) }
+        .map_err(kerr("moe_plan"))?;
+    unsafe {
+        moe_rowmap(&*sc.rowmap, &*sc.pos, &*sc.topk_idx, &*sc.rank, &*sc.plan)
+            .generics(gnr(&[tg]))
+            .grid((t as u32, 1, 1))
+            .execute(ctx)
+    }
+    .map_err(kerr("moe_rowmap"))?;
+    unsafe {
+        moe_up_w4a16(&*sc.act, m, &*sc.rowmap, &*sc.plan, &*ex.w13, &*w13b, &*ex.s13, &*ex.g13, up_rows as i32, (HIDDEN / ubk) as i32)
+            .generics(gnr(&[ubr, ubr / 2, ubk, ubk / 2, ubk / 16, tg, dq]))
+            .grid((tiles as u32, up_rows as u32, 1))
+            .execute(ctx)
+    }
+    .map_err(kerr("moe_up_w4a16"))?;
+    unsafe {
+        moe_down_w4a16(
+            &*sc.expert_out,
+            &*sc.act,
+            &*sc.rowmap,
+            &*sc.plan,
+            &*ex.w2,
+            &*w2b,
+            &*ex.s2,
+            &*ex.g2,
+            down_rows as i32,
+            (MOE_INTER / dbk) as i32,
+        )
+        .generics(gnr(&[dbr, dbk, dbk / 2, dbk / 16, tg, dq]))
+        .grid((tiles as u32, down_rows as u32, 1))
+        .execute(ctx)
+    }
+    .map_err(kerr("moe_down_w4a16"))?;
+    Ok(())
+}
+
 pub fn experts_grouped(
     ctx: &ExecutionContext,
     ex: &Nvfp4Experts,
