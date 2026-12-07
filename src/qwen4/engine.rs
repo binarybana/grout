@@ -30,7 +30,7 @@ use super::dense::{self, DEQUANT_ELEMS, linear_f16, linear_q8, linear_q8_slice};
 use super::engram::{EngramStore, TOKEN_BYTES};
 use super::gdn::ring::gdn_core_ring;
 use super::gdn::{GdnScratch, GdnState, gdn_block, gdn_core};
-use super::hc::{HcScratch, hc_inject, hc_pre};
+use super::hc::{HcScratch, hc_inject, hc_inject_norm, hc_pre, hc_pre_normed};
 use super::moe::{MoeScratch, moe_block, moe_block_hooked};
 use super::ple::{PleScratch, PleState, ple_block, ple_block_ring};
 use super::qsa::{QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_block, qsa_core, qsa_core_ring};
@@ -1363,6 +1363,10 @@ impl Qwen4Engine {
         // other multi-row kernels themselves.
         let vm = *super::simt_verify::mode();
         let rows = t > 1 && t <= super::simt_verify::ROWS_MAX;
+        // Prefill: `hc_inject_norm` + `hc_pre_normed` (`normed`: `sc.hc.xn`
+        // already holds the next mixer's normed X).
+        let fuse = t > super::qsa::SHORT_T_MAX && ring.is_none() && super::hc::fuse_norm_enabled();
+        let mut normed = false;
         for (l, lw) in w.layers.iter().enumerate().skip(range.start).take(range.len()) {
             if l == PLE_LAYER {
                 let pw = lw.ple.as_ref().context("layer 1 has no PLE weights")?;
@@ -1388,6 +1392,8 @@ impl Qwen4Engine {
                 let hw = if half == Half::Attn { &lw.attn_hc } else { &lw.mlp_hc };
                 if dec && fl.hc {
                     simt::hc_mix(ctx, hw, dptr(&b.x[cur]), &sc.hc, &sc.simt, &b.m, Some(&b.inj))?;
+                } else if std::mem::take(&mut normed) {
+                    hc_pre_normed(ctx, hw, t, &sc.hc, &b.m, Some(&b.inj))?;
                 } else {
                     hc_pre(ctx, hw, &b.x[cur], t, &sc.hc, &b.m, Some(&b.inj))?;
                 }
@@ -1491,7 +1497,21 @@ impl Qwen4Engine {
                     },
                 }
                 if !injected {
-                    hc_inject(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t)?;
+                    // The next mixer's norm, fused into the inject (prefill;
+                    // not across the PLE block or past the range).
+                    let next_norm = match half {
+                        _ if !fuse => None,
+                        Half::Attn => Some(&lw.mlp_hc.norm),
+                        Half::Mlp if l + 1 < range.end && l + 1 != PLE_LAYER => Some(&w.layers[l + 1].attn_hc.norm),
+                        Half::Mlp => None,
+                    };
+                    match next_norm {
+                        Some(nw) => {
+                            hc_inject_norm(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t, nw, &sc.hc)?;
+                            normed = true;
+                        }
+                        None => hc_inject(ctx, &b.x[cur], &b.x[cur ^ 1], &b.inj, &b.y, t)?,
+                    }
                 }
                 cur ^= 1;
                 if let Some(p) = probe.as_deref_mut() {

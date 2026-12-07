@@ -171,9 +171,94 @@ pub mod qwen4_hc_kernels {
             op.store(r, [t, s * nc + c]);
         }
     }
+
+    /// `hc_inject` fused with the next mixer's `hc_norm` (prefill, agent P):
+    /// `xo[t, s] = xi[t, s] + inj[t, s] * y[t]` and `xn[t, s] = xo[t, s] *
+    /// rsqrt(mean(xo[t, s]^2) + eps) * w[s]` (f16), saving the norm's re-read
+    /// of `xo`. Same arithmetic as the two kernels. Grid: (T, HC).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn hc_inject_norm(
+        xo: &Tensor<f32, { [-1, -1] }>,
+        xn: &Tensor<f16, { [-1, -1] }>,
+        xi: &Tensor<f32, { [-1, -1] }>,
+        inj: &Tensor<f32, { [-1, -1] }>,
+        y: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<f32, { [-1] }>,
+        eps: f32,
+    ) {
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { xo.set_token(gtok); xn.set_token(gtok); xi.set_token(gtok); inj.set_token(gtok); y.set_token(gtok); }
+        let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let s: i32 = pid.1;
+        let yv: Tile<f32, { [1, 2048] }> = y.partition(const_shape![1, 2048]).load([t, 0i32]);
+        let iv: Tile<f32, { [1, 1] }> = inj.partition(const_shape![1, 1]).load([t, s]);
+        let is: f32 = tile_to_scalar(iv.reshape(const_shape![]));
+        let ib: Tile<f32, { [1, 2048] }> = is.broadcast(const_shape![1, 2048]);
+        let xv: Tile<f32, { [1, 2048] }> = xi.partition(const_shape![1, 2048]).load([t, s]);
+        let r: Tile<f32, { [1, 2048] }> = xv + yv * ib;
+        let mut op = unsafe { xo.partition_full_mut(const_shape![1, 2048]) };
+        op.store(r, [t, s]);
+        let ss: Tile<f32, { [1] }> = reduce_sum(r * r, 1i32);
+        let ss_s: f32 = tile_to_scalar(ss.reshape(const_shape![]));
+        let ms: f32 = ss_s * 0.00048828125f32 + eps;
+        let inv_t: Tile<f32, { [] }> = rsqrt(scalar_to_tile(ms), ftz::Disabled);
+        let inv: f32 = tile_to_scalar(inv_t);
+        let invb: Tile<f32, { [1, 2048] }> = inv.broadcast(const_shape![1, 2048]);
+        let wv: Tile<f32, { [2048] }> = w.partition(const_shape![2048]).load([s]);
+        let wv: Tile<f32, { [1, 2048] }> = wv.reshape(const_shape![1, 2048]);
+        let n16: Tile<f16, { [1, 2048] }> = convert_tile(r * invb * wv);
+        let mut np = unsafe { xn.partition_full_mut(const_shape![1, 2048]) };
+        np.store(n16, [t, s]);
+    }
 }
 
-use qwen4_hc_kernels::{hc_act, hc_inject as hc_inject_k, hc_mix, hc_norm};
+use qwen4_hc_kernels::{hc_act, hc_inject as hc_inject_k, hc_inject_norm as hc_inject_norm_k, hc_mix, hc_norm};
+
+/// Whether prefill chunks fuse each `hc_inject` with the next mixer's
+/// `hc_norm` (`GROUT_QWEN4_HC_FUSE_NORM=0`: off).
+pub fn fuse_norm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_QWEN4_HC_FUSE_NORM").map_or(true, |v| v != "0"))
+}
+
+/// `hc_inject` (rows `< t`) that also writes `sc.xn = hc_norm(x_out)` with
+/// the next mixer's norm weight `w_next`; follow with [`hc_pre_normed`].
+pub fn hc_inject_norm(
+    ctx: &ExecutionContext,
+    x_in: &Tensor<f32>,
+    x_out: &Tensor<f32>,
+    inj: &Tensor<f32>,
+    y: &Tensor<f32>,
+    t: usize,
+    w_next: &Tensor<f32>,
+    sc: &HcScratch,
+) -> Result<()> {
+    ensure!(t > 0 && t <= sc.xn.shape()[0] as usize, "hc_inject_norm: t = {t}");
+    unsafe {
+        q4pdl!(hc_inject_norm_k(x_out, &*sc.xn, x_in, inj, y, w_next, RMS_EPS).grid((t as u32, HC as u32, 1))).execute(ctx)
+    }
+    .map_err(kerr("hc_inject_norm"))?;
+    Ok(())
+}
+
+/// [`hc_pre`] after [`hc_inject_norm`] wrote `sc.xn` for this mixer (no
+/// `hc_norm`; the multi-row verify mixer is not used).
+pub fn hc_pre_normed(
+    ctx: &ExecutionContext,
+    w: &HcWeights,
+    t: usize,
+    sc: &HcScratch,
+    m: &Tensor<f16>,
+    inj: Option<&Tensor<f32>>,
+) -> Result<()> {
+    ensure!(t > 0 && t <= sc.xn.shape()[0] as usize, "hc_pre: t = {t}");
+    dense::linear_q8(ctx, &w.down_inject, &sc.xn, t, &sc.d)?;
+    launch_act(ctx, &sc.d, t, &sc.lo, inj.unwrap_or(&sc.inj_sink), inj.is_some())?;
+    dense::linear_q8(ctx, &w.up, &sc.lo, t, &sc.g)?;
+    launch_mix(ctx, &sc.g, &sc.xn, t, m)
+}
 
 /// Column chunk of `hc_mix` / `hc_inject` (8 CTAs per token).
 const CH: usize = 256;
