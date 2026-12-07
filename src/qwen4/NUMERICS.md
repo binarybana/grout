@@ -11,6 +11,10 @@ forced to the same experts, nothing amplifies, in the reference or in grout. Gro
 exact: with the reference's routing forced, the GEMV path scores KL 1.7e-6 against the reference. The one
 smooth cost grout adds is the grouped path's FP4 activations (KL 2.6e-4 with routing forced).
 
+**Update 2026-12-06 (Phase P, §4):** the default prefill MoE is now **W4A16** (f16 activations, exact NVFP4
+weight decode), which removes that cost: forced KL 1.68e-6 (GEMV level), free-running 7.05e-3 at 4K wikitext,
+inside the 1.1e-2 gate. The two-term FP4 W4A4 path is opt-in (`GROUT_QWEN4_MOE_W4A4=1`).
+
 ## Method
 
 - **Reference sensitivity:** `scripts/qwen4_sensitivity.py` imports F's `qwen4_reference.py` (from
@@ -138,3 +142,29 @@ measure routing chaos, not kernel correctness. Proposed:
   `mxf8f6f4` MMA), for ~2x the activation bytes. Not measured. f32/bf16 `m` everywhere would not help
   (bf16 is worse: 9.2e-3), and keeping `m` f32 only saves the f16 ulp-flip amplification
   between two grout runs, not the distance to the reference.
+
+## 4. Prefill MoE default: W4A16 (2026-12-06, Phase P, user decision)
+
+PLAN_NEXT §P.2's FP8-activation × FP4-weight variant cannot be built on sm_120: the mixed `mxf8f6f4` MMA
+takes ue8m0 scales per 32 elements, while NVFP4 weights carry e4m3 scales per 16, so the weight scales cannot
+go into the MMA. The variant built instead is **W4A16** (`moe::experts_w4a16`): NVFP4 weight tiles decoded to
+f16 in-tile (E2M1 × e4m3 is exact in f16; the per-expert f32 scale after the MMA), the f16 rows of `m`
+gathered per padded row, f16 tensor cores with f32 accumulation, f32 expert rows into `combine`. The
+activations are the same f16 values the GEMV path reads, so the only difference from GEMV is accumulation
+order (`tests/qwen4_moe.rs w4a16_path_matches_gemv`: rel-L2 4-7e-5 vs GEMV at 32-2048 rows).
+
+Gates (chunk 2048; QSA token-blocked attention and the HC fusion on; c512 = chunk-512 noise control):
+
+| gate | W4A16 (default) | W4A4 (opt-in) | bound |
+|---|---|---|---|
+| G3' forced, X median vs ref L39 | 7.8e-4 | 1.08e-2 | GEMV ≤ 2e-3 / grouped ≤ 2e-2 |
+| G4a' forced KL(ref ‖ A), top-1 | **1.68e-6**, 99.95% | 2.82e-4, 99.07% | GEMV ≤ 1e-5 / grouped ≤ 5e-4 |
+| G4a' forced chunking KL(A ‖ B) | 1.08e-6 | 4.78e-4 | GEMV ≤ 1e-5 / grouped ≤ 1e-3 |
+| G4a free, wt2 4K | **7.05e-3**, 96.75% (c512 6.48e-3) | 1.152e-2, 96.00% | ≤ 1.1e-2, ≥ 96.5% |
+| G4a free, code 4K | 5.87e-3, 97.17% | 9.10e-3, 95.73% | |
+| G4b free, wt2 16K | 7.92e-3, 96.75% | 1.187e-2, 95.97% | |
+| G4b free, code 16K | 4.34e-3, 98.30% (c512 4.64e-3) | 6.87e-3, 97.60% | |
+
+W4A16 meets the GEMV-path bounds everywhere and the free-running 4K gate (the grouped W4A4 path was 2.2× the
+reference's m16 floor; W4A16 is ~1.3×, like GEMV). Cost: the MoE takes ~2× W4A4's time, pp2048 ~12.4K vs
+~15.5K t/s (Phase P bench, RTX 5090; TODO.md "P").

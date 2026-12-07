@@ -26,8 +26,9 @@ PLAN §3); keep f16 `m`; MoE prefill default stays grouped W4A4, FP8-activation 
      gates are exact only at ≤ 2K (dense QSA); G4b' forced KL waits for it.
   3. `src/server/testdata/qwen4_chat_cases.json` is duplicated with the reference workspace (`grout-q4-ref`,
      `xsrknmsk`, identical today): re-sync / dedupe when that change merges.
-  4. Grouped W4A4 MoE prefill is ~2.2× the reference's f16-`m` floor free-running (1.22e-2 at 4K, just over the 1.1e-2
-     gate; GEMV 1.2-1.3×). Accepted for now; fix = FP8-activation grouped variant (PLAN_NEXT §P.2).
+  4. ~~Grouped W4A4 MoE prefill is ~2.2× the reference's f16-`m` floor free-running (1.22e-2 at 4K, just over the 1.1e-2
+     gate).~~ **Closed 2026-12-06 (Phase P):** the default prefill MoE is W4A16 (7.05e-3 at 4K, inside the gate,
+     forced KL 1.68e-6); W4A4 is opt-in (`GROUT_QWEN4_MOE_W4A4=1`). NUMERICS.md §4.
   5. Server: `tool_choice` other than "none" not enforced; text only; G4a code ref and G4b' 16K not run yet.
 
 ## Workstreams
@@ -56,9 +57,9 @@ Re-based at CHECKPOINT A (PLAN §3). "Forced" = MoE routing forced to the refere
 | G2 | real layer weights + F's op dumps, layers 0, 1, 2, 3, 39 | **pass**: GDN L0/L2 2.4-2.7e-4, HC L0 ≤ 3.4e-4, PLE L1 1.3e-6, final.m 2.5e-4, QSA L3 4.4e-4 (sel 99.993%), MoE L0 GEMV 1.4e-4 / grouped 3.2e-3 |
 | G3' | X median vs ref, forced: ≤ 2e-3 every layer (GEMV), ≤ 2e-2 (grouped); half gain ≤ 1.5 | **pass**: GEMV L39 7.9e-4 (forced per-half gains 1.04 attn / 1.08 MoE, measured B vs A); grouped L39 1.1e-2 |
 | G3 free | layerwise X free-running, 1.5K/4K, chunk 2048/512 + decode (report; ≤ 2× grout floor) | **pass**: L39 median 7.2e-2 vs ref, grout-vs-grout floor 8.9e-2, bound 1.8e-1 (`g3_layerwise`) |
-| G4a' | KL(ref ‖ grout), forced: ≤ 1e-5 GEMV / ≤ 5e-4 grouped; top-1 ≥ 99.9% / 99% | **pass**: GEMV 1.7e-6 (99.95%), grouped 2.6e-4 (99.3%) |
+| G4a' | KL(ref ‖ grout), forced: ≤ 1e-5 GEMV / ≤ 5e-4 grouped; top-1 ≥ 99.9% / 99% | **pass**: GEMV 1.7e-6 (99.95%), W4A16 default 1.68e-6 (99.95%), W4A4 opt-in 2.8e-4 (99.1%) |
 | G4a' chunk / p-v-d | KL(A ‖ B), B forced to A: ≤ 1e-5 GEMV / ≤ 1e-3 grouped | chunking **pass**: GEMV 1.2e-6, grouped 4.6e-4; prefill vs decode under forcing not measured yet |
-| G4a free | `qwen4_kld` 4K: KL ≤ 2× ref m16 floor (≤ 1.1e-2 at 4K, ≤ 1.05e-2 at 2K), top-1 ≥ 96.5%; c2048‖c512 alongside | GEMV **pass** 7.3e-3 (4K), 6.5e-3 / 97.3% (2K); grouped default **over** 1.22e-2 (4K), 1.23e-2 / 96.9% (2K) = 2.2× floor, accepted (FP8 variant planned); floor c2048‖c512 7.9e-3 / 96.7% (4K); code ref pending |
+| G4a free | `qwen4_kld` 4K: KL ≤ 2× ref m16 floor (≤ 1.1e-2 at 4K, ≤ 1.05e-2 at 2K), top-1 ≥ 96.5%; c2048‖c512 alongside | **pass with the W4A16 default** (2026-12-06): wt2 7.05e-3 / 96.75%, code 5.87e-3 / 97.17% (4K); 16K wt2 7.92e-3, code 4.34e-3. W4A4 opt-in over: 1.152e-2 / 96.00% (4K). GEMV 7.3e-3 (4K). NUMERICS.md §4 |
 | G4b' | 16K: free KL ≤ 2× ref m16 floor at 16K, top-1 ≥ 96.5%; forced KL once QSA selection is forced; selection agreement ≥ 99.5% | not run (16K refs + 16K m16 floor needed; QSA forcing missing) |
 | G5 | KL vs BF16 (report only) | 4K wikitext 5.1e-2, top-1 90.4% (grouped prefill) |
 | G6 | pi end-to-end | **pass**: thinking off/high bug-fix tasks (4-5 tool calls), 24K and 49K-token read/summarize sessions (Findings: G) |
@@ -1399,7 +1400,10 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   1.152e-2 / 9.10e-3 / 1.187e-2 / 6.87e-3), i.e. inside the 1.1e-2 gate. Speed: pp2048 12.9K vs 15.3K t/s, MoE ~2x
   W4A4's time (bar 1.3x), so W4A4 stays default. Dequant variants: E2M1 -> f16 direct 12.37K, via f32 12.19K, bit
   trick on bytes 11.58K; tiles up 256x128 / down 128x128 best. If the lead prefers the KL gate over 17% of prefill,
-  flipping the default is one env line.
+  flipping the default is one env line. **Flipped (user decision, change `ozwmrylv`):** W4A16 is the default,
+  W4A4 opt-in via `GROUT_QWEN4_MOE_W4A4=1` (or `GROUT_QWEN4_MOE_W4A16=0`). New test `w4a16_path_matches_gemv`
+  (rel-L2 4-7e-5). ABBA vs base at the new default (pre-rebase, load higher than the table below): pp2048 9,205 ->
+  12,432 (1.35x), pp16384 6,825 -> 10,319 (1.51x), pp65536 6,577 -> 9,399 (1.43x). g4 graph == eager 0 / 256.
 - **Chunk from the fit check** (`vuvsmtux`): `T_AUTO` (CLI default) takes 4096 when an explicit `max_seq` fits at
   it, else 2048; `auto` context keeps 2048 (memory goes to context). +3-4% at 16K / 32K-deep, +4.5% on an 8.9K CLI
   prompt, for +0.96 GiB scratch. KL at chunk 4096 <= chunk 2048's. Server (`run_qwen4.sh` passes 2048) and benches
@@ -1414,7 +1418,7 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   (8949-token prompt, greedy and T = 1 top-k 20 seed 5). With the defaults the decode text differs from base
   because the prompt's prefill changed (any prompt > 16 tokens takes the new attention); the decode kernels are not
   touched.
-- **Before / after** (ABBA vs a frozen base `qwen4_bench`, `--engram-mem`, chunk 2048, mean of the 2 arms, load 2-8,
+- **Before / after, W4A4 MoE** (ABBA vs a frozen base `qwen4_bench`, `--engram-mem`, chunk 2048, mean of the 2 arms, load 2-8,
   io full 13-63%):
 
   | test | base t/s | new t/s | x |
@@ -1435,3 +1439,35 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   43, cuBLAS 33, MoE 29, HC 12), so P.3 (tensor-core scores on fp8 pooled keys + streaming top-k) is the next item
   for long contexts. JIT seed: 14 of 94 entries stale (hc / moe module hashes, new FA kernels); regenerate at
   integration (`scripts/qwen4_jit_seed.sh`).
+- **Rebased onto the integration base `uvoxyzzp`** (snapshots + vision + MTP on by default; 2026-12-06). Merges:
+  `jit_prewarm::modules()` 17 entries (vision + FA); the engram pipelining also runs in the snapshot path
+  (`feed_eager`: `prefill_prompt` segments pipeline inside a segment, a staged gather is used only by the very next
+  upload and only if its tokens and 2-token history match, so marks / restores are unaffected); the chunk-4096 rule
+  sits inside the MTP-aware fit (checked with the MTP layer, vision and snapshot staging already counted; if 4096
+  does not fit, the old MTP fallback runs at 2048). FA reads the same `sc.q` / cache / `kvc` rows `qsa_prep` writes,
+  so M-RoPE carries through; the MTP layer's prefill rows take FA too (its cache is NVFP4 + fp8 like the trunk's).
+  Gates on the rebased stack (default W4A16):
+  - lib 84 pass; `qwen4_qsa` 14, `qwen4_moe` 4 (incl. `w4a16_path_matches_gemv`), `qwen4_hc_ple` 5,
+    `qwen4_snap` 4/4, `qwen4_vision` 2/2; g4 graph == eager 0 / 256 with MTP off and on; each change of the
+    stack builds on its own.
+  - Gate S quick set: k = 0 == plain 18/18; MTP greedy == plain 18/18 (accept depth 1 code / chat / prose 0.921 /
+    0.773 / 0.609, S2's gate 0.930 / 0.761 / 0.622); rollback 0 mismatches.
+  - KL text: identical to the pre-rebase numbers (wt2 / code 4K 7.05e-3 / 5.87e-3, 16K 7.92e-3 / 4.34e-3; base
+    1.106e-2 / 9.29e-3 / 1.163e-2 / 6.80e-3); forced 1.68e-6, A || B 1.08e-6.
+  - Image KL (V's refs, new / integration base): one image 0.214 / 0.220 (text after the image 2.68e-2 / 4.35e-2),
+    two images 0.258 / 0.307, decode after the image 5.73e-3 / 7.07e-3. With W4A4 + FA the one-image mean is 0.297:
+    all of it in the 300 image-pad rows (ppl ~130K, chaotic; median 6.3e-2 vs 7.3e-2), text after the image 4.51e-2
+    vs 4.35e-2; with FA off it is bit-identical to the base (0.2199). Chunk 256 / 512 controls reproduce both.
+  - Server (default MTP, 32K): two-turn resume, T 0.7 chat, pi session with tool calls (fib.py, sum 986), spec
+    2.2-3.0 tok/round; `--image` client (V's 9-turn script: append, snapshot restore, re-encode, two images) ALL OK.
+  - ABBA vs `uvoxyzzp` + the bench change (`--engram-mem`, chunk 2048, load 6-12):
+
+    | test | base t/s | W4A16 (default) | x | W4A4 (opt-in) | x |
+    |---|---:|---:|---:|---:|---:|
+    | pp2048 | 8,720 | 11,907 | 1.37 | 14,497 | 1.66 |
+    | pp16384 | 6,350 | 9,820 | 1.55 | 11,477 | 1.81 |
+    | pp65536 | 6,120 | 8,878 | 1.45 | 10,197 | 1.67 |
+    | pp2048 @ d32768 | 6,022 | 8,435 (7,887-8,711) | 1.40 | | |
+
+    The integration base is slower than the pre-rebase base (8.7K vs 9.7K at pp2048): MTP on by default runs the
+    draft layer on every prefill chunk, and the machine was busier (load 6-12).

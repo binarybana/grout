@@ -116,7 +116,8 @@ pub enum MoePath {
     Auto,
     /// Per-assignment GEMVs (exact weight decode, f16 activations).
     Gemv,
-    /// Grouped FP4 tensor cores (two-term FP4 activations).
+    /// Grouped FP4 tensor cores (two-term FP4 activations, W4A4), whatever
+    /// `w4a16_enabled` says (`Auto` takes W4A16 by default).
     Grouped,
 }
 
@@ -489,12 +490,18 @@ pub fn experts_gemv(ctx: &ExecutionContext, ex: &Nvfp4Experts, m: &Tensor<f16>, 
 
 /// Routed experts on the block-scaled FP4 tensor cores, plan built on the
 /// device (no host sync): `sc.pad_out` rows `sc.pos[..t]`.
-/// Prefill experts as W4A16 (PLAN_NEXT §P.2 (b)): NVFP4 weights dequantized
-/// to f16 in-tile, f16 activations gathered by row, f16 tensor cores, f32
-/// accumulate (`GROUT_QWEN4_MOE_W4A16=1`, opt-in).
+/// Prefill experts as W4A16 (PLAN_NEXT §P.2 (b)), the default grouped path
+/// of `MoePath::Auto`: NVFP4 weights dequantized to f16 in-tile, f16
+/// activations gathered by row, f16 tensor cores, f32 accumulate. GEMV-level
+/// numerics (NUMERICS.md §4) at ~2x the W4A4 MoE time. `GROUT_QWEN4_MOE_W4A4=1`
+/// (or `GROUT_QWEN4_MOE_W4A16=0`) selects the faster two-term FP4 W4A4 path.
 pub fn w4a16_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("GROUT_QWEN4_MOE_W4A16").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let w4a4 = std::env::var("GROUT_QWEN4_MOE_W4A4").is_ok_and(|v| v == "1");
+        let off = std::env::var("GROUT_QWEN4_MOE_W4A16").is_ok_and(|v| v == "0");
+        !(w4a4 || off)
+    })
 }
 
 /// W4A16 tile shapes (`GROUT_QWEN4_MOE_W4A16_{UP,DOWN}_{BR,BK}`); best of

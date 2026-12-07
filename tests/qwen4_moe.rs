@@ -650,6 +650,56 @@ fn grouped_path_matches_gemv_within_w4a4() -> Result<()> {
     Ok(())
 }
 
+/// The default prefill grouped path, W4A16 (`MoePath::Auto` from 32 rows):
+/// exact weight decode and f16 activations, like the GEMV path, so it must
+/// agree with it to accumulation order, with uniform and skewed routing.
+#[test]
+fn w4a16_path_matches_gemv() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    if !moe::w4a16_enabled() || moe::grouped_min() > 32 {
+        eprintln!("W4A16 off or GROUT_QWEN4_MOE_GROUPED_MIN > 32: skipped");
+        return Ok(());
+    }
+    let sy = Synth::new(&s, 2)?;
+    let t_max = 2048;
+    let sc = MoeScratch::new(&s, t_max, 0)?;
+    let y = Arc::new(api::zeros::<f32>(&[t_max, HIDDEN]).sync_on(&s)?);
+    let mut rng = Rng::new(11);
+    for (i, &(t, skew)) in [(32usize, false), (100, true), (513, false), (2048, false), (2048, true)].iter().enumerate() {
+        let bias = skew.then(|| {
+            let mut b = vec![0f32; t * NUM_EXPERTS];
+            for r in 0..t {
+                if rng.next() % 4 != 0 {
+                    for e in [5, 6, 200, 201, 202, 203, 204, 205] {
+                        b[r * NUM_EXPERTS + e] = 30.0;
+                    }
+                }
+            }
+            b
+        });
+        let d = HostDense { sy: &sy, bias };
+        let (_m, md) = inputs(&s, 300 + i as u64, t, t_max)?;
+        let gemv = run(&s, &d, &sy, &md, t, &sc, &y, MoePath::Gemv)?;
+        // Poison the per-assignment rows the W4A16 down kernel scatters into.
+        unsafe {
+            cutile::cuda_core::memset_d8_async(dptr(&sc.expert_out), 0xFF, t * 8 * HIDDEN * 4, &s).map_err(|e| anyhow!("{e:?}"))?;
+        }
+        let w = run(&s, &d, &sy, &md, t, &sc, &y, MoePath::Auto)?;
+        assert_eq!(gemv.idx, w.idx, "t {t}: routing differs between runs");
+        let g64: Vec<f64> = gemv.y.iter().map(|&v| v as f64).collect();
+        let err = rel_l2(&w.y, &g64);
+        let worst = (0..t)
+            .map(|r| rel_l2(&w.y[r * HIDDEN..(r + 1) * HIDDEN], &g64[r * HIDDEN..(r + 1) * HIDDEN]))
+            .fold(0f64, f64::max);
+        eprintln!("w4a16 t={t} skew={skew}: vs gemv rel-L2 {err:.3e} (worst row {worst:.3e})");
+        assert!(w.y.iter().all(|v| v.is_finite()), "t {t}: non-finite output (unwritten expert row?)");
+        // Measured 4-7e-5 (worst row <= 2.9e-4): f32 accumulation order only.
+        assert!(err <= 5e-4, "t {t}: w4a16 vs gemv rel-L2 {err}");
+        assert!(worst <= 2e-3, "t {t}: worst row {worst}");
+    }
+    Ok(())
+}
+
 /// Per-layer MoE kernel time (router GEMV and shared projections excluded:
 /// they are `dense`'s). `--ignored moe_timings --nocapture`.
 #[test]
