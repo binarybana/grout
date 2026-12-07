@@ -63,6 +63,9 @@ use cutile::tensor::Tensor;
 use cutile::tile_kernel::TileKernel;
 use std::sync::Arc;
 
+#[path = "qsa_fa.rs"]
+pub mod fa;
+
 pub use qwen4_qsa_kernels::{
     qsa_attend, qsa_merge, qsa_pool, qsa_pool_ring, qsa_prep, qsa_scores, qsa_topk, qsa_topk_local, qsa_topk_merge,
 };
@@ -402,6 +405,12 @@ pub struct QsaScratch {
     pub cand_tau: D<i32>,
     pub surv_key: D<i32>,
     pub surv_id: D<i32>,
+    /// `qsa_attend_fa` (sparse prefill): per BQ-row block, the union of the
+    /// rows' selected groups and their row masks (`[t_max / BQ, BQ * 512]`
+    /// flat), and the union sizes `[t_max / FA_BQ_MIN]` (`fa.rs`).
+    pub ulist: D<i32>,
+    pub umask: D<i32>,
+    pub ucnt: D<i32>,
 }
 
 impl QsaScratch {
@@ -427,6 +436,9 @@ impl QsaScratch {
             cand_tau: a.zeros(&[SPLIT_T_MAX, 2 * nt])?,
             surv_key: a.zeros(&[SPLIT_T_MAX, dtopk_cstride(max_seq)])?,
             surv_id: a.zeros(&[SPLIT_T_MAX, dtopk_cstride(max_seq)])?,
+            ulist: a.zeros(&[fa::union_elems(t_max)])?,
+            umask: a.zeros(&[fa::union_elems(t_max)])?,
+            ucnt: a.zeros(&[t_max.next_multiple_of(16)])?,
         };
         debug_assert_eq!(a.bytes, Self::bytes(t_max, max_seq));
         Ok(s)
@@ -442,6 +454,7 @@ impl QsaScratch {
         ) + nbytes::<f16>(t_max * (2 * NUM_HEADS * HEAD_DIM + IDX_HEADS * IDX_DIM + 4 * HEAD_DIM))
             + nbytes::<i32>(t_max * IDX_TOPK)
             + nbytes::<i32>(SPLIT_T_MAX * (4 * dtopk_cstride(max_seq) + 2 * dtopk_chunks(max_seq).1))
+            + nbytes::<i32>(2 * fa::union_elems(t_max) + t_max.next_multiple_of(16))
     }
 
     fn t_max(&self) -> usize {
@@ -561,7 +574,11 @@ pub fn qsa_core(
     if !dense {
         qsa_select(ctx, sp, pos0, t, cache, sc)?;
     }
-    qsa_attend_launch(ctx, sp, pos0, t, cache, sc, dense)?;
+    if t > SHORT_T_MAX && fa::enabled() {
+        fa::attend(ctx, sp, t, cache, sc, dense)?;
+    } else {
+        qsa_attend_launch(ctx, sp, pos0, t, cache, sc, dense)?;
+    }
     cache.len = pos0 + t;
     cache.cur ^= 1;
     Ok(())
