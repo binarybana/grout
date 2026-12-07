@@ -166,6 +166,25 @@ pub mod qwen4_vision_kernels {
         op.store(y, [pid.0, pid.1]);
     }
 
+    /// `out[r] = f16(rms(x[r]) · w)` over 2048 f32 columns (`w` with the
+    /// `+1` folded; `mtp_norm_e`'s arithmetic). Grid: (rows,).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn vis_rms_rows(out: &Tensor<f16, { [-1, -1] }>, x: &Tensor<f32, { [-1, -1] }>, w: &Tensor<f32, { [-1] }>, eps: f32) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let r: i32 = pid.0;
+        let xv: Tile<f32, { [1, 2048] }> = x.partition(const_shape![1, 2048]).load([r, 0i32]);
+        let ss: Tile<f32, { [1] }> = reduce_sum(xv * xv, 1i32);
+        let ss_s: f32 = tile_to_scalar(ss.reshape(const_shape![]));
+        let ms: f32 = ss_s * 0.00048828125f32 + eps;
+        let inv_t: Tile<f32, { [] }> = rsqrt(scalar_to_tile(ms), ftz::Disabled);
+        let inv: f32 = tile_to_scalar(inv_t);
+        let wv: Tile<f32, { [2048] }> = w.partition(const_shape![2048]).load([0i32]);
+        let y: Tile<f32, { [1, 2048] }> = xv * inv.broadcast(const_shape![1, 2048]) * wv.reshape(const_shape![1, 2048]);
+        let y16: Tile<f16, { [1, 2048] }> = convert_tile(y);
+        let mut op = unsafe { out.partition_full_mut(const_shape![1, 2048]) };
+        op.store(y16, [r, 0i32]);
+    }
+
     /// Bias + 2D rope of one padded head for BR rows of a qkv chunk:
     /// `qkv` `[rows, 3 · 16 · 128]` f32 (block s · 16 + h; rotary halves at
     /// lanes 0..64 / 64..128), `bias` likewise. s = 0 → `q` `[P, 16, 128]`,
@@ -221,7 +240,19 @@ pub mod qwen4_vision_kernels {
     }
 }
 
-pub use qwen4_vision_kernels::{vis_add, vis_bias_act, vis_ln, vis_rope};
+pub use qwen4_vision_kernels::{vis_add, vis_bias_act, vis_ln, vis_rms_rows, vis_rope};
+
+/// `out[r] = f16(rms(x[r]) · w)` for rows `a..b` of `[*, 2048]` f32 `x`
+/// into `out` (`w` with the `+1` folded): `mtp_norm_e`'s math on image
+/// feature rows, for the MTP layer's embedding input (`Mtp::feat_rows`).
+pub fn rms_rows(ctx: &ExecutionContext, out: &Tensor<f16>, x: &Tensor<f32>, w: &Tensor<f32>, eps: f32, a: usize, b: usize) -> Result<()> {
+    ensure!(a < b && b <= out.shape()[0] as usize && b <= x.shape()[0] as usize, "rms_rows {a}..{b}");
+    ensure!(out.shape()[1] as usize == OUT_HIDDEN && x.shape()[1] as usize == OUT_HIDDEN, "rms_rows width");
+    // SAFETY: rows a..b of live buffers, used by the launch below.
+    let (o, xv) = unsafe { (view(out, a * OUT_HIDDEN, &[b - a, OUT_HIDDEN]), view(x, a * OUT_HIDDEN, &[b - a, OUT_HIDDEN])) };
+    unsafe { vis_rms_rows(&o, &xv, w, eps).grid(((b - a) as u32, 1, 1)).execute(ctx) }.map_err(kerr("vis_rms_rows"))?;
+    Ok(())
+}
 
 fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
     move |e| anyhow!("vision kernel `{name}` failed: {e:?}")

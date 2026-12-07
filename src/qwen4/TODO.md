@@ -1494,3 +1494,20 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
     *before* the image change when only the image features change (row 0 KL 9e-7 vs 3e-7; near-tie rows 10 / 12
     swing 0.18 / 0.29 → 0.15 / 0.07). `GROUT_QWEN4_GDN_WY=0` makes them identical; the other opt-outs (FA, W4A16,
     HC fuse) do not. Exact in math, so only noise, but chunk-boundary-dependent comparisons see it.
+- **MTP image features** (`Mtp::feat_rows`, `engine_vision::mtp_feature_rows`, `GROUT_QWEN4_MTP_IMAGE_FEAT=0` = the
+  old pad embedding). SGLang `qwen4_exp_mtp.py` `_prepare_input_embeds` uses `forward_batch.mm_input_embeds` (the
+  target's merged embeddings, shifted with the draft's ids; only each extend's last row re-embeds the new token);
+  vLLM's target-dependent speculator merges `multimodal_embeddings` into the draft's `embed_input_ids`. So MTP row j
+  (`H_j`, token j + 1) takes the image feature when token j + 1 is an image pad. `mtp_after_chunk` uploads those
+  feature rows into `b.y` (free between the trunk's last layer and `fc_embedding`), `fuse` normalizes them with
+  `mtp_norm_e`'s math (`vis_rms_rows`, f32 input) over the table rows. Features are now kept until the next chunk
+  (they were dropped once the run was injected). Hunks in M's files: `mtp.rs` (field `feat_rows` + init, `extend`
+  takes it, `fuse` gains `feat: &[(usize, usize)]` and the `rms_rows` loop, `draft` passes `&[]`), `engine_mtp.rs`
+  (`mtp_after_chunk`: `vision` in the destructure, one `feat_rows = mtp_feature_rows(..)` line).
+  - Acceptance (CLI, greedy, fixed k = 3, 256 tokens, replies identical before / after; depth-1 conditional, then
+    tok/round): medium card 0.786 → 0.802 (2.48 → 2.52), two images 0.725 → 0.748 (2.34 → 2.38), cat 0.777 → 0.777
+    (2.26, unchanged), bicycle 0.642 → 0.647 (2.02 → 2.04), tomatoes 0.743 → 0.766 (2.26 → 2.30), surfer story
+    0.594 → 0.610 (1.83 → 1.86): mean 0.711 → 0.725, +1.3% tok/round. With the policy the k mix moves, so the
+    pairs are not comparable there (both 0.59-0.82 at depth 1).
+  - Test `image_mtp_rows_use_features` (`tests/qwen4_vision.rs`): H' after the prompt differs from the pad-embedding
+    path, and a feed split inside the image (64-row chunks + 2 feed cuts) drafts the same token as the whole feed.

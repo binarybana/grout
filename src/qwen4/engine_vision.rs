@@ -47,7 +47,8 @@ pub struct ImageSpan {
     pub grid: ImageGrid,
     /// (`img_end`, `delta`) after it (a snapshot restore truncates to them).
     after: (usize, i64),
-    /// Features `[tokens, 2048]` f32 until the whole run is fed.
+    /// Features `[tokens, 2048]` f32 until the chunks covering the run (and
+    /// their MTP rows) are done.
     feat: Option<Arc<Vec<f32>>>,
 }
 
@@ -314,6 +315,14 @@ impl Qwen4Engine {
     /// images whose pad runs begin in it (encode, rope table, words).
     pub(super) fn vision_chunk(&mut self, pos0: usize, t: usize) -> Result<()> {
         let ids: Vec<u32> = self.host.ids.as_slice()[..t].iter().map(|&i| i as u32).collect();
+        if let Some(v) = self.vision.as_mut() {
+            // Runs fed by earlier chunks (MTP rows included): drop their features.
+            for s in v.spans.iter_mut().rev().take_while(|s| s.feat.is_some()) {
+                if s.end() <= pos0 {
+                    s.feat = None;
+                }
+            }
+        }
         if self.vision.is_none() || !ids.contains(&IMAGE_PAD) {
             if let Some(v) = self.vision.as_ref() {
                 // A run left incomplete by the previous chunk must go on.
@@ -438,12 +447,56 @@ impl Qwen4Engine {
                     )?
                 };
             }
-            if b == s.end() {
-                s.feat = None;
-            }
         }
         Ok(())
     }
+}
+
+/// The MTP rows of an extend at `r0` (`n` rows; row j pairs `H_{r0 + j}`
+/// with token `r0 + j + 1`) whose next token is an image pad take that
+/// pad's feature as their embedding input, as vLLM / SGLang feed the draft
+/// layer the multimodal embeddings (TODO.md "V2"). Uploads those feature
+/// rows into the same rows of `y` (`[t_max, 2048]` f32, unused between the
+/// trunk's last layer and the MTP's `fc_embedding`) and returns the row
+/// ranges (`Mtp::feat_rows`). `GROUT_QWEN4_MTP_IMAGE_FEAT=0`: the pad
+/// embedding instead (the old behavior).
+pub(super) fn mtp_feature_rows(
+    v: Option<&mut VisionState>,
+    stream: &Arc<cutile::cuda_core::Stream>,
+    y: &cutile::tensor::Tensor<f32>,
+    r0: usize,
+    n: usize,
+) -> Result<Vec<(usize, usize)>> {
+    let Some(v) = v else { return Ok(Vec::new()) };
+    if std::env::var("GROUT_QWEN4_MTP_IMAGE_FEAT").is_ok_and(|x| x == "0") {
+        return Ok(Vec::new());
+    }
+    let (lo, hi) = (r0 + 1, r0 + 1 + n);
+    let mut out = Vec::new();
+    for s in v.spans.iter().rev() {
+        if s.end() <= lo {
+            break;
+        }
+        let (a, b) = (s.start.max(lo), s.end().min(hi));
+        if a >= b {
+            continue;
+        }
+        let feat = s.feat.as_ref().ok_or_else(|| anyhow!("image at slot {}: features dropped before its MTP rows", s.start))?;
+        ensure!((b - lo) * OUT_HIDDEN <= y.shape().iter().map(|&d| d as usize).product::<usize>(), "mtp feature rows past y");
+        // SAFETY: rows a - lo..b - lo of `y`, rows a - start..b - start of
+        // `feat`; pageable source, staged before return.
+        unsafe {
+            cutile::cuda_core::memcpy_htod_async(
+                dptr(y) + ((a - lo) * OUT_HIDDEN * 4) as u64,
+                feat[(a - s.start) * OUT_HIDDEN..].as_ptr(),
+                (b - a) * OUT_HIDDEN,
+                stream,
+            )
+        }
+        .map_err(|e| anyhow!("MTP feature rows H2D failed: {e:?}"))?;
+        out.push((a - lo, b - lo));
+    }
+    Ok(out)
 }
 
 /// `height` rows of `width` bytes from pageable host memory (`spitch`

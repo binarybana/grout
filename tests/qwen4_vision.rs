@@ -8,6 +8,14 @@
 //!   fed whole vs in 3 calls that split the image's pad run (feature rows
 //!   and rope table across chunk boundaries): same top-1, KL < 1e-3 (chunk
 //!   shapes change cuBLAS bits, so not bit-identical).
+//! - `image_mtp_rows_use_features` (ignored, GPU): with the MTP layer, the
+//!   image rows' draft-layer embedding is the image feature
+//!   (`Mtp::feat_rows`): the draft state after the prompt (bit-identical on
+//!   a repeat) differs from the pad-embedding path
+//!   (`GROUT_QWEN4_MTP_IMAGE_FEAT=0`), and a feed split inside the image
+//!   keeps the features for every MTP row (no error; same draft token as
+//!   the whole feed; chunk boundaries move H' far more than the features,
+//!   so H' itself is not compared).
 //! - `test_image_grid`: host-side preprocessing of the test card.
 //!
 //! `GROUT_QWEN4_MODEL` selects the checkpoint (default the RadixArk dir).
@@ -136,5 +144,50 @@ fn image_split_feed_matches_whole() -> Result<()> {
     let am = |l: &[f32]| (0..l.len()).max_by(|&i, &j| l[i].total_cmp(&l[j])).unwrap_or(0);
     println!("split vs whole: KL {kl:.3e}, top-1 {} / {}", am(&whole), am(&split));
     ensure!(am(&whole) == am(&split) && kl < 1e-3, "split feed differs from the whole feed (KL {kl:.3e})");
+    Ok(())
+}
+
+#[test]
+#[ignore]
+fn image_mtp_rows_use_features() -> Result<()> {
+    let mut opts = LoadOpts::from_env()?;
+    opts.vision_tokens = 256;
+    opts.mtp = grout::qwen4::engine::MtpMode::On;
+    let mut e = Qwen4Engine::load_with(&model_dir(), 4096, 64, opts)?;
+    let img = test_image()?;
+    let ids = prompt_ids(&e, &img)?;
+    let first = ids.iter().position(|&t| t == vision::IMAGE_PAD).expect("pad");
+    // The prompt (whole, or split inside the image), then the MTP row of the
+    // greedy next token: its draft and H'.
+    let run = |e: &mut Qwen4Engine, cuts: &[usize]| -> Result<(u32, Vec<f32>)> {
+        e.queue_images(vec![img.clone()])?;
+        e.reset()?;
+        let mut at = 0;
+        for &c in cuts.iter().chain([&ids.len()]) {
+            e.feed(&ids[at..c])?;
+            at = c;
+        }
+        let next = e.next_token()?;
+        let d = e.mtp_step(next)?;
+        Ok((d.token, e.mtp_hidden(1)?))
+    };
+    let whole = run(&mut e, &[])?;
+    let again = run(&mut e, &[])?;
+    let split = run(&mut e, &[first + 5, first + 70])?;
+    // SAFETY: single-threaded test.
+    unsafe { std::env::set_var("GROUT_QWEN4_MTP_IMAGE_FEAT", "0") };
+    let pad = run(&mut e, &[]);
+    unsafe { std::env::remove_var("GROUT_QWEN4_MTP_IMAGE_FEAT") };
+    let pad = pad?;
+    let rel = |a: &[f32], b: &[f32]| {
+        let n: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+        let d: f64 = b.iter().map(|y| (*y as f64).powi(2)).sum();
+        (n / d).sqrt()
+    };
+    let (rs, rp) = (rel(&split.1, &whole.1), rel(&pad.1, &whole.1));
+    println!("draft whole {} split {} pad-embedding {}; H' rel-L2 split {rs:.3e}, pad-embedding {rp:.3e}", whole.0, split.0, pad.0);
+    ensure!(again == whole, "the same feed is not deterministic");
+    ensure!(rp > 1e-3, "image features do not reach the MTP rows (H' rel-L2 vs the pad embedding {rp:.3e})");
+    ensure!(whole.0 == split.0, "split feed drafted {} vs {}", split.0, whole.0);
     Ok(())
 }

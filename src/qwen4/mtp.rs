@@ -448,6 +448,11 @@ pub struct Mtp {
     /// M-RoPE words (`StepParams::img_end`, `rope_delta`) the trunk's
     /// chunks carry, copied into the extend rows (`engine_vision.rs`).
     pub mrope: [i32; 2],
+    /// Rows `a..b` of the next [`Self::extend`] whose next token is an image
+    /// pad: their embedding input is the image feature row the caller put
+    /// in `io.y` (`engine_vision.rs`; vLLM / SGLang feed the draft layer the
+    /// multimodal embeddings). Taken by that extend.
+    pub feat_rows: Vec<(usize, usize)>,
 }
 
 impl Mtp {
@@ -481,6 +486,7 @@ impl Mtp {
             len: 0,
             ext: StepParams::chunk(0, 0),
             mrope: [0, 0],
+            feat_rows: Vec::new(),
         })
     }
 
@@ -541,7 +547,8 @@ impl Mtp {
         ensure!(self.len == pos0 && self.cache.len == pos0, "mtp: cache holds {} rows, extend at {pos0}", self.len);
         ensure!(n >= 1 && n <= io.m.shape()[0] as usize, "mtp: extend of {n} rows");
         let sp = self.sp_row(0);
-        self.fuse(ctx, io, &io.x[h], ids, n, &io.x[h ^ 1])?;
+        let feat = std::mem::take(&mut self.feat_rows);
+        self.fuse(ctx, io, &io.x[h], ids, n, &io.x[h ^ 1], &feat)?;
         let cur = self.layer(ctx, io, h ^ 1, pos0, n, &sp, Attn::Prefill)?;
         let stream = ctx.get_cuda_stream();
         let row = RESID * 4;
@@ -586,7 +593,7 @@ impl Mtp {
                     )),
                 )
             };
-            self.fuse(ctx, io, &h_in, &ids, 1, &io.x[0])?;
+            self.fuse(ctx, io, &h_in, &ids, 1, &io.x[0], &[])?;
             // Tails: step 2 reads the cache's, then the private pair alternates.
             let read = if i == 2 { self.cache.ik_tail[self.cache.cur].clone() } else { self.tails[i % 2].clone() };
             let view = self.cache.view([read, self.tails[(i + 1) % 2].clone()], pos);
@@ -641,11 +648,16 @@ impl Mtp {
     /// `X0 = fc_hidden(rms(H)) + fc_embedding(rms(embed[ids]))` for `n`
     /// rows of `h` into `x0` (`[>= n, RESID]`, not aliasing `h`). Scratch:
     /// `io.m` (normed embedding), `io.y` (eh), `io.hc.xn` (normed H, as
-    /// `[4n, HIDDEN]`), `io.hc.g` (fc_hidden out).
-    fn fuse(&self, ctx: &ExecutionContext, io: &MtpIo, h: &Tensor<f32>, ids: &Tensor<i32>, n: usize, x0: &Tensor<f32>) -> Result<()> {
+    /// `[4n, HIDDEN]`), `io.hc.g` (fc_hidden out). Rows in `feat` take
+    /// `e` from `io.y` (image features) instead of the table.
+    #[allow(clippy::too_many_arguments)]
+    fn fuse(&self, ctx: &ExecutionContext, io: &MtpIo, h: &Tensor<f32>, ids: &Tensor<i32>, n: usize, x0: &Tensor<f32>, feat: &[(usize, usize)]) -> Result<()> {
         let w = &self.w;
         unsafe { mtp_norm_e(&**io.m, ids, io.embed, &*w.norm_e, RMS_EPS).grid((n as u32, 1, 1)).execute(ctx) }
             .map_err(|e| anyhow!("kernel `mtp_norm_e` failed: {e:?}"))?;
+        for &(a, b) in feat {
+            super::vision_encoder::rms_rows(ctx, io.m, io.y, &w.norm_e, RMS_EPS, a, b)?;
+        }
         linear_q8(ctx, &w.fc_e, io.m, n, io.y)?;
         unsafe { mtp_norm_h(&*io.hc.xn, h, &*w.norm_h, RMS_EPS).grid((n as u32, 1, 1)).execute(ctx) }
             .map_err(|e| anyhow!("kernel `mtp_norm_h` failed: {e:?}"))?;

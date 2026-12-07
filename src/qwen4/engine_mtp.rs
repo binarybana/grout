@@ -218,7 +218,7 @@ impl Qwen4Engine {
     /// The MTP rows of a finished trunk chunk (`H` in `b.x[cur]`, ids in
     /// `b.ids`), before the chunk's sync. Called by `forward_chunk`.
     pub(super) fn mtp_after_chunk(&mut self, ctx: &ExecutionContext, cur: usize, pos0: usize, t: usize) -> Result<()> {
-        let Self { mtp, b, sc, w, stream, .. } = self;
+        let Self { mtp, b, sc, w, stream, vision, .. } = self;
         let Some(st) = mtp.as_mut() else { return Ok(()) };
         if st.stale {
             return Ok(());
@@ -240,6 +240,7 @@ impl Qwen4Engine {
         dtod(stream, dptr(&st.pending), dptr(&b.x[cur]) + ((t - 1) * ROW) as u64, ROW)?;
         if n > 0 {
             st.mtp.set_rows(stream, r0, n)?;
+            st.mtp.feat_rows = super::engine_vision::mtp_feature_rows(vision.as_mut(), stream, &b.y, r0, n)?;
             // SAFETY: `off + n <= t <= t_max` ids.
             let ids = unsafe { ids_from(&b.ids, off, n) };
             st.mtp.extend(ctx, &io(b, sc, w), h, &ids, r0, n)?;
