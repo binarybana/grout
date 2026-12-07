@@ -87,6 +87,8 @@ pub struct SpecStats {
     /// `1..=j` were all accepted (`cum_ok`): cumulative acceptance.
     pub cum_n: [usize; VROWS],
     pub cum_ok: [usize; VROWS],
+    /// Drafts made (verified or dropped by their confidence).
+    pub drafted: usize,
     /// Tokens emitted.
     pub tokens: usize,
     /// Host wall time per phase (s): draft, verify, extend + accept.
@@ -121,7 +123,7 @@ impl SpecStats {
     pub fn line(&self) -> String {
         let r = self.total_rounds().max(1);
         format!(
-            "spec: {} rounds (k0/1/2/3 {}/{}/{}/{}), {:.2} tok/round, drafts accepted {:.3}; accept cond {:.3}/{:.3}/{:.3} (n {}/{}/{}), cum {:.3}/{:.3}/{:.3}; ms/round draft {:.2} verify {:.2} extend {:.2}",
+            "spec: {} rounds (k0/1/2/3 {}/{}/{}/{}), {:.2} tok/round, drafts accepted {:.3}, dropped {:.2}/round; accept cond {:.3}/{:.3}/{:.3} (n {}/{}/{}), cum {:.3}/{:.3}/{:.3}; ms/round draft {:.2} verify {:.2} extend {:.2}",
             self.total_rounds(),
             self.rounds[0],
             self.rounds[1],
@@ -129,6 +131,7 @@ impl SpecStats {
             self.rounds[3],
             self.tokens as f64 / r as f64,
             self.draft_accept(),
+            self.drafted.saturating_sub((0..self.rounds.len()).map(|k| k * self.rounds[k]).sum::<usize>()) as f64 / r as f64,
             self.accept(1),
             self.accept(2),
             self.accept(3),
@@ -155,6 +158,18 @@ impl SpecStats {
             self.cum_ok[j] += usize::from(j <= n);
         }
     }
+}
+
+/// One speculative round's drafts (`Qwen4Engine::spec_round`).
+struct SpecRound {
+    /// `b.x` index of the verify output.
+    cur: usize,
+    /// The verified drafts `d_1..d_kv`.
+    drafts: Vec<u32>,
+    /// When the verified drafts were all on the host.
+    t_draft: Instant,
+    /// Drafts made (`>= drafts.len()`).
+    kd: usize,
 }
 
 /// Spec loop state (allocated with the MTP layer).
@@ -208,8 +223,8 @@ pub(super) struct Spec {
     /// Host-released stream gate in front of V1 (`spec_round`).
     gate: Gate,
     /// MTP extend graphs by (rows, MTP cache parity, `b.x` index of `H`)
-    /// and draft graphs by (depth, MTP cache parity, index share).
-    /// Keys end with the draft head (hot or full: `HotCover`).
+    /// and draft graphs by (step, MTP cache parity, index share). Keys end
+    /// with the draft head (hot or full: `HotCover`).
     xgraphs: HashMap<(usize, usize, usize, bool), RawGraph>,
     dgraphs: HashMap<(usize, usize, bool, bool), RawGraph>,
     /// Hot-head coverage of the committed tokens (draft-head choice).
@@ -373,6 +388,11 @@ impl HotCover {
 }
 
 impl Spec {
+    /// Graphs captured so far (a round that captured one paid for it).
+    fn graphs(&self) -> usize {
+        self.xgraphs.len() + self.dgraphs.len() + self.vgraphs.iter().chain(&self.vgraphs0).filter(|g| g.is_some()).count()
+    }
+
     /// The rings when ring mode is on (`run_layers`).
     pub(super) fn rings(&self) -> Option<Rings<'_>> {
         self.on.then_some(Rings { gdn: &self.gdn, qsa: &self.qsa, ple: &self.ple })
@@ -546,6 +566,21 @@ impl Qwen4Engine {
         // Capture both halves before anything is enqueued behind the gate:
         // a capture ends with a stream sync, which would wait for the gate
         // forever.
+        self.verify_graphs(t)?;
+        let sp = self.spec.as_ref().context("no spec state")?;
+        let (g0, _) = sp.vgraphs0[t - 1].as_ref().context("no V0 graph")?;
+        // SAFETY: the engine owns every buffer the graphs use.
+        unsafe { g0.launch(&self.stream)? };
+        if let Some(seq) = gate {
+            // Nothing may sync the stream from here until the gate opens.
+            sp.gate.wait(&self.stream, seq)?;
+        }
+        self.verify_launch_v1(t, gate.is_some())
+    }
+
+    /// Captures the V0 / V1 graphs of `t` rows if missing (syncs the
+    /// stream: never with work pending behind a closed gate).
+    fn verify_graphs(&mut self, t: usize) -> Result<()> {
         if self.spec.as_ref().is_some_and(|s| s.vgraphs0[t - 1].is_none()) {
             let stream = self.stream.clone();
             let mut cur = 0;
@@ -569,14 +604,16 @@ impl Qwen4Engine {
             }
             self.spec.as_mut().context("no spec state")?.vgraphs[t - 1] = Some((g, cur));
         }
+        Ok(())
+    }
+
+    /// V1 of a graph verify of `t` rows after a V0 (of `t` or more rows:
+    /// rows past `t` are rejected rows, which leave no trace). `gated`: the
+    /// engram rows come from the host staging (written before the gate
+    /// opens). Returns the `b.x` index of the output.
+    fn verify_launch_v1(&mut self, t: usize, gated: bool) -> Result<usize> {
         let sp = self.spec.as_ref().context("no spec state")?;
-        let (g0, _) = sp.vgraphs0[t - 1].as_ref().context("no V0 graph")?;
-        let (g1, cur) = sp.vgraphs[t - 1].as_ref().context("no verify graph")?;
-        // SAFETY: the engine owns every buffer the graphs use.
-        unsafe { g0.launch(&self.stream)? };
-        if let Some(seq) = gate {
-            // Nothing may sync the stream from here until the gate opens.
-            sp.gate.wait(&self.stream, seq)?;
+        if gated {
             // SAFETY: pinned source, written before the gate opens; the
             // round syncs before the staging is rewritten.
             unsafe {
@@ -584,7 +621,8 @@ impl Qwen4Engine {
                     .map_err(|e| anyhow!("engram H2D failed: {e:?}"))?;
             }
         }
-        // SAFETY: as above.
+        let (g1, cur) = sp.vgraphs[t - 1].as_ref().context("no verify graph")?;
+        // SAFETY: the engine owns every buffer the graphs use.
         unsafe { g1.launch(&self.stream)? };
         Ok(*cur)
     }
@@ -596,16 +634,15 @@ impl Qwen4Engine {
         self.run_layers(ctx, pos0, t, 0..1, 0, None)
     }
 
-    /// A speculative round (`k >= 1`) after the policy pick: the stashed MTP
-    /// rows (which also draft d_1), draft steps 2..=k and the verify of
-    /// `[anchor, d_1..d_k]`, enqueued at once with the drafts reaching the
-    /// verify on the device (anchor H2D, drafts D2D). V1 waits behind the
-    /// gate for the engram rows, which the host gathers token by token as
-    /// the tokens become known (anchor while the MTP extend runs, d_1 while
-    /// draft steps 2..=k run, the rest while V0 runs; cold rows are page
-    /// faults on the mapped table). Returns the `H` index, the drafts and
-    /// when they were all on the host.
-    fn spec_round(&mut self, ctx: &ExecutionContext, anchor: u32, k: usize, mode: IndexMode) -> Result<(usize, Vec<u32>, Instant)> {
+    /// A speculative round of `k >= 1` drafts, all verified (fixed depth,
+    /// `GROUT_QWEN4_SPEC_K`): the stashed MTP rows (which also draft d_1),
+    /// draft steps 2..=k and the verify of `[anchor, d_1..d_k]`, enqueued at
+    /// once with the drafts reaching the verify on the device (anchor H2D,
+    /// drafts D2D). V1 waits behind the gate for the engram rows, which the
+    /// host gathers token by token as the tokens become known (anchor while
+    /// the MTP extend runs, d_1 while draft steps 2..=k run, the rest while
+    /// V0 runs; cold rows are page faults on the mapped table).
+    fn spec_round_fixed(&mut self, ctx: &ExecutionContext, anchor: u32, k: usize, mode: IndexMode) -> Result<SpecRound> {
         let t = k + 1;
         self.verify_check(t)?;
         // Draft slots 0..k are rewritten by this round's extend / draft
@@ -621,16 +658,16 @@ impl Qwen4Engine {
         if !spec_graph_on() {
             // Eager: wait for the drafts, then an ungated verify (an eager
             // body may sync the stream, which a pending gate would hang).
-            self.spec_draft(ctx, k, mode)?;
+            self.spec_draft(ctx, 2, k, mode)?;
             self.sync()?;
             let drafts: Vec<u32> = self.mtp.as_ref().context("no mtp")?.mtp.host_drafts(k).iter().map(|d| d.token).collect();
             let t_draft = Instant::now();
             let mut tokens = vec![anchor];
             tokens.extend_from_slice(&drafts);
             let cur = self.verify_enqueue(ctx, &tokens)?;
-            return Ok((cur, drafts, t_draft));
+            return Ok(SpecRound { cur, drafts, t_draft, kd: k });
         }
-        self.spec_draft(ctx, k, mode)?;
+        self.spec_draft(ctx, 2, k, mode)?;
         self.host.ids.as_mut_slice()[0] = anchor as i32;
         {
             let st = self.mtp.as_ref().context("no mtp")?;
@@ -674,8 +711,132 @@ impl Qwen4Engine {
                 t_draft.elapsed().as_secs_f64() * 1e6
             );
         }
-        Ok((cur, drafts, t_draft))
+        Ok(SpecRound { cur, drafts, t_draft, kd: k })
     }
+
+    /// A chained speculative round (the policy's): the stashed MTP rows
+    /// (which also draft d_1), then as each draft and its confidence land
+    /// on the host, `keep(j)` (verify draft j?) and `more(j)` (draft step
+    /// j + 1?), up to `max` drafts; then the verify of `[anchor, d_1..d_kv]`
+    /// (drafts D2D, V0, V1 behind the gate). The engram row of each kept
+    /// draft is gathered while the next step or V0 runs. Each extra step and
+    /// the verify launch wait for a host decision (a launch gap of ~10 us
+    /// each, against ~0.18 ms per draft step and 0.5-0.8 ms per verify row
+    /// the decisions save). Eager mode (`GROUT_QWEN4_SPEC_GRAPH=0`) makes
+    /// the same decisions and verifies ungated.
+    fn spec_round_chain(
+        &mut self,
+        ctx: &ExecutionContext,
+        anchor: u32,
+        max: usize,
+        mode: IndexMode,
+        pol: &mut DraftPolicy,
+    ) -> Result<SpecRound> {
+        let graph = spec_graph_on();
+        self.verify_check(max + 1)?;
+        let lag = self.spec.as_ref().context("no spec state")?.lag;
+        self.mtp.as_mut().context("no mtp")?.mtp.clear_host_drafts_from(usize::from(lag == 0), max);
+        self.stash_flush(ctx, false)?;
+        // A flush of several extend chunks writes slot 0 once per chunk:
+        // d_1 is final only after the whole flush (event, not polling).
+        let sp = self.spec.as_ref().context("no spec state")?;
+        sp.d1_ev.record(&self.stream).map_err(|e| anyhow!("event record failed: {e:?}"))?;
+        let hist = self.engram_hist();
+        let g0 = Instant::now();
+        let mut tokens = vec![anchor];
+        if graph {
+            self.host.ids.as_mut_slice()[0] = anchor as i32;
+            // SAFETY: pinned source, untouched until the round's sync.
+            unsafe {
+                cutile::cuda_core::memcpy_htod_async(dptr(&self.b.ids), self.host.ids.as_ptr(), 1, &self.stream)
+                    .map_err(|e| anyhow!("ids H2D failed: {e:?}"))?;
+            }
+            self.engram.gather_at(&tokens, hist, 0..1, self.host.emb.as_mut_slice());
+        }
+        // Spin: the GPU idles from here until the host decides.
+        let sp = self.spec.as_ref().context("no spec state")?;
+        while !sp.d1_ev.query().map_err(|e| anyhow!("draft wait failed: {e:?}"))? {
+            std::hint::spin_loop();
+        }
+        // Engram rows gathered so far (graph mode), drafts made and kept.
+        let mut gathered = 1;
+        let (mut kd, mut kv) = (1, 0);
+        loop {
+            let j = kd;
+            let tok = if j == 1 {
+                self.mtp.as_ref().context("no mtp")?.mtp.poll_draft(0).context("draft 1 not written by the flush")?
+            } else {
+                self.wait_draft(j - 1)?
+            };
+            if !pol.keep(j, self.wait_conf(j - 1)?) {
+                break;
+            }
+            kv = j;
+            tokens.push(tok);
+            if j >= max || !pol.more(j) {
+                break;
+            }
+            kd = j + 1;
+            self.spec_draft(ctx, kd, kd, mode)?;
+            let sp = self.spec.as_ref().context("no spec state")?;
+            sp.draft_ev.record(&self.stream).map_err(|e| anyhow!("event record failed: {e:?}"))?;
+            if graph {
+                self.engram.gather_at(&tokens, hist, j..j + 1, self.host.emb.as_mut_slice());
+                gathered = j + 1;
+            }
+        }
+        let t = kv + 1;
+        if !graph {
+            let t_draft = Instant::now();
+            let cur = self.verify_enqueue(ctx, &tokens)?;
+            return Ok(SpecRound { cur, drafts: tokens[1..].to_vec(), t_draft, kd });
+        }
+        if kv > 0 {
+            let st = self.mtp.as_ref().context("no mtp")?;
+            engine_mtp::dtod(&self.stream, dptr(&self.b.ids) + 4, dptr(&st.mtp.draft_ids), kv * 4)?;
+        }
+        // Capture before anything waits behind the gate (a capture syncs).
+        self.verify_graphs(t)?;
+        let sp = self.spec.as_mut().context("no spec state")?;
+        let seq = sp.gate.next();
+        // Opens the gate on every exit (an error must not leave the stream
+        // blocked).
+        let open = sp.gate.opener(seq);
+        self.verify_prep(t)?;
+        let cur = self.verify_launch(ctx, t, Some(seq))?;
+        if gathered < t {
+            self.engram.gather_at(&tokens, hist, gathered..t, self.host.emb.as_mut_slice());
+        }
+        let t_draft = Instant::now();
+        drop(open);
+        if gather_trace() {
+            eprintln!(
+                "spec-gather kd {kd} kv {kv} gather+waits {:.1} us, after drafts {:.1} us",
+                g0.elapsed().as_secs_f64() * 1e6,
+                t_draft.elapsed().as_secs_f64() * 1e6
+            );
+        }
+        Ok(SpecRound { cur, drafts: tokens[1..].to_vec(), t_draft, kd })
+    }
+
+    /// Draft step `i + 1`'s confidence: written by the same kernel as its
+    /// token, so this spins only for the mapped write's visibility.
+    fn wait_conf(&self, i: usize) -> Result<f32> {
+        let m = &self.mtp.as_ref().context("no mtp")?.mtp;
+        let ev = &self.spec.as_ref().context("no spec state")?.draft_ev;
+        let mut spins = 0u32;
+        loop {
+            if let Some(c) = m.poll_conf(i) {
+                return Ok(c);
+            }
+            spins = spins.wrapping_add(1);
+            if spins % 256 == 0 && ev.query().map_err(|e| anyhow!("draft event query failed: {e:?}"))? {
+                return m.poll_conf(i).with_context(|| format!("draft confidence {i} not written by the round"));
+            }
+            std::hint::spin_loop();
+        }
+    }
+
 
     /// Draft-head choice after committed tokens (`HotCover`; only with a
     /// hot head built and turned on at load).
@@ -907,29 +1068,32 @@ impl Qwen4Engine {
         unsafe { g.launch(&self.stream) }
     }
 
-    /// Chained MTP draft steps 2..=k (`Mtp::draft`), through a graph per
-    /// (k, cache parity, mode) unless `GROUT_QWEN4_SPEC_GRAPH=0`.
-    fn spec_draft(&mut self, ctx: &ExecutionContext, k: usize, mode: IndexMode) -> Result<()> {
-        if k < 2 {
-            return Ok(());
+    /// MTP draft steps `from..=to` (`Mtp::draft_steps`), through a graph
+    /// per (step, cache parity, mode, head) unless
+    /// `GROUT_QWEN4_SPEC_GRAPH=0`. One graph per step serves both the fixed
+    /// rounds (steps enqueued back to back) and the chained ones.
+    fn spec_draft(&mut self, ctx: &ExecutionContext, from: usize, to: usize, mode: IndexMode) -> Result<()> {
+        for i in from.max(2)..=to {
+            let eager = |this: &mut Self, ctx: &ExecutionContext| -> Result<()> {
+                let Self { mtp, b, sc, w, .. } = this;
+                mtp.as_mut().context("no mtp")?.mtp.draft_steps(ctx, &engine_mtp::io(b, sc, w), i, i, mode)
+            };
+            if !spec_graph_on() {
+                eager(self, ctx)?;
+                continue;
+            }
+            let m = &self.mtp.as_ref().context("no mtp")?.mtp;
+            let key = (i, m.cache.cur, matches!(mode, IndexMode::Share), m.hot_on());
+            if !self.spec.as_ref().context("no spec state")?.dgraphs.contains_key(&key) {
+                let stream = self.stream.clone();
+                let g = RawGraph::capture(&stream, |gctx| eager(self, gctx))?;
+                self.spec.as_mut().context("no spec state")?.dgraphs.insert(key, g);
+            }
+            let g = &self.spec.as_ref().context("no spec state")?.dgraphs[&key];
+            // SAFETY: as in `extend_rows`.
+            unsafe { g.launch(&self.stream)? };
         }
-        let eager = |this: &mut Self, ctx: &ExecutionContext| -> Result<()> {
-            let Self { mtp, b, sc, w, .. } = this;
-            mtp.as_mut().context("no mtp")?.mtp.draft(ctx, &engine_mtp::io(b, sc, w), k, mode)
-        };
-        if !spec_graph_on() {
-            return eager(self, ctx);
-        }
-        let m = &self.mtp.as_ref().context("no mtp")?.mtp;
-        let key = (k, m.cache.cur, matches!(mode, IndexMode::Share), m.hot_on());
-        if !self.spec.as_ref().context("no spec state")?.dgraphs.contains_key(&key) {
-            let stream = self.stream.clone();
-            let g = RawGraph::capture(&stream, |gctx| eager(self, gctx))?;
-            self.spec.as_mut().context("no spec state")?.dgraphs.insert(key, g);
-        }
-        let g = &self.spec.as_ref().context("no spec state")?.dgraphs[&key];
-        // SAFETY: as in `extend_rows`.
-        unsafe { g.launch(&self.stream) }
+        Ok(())
     }
 
     /// Speculative decoding from the current state (server resume path):
@@ -1019,6 +1183,9 @@ impl Qwen4Engine {
         // When the last verify finished.
         let mut last_done: Option<Instant> = None;
         let trace = std::env::var("GROUT_QWEN4_SPEC_TRACE").is_ok_and(|v| v == "1");
+        // Diagnostics: commit one token per round (every position gets a
+        // round, so a trace holds the acceptance run at every position).
+        let step1 = std::env::var("GROUT_QWEN4_SPEC_STEP1").is_ok_and(|v| v == "1");
         loop {
             let p = self.pos();
             let room = self.max_seq.saturating_sub(p);
@@ -1027,30 +1194,43 @@ impl Qwen4Engine {
                 Some(k) => k,
                 None => self.spec.as_mut().context("no spec")?.policy.next_k(p).k,
             };
-            let k = pick.min(room - 1).min(max_new.saturating_sub(out.len()).max(1) - 1).min(K_MAX);
+            let kmax = pick.min(room - 1).min(max_new.saturating_sub(out.len()).max(1) - 1).min(K_MAX);
             let round_t0 = last_done.unwrap_or_else(Instant::now);
             // 1. MTP rows of the stashed committed rows (with draft step 1
-            // from the last), draft steps 2..=k.
+            // from the last), draft steps 2..=kd.
             let ctx = ExecutionContext::new(self.stream.clone());
             // A flush of more rows than one round commits (after plain
             // rounds) is not a cost of this round's size.
-            let big_flush = k >= 1 && self.spec.as_ref().is_some_and(|s| s.lag > VROWS);
-            // 2. Verify [anchor, d_1..d_k]: one enqueue; the host only waits
-            // for the drafts (engram gather) and then for the whole round.
-            let ran = (|| -> Result<(usize, Vec<u32>, Instant)> {
-                if k >= 1 {
-                    return self.spec_round(&ctx, anchor, k, mode);
+            let lag0 = self.spec.as_ref().map_or(0, |s| s.lag);
+            let graphs0 = self.spec.as_ref().map_or(0, Spec::graphs);
+            let big_flush = kmax >= 1 && lag0 > VROWS;
+            // 2. Verify [anchor, d_1..d_kv] (kv <= kd: the policy drops
+            // drafts by their confidence as they land): one enqueue; the
+            // host only waits for the drafts (engram gather) and then for
+            // the whole round.
+            let ran = (|| -> Result<SpecRound> {
+                if kmax >= 1 && fixed.is_some() {
+                    return self.spec_round_fixed(&ctx, anchor, kmax, mode);
+                }
+                if kmax >= 1 {
+                    // The policy rides along by value (the round borrows the
+                    // engine).
+                    let mut pol = self.spec.as_ref().context("no spec")?.policy.clone();
+                    let r = self.spec_round_chain(&ctx, anchor, kmax, mode, &mut pol);
+                    self.spec.as_mut().context("no spec")?.policy = pol;
+                    return r;
                 }
                 if self.spec.as_ref().is_some_and(|s| s.lag + VROWS > STASH_ROWS) {
                     self.stash_flush(&ctx, false)?;
                 }
                 let cur = self.verify_enqueue(&ctx, &[anchor])?;
-                Ok((cur, Vec::new(), Instant::now()))
+                Ok(SpecRound { cur, drafts: Vec::new(), t_draft: Instant::now(), kd: 0 })
             })();
             let synced = self.sync();
             drop(ctx);
-            let (cur, drafts, t_draft) = ran?;
+            let SpecRound { cur, drafts, t_draft, kd } = ran?;
             synced?;
+            let k = drafts.len();
             let mut tokens = Vec::with_capacity(k + 1);
             tokens.push(anchor);
             tokens.extend_from_slice(&drafts);
@@ -1063,7 +1243,7 @@ impl Qwen4Engine {
             let n = (0..k).take_while(|&i| drafts[i] == y[i]).count();
             let mut emitted = 0;
             let mut stop = false;
-            for &tok in &y[..=n] {
+            for &tok in &y[..=if step1 { 0 } else { n }] {
                 out.push(tok);
                 emitted += 1;
                 if !on_token(tok) || stops.contains(&tok) || out.len() >= max_new {
@@ -1077,16 +1257,29 @@ impl Qwen4Engine {
             self.stash_push(cur, emitted)?;
             self.hot_cover(&y[..emitted]);
             st.observe(k, n);
-            if let Some(s) = self.spec.as_mut() {
-                s.policy.observe_accept(k, n);
-                // Round cost: last verify done -> this verify done (extend +
-                // draft + verify + host work).
-                if last_done.is_some() && !big_flush {
-                    s.policy.observe_cost(k, (t_verify - round_t0).as_secs_f64());
-                }
+            st.drafted += kd;
+            // Round cost: last verify done -> this verify done (extend +
+            // draft + verify + host work).
+            // Rounds that captured a graph are not cost samples either.
+            let cold = self.spec.as_ref().map_or(0, Spec::graphs) != graphs0;
+            let secs = (last_done.is_some() && !big_flush && !cold).then(|| (t_verify - round_t0).as_secs_f64());
+            // Fixed-depth rounds (`GROUT_QWEN4_SPEC_K`, the server's warmup)
+            // leave the policy alone: they record no confidences.
+            if let Some(s) = self.spec.as_mut().filter(|_| fixed.is_none()) {
+                s.policy.observe(kd, k, n, secs);
             }
             if trace {
-                eprintln!("spec-round {p} k {k} n {n} {:.3} ms", (t_verify - round_t0).as_secs_f64() * 1e3);
+                let conf: Vec<String> = self
+                    .mtp
+                    .as_ref()
+                    .map(|m| m.mtp.host_drafts(kd).iter().map(|d| format!("{:.4}", d.conf)).collect())
+                    .unwrap_or_default();
+                eprintln!(
+                    "spec-round {p} k {k} n {n} {:.3} ms lag {} conf {} kd {kd}",
+                    (t_verify - round_t0).as_secs_f64() * 1e3,
+                    lag0,
+                    conf.join(",")
+                );
             }
             last_done = Some(t_verify);
             if stop {
@@ -1101,7 +1294,7 @@ impl Qwen4Engine {
                 synced?;
                 break;
             }
-            anchor = y[n];
+            anchor = y[emitted - 1];
         }
 
         Ok(())

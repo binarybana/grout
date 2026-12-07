@@ -1544,3 +1544,71 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   `tests/qwen4_vision.rs` (4) and `tests/qwen4_snap.rs` (4) pass; g4 graph == eager with MTP off and on; V's
   9-turn multi-image server test ALL OK under GROUT_MEMLOG with default MTP (growth since warmup ≤ +6 MiB;
   process 24754 MiB = base) and with Q8_0.
+
+### P7: draft policy (agent D, 2026-12-06, workspace `grout-q4-policy`)
+
+- **Why the old policy under-drafted.** It picked one depth per round from per-depth acceptance estimates, but a
+  depth's estimate only moved on the rare rounds that picked it, so k = 2 / 3 estimates froze at their priors
+  (code: mostly k = 1 while fixed k = 2 was faster). And a fixed pick ignores what each round already knows:
+  the draft head's **confidence** (softmax probability of its token, written to host words 8..16 next to the token)
+  predicts acceptance well. Calibration (greedy, 18-prompt set + llama.cpp + bench prompts; bins
+  < .3 / .5 / .7 / .85 / .93 / .97 / .99 / above): depth 1 0.16 / 0.35 / 0.55 / 0.72 / 0.84 / 0.92 / 0.98 / 0.998,
+  depth 2 0.15 .. 0.99, depth 3 0.12 .. 0.85 (T = 1 similar). The previous draft's confidence predicts the next
+  one's acceptance only weakly (depth 2 by c1: 0.38-0.61). Traces: `GROUT_QWEN4_SPEC_TRACE=1
+  GROUT_QWEN4_SPEC_STEP1=1 GROUT_QWEN4_SPEC_K=3` (one token committed per round, so every position gets a k = 3
+  record), replayed offline by `examples/qwen4_policy_sim.rs`.
+- **Measured round costs at d0** (`qwen4_bench --spec --arms`): plain 3.27 ms, MTP flush 0.12, draft step 0.18,
+  verify rows 1 / 2 / 3 = 0.54 / 0.84 / 0.55 ms (t = 3 runs the 2- and 1-row GEMV variants, so row 2 is the dear
+  one). Draft steps are cheap next to verify rows, so deciding per step pays.
+- **Chained rounds** (`engine_spec::spec_round_chain`, the policy's path): MTP flush (drafts d1), then as each draft
+  and its confidence land on the host, `keep(j)` (verify it: `P_j >= R * vrow_j`, `P_j` = product of calibrated
+  confidences) and `more(j)` (draft step j+1: `P_j * a_{j+1} >= R * (step + vrow_{j+1})`, `a` = learned EMA of the
+  calibrated confidence at that depth), up to K_MAX = 3; then drafts D2D, V0, gate, V1 as before. `R` = max(realised
+  spec rate, plain rate). Calibration per depth and bin (decayed counts over the measured prior), costs as
+  `scale * shape` from measured rounds. Draft graphs are now one per step (`(step, parity, share, hot)`), shared by
+  the fixed path (`spec_round_fixed`, `GROUT_QWEN4_SPEC_K`, unchanged enqueue-all behaviour). Each chained decision
+  costs one host turnaround (pure chain at k = 1 == fixed k = 1: prose 414.6 vs 414.8 t/s). Rounds that captured a
+  graph or flushed a big stash are not cost samples; fixed-k rounds (bench arms, server warmup) no longer feed the
+  policy (they called `observe` with stale confidences and skewed the calibration: code d0 484 -> 507 t/s after).
+  `SpecStats` gains `dropped`/round (drafts made but not verified).
+- **K = 4 not done**: `mtp_draft_sp`'s hard-coded rows, sp buffer 4 x SP_WORDS, VERIFY_ROWS_MAX = 4 and ring sizes
+  all assume 3; k = 3 is already rarely worth it (row 3 + step ~0.73 ms for ~0.3-0.4 conditional acceptance).
+- **Tried and dropped**: always verify d1 (prose dropped-d1 rounds cost ~ the same as k = 1 rounds, but forcing
+  d1 did not help: prose 403 vs 408); keep / more factors 0.5-0.85 and higher a2/a3 priors (sweep: none better
+  than 1 / 1 / 0.55 / 0.4 across classes); CUDA conditional graph nodes for on-device decisions
+  (`cudaGraphSetConditional` needs cudadevrt).
+- **Speed** (process-level ABBA, `qwen4_bench --spec -n 256`, new arms policy / k1 / k2 / k3 vs the base build's
+  policy; 3 reps at d0 / 4K, 2 at 32K; load 1-8, other agents running; t/s, ratio to plain):
+
+  | test | base policy | new k1 | new k2 | new k3 | new policy | vs base |
+  |---|--:|--:|--:|--:|--:|--:|
+  | chat d0 | 477.2 (1.52x) | 490.5 | 516.0 | 466.0 | 512.2 (1.61x) | +7% |
+  | code d0 | 477.6 (1.51x) | 490.7 | 504.6 | 493.4 | 507.1 (1.59x) | +6% |
+  | prose d0 | 395.7 (1.25x) | 383.6 * | 351.6 | 323.3 | 375.9 * (1.23x) | ~0 (408.4 vs 408.1 in the quiet reps) |
+  | chat 4K | 403.9 (1.47x) | 413.0 | 400.7 | 369.8 | 422.6 (1.53x) | +5% |
+  | code 4K | 412.2 (1.49x) | 423.1 | 432.1 | 409.9 | 450.6 (1.62x) | +9% |
+  | prose 4K | 358.6 (1.31x) | 373.8 | 351.5 | 309.5 | 360.4 (1.32x) | +0.5% |
+  | chat 32K | 411.5 (1.48x) | 401.0 | 400.2 | 389.2 | 387.4 * (1.43x) | -2% (404.3 in the clean rep) |
+  | code 32K | 425.9 (1.53x) | 412.6 | 424.6 | 402.6 | 418.1 (1.54x) | -2% |
+  | prose 32K | 344.0 (1.27x) | 352.9 | 320.9 | 283.6 | 347.2 (1.28x) | +1% |
+
+  `*` = one rep hit a desktop hiccup (plain ± 47, spec ± 117 / ± 71). Same-process repeat at d0 (keep1 run, load
+  2-5): policy chat 507.8 / code 511.3 / prose 408.5 vs k1 488.8 / 495.1 / 415.3. So: chat and code beat the base
+  policy and match or beat fixed k = 2 at d0 / 4K; prose stays ~1-2% under k1 (the cost of probing d2 / dropping
+  d1 that the model prices as savings); 32K code / chat are ~2% under the base (2 reps; not resolved).
+- **18-prompt set** (`qwen4_spec -n 256`, ABBA processes base / new): chat 1.43 / 1.45x base vs 1.48 / 1.41x new,
+  code 1.58 / 1.60x vs 1.65 / 1.53x, prose 1.34 / 1.30x vs 1.32 / 1.27x (fixed k1: 1.44 / 1.59 / 1.34x, k2:
+  1.36 / 1.59 / 1.19x). Lowest single prompt 1.20x (never < 1.0x).
+- **Gates (all pass)**: k = 0 == plain 18/18; MTP greedy == plain 18/18 (policy chained, fixed k = 3, chained eager
+  `GROUT_QWEN4_SPEC_GRAPH=0`, and again after the observe fix); rollback 128: 0 mismatches; chi-square 18-prompt
+  set with the policy (`GROUT_QWEN4_SPEC_K=policy`): T = 1 117 tests, 8 < 0.05 (5.9 expected), 1 < 0.01, min p
+  0.0053, Bonferroni 0.62; chat T 0.7 / top-k 20 / top-p 0.8 / presence 1.5: 56 tests, 6 < 0.05 (2.8), 1 < 0.01,
+  min p 0.0041, Bonferroni 0.23; paired same-seed plain == spec 50/50 through 8 tokens on all 18 prompts, both
+  settings. g4 graph == eager 0/256 MTP off and on; qwen4_snap 4/4; MTP-off CLI byte-identical to the base build
+  (greedy and T 1 seed 5, 300 tokens; MTP default identical too); `--deterministic` (CLI `--mtp --sample` T 0.7,
+  two processes): identical text and identical per-round (k, n) sequence (134 rounds). Server default MTP smoke:
+  two-turn resume (445 cached), T 0.7 chat, pi session (fib.py, sum 986, 1749-1807 cached, 481-513 t/s).
+- `FIXED_MS` unchanged (fixed-k round times did not move: k1 3.83, k2 4.85 ms at d0). `--deterministic` resets the
+  learned next-draft acceptance with the calibration per request; costs come from `FIXED_MS` + `FIXED_VROW`.
+- Follow-ups: the 32K gap; dropped-d1 rounds are not cheaper than k = 1 rounds in practice (the t = 1 gated verify
+  costs about as much as t = 2) -> learn per-shape costs for kv < kd instead of the static `FIXED_VROW`.

@@ -127,6 +127,13 @@ struct Args {
     #[arg(long)]
     forced: bool,
 
+    /// `--spec`: speculative arms run against plain in one ABBA order
+    /// (comma separated). An arm is `policy` (the defaults), `kN` (fixed
+    /// depth N: `GROUT_QWEN4_SPEC_K=N`) or `VAR=VAL[+VAR=VAL..]` (env set
+    /// for that arm's runs only).
+    #[arg(long, value_delimiter = ',', default_value = "policy")]
+    arms: Vec<String>,
+
     /// Reproducible prefill on a fixed real-text token stream (module doc).
     #[arg(long, value_delimiter = ',')]
     text: Vec<PathBuf>,
@@ -348,57 +355,95 @@ fn spec_prompt(engine: &Qwen4Engine, class: &str, depth: usize) -> Result<Vec<u3
     engine.encode(&engine.render_prompt(&user, "off"))
 }
 
+/// Env settings of a `--arms` entry.
+fn arm_env(arm: &str) -> Result<Vec<(String, String)>> {
+    if arm == "policy" {
+        return Ok(Vec::new());
+    }
+    if let Some(k) = arm.strip_prefix('k').filter(|k| k.parse::<usize>().is_ok()) {
+        return Ok(vec![("GROUT_QWEN4_SPEC_K".into(), k.into())]);
+    }
+    arm.split('+')
+        .map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).with_context(|| format!("bad arm {arm}")))
+        .collect()
+}
+
+fn add_stats(st: &mut SpecStats, x: &SpecStats) {
+    for i in 0..x.rounds.len() {
+        st.rounds[i] += x.rounds[i];
+        st.tested[i] += x.tested[i];
+        st.ok[i] += x.ok[i];
+        st.cum_n[i] += x.cum_n[i];
+        st.cum_ok[i] += x.cum_ok[i];
+    }
+    st.drafted += x.drafted;
+    st.tokens += x.tokens;
+    st.draft_s += x.draft_s;
+    st.verify_s += x.verify_s;
+    st.extend_s += x.extend_s;
+}
+
 fn spec_main(args: &Args, engine: &mut Qwen4Engine) -> Result<()> {
     anyhow::ensure!(engine.spec_enabled(), "speculative decoding is not available");
     engine.set_deterministic(args.deterministic);
     let n = args.n_gen.iter().copied().max().unwrap_or(128);
+    let arms: Vec<(String, Vec<(String, String)>)> = args.arms.iter().map(|a| Ok((a.clone(), arm_env(a)?))).collect::<Result<_>>()?;
+    let all_vars: Vec<String> = arms.iter().flat_map(|(_, e)| e.iter().map(|(k, _)| k.clone())).collect();
+    let base: Vec<(String, Option<String>)> = all_vars.iter().map(|k| (k.clone(), std::env::var(k).ok())).collect();
+    // SAFETY (env): the bench is single-threaded while it switches arms.
+    let set_arm = |env: &[(String, String)]| {
+        for (k, v) in &base {
+            match v {
+                Some(v) => unsafe { std::env::set_var(k, v) },
+                None => unsafe { std::env::remove_var(k) },
+            }
+        }
+        for (k, v) in env {
+            unsafe { std::env::set_var(k, v) };
+        }
+    };
     println!("| test | plain t/s | spec t/s | ratio | spec stats |");
     println!("| --- | --: | --: | --: | --- |");
     for &depth in &args.n_depth {
         for class in &args.classes {
             let ids = spec_prompt(engine, class, depth)?;
-            let (mut p, mut s) = (Vec::new(), Vec::new());
-            let mut st = SpecStats::default();
+            // Arm 0 = plain, 1.. = spec arms; ABBA: reversed on odd reps.
+            let na = arms.len() + 1;
+            let mut tps: Vec<Vec<f64>> = vec![Vec::new(); na];
+            let mut st: Vec<SpecStats> = vec![SpecStats::default(); na];
             for rep in 0..args.warmup + args.reps {
-                // ABBA: plain first on even reps.
-                for arm in if rep % 2 == 0 { [false, true] } else { [true, false] } {
+                let order: Vec<usize> = if rep % 2 == 0 { (0..na).collect() } else { (0..na).rev().collect() };
+                for a in order {
                     engine.set_sampling(sampling(args, rep));
-                    let out = if arm {
-                        engine.generate_spec_streaming(&ids, n, |_| true)?
+                    let out = if a > 0 {
+                        set_arm(&arms[a - 1].1);
+                        let o = engine.generate_spec_streaming(&ids, n, |_| true);
+                        set_arm(&[]);
+                        o?
                     } else {
                         engine.reset()?;
                         engine.generate_ids_streaming(&ids, n, |_| true)?
                     };
                     if rep >= args.warmup {
-                        if arm {
-                            s.push(out.decode_tps());
-                            if let Some(x) = out.spec {
-                                for i in 0..x.rounds.len() {
-                                    st.rounds[i] += x.rounds[i];
-                                    st.tested[i] += x.tested[i];
-                                    st.ok[i] += x.ok[i];
-                                    st.cum_n[i] += x.cum_n[i];
-                                    st.cum_ok[i] += x.cum_ok[i];
-                                }
-                                st.tokens += x.tokens;
-                                st.draft_s += x.draft_s;
-                                st.verify_s += x.verify_s;
-                                st.extend_s += x.extend_s;
-                            }
-                        } else {
-                            p.push(out.decode_tps());
+                        tps[a].push(out.decode_tps());
+                        if let Some(x) = &out.spec {
+                            add_stats(&mut st[a], x);
                         }
                     }
                 }
             }
-            let ((pm, ps), (sm, ss)) = (mean_std(&p), mean_std(&s));
+            let (pm, ps) = mean_std(&tps[0]);
             let tag = if args.temp > 0.0 { format!(" T{}", args.temp) } else { String::new() };
-            println!(
-                "| {class} tg{n} @ d{depth}{tag} (prompt {}) | {pm:.1} ± {ps:.1} | {sm:.1} ± {ss:.1} | {:.2} | {} |",
-                ids.len(),
-                sm / pm,
-                st.line()
-            );
+            for a in 1..na {
+                let (sm, ss) = mean_std(&tps[a]);
+                let arm = if arms.len() > 1 || arms[0].0 != "policy" { format!(" [{}]", arms[a - 1].0) } else { String::new() };
+                println!(
+                    "| {class} tg{n} @ d{depth}{tag}{arm} (prompt {}) | {pm:.1} ± {ps:.1} | {sm:.1} ± {ss:.1} | {:.3} | {} |",
+                    ids.len(),
+                    sm / pm,
+                    st[a].line()
+                );
+            }
         }
     }
     Ok(())

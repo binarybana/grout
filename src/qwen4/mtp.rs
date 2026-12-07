@@ -571,14 +571,24 @@ impl Mtp {
     /// (one capture per `cache.cur` parity).
     pub fn draft(&mut self, ctx: &ExecutionContext, io: &MtpIo, k: usize, mode: IndexMode) -> Result<()> {
         ensure!((1..=K_MAX).contains(&k), "mtp: draft depth {k}");
+        self.draft_steps(ctx, io, 2, k, mode)
+    }
+
+    /// Draft steps `from..=to` of [`Self::draft`] (`from >= 2`; steps run
+    /// in order, a later call continuing where an earlier one stopped, as
+    /// one call would).
+    pub fn draft_steps(&mut self, ctx: &ExecutionContext, io: &MtpIo, from: usize, to: usize, mode: IndexMode) -> Result<()> {
+        ensure!(from >= 2 && to <= K_MAX, "mtp: draft steps {from}..={to}");
         ensure!(self.len > 0, "mtp: draft before any extend");
-        if k == 1 {
+        if from > to {
             return Ok(());
         }
-        unsafe { mtp_draft_sp(&*self.sp).grid((1, 1, 1)).execute(ctx) }.map_err(|e| anyhow!("kernel `mtp_draft_sp` failed: {e:?}"))?;
+        if from == 2 {
+            unsafe { mtp_draft_sp(&*self.sp).grid((1, 1, 1)).execute(ctx) }.map_err(|e| anyhow!("kernel `mtp_draft_sp` failed: {e:?}"))?;
+        }
         let p = self.len - 1;
         let share = self.sp_row(3);
-        for i in 2..=k {
+        for i in from..=to {
             let pos = p + i - 1;
             let sp = self.sp_row(i - 1);
             // SAFETY: views of live buffers, used inside this call.
@@ -613,15 +623,24 @@ impl Mtp {
         Ok(())
     }
 
-    /// Marks draft slots `from..k` of the host words unwritten (-1) before a
-    /// round's drafting is enqueued ([`Self::poll_draft`]).
+    /// Marks draft slots `from..k` of the host words (tokens and
+    /// confidences) unwritten (-1) before a round's drafting is enqueued
+    /// ([`Self::poll_draft`], [`Self::poll_conf`]).
     pub fn clear_host_drafts_from(&mut self, from: usize, k: usize) {
         let h = self.host.as_mut_slice();
-        for w in &mut h[from..k] {
+        for i in (from..k).chain(8 + from..8 + k) {
             // SAFETY: plain store to a pinned word the device writes later
             // in stream order (nothing in flight writes it now).
-            unsafe { std::ptr::write_volatile(w, -1) };
+            unsafe { std::ptr::write_volatile(&mut h[i], -1) };
         }
+    }
+
+    /// Draft step `i + 1`'s confidence once the device has written it
+    /// (mapped host word; -1 bits = unwritten), else `None`.
+    pub fn poll_conf(&self, i: usize) -> Option<f32> {
+        // SAFETY: a device-written pinned word.
+        let v = unsafe { std::ptr::read_volatile(&self.host.as_slice()[8 + i]) };
+        (v != -1).then(|| f32::from_bits(v as u32))
     }
 
     /// Draft step `i + 1`'s token once the device has written it (mapped

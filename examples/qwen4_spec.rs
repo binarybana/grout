@@ -124,6 +124,7 @@ fn add(a: &mut SpecStats, b: &SpecStats) {
     a.draft_s += b.draft_s;
     a.verify_s += b.verify_s;
     a.extend_s += b.extend_s;
+    a.drafted += b.drafted;
 }
 
 fn main() -> Result<()> {
