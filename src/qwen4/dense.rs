@@ -64,7 +64,7 @@ pub fn scratch_bytes() -> usize {
 /// (device, stream) → dequant scratch device pointer.
 static SCRATCH: Mutex<Vec<((usize, usize), u64)>> = Mutex::new(Vec::new());
 
-fn dequant_scratch(ctx: &ExecutionContext) -> Result<u64> {
+pub(super) fn dequant_scratch(ctx: &ExecutionContext) -> Result<u64> {
     let stream = ctx.get_cuda_stream();
     let key = (ctx.get_device_id(), stream.cu_stream() as usize);
     let mut cache = SCRATCH.lock().unwrap();

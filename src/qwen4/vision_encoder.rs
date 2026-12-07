@@ -23,7 +23,8 @@
 use super::vision::{
     ImageGrid, MERGE, PATCH, PATCH_LEN, POS_SIDE, PreparedImage, VHEAD_DIM, VHIDDEN, VROPE_LANES, pos_base, rope_tables,
 };
-use super::{Alloc, D, dptr, nbytes};
+use super::{Alloc, D, Q8Weight, dptr, nbytes};
+use crate::inkling::weights::{Q8_BLOCK, quantize_q8_0};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::core::{bf16, f16};
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext, value};
@@ -260,20 +261,47 @@ fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Err
 
 // ---- Weights -------------------------------------------------------------
 
+/// A GEMM weight `[rows, cols]`: f16, or Q8_0 with `cols` padded with
+/// zeros to `kpad` (a multiple of 32; only fc2's 4304 needs it) and
+/// dequantized to f16 into the dense dequant scratch before its GEMMs
+/// (`GROUT_QWEN4_VISION_Q8`, [`q8_on`]).
+enum Lin {
+    F16(D<f16>),
+    Q8(Q8Weight),
+}
+
+impl Lin {
+    /// Columns as stored (the GEMM's K): `cols`, or Q8_0's padded K.
+    fn k(&self) -> usize {
+        match self {
+            Lin::F16(t) => t.shape()[1] as usize,
+            Lin::Q8(w) => w.cols,
+        }
+    }
+
+    fn rows(&self) -> usize {
+        match self {
+            Lin::F16(t) => t.shape()[0] as usize,
+            Lin::Q8(w) => w.rows,
+        }
+    }
+}
+
 struct Block {
     n1w: D<f32>,
     n1b: D<f32>,
-    /// `[3 · 16 · 128, 1152]` f16, rows padded per head half.
-    qkv_w: D<f16>,
+    /// `[3 · 16 · 128, 1152]`, rows padded per head half.
+    qkv_w: Lin,
     qkv_b: D<f32>,
-    /// `[1152, 16 · 128]` f16, columns padded per head half.
-    proj_w: D<f16>,
+    /// `[1152, 16 · 128]`, columns padded per head half.
+    proj_w: Lin,
     proj_b: D<f32>,
     n2w: D<f32>,
     n2b: D<f32>,
-    fc1_w: D<f16>,
+    fc1_w: Lin,
     fc1_b: D<f32>,
-    fc2_w: D<f16>,
+    /// `[1152, 4304]` (Q8_0: K padded to [`INTER_PAD`]).
+    fc2_w: Lin,
     fc2_b: D<f32>,
 }
 
@@ -286,9 +314,9 @@ struct Weights {
     blocks: Vec<Block>,
     mnw: D<f32>,
     mnb: D<f32>,
-    mfc1_w: D<f16>,
+    mfc1_w: Lin,
     mfc1_b: D<f32>,
-    mfc2_w: D<f16>,
+    mfc2_w: Lin,
     mfc2_b: D<f32>,
 }
 
@@ -298,12 +326,42 @@ fn pad_index(i: usize) -> usize {
     h * HPAD + if d < HALF { d } else { 64 + d - HALF }
 }
 
+/// Whether the tower's GEMM weights (blocks' qkv / proj / fc1 / fc2, the
+/// merger's fc1 / fc2) are Q8_0 (`GROUT_QWEN4_VISION_Q8=1`; default f16:
+/// Q8_0 saves 0.49 GiB but its image KL is outside the chunk-split noise,
+/// TODO.md "V2"). The patch embedding stays f16.
+pub fn q8_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_QWEN4_VISION_Q8").map_or(Q8_DEFAULT, |v| v != "0"))
+}
+
+/// [`q8_on`] without the environment variable.
+const Q8_DEFAULT: bool = false;
+
+/// fc2's K (4304) padded to the Q8_0 block.
+pub const INTER_PAD: usize = INTER.next_multiple_of(Q8_BLOCK);
+
+/// Device bytes of one `[rows, cols]` GEMM weight in the current format.
+fn lin_bytes(rows: usize, cols: usize) -> usize {
+    if q8_on() {
+        let k = cols.next_multiple_of(Q8_BLOCK);
+        rows * k + nbytes::<f16>(rows * k / Q8_BLOCK)
+    } else {
+        nbytes::<f16>(rows * cols)
+    }
+}
+
 /// Device bytes of the vision weights.
 pub fn weight_bytes() -> usize {
-    let per_block = nbytes::<f16>(3 * HEADS * HPAD * VHIDDEN + VHIDDEN * HEADS * HPAD + 2 * INTER * VHIDDEN)
+    let per_block = lin_bytes(3 * HEADS * HPAD, VHIDDEN)
+        + lin_bytes(VHIDDEN, HEADS * HPAD)
+        + lin_bytes(INTER, VHIDDEN)
+        + lin_bytes(VHIDDEN, INTER)
         + nbytes::<f32>(4 * VHIDDEN + 3 * HEADS * HPAD + VHIDDEN + INTER + VHIDDEN);
     DEPTH * per_block
-        + nbytes::<f16>(VHIDDEN * PATCH_LEN + MHIDDEN * MHIDDEN + OUT_HIDDEN * MHIDDEN)
+        + nbytes::<f16>(VHIDDEN * PATCH_LEN)
+        + lin_bytes(MHIDDEN, MHIDDEN)
+        + lin_bytes(OUT_HIDDEN, MHIDDEN)
         + nbytes::<f32>(VHIDDEN + 2 * VHIDDEN + MHIDDEN + OUT_HIDDEN)
 }
 
@@ -373,6 +431,27 @@ fn load_weights(model_dir: &Path, stream: &Arc<Stream>) -> Result<Weights> {
         ensure!(amax < 65000.0, "vision weight `{name}` exceeds the f16 range (|w| max {amax})");
         Ok(to_f16(x))
     };
+    let q8 = q8_on();
+    // A `[rows, cols]` GEMM weight in the current format (Q8_0: K padded
+    // with zero columns to the block).
+    let lin = |a: &mut Alloc, name: &str, x: Vec<f32>, rows: usize, cols: usize| -> Result<Lin> {
+        debug_assert_eq!(x.len(), rows * cols);
+        if !q8 {
+            return Ok(Lin::F16(a.upload(checked_f16(name, &x)?, &[rows, cols])?));
+        }
+        let k = cols.next_multiple_of(Q8_BLOCK);
+        let x = if k == cols {
+            x
+        } else {
+            let mut p = vec![0f32; rows * k];
+            for (d, s) in p.chunks_exact_mut(k).zip(x.chunks_exact(cols)) {
+                d[..cols].copy_from_slice(s);
+            }
+            p
+        };
+        let (q, s) = quantize_q8_0(&x, k);
+        Ok(Lin::Q8(Q8Weight { q: a.upload(q, &[rows, k])?, s: a.upload(s, &[rows, k / Q8_BLOCK])?, rows, cols: k }))
+    };
 
     // Patch embed: Conv3d [1152, 3, 2, 16, 16] summed over the temporal axis.
     let pw = vw.get("model.visual.patch_embed.proj.weight", &[VHIDDEN, 3, 2, PATCH, PATCH])?;
@@ -414,15 +493,15 @@ fn load_weights(model_dir: &Path, stream: &Arc<Stream>) -> Result<Weights> {
         blocks.push(Block {
             n1w: f32v(&mut a, g("norm1.weight", &[VHIDDEN])?)?,
             n1b: f32v(&mut a, g("norm1.bias", &[VHIDDEN])?)?,
-            qkv_w: a.upload(checked_f16(&p, &qkv_w)?, &[3 * HEADS * HPAD, VHIDDEN])?,
+            qkv_w: lin(&mut a, &p, qkv_w, 3 * HEADS * HPAD, VHIDDEN)?,
             qkv_b: f32v(&mut a, qkv_b)?,
-            proj_w: a.upload(checked_f16(&p, &proj_w)?, &[VHIDDEN, HEADS * HPAD])?,
+            proj_w: lin(&mut a, &p, proj_w, VHIDDEN, HEADS * HPAD)?,
             proj_b: f32v(&mut a, g("attn.proj.bias", &[VHIDDEN])?)?,
             n2w: f32v(&mut a, g("norm2.weight", &[VHIDDEN])?)?,
             n2b: f32v(&mut a, g("norm2.bias", &[VHIDDEN])?)?,
-            fc1_w: a.upload(checked_f16(&p, &g("mlp.linear_fc1.weight", &[INTER, VHIDDEN])?)?, &[INTER, VHIDDEN])?,
+            fc1_w: lin(&mut a, &p, g("mlp.linear_fc1.weight", &[INTER, VHIDDEN])?, INTER, VHIDDEN)?,
             fc1_b: f32v(&mut a, g("mlp.linear_fc1.bias", &[INTER])?)?,
-            fc2_w: a.upload(checked_f16(&p, &g("mlp.linear_fc2.weight", &[VHIDDEN, INTER])?)?, &[VHIDDEN, INTER])?,
+            fc2_w: lin(&mut a, &p, g("mlp.linear_fc2.weight", &[VHIDDEN, INTER])?, VHIDDEN, INTER)?,
             fc2_b: f32v(&mut a, g("mlp.linear_fc2.bias", &[VHIDDEN])?)?,
         });
     }
@@ -434,12 +513,9 @@ fn load_weights(model_dir: &Path, stream: &Arc<Stream>) -> Result<Weights> {
         blocks,
         mnw: f32v(&mut a, vw.get(&format!("{m}.norm.weight"), &[VHIDDEN])?)?,
         mnb: f32v(&mut a, vw.get(&format!("{m}.norm.bias"), &[VHIDDEN])?)?,
-        mfc1_w: a.upload(checked_f16(m, &vw.get(&format!("{m}.linear_fc1.weight"), &[MHIDDEN, MHIDDEN])?)?, &[MHIDDEN, MHIDDEN])?,
+        mfc1_w: lin(&mut a, m, vw.get(&format!("{m}.linear_fc1.weight"), &[MHIDDEN, MHIDDEN])?, MHIDDEN, MHIDDEN)?,
         mfc1_b: f32v(&mut a, vw.get(&format!("{m}.linear_fc1.bias"), &[MHIDDEN])?)?,
-        mfc2_w: a.upload(
-            checked_f16(m, &vw.get(&format!("{m}.linear_fc2.weight"), &[OUT_HIDDEN, MHIDDEN])?)?,
-            &[OUT_HIDDEN, MHIDDEN],
-        )?,
+        mfc2_w: lin(&mut a, m, vw.get(&format!("{m}.linear_fc2.weight"), &[OUT_HIDDEN, MHIDDEN])?, OUT_HIDDEN, MHIDDEN)?,
         mfc2_b: f32v(&mut a, vw.get(&format!("{m}.linear_fc2.bias"), &[OUT_HIDDEN])?)?,
     };
     debug_assert_eq!(a.bytes, weight_bytes());
@@ -473,11 +549,17 @@ fn round_up(n: usize, m: usize) -> usize {
     n.div_ceil(m) * m
 }
 
+/// Row stride of the fc2 input `h16`: fc2's K (Q8_0: padded, the pad
+/// columns stay zero).
+fn h16_width() -> usize {
+    if q8_on() { INTER_PAD } else { INTER }
+}
+
 /// Device bytes of the activation buffers for `max_tokens`.
 pub fn scratch_bytes(max_tokens: usize) -> usize {
     let p = round_up(max_tokens * MERGE * MERGE, ROPE_BR);
     let c = CHUNK.min(p);
-    nbytes::<f16>(p * PATCH_LEN + p * VHIDDEN + 4 * p * HEADS * HPAD + c * INTER + max_tokens * MHIDDEN)
+    nbytes::<f16>(p * PATCH_LEN + p * VHIDDEN + 4 * p * HEADS * HPAD + c * h16_width() + max_tokens * MHIDDEN)
         + nbytes::<f32>(
             p * VHIDDEN * 4
                 + 2 * p * VROPE_LANES
@@ -507,7 +589,7 @@ impl Scratch {
             att: a.zeros(&[p * HEADS * HPAD])?,
             qkv: a.zeros(&[c * 3 * HEADS * HPAD])?,
             h32: a.zeros(&[c * INTER])?,
-            h16: a.zeros(&[c * INTER])?,
+            h16: a.zeros(&[c * h16_width()])?,
             m32: a.zeros(&[n * MHIDDEN])?,
             m16: a.zeros(&[n * MHIDDEN])?,
             feat: a.zeros(&[n * OUT_HIDDEN])?,
@@ -533,6 +615,41 @@ unsafe fn view<T: cutile::DType>(t: &Tensor<T>, off: usize, shape: &[usize]) -> 
     unsafe {
         Tensor::borrow_raw_parts(ptr, t.context().clone(), shape.iter().map(|&d| d as i32).collect(), strides)
     }
+}
+
+/// A `[rows, cols]` view of the start of `t` with row stride `ld`.
+///
+/// SAFETY: as [`view`].
+unsafe fn view_ld<T: cutile::DType>(t: &Tensor<T>, rows: usize, cols: usize, ld: usize) -> Tensor<T> {
+    let len = t.shape().iter().map(|&d| d as usize).product::<usize>();
+    assert!(cols <= ld && rows * ld <= len, "vision view out of range");
+    unsafe { Tensor::borrow_raw_parts(dptr(t), t.context().clone(), vec![rows as i32, cols as i32], vec![ld as i32, 1]) }
+}
+
+/// The f16 `A` operand of `w`'s GEMMs: the weight itself, or (Q8_0) its
+/// dequantization into the dense dequant scratch (shared with the trunk's
+/// prefill GEMMs on this stream, which orders the uses) at element `off`.
+fn operand(ctx: &ExecutionContext, w: &Lin, off: usize) -> Result<u64> {
+    let q = match w {
+        Lin::F16(t) => return Ok(dptr(t)),
+        Lin::Q8(q) => q,
+    };
+    let (m, k) = (q.rows, q.cols);
+    ensure!(off + m * k <= super::dense::DEQUANT_ELEMS, "vision: {m}x{k} at {off} exceeds the dequant scratch");
+    let base = super::dense::dequant_scratch(ctx)? + nbytes::<f16>(off) as u64;
+    // SAFETY: inside the never-freed scratch; used by the launch below.
+    let wdq = unsafe { crate::inkling::weights::borrow::<f16>(ctx.get_cuda_stream(), base, &[m, k]) };
+    // Whole tiles (fc1 has 4304 rows, fc2's padded K is 4320).
+    let br = [64usize, 32, 16].into_iter().find(|b| m % b == 0).ok_or_else(|| anyhow!("vision: {m} rows"))?;
+    let bk = if k % 128 == 0 { 128 } else { Q8_BLOCK };
+    unsafe {
+        crate::inkling::kernels::q8_dequant(&wdq, &*q.q, &*q.s)
+            .generics(vec![br.to_string(), bk.to_string(), (bk / Q8_BLOCK).to_string()])
+            .grid(((m / br) as u32, (k / bk) as u32, 1))
+            .execute(ctx)
+    }
+    .map_err(kerr("q8_dequant"))?;
+    Ok(base)
 }
 
 /// Stream-ordered H2D copy of `host` into the start of `t`; the caller
@@ -681,13 +798,14 @@ impl VisionEncoder {
             let (xa, xb) = (&x[0], &x[1]);
             // Attention.
             ln(&y16, xa, &b.n1w, &b.n1b, p)?;
+            let wqkv = operand(&ctx, &b.qkv_w, 0)?;
             for r0 in (0..p).step_by(CHUNK) {
                 let rows = CHUNK.min(p - r0);
                 let qkv = unsafe { view(&sc.qkv, 0, &[rows, qkv_cols]) };
                 unsafe {
                     crate::cublas::gemm_f16_f32out_raw(
                         &ctx,
-                        dptr(&b.qkv_w),
+                        wqkv,
                         dptr(&y16) + (r0 * VHIDDEN * 2) as u64,
                         dptr(&qkv),
                         qkv_cols,
@@ -732,20 +850,23 @@ impl VisionEncoder {
                     .map_err(|e| anyhow!("vision attention failed: {e:?}"))?
                 };
             }
-            unsafe {
-                crate::cublas::gemm_f16_f32out_raw(&ctx, dptr(&b.proj_w), dptr(&att), dptr(&o), VHIDDEN, p, HEADS * HPAD)?
-            };
+            let wproj = operand(&ctx, &b.proj_w, 0)?;
+            unsafe { crate::cublas::gemm_f16_f32out_raw(&ctx, wproj, dptr(&att), dptr(&o), VHIDDEN, p, HEADS * HPAD)? };
             add(xb, xa, &o, &b.proj_b, true, VHIDDEN, p)?;
             // MLP.
             ln(&y16, xb, &b.n2w, &b.n2b, p)?;
+            let wfc1 = operand(&ctx, &b.fc1_w, 0)?;
+            let wfc2 = operand(&ctx, &b.fc2_w, b.fc1_w.rows() * b.fc1_w.k())?;
+            let k2 = b.fc2_w.k();
             for r0 in (0..p).step_by(CHUNK) {
                 let rows = CHUNK.min(p - r0);
                 let h32 = unsafe { view(&sc.h32, 0, &[rows, INTER]) };
-                let h16 = unsafe { view(&sc.h16, 0, &[rows, INTER]) };
+                // Row stride k2: Q8_0's pad columns stay zero (fc2 K = k2).
+                let h16 = unsafe { view_ld(&sc.h16, rows, INTER, k2) };
                 unsafe {
                     crate::cublas::gemm_f16_f32out_raw(
                         &ctx,
-                        dptr(&b.fc1_w),
+                        wfc1,
                         dptr(&y16) + (r0 * VHIDDEN * 2) as u64,
                         dptr(&h32),
                         INTER,
@@ -757,12 +878,12 @@ impl VisionEncoder {
                 unsafe {
                     crate::cublas::gemm_f16_f32out_raw(
                         &ctx,
-                        dptr(&b.fc2_w),
+                        wfc2,
                         dptr(&h16),
                         dptr(&o) + (r0 * VHIDDEN * 4) as u64,
                         VHIDDEN,
                         rows,
-                        INTER,
+                        k2,
                     )?
                 };
             }
@@ -779,9 +900,11 @@ impl VisionEncoder {
         let m16 = unsafe { view(&sc.m16, 0, &[n, MHIDDEN]) };
         let feat = unsafe { view(&sc.feat, 0, &[n, OUT_HIDDEN]) };
         let fo = unsafe { view(&sc.o, 0, &[n, OUT_HIDDEN]) };
-        unsafe { crate::cublas::gemm_f16_f32out_raw(&ctx, dptr(&w.mfc1_w), dptr(&y16), dptr(&m32), MHIDDEN, n, MHIDDEN)? };
+        let wm1 = operand(&ctx, &w.mfc1_w, 0)?;
+        unsafe { crate::cublas::gemm_f16_f32out_raw(&ctx, wm1, dptr(&y16), dptr(&m32), MHIDDEN, n, MHIDDEN)? };
         act(&m16, &m32, &w.mfc1_b, true, MHIDDEN, n)?;
-        unsafe { crate::cublas::gemm_f16_f32out_raw(&ctx, dptr(&w.mfc2_w), dptr(&m16), dptr(&fo), OUT_HIDDEN, n, MHIDDEN)? };
+        let wm2 = operand(&ctx, &w.mfc2_w, 0)?;
+        unsafe { crate::cublas::gemm_f16_f32out_raw(&ctx, wm2, dptr(&m16), dptr(&fo), OUT_HIDDEN, n, MHIDDEN)? };
         add(&feat, &fo, &fo, &w.mfc2_b, false, OUT_HIDDEN, n)?;
         Ok(())
     }

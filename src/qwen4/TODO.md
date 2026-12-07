@@ -1511,3 +1511,22 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
     pairs are not comparable there (both 0.59-0.82 at depth 1).
   - Test `image_mtp_rows_use_features` (`tests/qwen4_vision.rs`): H' after the prompt differs from the pad-embedding
     path, and a feed split inside the image (64-row chunks + 2 feed cuts) drafts the same token as the whole feed.
+- **Q8_0 vision weights: built, opt-in (`GROUT_QWEN4_VISION_Q8=1`), f16 stays the default** (image KL outside the
+  chunk-split noise). The blocks' qkv / proj / fc1 / fc2 and the merger's fc1 / fc2 are quantized at load
+  (`quantize_q8_0`, ggml rounding against the f16 scale; fc2's K 4304 padded with zero columns to 4320, the fc2
+  input `h16` gets row stride 4320 with zero pad columns), and each GEMM dequantizes its weight once per encode into
+  the dense dequant scratch (`dense::dequant_scratch`, shared with the trunk's prefill GEMMs on the engine stream,
+  already in the fit check; fc1 + fc2 sit side by side in it) → cuBLAS as before. Patch embed stays f16. With the
+  flag off the encoder is the old f16 code path (the f16 image-KL CSV is bit-identical to the base build's).
+  - Memory: tower incl. 1024-token activations 1.27 → 0.78 GiB (**−0.49 GiB**); the fit check sees it directly (the
+    tower is allocated before `free` is measured): fit `free` 4.81 → 5.14 GiB in the KL tool. Server (V's 9-turn test, default MTP, GROUT_MEMLOG, ALL OK with
+    Q8_0 too): process 24754 → 24242 MiB, free after warmup 1680 → 2144 MiB.
+  - Encode (warm, `qwen4_vision_check`): 300 tokens 13.5 → 16.9 ms, 800 tokens 38.8 → 42.2 ms (+3.4 ms of dequant).
+  - Encoder vs fp32 ref: merger rel-L2 1.9e-3 → 1.6e-2 (300 tok), 4.1e-3 → 2.6e-2 (800 tok); block 26 2.5e-3 →
+    1.2e-2; cosine 0.999875 / 0.999658.
+  - Image KL vs the fp32 emu refs (f16 → Q8_0): one image mean 0.214 → 0.265 (pad rows median 6.5e-2 → 1.0e-1,
+    text after the image 2.68e-2 → 6.53e-2, median 2.7e-3 → 5.5e-3); two images 0.258 → 0.369 (text after 2.08e-2
+    → 3.28e-2, top-1 97.5 → 91.3%); decode after the image 5.73e-3 → 7.02e-3 (top-1 96.1 → 94.1%).
+  - Noise (chunk-split control): f16 chunk 256 vs ref 0.235 (text after 3.49e-2, median 3.1e-3); grout vs grout
+    KL(f16 c2048 ‖ f16 c256) 0.161 (text after 4.12e-2, median 2.9e-3) vs KL(f16 ‖ Q8_0) **0.321** (text after
+    9.34e-2, median 5.4e-3). Q8_0 is ~2x the chunk noise on every image measure, so it stays opt-in.
