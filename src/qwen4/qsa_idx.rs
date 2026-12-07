@@ -355,15 +355,14 @@ pub mod qwen4_qsa_idx_kernels {
         pooled8: &Tensor<u8, { [-1, -1] }>,
         j: i32,
     ) -> Tile<f16, { [BN, 128] }> {
-        let zf: Tile<f32, { [BN, 128] }> = constant(0.0f32, const_shape![BN, 128]);
-        let mut k: Tile<f16, { [BN, 128] }> = convert_tile(zf);
-        if IX8 == 0i32 {
-            k = pooled.partition(const_shape![BN, 128]).load([j, 0i32]);
+        let k: Tile<f16, { [BN, 128] }> = if IX8 == 0i32 {
+            pooled.partition(const_shape![BN, 128]).load([j, 0i32])
         } else {
             let kb: Tile<u8, { [BN, 128] }> = pooled8.partition(const_shape![BN, 128]).load([j, 0i32]);
             let k8: Tile<f8e4m3fn, { [BN, 128] }> = bitcast(kb);
-            k = convert_tile(k8);
-        }
+            let kc: Tile<f16, { [BN, 128] }> = convert_tile(k8);
+            kc
+        };
         k
     }
 
