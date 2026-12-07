@@ -65,6 +65,8 @@ use std::sync::Arc;
 
 #[path = "qsa_fa.rs"]
 pub mod fa;
+#[path = "qsa_idx.rs"]
+pub mod idx;
 
 pub use qwen4_qsa_kernels::{
     qsa_attend, qsa_merge, qsa_pool, qsa_pool_ring, qsa_prep, qsa_scores, qsa_topk, qsa_topk_local, qsa_topk_merge,
@@ -761,6 +763,24 @@ pub fn qsa_select(
         .map_err(kerr("qsa_topk_merge"))?;
         return Ok(());
     }
+    if idx::applies(pos0, t) {
+        return idx::select(ctx, sp, pos0, t, cache, sc);
+    }
+    qsa_select_scored(ctx, sp, pos0, t, cache, sc)
+}
+
+/// Prefill selection with materialized score rows: `qsa_scores` into the
+/// score sub-block, then `qsa_topk` (8 radix passes over each row), per
+/// sub-block of rows. `qsa_select` takes it for chunks the streaming path
+/// (`idx`) does not cover; also the reference of `idx`'s exactness tests.
+pub fn qsa_select_scored(
+    ctx: &ExecutionContext,
+    sp: &Tensor<i32>,
+    pos0: usize,
+    t: usize,
+    cache: &QsaCache,
+    sc: &QsaScratch,
+) -> Result<()> {
     let sb = sc.scores.shape()[0] as usize;
     let mut row0 = 0;
     while row0 < t {

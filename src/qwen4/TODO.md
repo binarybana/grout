@@ -1612,3 +1612,65 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   learned next-draft acceptance with the calibration per request; costs come from `FIXED_MS` + `FIXED_VROW`.
 - Follow-ups: the 32K gap; dropped-d1 rounds are not cheaper than k = 1 rounds in practice (the t = 1 gated verify
   costs about as much as t = 2) -> learn per-shape costs for kv < kd instead of the static `FIXED_VROW`.
+
+### P7 idx: streaming prefill indexer selection (agent I, 2026-12-06)
+- **Profile before** (P's fin_256k, PDL on, per 2048-row chunk, 10 QSA layers x 5 score sub-blocks): `qsa_topk` +
+  `qsa_scores` 4.6 + 3.9 ms at 32K, 14.5 + 13.4 at 128K, 29.0 + 26.1 at 256K (of a 191 / 215 / 242 ms span);
+  `qsa_attend_fa` 60-70 ms, `union_compact` 0.7-4 ms. Decode (PDL off, graphs, us per layer at 128K / 256K):
+  attend 22.6 / 22.8, topk_merge 15.7 / 21.1, scores 10.5 / 18.3, topk_local 10.1 / 10.1, prep 4.9, pool 2.1, merge 1.9
+  (QSA 0.68 / 0.81 ms per token of ~3.6 ms kernel time).
+- **New path** `src/qwen4/qsa_idx.rs` (module doc has the proof): `qsa_select` takes it for chunks with t > 16 whose
+  last row sees > 2048 groups; S1 `qsa_idx_smax` (scores of 16 rows x 128 groups per mma tile, never stored, reduced
+  to sub-maxima of S = pow2 >= groups/4096 groups), S2 `qsa_idx_bound` (L = 512th largest sub-maximum <= tau, per-split
+  survivor bounds, so capacity 512 (S + splits) per row is guaranteed: no fallback), S3 `qsa_idx_filter` (recompute
+  keys, write key > L and the split's first 512 ties == L in id order), S4 `qsa_idx_select` (exact radix + ordered
+  compaction over ~600-1300 survivors per row). Work buffers alias `QsaScratch::scores`. The selection is
+  bit-identical to `qsa_select_scored` (the old scores + topk path, kept for short / shallow chunks and as the test
+  reference), ties included: `stream_select_matches_scored_path` (32K / 64K / 128K / 256K, f16 and fp8 pooled
+  keys, random / 40-distinct ties / all-zero / locality / clustered rows; PDL on and off) and
+  `topk_at_16k_groups_matches_host_sort` (now runs both paths against the host sort).
+  `GROUT_QWEN4_QSA_STREAM=0` restores the old path; tuning env `GROUT_QWEN4_IDX_{BT,BN,NS,OCC,OCC_SEL}`.
+- **Tuning** (256K, 512-row sub-block, PDL off): smax / filter 445 / 468 us at default occupancy (255 regs, 1 CTA/SM)
+  -> occupancy 2 (128 regs): 265 / 310; bound 38 us, select 27; 2.56 ms per 2048-row layer vs 4.5 for scores + topk.
+  Rejected: BT 32, BN 64 / 256, occupancy 3 / 4, 4 warps, 8 splits (vs 16), skipping filter tiles whose sub-maxima
+  are all < L (349 us: the check costs more than the mma it saves at 16 rows a tile), and the transposed product
+  `K · Q^T` ([BN, BM] tile, reduced in place or transposed back): 25% faster (2.26 ms) but NOT bit-identical to
+  `qsa_scores` (1-ulp keys; found as 2 changed rows and a KL shift in a 16K wikitext run, invisible to the
+  selection-only test on random data). The exactness test now also checks the key bits of every survivor.
+- **Pitfalls hit:** `[4096, 16]` / `[2048, 16]` compare-and-reduce tiles (bound per-split counts, survivor segment
+  lookup) made ptxas use 7.6 GiB host RAM per variant (gpu-run memcg OOM, rc 143): split into a two-half radix and
+  scalar loops over splits. 2D `scan_sum(x, 1, ..)` scanned dim 0 here (use transpose + scan dim 0); a flattened 1D
+  scan crashed tileiras. Integer launch scalars (`rows`, `tps`, `cap`, `s`) must go through `hint_free`: their
+  DivHints made a new JIT variant at almost every depth (0.5-1.3 s fill stalls in a `--sweep` run).
+- **Profile after** (bench `--sweep -p 2048`, PDL off, per chunk incl. the MTP layer, kernel ms):
+
+  | depth | base scores + topk | new smax + bound + filter + select | saved |
+  |---|---:|---:|---:|
+  | 128K | 9.7 + 16.6 = 26.4 | 4.8 + 1.6 + 5.9 + 1.7 = 14.0 | 12.4 |
+  | 256K | 18.8 + 31.4 = 50.2 | 11.8 + 2.4 + 15.7 + 3.0 = 32.9 | 17.3 |
+
+  (The "new" 256K run had slower clocks: `qsa_attend_fa` 126 vs 118 ms; at the base run's clocks the new kernels
+  come to ~29 ms. The rejected transposed variant measured 27.4.)
+
+- **ABBA** vs `msmpspvp` (`qwen4_bench --text ... --engram-mem -p 2048 -r 2`, t/s, mean of the two runs per arm,
+  final build; a busier earlier run of the same build was noisy, CV up to 9%, and is not used):
+
+  | test | base | new | x | ms per chunk |
+  |---|---:|---:|---:|---:|
+  | pp2048 | 12,533 | 12,539 | 1.00 | |
+  | pp2048 @ d32768 | 8,937 | 8,991 | 1.01 | 229.2 -> 227.8 |
+  | pp2048 @ d131072 | 7,884 | 8,232 | 1.04 | 259.8 -> 248.8 |
+  | pp2048 @ d262144 | 7,110 | 7,681 | 1.08 | 288.1 -> 266.6 |
+  | tg128 @ d131072 (`--sweep`, 8 runs per arm) | 269.8 | 269.5 | 1.00 | |
+  | tg128 @ d262144 | 261.7 | 259.4 (one 246.8 outlier) | 0.99 | |
+
+  Decode kernels are untouched (tg is noise). First use of each S variant (5 up to 256K) costs one JIT compile;
+  the JIT seed needs a regenerate to cover `qwen4_qsa_idx_kernels` (added to `jit_prewarm::modules()`).
+- **Gates:** qwen4_qsa 15 pass, qwen4_snap 4/4, qwen4_vision 2/2, g4 graph == eager 0 mismatching steps with MTP
+  off and on, Gate S quick set (k = 0 == plain 18/18, MTP greedy == plain 18/18, rollback 0 / 0). KL (base = new,
+  every digit): wt2 / code 4K 7.050e-3 / 5.874e-3 (path not taken below 8K), 16K 7.924e-3 / 4.336e-3, 64K
+  grout-vs-grout (nvfp4 + fp8, c2048) 1.012e-2. `GROUT_QWEN4_IDX_CHECK`-style debugging (both paths per chunk,
+  compare) is how the transposed variant's 2 bad rows were found; not kept in the tree.
+- **Not done:** decode indexer (already N.6 local top-k + bound-compacted merge; at 256K scores 18 us for an 8 MB
+  read and topk_merge 21 us per layer are the targets, ~0.2-0.3 ms per token at best, i.e. <= 5% of tg at 256K);
+  FA gather (union split across CTAs / next-step prefetch); `qsa_union_compact` (2.7 ms per chunk at 256K).

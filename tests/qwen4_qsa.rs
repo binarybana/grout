@@ -19,7 +19,9 @@ use grout::qwen4::config::{
     QSA_PROJ_ROWS, QSA_V0, rope_inv_freq,
 };
 use grout::qwen4::StepBuf;
-use grout::qwen4::qsa::{KvFormat, QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_core, qsa_select, score_rows};
+use grout::qwen4::qsa::{
+    KvFormat, QsaCache, QsaFormat, QsaNorms, QsaScratch, Selection, qsa_core, qsa_select, qsa_select_scored, score_rows,
+};
 use rayon::prelude::*;
 use std::sync::Arc;
 use std::time::Instant;
@@ -649,12 +651,17 @@ fn topk_at_16k_groups_matches_host_sort() -> Result<()> {
         let ctx = ExecutionContext::new(s.clone());
         let t0 = Instant::now();
         let sp = StepBuf::temp(&g.s, pos0, t)?;
-        qsa_select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
+        // The materialized path (its score rows are checked below), then
+        // `qsa_select` (the streaming path at this depth): same selection.
+        qsa_select_scored(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
         s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
         eprintln!("case {case}: scores + top-k, 64 rows x 16K groups: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
-        drop(ctx);
         let sel = down(&s, &g.sc.sel)?;
         let sc = down(&s, &g.sc.scores)?;
+        qsa_select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
+        s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+        drop(ctx);
+        assert_eq!(down(&s, &g.sc.sel)?, sel, "case {case}: qsa_select differs from the materialized path");
         let gw = groups;
         let worst = (0..t)
             .into_par_iter()
@@ -1469,6 +1476,197 @@ fn qsa_verify_depth_timings() -> Result<()> {
                 cells.push(format!("{best:.1}"));
             }
             eprintln!("| {depth} | {f} | {} |", cells.join(" | "));
+        }
+    }
+    Ok(())
+}
+
+/// Agent I: the streaming prefill selection (`qsa::idx`: sub-maxima bound,
+/// survivor filter, select; no score rows) picks exactly what the
+/// materialized path (`qsa_select_scored`: `qsa_scores` + `qsa_topk`) picks,
+/// ties to the lowest id included: random keys, 40 distinct keys repeated
+/// (ties at τ), all-zero scores, locality-skewed rows, and clustered runs of
+/// hot groups (many survivors per sub-maximum). Chunk shapes cover several
+/// row sub-blocks, a row count that is not a multiple of 16, the fp8
+/// indexer and S = 2..16 groups per sub-maximum. The last score sub-block of
+/// the materialized path is also checked against a host sort.
+#[test]
+fn stream_select_matches_scored_path() -> Result<()> {
+    use grout::qwen4::qsa::idx;
+    let Some(s) = gpu() else { return Ok(()) };
+    let d = Data::new(1, 1, 1.0); // norms only
+    for (max_seq, t, ix8) in [(32768usize, 1536usize, false), (65536, 2011, true), (262_144, 512, false), (131_072, 768, true)] {
+        let groups = max_seq / IDX_RATIO;
+        let pos0 = max_seq - t;
+        assert!(idx::applies(pos0, t), "the streaming path must apply at max_seq {max_seq}");
+        let p = idx::plan((pos0 + t) / IDX_RATIO, t, score_rows(t, max_seq) * groups);
+        eprintln!("max_seq {max_seq} t {t} fp8 {ix8}: {p:?}");
+        let mut g = Gpu::with_fmt(&s, &d, t, max_seq, fmt(KvFormat::F16, false, ix8))?;
+        for case in 0..5u32 {
+            let mut pk = lcg(1100 + case, groups * 128, 1.0);
+            if case == 1 {
+                for gi in 0..groups {
+                    let src = (gi * 7919) % 40;
+                    let row: Vec<f32> = pk[src * 128..][..128].to_vec();
+                    pk[gi * 128..][..128].copy_from_slice(&row);
+                }
+            }
+            if case == 2 {
+                for gi in 0..groups {
+                    for c in 0..128 {
+                        pk[gi * 128 + c] = if c >= 64 { -0.5 } else { 0.0 };
+                    }
+                }
+            }
+            if case == 3 {
+                for gi in 0..groups {
+                    let f = 0.25 + 3.0 * (gi as f32 / groups as f32).powi(4);
+                    pk[gi * 128..][..128].iter_mut().for_each(|x| *x *= f);
+                }
+            }
+            if case == 4 {
+                // 24 runs of 64 hot groups: one hot sub-maximum hides up to S
+                // survivors.
+                for k in 0..24 {
+                    let g0 = (k * 104_729) % (groups - 64);
+                    for gi in g0..g0 + 64 {
+                        pk[gi * 128..][..128].iter_mut().for_each(|x| *x *= 3.0);
+                    }
+                }
+            }
+            let iq: Vec<f32> = if case == 2 {
+                (0..t * 512).map(|i| if i % 128 >= 64 { 0.5 } else { 0.0 }).collect()
+            } else {
+                lcg(1200 + case, t * 512, 1.0)
+            };
+            if ix8 {
+                g.cache.pooled8 = up(&s, pk.iter().map(|&x| e4m3_rne(x)).collect(), &[groups, 128])?;
+            } else {
+                g.cache.pooled = up(&s, pk.iter().map(|&x| f16::from_f32(x)).collect(), &[groups, 128])?;
+            }
+            g.sc.iq = up(&s, iq.iter().map(|&x| f16::from_f32(x)).collect(), &[t, 512])?;
+            let sp = StepBuf::temp(&g.s, pos0, t)?;
+            let mut run = |stream: bool| -> Result<(Vec<i32>, f64, Vec<f32>)> {
+                g.sc.sel = up(&s, vec![-7i32; t * KQ], &[t, KQ])?;
+                let ctx = ExecutionContext::new(s.clone());
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                let t0 = Instant::now();
+                if stream {
+                    qsa_select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
+                } else {
+                    qsa_select_scored(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
+                }
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                drop(ctx);
+                Ok((down(&s, &g.sc.sel)?, ms, down(&s, &g.sc.scores)?))
+            };
+            // `surv`: the stream's work buffers (survivor keys of its last
+            // sub-block), `sc`: the scored path's last score sub-block.
+            let (a, ma, surv) = run(true)?;
+            let (b, mb, sc) = run(false)?;
+            eprintln!("  case {case}: stream {ma:.2} ms, scored {mb:.2} ms");
+            for r in 0..t {
+                assert_eq!(&a[r * KQ..][..KQ], &b[r * KQ..][..KQ], "max_seq {max_seq} case {case} row {r}: streaming selection differs");
+            }
+            // The scored path's last sub-block vs a host sort of its scores.
+            let sb = g.sc.scores.shape()[0] as usize;
+            let row0 = (t - 1) / sb * sb;
+            // Every survivor key of the stream's last sub-block has the bits
+            // of the scored path's score (bit-identical keys, not just the
+            // same selection): rows both last sub-blocks hold.
+            let (rs, ns, cap) = (p.rows_sb, idx::NS, p.cap);
+            let nsb = t.div_ceil(rs);
+            let even = t.div_ceil(nsb).next_multiple_of(32).min(rs);
+            let srow0 = even * (nsb - 1);
+            let sv: Vec<i32> = surv.iter().map(|x| x.to_bits() as i32).collect();
+            let hdr = 1 + 2 * ns;
+            let mut nk = 0usize;
+            for r in srow0.max(row0)..t {
+                let rl = r - srow0;
+                if (pos0 + r + 1) / 4 <= KQ {
+                    continue;
+                }
+                for k in 0..ns {
+                    let (o, c) = (sv[rs + rl * ns + k] as usize, sv[rs * (1 + ns) + rl * ns + k] as usize);
+                    for i in 0..c {
+                        let key = sv[rs * hdr + rl * cap + o + i];
+                        let id = sv[rs * (hdr + cap) + rl * cap + o + i] as usize;
+                        let want = (sc[(r - row0) * groups + id].to_bits() as i32).max(0);
+                        assert_eq!(key, want, "max_seq {max_seq} case {case} row {r} group {id}: survivor key bits differ");
+                        nk += 1;
+                    }
+                }
+            }
+            eprintln!("  case {case}: {nk} survivor keys bit-equal");
+            (row0..t).into_par_iter().step_by(7).for_each(|r| {
+                let nv = (pos0 + r + 1) / 4;
+                let row = &sc[(r - row0) * groups..][..nv];
+                let mut ids: Vec<usize> = (0..nv).collect();
+                ids.sort_by(|&x, &y| row[y].total_cmp(&row[x]).then(x.cmp(&y)));
+                ids.truncate(KQ);
+                ids.sort();
+                let got: Vec<usize> = b[r * KQ..][..KQ].iter().map(|&x| x as usize).collect();
+                assert_eq!(got, ids, "case {case} row {r}: top-k differs from the host sort");
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Agent I: wall time of the streaming selection vs the materialized one
+/// for a 2048-row chunk at 256K (tuning: `GROUT_QWEN4_IDX_*`), and the
+/// survivor counts of the last sub-block. Random keys.
+#[test]
+#[ignore]
+fn stream_select_timing() -> Result<()> {
+    use grout::qwen4::qsa::idx;
+    let Some(s) = gpu() else { return Ok(()) };
+    let d = Data::new(1, 1, 1.0);
+    let max_seq: usize = std::env::var("IDX_MAX_SEQ").ok().and_then(|v| v.parse().ok()).unwrap_or(264_192);
+    let t = 2048;
+    let groups = max_seq / IDX_RATIO;
+    let pos0 = max_seq - t;
+    let words = score_rows(t, max_seq) * groups;
+    let p = idx::plan((pos0 + t) / IDX_RATIO, t, words);
+    eprintln!("{p:?}");
+    let mut g = Gpu::with_fmt(&s, &d, t, max_seq, fmt(KvFormat::F16, false, true))?;
+    for case in [0u32, 4] {
+        let mut pk = lcg(1100 + case, groups * 128, 1.0);
+        if case == 4 {
+            for k in 0..24 {
+                let g0 = (k * 104_729) % (groups - 64);
+                for gi in g0..g0 + 64 {
+                    pk[gi * 128..][..128].iter_mut().for_each(|x| *x *= 3.0);
+                }
+            }
+        }
+        g.cache.pooled8 = up(&s, pk.iter().map(|&x| e4m3_rne(x)).collect(), &[groups, 128])?;
+        g.sc.iq = up(&s, lcg(1200 + case, t * 512, 1.0).iter().map(|&x| f16::from_f32(x)).collect(), &[t, 512])?;
+        let sp = StepBuf::temp(&g.s, pos0, t)?;
+        for stream in [true, false] {
+            let mut v = vec![];
+            for _ in 0..if stream { 5 } else { 2 } {
+                let ctx = ExecutionContext::new(s.clone());
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                let t0 = Instant::now();
+                if stream {
+                    idx::select(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
+                } else {
+                    qsa_select_scored(&ctx, &sp.dev, pos0, t, &g.cache, &g.sc)?;
+                }
+                s.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+                v.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            eprintln!("case {case} {}: {:?} ms", if stream { "stream" } else { "scored" }, v.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>());
+            if stream {
+                let raw: Vec<i32> = down(&s, &g.sc.scores)?.iter().map(|x| x.to_bits() as i32).collect();
+                let rs = p.rows_sb;
+                let last = t - (t - 1) / rs * rs;
+                let tot: Vec<i32> = (0..last).map(|r| raw[rs * 17 + r * 16..][..16].iter().sum()).collect();
+                let mean = tot.iter().map(|&x| x as f64).sum::<f64>() / last as f64;
+                eprintln!("  survivors per row (last sub-block, {last} rows): mean {mean:.0}, max {}", tot.iter().max().unwrap());
+            }
         }
     }
     Ok(())
