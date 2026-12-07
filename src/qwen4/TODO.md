@@ -20,8 +20,8 @@ PLAN §3); keep f16 `m`; MoE prefill default stays grouped W4A4, FP8-activation 
   `qwen4_engine.rs` `g2_halves_layers_0_4` and `g3_layerwise` pass with the real model + reference. Smoke: CLI greedy
   coherent; one grout-server request each for Qwen4 (151 t/s) and Inkling (MTP 2.62 tok/fwd, 388 t/s).
 - **Known issues carried forward:**
-  1. No prefix snapshots: any history edit (pi compaction, a different system prompt, preserve_thinking=false) re-
-     prefills the whole prompt (~7K t/s); PLAN_NEXT §F.2. A stop-string reply also re-prefills the next turn.
+  1. ~~No prefix snapshots~~: done (F.2, Findings "G: prefix snapshots"): edits, retries, aborts, stop-string replies
+     and new sessions restore the latest snapshot inside the shared prefix; a changed system prompt still re-prefills.
   2. QSA top-k selection is not forced in the numerics probe (`Probe::router` forces MoE only), so forced-routing
      gates are exact only at ≤ 2K (dense QSA); G4b' forced KL waits for it.
   3. `src/server/testdata/qwen4_chat_cases.json` is duplicated with the reference workspace (`grout-q4-ref`,
@@ -1148,3 +1148,59 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
 - Decode insensitive to host load (4K: 205.9 at load 11, 205.5 at ~5). One unexplained hang before weight upload at
   d=64K (62 min, killed by coordinator); not reproducible, reruns took 28-32 s; runs now use a GPU-context watchdog.
 - llama.cpp prefill is steadier (±1-3%) than grout's pp numbers; its engram is IQ4_NL (11 GB) vs grout's FP8 (19 GiB).
+
+### G: prefix snapshots (F.2; 2026-12-06, change `pwsqrpsk` on `kvvrplss`, workspace `grout-q4-snap`)
+- **Engine** (`engine_snap.rs`, child of `engine.rs`): `snapshot(pin)`, `restore(pos)`, `prefill_prompt(ids, marks)`,
+  `resume_point(ids)` / `plan_resume` (pure), `snapshot_positions`, `pinned_snapshot`, `staged_snapshot`.
+  - A snapshot = the current-parity half of every ping-pong state: 30 × GDN `S` + conv, 10 × QSA `ik_tail`, PLE
+    `gvn` history, the last row's logits (`logits_pad`, so a snapshot at a prompt's end samples without a feed), MTP
+    `pending` + its cache's `ik_tail`; host: parity, MTP len / cache len / cache parity / stale, `StepParams`
+    pos0/t/count (the sampling noise key). 64.4 MiB with MTP. QSA K/V, pooled keys and the MTP K/V are
+    position-indexed (no backup); engram depends on `history` only.
+  - Copies: `snapshot` = ~75 D2D copies into one device staging buffer on the engine stream, then one D2H into a
+    pinned slot on a side stream (overlaps what follows). The staging buffer keeps the most recent snapshot on the
+    device: restoring it is D2D, anything else H2D from its slot (main stream waits on the slot's D2H event). A new
+    snapshot waits for the previous D2H out of staging. Host time: restore 0.1-0.2 ms (stream-ordered).
+  - Chain invariant: every kept snapshot is a prefix of `history` whose K/V rows were not rewritten since; `restore(p)`
+    drops snapshots past `p`, `reset` drops all. LRU over ≤ `max` (default 6, `GROUT_QWEN4_SNAPSHOTS`), one pinned.
+  - `restore` leaves graph mode, drops ring mode (`ring_reset`: the next verify reloads the rings from the restored
+    halves), sets every `cur` / `len`, truncates `history`, resets `gs.dev_pos` / `spec_g0`. Decode graphs, verify /
+    extend / draft graphs are position- and parity-independent, so none is recaptured.
+  - `prefill_prompt`: append / restore / reset, then eager chunks only (`feed_eager`: a 1-token tail through the decode
+    graphs would leave the MTP layer stale), cut at each mark past the resume point (pinned only at ≥ 512 tokens, as
+    Inkling) and every 8192 fed tokens of a long segment (`GROUT_QWEN4_SNAP_EVERY`; a multiple of every chunk size, so
+    chunk boundaries don't move) when ≥ 4096 more follow. Does not touch pending per-prompt inputs (images: V).
+  - `LoadOpts::snapshots` (default 0; the fit check adds the staging buffer). grout-server: 6 with the prefix cache.
+- **Server** (`qwen_worker.rs`): `plan(history, snaps, ...)` keeps the splice; else `plan_resume`. Marks
+  (`snap_marks`): end of the leading system messages (pinned: new sessions of an agent client restore there) and the
+  start of the generation prompt (the last `<|im_start|>`): retries, aborted turns (pi drops the aborted reply and
+  appends user messages), re-rendered replies and stop-string replies all diverge after it. Cost: the 5-token
+  generation prompt runs as its own eager chunk. Logs the restore in the divergence line; `GROUT_QWEN4_SNAP_LOG=1`
+  prints the per-request snapshot line. Warmup runs one prompt + its regenerate through the snapshot path.
+- **Tests** (`tests/qwen4_snap.rs`, `#[ignore]`, nvfp4 + fp8 KV, MTP off and on, deterministic policy): restore then
+  continue vs the same feeds from an empty cache, logits bits + 40-token replies: **all pass** (api: after graph decode
+  and spec decode, device and host restores, seeded T=1, restore + feed; sessions: regenerate greedy / seeded,
+  edit turn 2's user message (restores turn 1's mark), branch back, branch regenerate, new session (pinned prefix),
+  interior 8K snapshot of a 15K prompt). "Same feeds": chunk boundaries change prefill numerics, so the reference
+  replays the restored state's segments; restore itself is exact.
+- **Agent replay** (`scripts/agent_replay.sh` with Qwen4, `--mtp`, 65536 ctx, chunk 2048, T=1; s1 = 40K-token agent
+  session with a retry every 4 turns and an abort + steer every 5; s2 = a new session with the same system prompt +
+  tools; driver `~/.cache/grout-q4/snap/replay.sh on|off`, logs `~/.cache/grout-q4/snap/replay_{on,off}/`; off =
+  same build with `GROUT_QWEN4_SNAPSHOTS=0` = the old append-only behaviour):
+
+  | | snapshots off | snapshots on |
+  |---|---:|---:|
+  | s1 prefilled tokens / TTFT sum / wall | 102,277 / 16.21 s / 29.97 s | 34,302 / 6.06 s / 17.82 s |
+  | s1 event turns (2 retries + 1 abort): prefilled / TTFT | 72,613 / 10.81 s | 31 / 0.06 s |
+  | retry at 20K / 28K (TTFT) | 3.07 s / 4.19 s (full re-prefill) | 0.01 s / 0.01 s (4 tokens after the turn mark) |
+  | abort + steer at ~20-24K | 3.55 s (full re-prefill) | 0.04 s (23 tokens) |
+  | s2 new session, turn 0 (4,580-token prompt) | 0.62 s (4,580 fed) | 0.04 s (71 fed, pinned 4,509) |
+
+  Replies differ between the runs (T=1 on different prefill paths), so the conversations drift; retried replies
+  reproduce the original exactly (same seed, same length). Ordinary append turns: unchanged within noise (the
+  separate 4-5-token generation-prompt chunk costs ~6 ms; restore host time 0.1-0.5 ms). Device memory +64 MiB
+  (staging), warm free 3.00 → 2.94 GiB. No planned-vs-engine resume mismatches.
+- Not done / follow-ups: no snapshot across a compaction that rewrites the system prompt (diverges before the
+  pinned mark: full re-prefill, inherent); snapshots past a restore point are dropped (K/V rewritten), so a branch
+  back restores the common prefix, not the old branch's end; the vision agent must keep pending images across the
+  `reset()` inside `prefill_prompt` and skip cached images via `resume_point(ids).cached()`.

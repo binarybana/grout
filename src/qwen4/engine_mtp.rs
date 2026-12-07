@@ -44,6 +44,10 @@ pub struct LoadOpts {
     /// Build the hot-vocabulary draft head and draft through it
     /// (`GROUT_QWEN4_MTP_HOT=1`). Default off.
     pub hot_vocab: bool,
+    /// Prefix snapshots kept (`engine_snap.rs`; `GROUT_QWEN4_SNAPSHOTS`):
+    /// 0 = off; else one ~64 MiB device staging buffer (fit check) and up
+    /// to this many ~64 MiB pinned host slots. Default 0 (grout-server: 6).
+    pub snapshots: usize,
 }
 
 impl LoadOpts {
@@ -55,6 +59,7 @@ impl LoadOpts {
             mtp: on("GROUT_QWEN4_MTP"),
             mtp_experts: MtpExpertFmt::from_env(),
             hot_vocab: on("GROUT_QWEN4_MTP_HOT"),
+            snapshots: super::engine_snap::snapshots_from_env(0),
         })
     }
 }
@@ -63,7 +68,7 @@ impl LoadOpts {
 /// if turned on), no hot vocabulary.
 impl Default for LoadOpts {
     fn default() -> Self {
-        Self { qsa: QsaFormat::default(), mtp: false, mtp_experts: MtpExpertFmt::Nvfp4, hot_vocab: false }
+        Self { qsa: QsaFormat::default(), mtp: false, mtp_experts: MtpExpertFmt::Nvfp4, hot_vocab: false, snapshots: 0 }
     }
 }
 

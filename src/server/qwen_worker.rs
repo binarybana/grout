@@ -1,9 +1,13 @@
 //! The Qwen4 engine thread (one GPU, one sequence; jobs run one at a time).
 //!
-//! Prefix reuse is append-only: the GDN / PLE recurrent states can't be
-//! rewound (no snapshots yet), so a prompt that extends the tokens in the
-//! caches feeds only its suffix, and any other prompt resets and prefills
-//! from scratch. Agent clients re-send the conversation with the last reply
+//! Prefix reuse: a prompt that extends the tokens in the caches feeds only
+//! its suffix. Otherwise the engine restores its latest prefix snapshot
+//! inside the shared prefix (`Qwen4Engine::prefill_prompt`, PLAN_NEXT §F.2)
+//! and feeds from there, or resets when there is none. Every prompt is
+//! snapshotted at the end of its leading system messages (pinned: a new
+//! session of the same agent client starts there) and at the start of its
+//! generation prompt (a retried, aborted or re-rendered turn diverges after
+//! it). Agent clients re-send the conversation with the last reply
 //! re-rendered from its parsed fields, which usually re-tokenizes to the
 //! generated ids but not always (non-canonical BPE splits, stripped
 //! whitespace, re-serialized arguments). When the prompt continues the
@@ -13,6 +17,7 @@
 
 use crate::inkling::engine::SamplingParams;
 use crate::qwen4::Qwen4Engine;
+use crate::qwen4::engine::{Resume, SnapMark, plan_resume};
 use crate::server::qwen_parse::{QwenSpecial, parse_reply};
 use crate::server::worker::{Event, Stats};
 use anyhow::{Result, anyhow};
@@ -60,17 +65,26 @@ pub struct Plan {
     /// The prompt to run (the request's, or with the last reply's generated
     /// ids spliced in).
     pub ids: Vec<u32>,
-    /// Tokens already in the caches (0: reset and prefill everything).
-    pub resume: usize,
+    /// Where it continues: append to the caches, restore a snapshot
+    /// (`snaps`), or reset and prefill everything.
+    pub resume: Resume,
     pub spliced: bool,
 }
 
-/// Plans a prompt against the cached `history`. `same(generated,
+/// Plans a prompt against the cached `history` and the snapshot positions
+/// `snaps` (`Qwen4Engine::snapshot_positions`). `same(generated,
 /// rendered)` says whether two reply bodies mean the same.
-pub fn plan(history: &[u32], ids: Vec<u32>, last: Option<&LastReply>, im_end: u32, same: impl Fn(&[u32], &[u32]) -> bool) -> Plan {
+pub fn plan(
+    history: &[u32],
+    snaps: &[usize],
+    ids: Vec<u32>,
+    last: Option<&LastReply>,
+    im_end: u32,
+    same: impl Fn(&[u32], &[u32]) -> bool,
+) -> Plan {
     let extends = |ids: &[u32]| !history.is_empty() && ids.len() > history.len() && ids.starts_with(history);
     if extends(&ids) {
-        return Plan { resume: history.len(), ids, spliced: false };
+        return Plan { resume: Resume::Append(history.len()), ids, spliced: false };
     }
     if let Some(last) = last
         && last.reply.last() == Some(&im_end)
@@ -83,12 +97,67 @@ pub fn plan(history: &[u32], ids: Vec<u32>, last: Option<&LastReply>, im_end: u3
             if &body[..e] != generated && same(generated, &body[..e]) {
                 let spliced: Vec<u32> = [&last.prompt[..], &last.reply[..], &body[e + 1..]].concat();
                 if extends(&spliced) {
-                    return Plan { resume: history.len(), ids: spliced, spliced: true };
+                    return Plan { resume: Resume::Append(history.len()), ids: spliced, spliced: true };
                 }
             }
         }
     }
-    Plan { ids, resume: 0, spliced: false }
+    Plan { resume: plan_resume(history, snaps, &ids), ids, spliced: false }
+}
+
+/// Token ids [`snap_marks`] looks for.
+#[derive(Debug, Clone, Copy)]
+pub struct MarkIds {
+    pub im_start: u32,
+    pub im_end: u32,
+    /// `system` (after `<|im_start|>`).
+    pub system: u32,
+    /// `\n` (after `<|im_end|>`).
+    pub nl: u32,
+}
+
+impl MarkIds {
+    pub fn new(tok: &Tokenizer, sp: &QwenSpecial) -> Result<Self> {
+        let one = |s: &str| -> Result<u32> {
+            let e = tok.encode(s, false).map_err(|e| anyhow!("tokenize failed: {e}"))?;
+            match e.get_ids() {
+                [id] => Ok(*id),
+                ids => Err(anyhow!("{s:?} is {} tokens", ids.len())),
+            }
+        };
+        Ok(Self { im_start: sp.im_start, im_end: sp.im_end, system: one("system")?, nl: one("\n")? })
+    }
+}
+
+/// Snapshot marks of a rendered prompt: the end of its leading system
+/// messages (`<|im_start|>system ... <|im_end|>\n`, pinned: the effort line,
+/// tools and system prompt every session of an agent client shares), and
+/// the start of its generation prompt (the last `<|im_start|>`, if no
+/// `<|im_end|>` follows it): a retried or aborted request, or a client that
+/// re-renders the last reply differently, diverges after it.
+pub fn snap_marks(ids: &[u32], m: &MarkIds) -> Vec<SnapMark> {
+    let mut marks = Vec::new();
+    let mut i = 0;
+    while ids.get(i) == Some(&m.im_start) && ids.get(i + 1) == Some(&m.system) {
+        match ids[i..].iter().position(|&t| t == m.im_end) {
+            Some(j) => i += j + 1,
+            None => break,
+        }
+        if ids.get(i) == Some(&m.nl) {
+            i += 1;
+        }
+    }
+    if i > 0 {
+        marks.push(SnapMark { pos: i, pin: true });
+    }
+    if let Some(g) = ids.iter().rposition(|&t| t == m.im_start)
+        && !ids[g..].contains(&m.im_end)
+    {
+        marks.push(SnapMark { pos: g, pin: false });
+    } else {
+        marks.push(SnapMark { pos: ids.len(), pin: false });
+    }
+    marks
 }
 
 /// The engine thread while it loads and warms up (see [`spawn`]).
@@ -123,12 +192,17 @@ pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
     let (ready_tx, ready_rx) = std_mpsc::channel::<Result<usize>>();
     std::thread::Builder::new().name("qwen4-engine".into()).spawn(move || {
         crate::qwen4::memlog::mark_start();
-        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, crate::qwen4::engine::LoadOpts { qsa: cfg.qsa_fmt, mtp: cfg.mtp, ..crate::qwen4::engine::LoadOpts::default() }).and_then(|e| {
+        // Prefix snapshots with the prefix cache (`GROUT_QWEN4_SNAPSHOTS`, 0 = off).
+        let snapshots = if cfg.prefix_cache { crate::qwen4::engine::snapshots_from_env(crate::qwen4::engine::SNAPSHOTS_DEFAULT) } else { 0 };
+        let loaded = Qwen4Engine::load_with(&cfg.model_dir, cfg.max_seq, cfg.prefill_chunk, crate::qwen4::engine::LoadOpts { qsa: cfg.qsa_fmt, mtp: cfg.mtp, snapshots, ..crate::qwen4::engine::LoadOpts::default() }).and_then(|e| {
             let tok = Arc::new(e.tokenizer().clone());
             let sp = QwenSpecial::from_tokenizer(&tok)?;
             Ok((e, tok, sp))
         });
-        let (mut engine, tok, sp) = match loaded {
+        let (mut engine, tok, sp, marks) = match loaded.and_then(|(e, tok, sp)| {
+            let m = MarkIds::new(&tok, &sp)?;
+            Ok((e, tok, sp, m))
+        }) {
             Ok(l) => l,
             Err(e) => {
                 let _ = tok_tx.send(Err(e));
@@ -137,12 +211,12 @@ pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
         };
         crate::qwen4::memlog::mark("loaded");
         let _ = tok_tx.send(Ok(tok.clone()));
-        if let Err(e) = warmup(&mut engine, &cfg) {
+        if let Err(e) = warmup(&mut engine, &cfg, &marks) {
             let _ = ready_tx.send(Err(e));
             return;
         }
         let _ = ready_tx.send(Ok(engine.max_seq()));
-        let mut worker = Worker { tok, sp, prefix_cache: cfg.prefix_cache, last: None };
+        let mut worker = Worker { tok, sp, marks, prefix_cache: cfg.prefix_cache, last: None };
         let mut jit_seen = cutile::tile_kernel::jit_compile_count();
         for job in job_rx {
             worker.run(&mut engine, job);
@@ -165,7 +239,7 @@ pub fn spawn(cfg: QwenWorkerConfig) -> Result<Pending> {
 /// Prefill lengths of the startup ladder (see [`warmup`]).
 const LADDER: [usize; 9] = [2, 7, 16, 17, 31, 32, 33, 100, 2100];
 
-fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig) -> Result<()> {
+fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig, marks: &MarkIds) -> Result<()> {
     let t0 = Instant::now();
     eprintln!("grout-server: warming up (JIT)...");
     // `Qwen4Engine::load` started the JIT prewarm (the kernels the last run
@@ -193,6 +267,16 @@ fn warmup(engine: &mut Qwen4Engine, cfg: &QwenWorkerConfig) -> Result<()> {
         }
         unsafe { std::env::remove_var("GROUT_QWEN4_SPEC_K") };
         log.mark("spec");
+    }
+    if engine.snapshots_on() {
+        // The snapshot path: a prompt cut at its generation prompt (the
+        // short tail's kernel shapes), its snapshot, then the same prompt
+        // again (a restore; allocates the first pinned slots).
+        for _ in 0..2 {
+            engine.prefill_prompt(&ids, &snap_marks(&ids, marks))?;
+            engine.next_token()?;
+        }
+        log.mark("snapshots");
     }
     // Prefill kernels by chunk-length regime (dense: gemv at 1, row GEMM
     // to 16, cuBLAS above; MoE GEMV below 32 rows, grouped FP4 from 32):
@@ -282,6 +366,7 @@ impl WarmupLog {
 struct Worker {
     tok: Arc<Tokenizer>,
     sp: QwenSpecial,
+    marks: MarkIds,
     prefix_cache: bool,
     last: Option<LastReply>,
 }
@@ -317,21 +402,40 @@ impl Worker {
             // bodies are parsed the same way.
             parse_reply(tok, sp, generated, true).canonical() == parse_reply(tok, sp, rendered, true).canonical()
         };
-        let plan = plan(history, job.ids, self.last.as_ref(), sp.im_end, same);
-        if plan.resume == 0 && self.prefix_cache && !engine.cached_tokens().is_empty() {
-            log_divergence(engine, &plan.ids);
+        let snaps = if self.prefix_cache { engine.snapshot_positions() } else { Vec::new() };
+        let plan = plan(history, &snaps, job.ids, self.last.as_ref(), sp.im_end, same);
+        if plan.resume == Resume::Reset && self.prefix_cache && !engine.cached_tokens().is_empty() {
+            log_divergence(engine, &plan.ids, None);
+        } else if let Resume::Restore(p) = plan.resume {
+            log_divergence(engine, &plan.ids, Some(p));
         } else if plan.spliced {
             eprintln!("grout-server: last reply re-rendered differently; resuming with its generated ids");
         }
         self.last = None;
         let ids = plan.ids;
         let t0 = Instant::now();
-        if plan.resume == 0 {
+        let cached = if self.prefix_cache {
+            let done = engine.prefill_prompt(&ids, &snap_marks(&ids, &self.marks))?;
+            if done.resume != plan.resume {
+                eprintln!("grout-server: planned {:?}, engine did {:?}", plan.resume, done.resume);
+            }
+            if std::env::var("GROUT_QWEN4_SNAP_LOG").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "grout-server: snapshots: {:?} restore {:.2} ms, fed {}, took {:?}; now {:?} (pinned {:?})",
+                    done.resume,
+                    done.restore_ms,
+                    done.fed,
+                    done.taken,
+                    engine.snapshot_positions(),
+                    engine.pinned_snapshot()
+                );
+            }
+            done.resume.cached()
+        } else {
             engine.reset()?;
             engine.feed(&ids)?;
-        } else {
-            engine.feed(&ids[plan.resume..])?;
-        }
+            0
+        };
         let prompt_elapsed = t0.elapsed();
         engine.clear_generated();
         let t1 = Instant::now();
@@ -359,7 +463,7 @@ impl Worker {
         }
         let stats = Stats {
             prompt_tokens: ids.len(),
-            cached_tokens: plan.resume,
+            cached_tokens: cached,
             completion_tokens: out.len(),
             prompt_elapsed,
             decode_elapsed: t1.elapsed(),
@@ -372,16 +476,21 @@ impl Worker {
 }
 
 /// Logs where a prompt leaves the cached history (the client changed
-/// earlier text): it re-prefills from scratch.
-fn log_divergence(engine: &Qwen4Engine, ids: &[u32]) {
+/// earlier text): it resumes at snapshot `restore`, or re-prefills from
+/// scratch.
+fn log_divergence(engine: &Qwen4Engine, ids: &[u32], restore: Option<usize>) {
     let hist = engine.cached_tokens();
     let lcp = hist.iter().zip(ids).take_while(|(a, b)| a == b).count();
     let show = |t: &[u32]| {
         let t = &t[..t.len().min(12)];
         format!("{:?} {:?}", engine.tokenizer().decode(t, false).unwrap_or_default(), t)
     };
+    let what = match restore {
+        Some(p) => format!("restoring the snapshot at {p}, prefilling {}", ids.len() - p),
+        None => "re-prefilling".to_string(),
+    };
     eprintln!(
-        "grout-server: prompt leaves the cached history at token {lcp} (cached {}, prompt {}): cached {} / prompt {}; re-prefilling",
+        "grout-server: prompt leaves the cached history at token {lcp} (cached {}, prompt {}): cached {} / prompt {}; {what}",
         hist.len(),
         ids.len(),
         show(&hist[lcp..]),
@@ -397,7 +506,7 @@ mod tests {
 
     /// Append-only resume: a prompt extending the caches resumes; the last
     /// reply's generated ids replace an equivalent re-rendering; anything
-    /// else re-prefills.
+    /// else restores a snapshot inside the shared prefix or re-prefills.
     #[test]
     fn resume_plan() {
         let never = |_: &[u32], _: &[u32]| false;
@@ -406,24 +515,71 @@ mod tests {
         let last = LastReply { prompt: vec![1, 2, 3], reply: vec![4, 5, END] };
         let hist = [1, 2, 3, 4, 5];
         // Extends exactly (the reply re-tokenized the same): resume at 5.
-        let p = plan(&hist, vec![1, 2, 3, 4, 5, END, 7, 8], Some(&last), END, never);
-        assert_eq!((p.resume, p.spliced, p.ids.len()), (5, false, 8));
+        let p = plan(&hist, &[], vec![1, 2, 3, 4, 5, END, 7, 8], Some(&last), END, never);
+        assert_eq!((p.resume, p.spliced, p.ids.len()), (Resume::Append(5), false, 8));
         // Re-rendered differently but equivalent: splice in the generated ids.
-        let p = plan(&hist, vec![1, 2, 3, 6, END, 7, 8], Some(&last), END, always);
-        assert_eq!(p, Plan { ids: vec![1, 2, 3, 4, 5, END, 7, 8], resume: 5, spliced: true });
-        // Different meaning: reset.
-        let p = plan(&hist, vec![1, 2, 3, 6, END, 7, 8], Some(&last), END, never);
-        assert_eq!(p, Plan { ids: vec![1, 2, 3, 6, END, 7, 8], resume: 0, spliced: false });
-        // Earlier text changed: reset even if the reply matches.
-        let p = plan(&hist, vec![1, 9, 3, 4, 5, END, 7], Some(&last), END, always);
-        assert_eq!(p.resume, 0);
-        // Same prompt again (a retry): no new tokens past the caches: reset.
-        assert_eq!(plan(&hist, vec![1, 2, 3], Some(&last), END, always).resume, 0);
+        let p = plan(&hist, &[2], vec![1, 2, 3, 6, END, 7, 8], Some(&last), END, always);
+        assert_eq!(p, Plan { ids: vec![1, 2, 3, 4, 5, END, 7, 8], resume: Resume::Append(5), spliced: true });
+        // Different meaning: the snapshot inside the shared prefix, else reset.
+        let p = plan(&hist, &[], vec![1, 2, 3, 6, END, 7, 8], Some(&last), END, never);
+        assert_eq!(p, Plan { ids: vec![1, 2, 3, 6, END, 7, 8], resume: Resume::Reset, spliced: false });
+        let p = plan(&hist, &[2, 3], vec![1, 2, 3, 6, END, 7, 8], Some(&last), END, never);
+        assert_eq!(p.resume, Resume::Restore(3));
+        // Earlier text changed: no splice even if the reply matches.
+        let p = plan(&hist, &[], vec![1, 9, 3, 4, 5, END, 7], Some(&last), END, always);
+        assert_eq!(p.resume, Resume::Reset);
+        assert_eq!(plan(&hist, &[1, 3], vec![1, 9, 3, 4, 5, END, 7], Some(&last), END, always).resume, Resume::Restore(1));
+        // Same prompt again (a retry): its snapshot, or reset.
+        assert_eq!(plan(&hist, &[], vec![1, 2, 3], Some(&last), END, always).resume, Resume::Reset);
+        assert_eq!(plan(&hist, &[3], vec![1, 2, 3], Some(&last), END, always).resume, Resume::Restore(3));
         // A reply cut off by max tokens (no END) is never spliced.
         let cut = LastReply { prompt: vec![1, 2, 3], reply: vec![4, 5] };
-        let p = plan(&[1, 2, 3, 4], vec![1, 2, 3, 6, END, 7], Some(&cut), END, always);
-        assert_eq!(p.resume, 0);
+        let p = plan(&[1, 2, 3, 4], &[], vec![1, 2, 3, 6, END, 7], Some(&cut), END, always);
+        assert_eq!(p.resume, Resume::Reset);
         // Empty caches: reset.
-        assert_eq!(plan(&[], vec![1, 2], None, END, always).resume, 0);
+        assert_eq!(plan(&[], &[], vec![1, 2], None, END, always).resume, Resume::Reset);
+    }
+
+    /// System-prefix and generation-prompt marks.
+    #[test]
+    fn marks() {
+        let m = MarkIds { im_start: 100, im_end: 101, system: 50, nl: 10 };
+        // sys, sys, user, generation prompt.
+        let ids = [100, 50, 10, 1, 2, 101, 10, 100, 50, 10, 3, 101, 10, 100, 51, 10, 4, 101, 10, 100, 52, 10, 60, 10];
+        let pos = |v: Vec<SnapMark>| v.into_iter().map(|k| (k.pos, k.pin)).collect::<Vec<_>>();
+        assert_eq!(pos(snap_marks(&ids, &m)), vec![(13, true), (19, false)]);
+        // No system message; no open generation prompt: the end.
+        let ids = [100, 51, 10, 4, 101, 10];
+        assert_eq!(pos(snap_marks(&ids, &m)), vec![(6, false)]);
+        // An unterminated system message: no prefix mark.
+        let ids = [100, 50, 10, 1, 2];
+        assert_eq!(pos(snap_marks(&ids, &m)), vec![(0, false)]);
+    }
+
+    /// The real template: the prefix mark ends the system messages, the
+    /// turn mark starts the generation prompt.
+    #[test]
+    fn marks_real_template() {
+        let dir = std::env::var("GROUT_QWEN4_MODEL").unwrap_or("/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into());
+        let path = std::path::Path::new(&dir).join("tokenizer-compat/tokenizer.json");
+        let Ok(tok) = Tokenizer::from_file(&path) else { return };
+        let sp = QwenSpecial::from_tokenizer(&tok).unwrap();
+        let m = MarkIds::new(&tok, &sp).unwrap();
+        let chat = crate::server::qwen_chat::QwenTokenizer::from_tokenizer(&tok).unwrap();
+        let msgs: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[{"role":"system","content":"You are a coding agent."},{"role":"user","content":"Hi"},
+                {"role":"assistant","content":"Hello","reasoning_content":"greet"},{"role":"user","content":"Bye"}]"#,
+        )
+        .unwrap();
+        let opts = crate::server::qwen_chat::ChatOptions { add_generation_prompt: true, ..Default::default() };
+        let (segs, _) = crate::server::qwen_chat::encode(&msgs, None, &opts).unwrap();
+        let ids = chat.encode_segments(&segs).unwrap();
+        let marks = snap_marks(&ids, &m);
+        let dec = |r: &[u32]| tok.decode(r, false).unwrap();
+        assert_eq!(marks.len(), 2, "{marks:?}");
+        assert!(marks[0].pin && dec(&ids[..marks[0].pos]).ends_with("You are a coding agent.<|im_end|>\n"), "{}", dec(&ids[..marks[0].pos]));
+        assert!(dec(&ids[marks[0].pos..]).starts_with("<|im_start|>user\nHi"));
+        assert!(dec(&ids[marks[1].pos..]).starts_with("<|im_start|>assistant\n"), "{}", dec(&ids[marks[1].pos..]));
+        assert!(dec(&ids[..marks[1].pos]).ends_with("Bye<|im_end|>\n"));
     }
 }

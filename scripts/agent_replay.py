@@ -331,7 +331,7 @@ class Client:
 
 # ---------------------------------------------------------------- server log
 
-LOG_RE = re.compile(r"grout-server: prompt (\d+) tok \((\d+) cached, (\d+) prefilled at (\d+) t/s\), "
+LOG_RE = re.compile(r"grout-server: prompt (\d+) tok \((\d+) cached, (\d+) prefilled at (\d+) t/s(?: in [\d.]+s)?\), "
                     r"(\d+) generated at ([\d.]+) t/s(.*), finish=(\w+)")
 
 

@@ -64,6 +64,9 @@ pub use engine_verify::VerifyTiming;
 #[path = "engine_spec.rs"]
 mod engine_spec;
 pub use engine_spec::SpecStats;
+#[path = "engine_snap.rs"]
+mod engine_snap;
+pub use engine_snap::{PREFIX_MARK_MIN, Prefilled, Resume, SNAPSHOTS_DEFAULT, SnapMark, plan_resume, snapshots_from_env};
 
 pub const T_MAX: usize = 2048;
 /// Default context (PLAN §1: 32K default, verified to 64K).
@@ -464,6 +467,8 @@ pub struct Qwen4Engine {
     rng: StdRng,
     /// Verify-block buffers (`engine_verify.rs`), created on first use.
     verify_bufs: Option<engine_verify::VerifyBufs>,
+    /// Prefix snapshots (`engine_snap.rs`).
+    snap: engine_snap::Snaps,
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
@@ -571,6 +576,7 @@ impl Qwen4Engine {
         let cu = stream.context();
         let mtp = engine_mtp::new_state(&stream, mtp_w, &w, max_seq, opts.hot_vocab)?;
         let spec = if mtp.is_some() { Some(engine_spec::new_spec(&stream, cfg.num_gdn(), cfg.num_qsa())?) } else { None };
+        let snap = engine_snap::Snaps::new(&stream, opts.snapshots, engine_snap::snapshot_bytes(cfg.num_gdn(), cfg.num_qsa(), mtp.is_some()))?;
         let host = Host {
             ids: PinnedHostBuffer::zeroed(cu, t_max).map_err(pinned)?,
             emb: PinnedHostBuffer::zeroed(cu, t_max * TOKEN_BYTES).map_err(pinned)?,
@@ -605,6 +611,7 @@ impl Qwen4Engine {
             generated: HashSet::new(),
             rng: StdRng::from_entropy(),
             verify_bufs: None,
+            snap,
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         };
         engine.sync_sampling_words();
@@ -717,6 +724,7 @@ impl Qwen4Engine {
         self.ple.reset(&self.stream)?;
         self.mtp_reset();
         self.history.clear();
+        self.snap.drop_after(0);
         self.sync()
     }
 
@@ -1391,7 +1399,8 @@ fn need_bytes(cfg: &Qwen4Config, opts: &LoadOpts, max_seq: usize, t_max: usize) 
             + StepBuf::bytes()
             + Sampler::bytes()
             + engine_mtp::state_bytes(opts, max_seq)
-            + if opts.mtp { engine_spec::bytes(cfg.num_gdn(), cfg.num_qsa()) } else { 0 },
+            + if opts.mtp { engine_spec::bytes(cfg.num_gdn(), cfg.num_qsa()) } else { 0 }
+            + if opts.snapshots > 0 { engine_snap::snapshot_bytes(cfg.num_gdn(), cfg.num_qsa(), opts.mtp) } else { 0 },
     }
 }
 
