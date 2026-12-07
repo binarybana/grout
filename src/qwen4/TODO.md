@@ -1530,3 +1530,17 @@ mean of 2 warm reps; code = red-black tree prompt, prose = printing-press essay)
   - Noise (chunk-split control): f16 chunk 256 vs ref 0.235 (text after 3.49e-2, median 3.1e-3); grout vs grout
     KL(f16 c2048 ‖ f16 c256) 0.161 (text after 4.12e-2, median 2.9e-3) vs KL(f16 ‖ Q8_0) **0.321** (text after
     9.34e-2, median 5.4e-3). Q8_0 is ~2x the chunk noise on every image measure, so it stays opt-in.
+- **JIT seed covers vision** (`scripts/qwen4_jit_seed.sh`: a second server run with `--image` and one generated
+  352×224 image request, same manifest; seed 93 → 125 entries: vis_add / bias_act / ln / rope / rms_rows, the
+  QSA kernels' M-RoPE table variants). The seed is regenerated with the default f16 tower (the Q8_0 dequant shapes
+  are not in it). Cold JIT cache (empty `GROUT_JIT_CACHE_DIR`, no manifest, so the seed is the fallback):
+  - CLI `--image` (cat, 16 tokens): wall 20.7 → 15.3 s (prompt 6.8 → 4.8 s, decode 4.1 → 1.0 s).
+  - grout-server `--image`: listening after 34.0 → 15.8 s (warm phase 23.5 → 5.7 s); its warmup already encodes
+    an image, so the first image request was 0.18 s in both.
+  - `qwen4_seed_is_current` passes (`qwen4_seed_parses`: 0 stale).
+- Gates (V2, all on the final stack): text-only CLI greedy / seeded T=1 300 tokens (MTP on and off) and
+  `qwen4_kld` text prefill + decode CSVs byte-identical to the base build; f16 image KL CSV byte-identical to
+  base; image replies identical before / after the MTP change (12 runs); `qwen4_spec -n 256` 18/18 identical;
+  `tests/qwen4_vision.rs` (4) and `tests/qwen4_snap.rs` (4) pass; g4 graph == eager with MTP off and on; V's
+  9-turn multi-image server test ALL OK under GROUT_MEMLOG with default MTP (growth since warmup ≤ +6 MiB;
+  process 24754 MiB = base) and with Q8_0.
