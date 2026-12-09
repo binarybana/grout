@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Build and launch the OpenAI-compatible server for Qwen4-35B-A3B (RadixArk
 # NVFP4). grout-server picks the Qwen4 path from config.json's model_type.
-# Text only; eager decode (no CUDA graphs / MTP yet); f16 KV.
+# Defaults: CUDA-graph decode, MTP speculative decoding on (the draft layer is
+# dropped with a log line if it doesn't fit next to the context), NVFP4 KV +
+# fp8 indexer keys, prefix snapshots. Text only unless --image is passed.
 #
 # Usage: ./run_qwen4.sh [extra grout-server args...]
-#   ./run_qwen4.sh                          # 127.0.0.1:8080, 32768-token context
-#   MAX_SEQ_LEN=65536 ./run_qwen4.sh        # longer context (the load checks it fits)
+#   ./run_qwen4.sh                          # 127.0.0.1:8080, 350000-token context
+#   MAX_SEQ_LEN=auto ./run_qwen4.sh         # largest context that fits (~450-490K with MTP)
+#   ./run_qwen4.sh --image                  # accept images (+1.3 GiB; less room for context)
+#   ./run_qwen4.sh --no-mtp                 # plain decoding (auto then reaches ~660K)
 #   ./run_qwen4.sh --reasoning-effort off   # non-thinking by default
 # Env: MODEL (default ../hf_models/qwen4_35b_a3b_nvfp4), PORT (default 8080),
-#      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 32768),
+#      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 350000, or auto),
 #      PREFILL_CHUNK (default 2048).
 # Diagnostics: GROUT_WARMUP_LOG=1 (per-step warmup time + JIT compiles),
 #      GROUT_MEMLOG=1 (device memory by load stage, one category line after
@@ -25,7 +29,7 @@ cd "$(dirname "$0")"
 MODEL=${MODEL:-../hf_models/qwen4_35b_a3b_nvfp4}
 PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}
-MAX_SEQ_LEN=${MAX_SEQ_LEN:-32768}
+MAX_SEQ_LEN=${MAX_SEQ_LEN:-450000}
 PREFILL_CHUNK=${PREFILL_CHUNK:-2048}
 
 if [ ! -f "$MODEL/config.json" ]; then

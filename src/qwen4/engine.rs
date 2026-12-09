@@ -636,8 +636,13 @@ impl Qwen4Engine {
             opts.mtp = MtpMode::Off;
             fitted = Some(fit(&cfg, &opts, max_seq, t_max, cap, free, reserve)?);
         }
-        if let Some(why) = &mtp_off_why {
-            eprintln!("qwen4: speculative decoding off: {why}");
+        match (&mtp_off_why, &mtp_w) {
+            (Some(why), _) => eprintln!("qwen4: speculative decoding off: {why}"),
+            (None, Some(_)) => eprintln!(
+                "qwen4: speculative decoding on (MTP draft layer, {})",
+                if want == MtpMode::Auto { "auto: it fits" } else { "--mtp / GROUT_QWEN4_MTP=1" }
+            ),
+            (None, None) => eprintln!("qwen4: speculative decoding off (--no-mtp / GROUT_QWEN4_MTP=0)"),
         }
         let (max_seq, t_max) = fitted.context("fit")?;
         let need = need_bytes(&cfg, &opts, max_seq, t_max);
