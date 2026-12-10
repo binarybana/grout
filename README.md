@@ -349,20 +349,18 @@ commit, draft and verify phases each replay a captured CUDA graph, with one
 small upload and one readback per round. Greedy output matches plain greedy
 decoding except where MoE-routing near-ties flip a token.
 
-Greedy decode on an RTX 5090 (2026-11-26; CLI, up to 256 new tokens, one warmup run, fresh
-process each; acceptance depends on the text):
+Greedy decode on an RTX 5090 (2026-12-10; CLI `grout`, 256 new tokens, a fresh process per
+run, mean of 2 runs; acceptance depends on the text):
 
-| Prompt | ctx | tokens/round | plain tok/s | `--mtp` tok/s |
+| Prompt | tokens/round | plain t/s | MTP t/s | speedup |
 |---|--:|--:|--:|--:|
-| sky (one sentence) | 26 | 3.00 | 153 | 157 |
-| Python Fibonacci function | 28 | 2.97 | 153 | 156 |
-| three facts about the Moon | 22 | 2.36 | 153 | 123 |
-| translate to French | 34 | 2.58 | 153 | 134 |
+| code: Python CSV parser with type hints, docstring and tests | 2.74 | 267 | 387 | 1.45x |
+| chat: TCP vs UDP comparison | 2.11 | 267 | 313 | 1.17x |
+| prose: short story about a lighthouse keeper | 1.97 | 266 | 297 | 1.11x |
 
-A verify round costs ~19 ms of GPU time against ~7 ms for a decode step,
-mostly because 8 tokens route to ~51 distinct experts per layer (8 for one
-token), so speculation only pays off above ~2.3-2.8 accepted tokens per round.
-Each round therefore picks how many drafts to verify (0-7, 0 being a plain
+A verify round costs more than a decode step (startup timing on the same card: 3.8 ms
+for a plain step, 5.6 ms for a round with one draft, 8.4 ms with seven), mostly because
+more tokens route to more distinct experts per layer. Each round therefore picks how many drafts to verify (0-7, 0 being a plain
 decode step) for the most expected tokens per millisecond, from running
 per-position acceptance and round costs it measures online, seeded by
 timing every size at startup (`src/inkling/draft_policy.rs`).
@@ -389,11 +387,7 @@ It is on by default (`--no-mtp` disables it, `--mtp` makes a missing head an
 error). Without `mtp.safetensors`, or when the head (~0.9 GiB plus 4.5 KiB per
 token of context: the global draft layer's K/V and RoPE tables; the two
 sliding-window draft layers keep fixed rings) would not fit next to the KV
-caches at a long `--max-seq-len`, the engine logs `speculative decoding off: ...` and decodes plainly. On
-`grout-server` at its T=1 default (2026-11-29, 18 seeded summarize / explain
-requests on 2.5K-59K-token prompts, 512 tokens out) decode runs at 208 vs 152
-t/s (geomean; 1.06x-2.1x per request); on free-form prose, where few drafts
-are accepted, it stays within 3% of plain decoding. Prefill is
+caches at a long `--max-seq-len`, the engine logs `speculative decoding off: ...` and decodes plainly. Prefill is
 ~1.5% slower (the draft context is written for every prompt token; its
 sliding-window layers only for the last 1024).
 
@@ -543,6 +537,16 @@ MAX_SEQ_LEN=131072 ./run_qwen4.sh --reasoning-effort off
 `"compat": {"thinkingFormat": "qwen", "supportsReasoningEffort": true}`. Sampling defaults
 follow the model card (thinking T 1.0 / top-p 0.95 / top-k 20; off T 0.7 / top-p 0.8 /
 top-k 20 / presence 1.5).
+
+Greedy decode on an RTX 5090 (2026-12-10; `qwen4_bench --spec --classes chat,code,prose -n 256
+-d 0,4096,32768 -r 2`: the prompt is a task after D tokens of repository text, 256 new
+tokens, mean of 2 runs; t/s plain / with MTP):
+
+| Prompt | d0 | d4096 | d32768 |
+|---|--:|--:|--:|
+| code: Python CSV parser with type hints, docstring and tests | 316 / 493 (1.56x) | 280 / 450 (1.61x) | 278 / 436 (1.57x) |
+| chat: TCP vs UDP comparison | 317 / 501 (1.58x) | 279 / 431 (1.54x) | 279 / 417 (1.49x) |
+| prose: short story about a lighthouse keeper | 317 / 408 (1.29x) | 280 / 363 (1.30x) | 278 / 342 (1.23x) |
 
 Defaults: decode runs as CUDA graphs (`GROUT_QWEN4_GRAPHS=0` for eager); MTP speculative
 decoding is on when the draft layer fits next to the context (`--mtp` / `--no-mtp`); the KV
