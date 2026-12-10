@@ -10,7 +10,7 @@
 //! - the engram hash constants (i64) against RESEARCH's values.
 //!
 //! ```text
-//! cargo run --release --example qwen4_inspect -- /home/jason/src/hf_models/qwen4_35b_a3b_nvfp4
+//! cargo run --release --example qwen4_inspect -- ../hf_models/qwen4_35b_a3b_nvfp4
 //! ```
 
 use anyhow::{Context, Result, bail};

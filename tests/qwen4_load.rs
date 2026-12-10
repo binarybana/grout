@@ -28,7 +28,7 @@ const P: &str = "model.language_model";
 
 fn model_dir() -> Option<PathBuf> {
     let d = PathBuf::from(
-        std::env::var("GROUT_QWEN4_MODEL").unwrap_or_else(|_| "/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into()),
+        std::env::var("GROUT_QWEN4_MODEL").unwrap_or_else(|_| "../hf_models/qwen4_35b_a3b_nvfp4".into()),
     );
     if d.join("model.safetensors.index.json").exists() {
         Some(d)

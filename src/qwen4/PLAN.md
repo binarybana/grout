@@ -99,7 +99,7 @@ Conventions for every agent:
   `gpu-run -m "<why>" -M <GiB> -- <binary>`. Kernel unit tests `-M 6`; full-model runs `-M $(available-3)`,
   `--test-threads 1`.
 - **RAM:** Python reference runs under `systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0`. Only one
-  >8 GB host job at a time (`flock /tmp/ram.lock`). Big outputs under `/home/jason/src/hf_models/`, never `/tmp`.
+  >8 GB host job at a time (`flock /tmp/ram.lock`). Big outputs under `../hf_models/`, never `/tmp`.
 - **cuTile rules:** length scalars as f32 (`hint_free`); ping-pong any tensor both read and written; annotate every
   tile `let`; `timeout` around JIT experiments; no `occupancy` hints in basic; fresh `ExecutionContext` per chunk;
   distinct `#[cutile::module]` name per file (JIT prewarm); `Some(tok)` on pointer gathers if PDL is added.
@@ -107,8 +107,8 @@ Conventions for every agent:
 
 ### Phase 0: foundations (lead + agents E and F start at once; ~1 day)
 1. **Downloads** (lead, no GPU) with `grout-download`:
-   - `RadixArk/Qwen4-35B-A3B-NVFP4` → `/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4/`
-   - `Qwen/Qwen4-35B-A3B` → `/home/jason/src/hf_models/qwen4_35b_a3b_bf16/`
+   - `RadixArk/Qwen4-35B-A3B-NVFP4` → `../hf_models/qwen4_35b_a3b_nvfp4/`
+   - `Qwen/Qwen4-35B-A3B` → `../hf_models/qwen4_35b_a3b_bf16/`
    - Copy `tokenizer-compat/`, `tokenizer_config.json`, `generation_config.json`, `tiktoken.model`,
      `tokenization_qwen4.py`, `encoding_qwen4.py` from the Qwen repo into the NVFP4 dir if missing.
 2. **Inventory** (`examples/qwen4_inspect.rs`, CPU): diff RadixArk header vs RESEARCH §4 (names, dtypes, shapes, the
@@ -292,7 +292,7 @@ Each `*Scratch` has `new(t_max, max_seq)` and `bytes()`; the engine sums `bytes(
 - Tests: row ids vs F's `L1.ple.rows`; gather bytes vs safetensors; Q8 host == device.
 
 **F: reference** (Python: `scripts/qwen4_reference.py`, `scripts/qwen4_kld_reference.py`,
-`scripts/qwen4_chat_reference.py`). Outputs to `/home/jason/src/hf_models/qwen4_ref/` and `…/kld/qwen4_*`.
+`scripts/qwen4_chat_reference.py`). Outputs to `../hf_models/qwen4_ref/` and `…/kld/qwen4_*`.
 1. Tokenizer + chat golden ids via `encoding_qwen4.py`: effort levels, tools, preserve_thinking, anti-injection.
 2. Op dumps for layers {0,1,2,3,4,7,38,39}: `L{l}.X_in`, `.attn.m/.y/.inj`, `.mlp.m/.y/.inj`,
    `L1.ple.rows/.emb/.out`, `L{qsa}.sel`, `final.m`, `logits_last`. Prompts 1.5K and 3K (crosses the 2048 dense

@@ -1113,7 +1113,7 @@ Run once on the combined stack (nvfp4+fp8 KV unless noted, RTX 5090, `~/.cache/g
 
 ### llama.cpp local baseline (2026-12-06)
 - GGUF: `unsloth/Qwen4-35B-A3B-GGUF` @ `85a51187`, UD-Q4_K_XL (shard 1 = 24.7 GB model + built-in MTP head; shard 2 =
-  11.5 GB IQ4_NL engram, mmap'd on CPU, lazy row reads), `/home/jason/src/hf_models/qwen4_35b_a3b_gguf/`. GGUF arch `qwen4exp`.
+  11.5 GB IQ4_NL engram, mmap'd on CPU, lazy row reads), `../hf_models/qwen4_35b_a3b_gguf/`. GGUF arch `qwen4exp`.
 - llama.cpp b13032 = `845648f8a0a74c018feeb2209df046b16cb7522a` (Qwen4 = PR #33626), CUDA 13.5, `120a-real`, Release,
   `~/.cache/llama.cpp/src/build`. The mise (9544) and `~/src/llama_unsloth` (b12588) builds predate Qwen4.
 - Flags (Unsloth's): `-ngl 99 -fa on -lm mmap -lzm on -ot per_layer_token_embd=CPU`, b 2048 / ub 512, 8 threads, KV f16

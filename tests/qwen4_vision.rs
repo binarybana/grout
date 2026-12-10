@@ -29,7 +29,7 @@ use grout::qwen4::vision::{self, PreparedImage};
 use std::path::PathBuf;
 
 fn model_dir() -> PathBuf {
-    PathBuf::from(std::env::var("GROUT_QWEN4_MODEL").unwrap_or("/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into()))
+    PathBuf::from(std::env::var("GROUT_QWEN4_MODEL").unwrap_or("../hf_models/qwen4_35b_a3b_nvfp4".into()))
 }
 
 /// A 320 x 240 test card (gradient, a disc, bars): 8 x 10 LM tokens.

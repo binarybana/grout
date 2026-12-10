@@ -2646,7 +2646,7 @@ compiles), the cuTile Rust caller per `cutile-book/guide/tile-libraries.md`
 `relu`), the book's pointer-operand example compiles against the 0.6 source
 tree, and the book's `cholesky` declaration against the real MathDx Tile
 provider. Every step works. What is wrong in the text (patch:
-`target/mathdx/tilelib-doc-fix.patch`, against /home/jason/src/cuda-rust):
+`target/mathdx/tilelib-doc-fix.patch`, against a cuda-rust checkout):
 1. cuda-oxide book, `advanced/tile-libraries.md`, "Compile-Time Rules":
    "**Inputs before outputs:** All `in` parameters must precede `&mut`
    (`inout`) parameters". The checker (`oxide-tile-export`,

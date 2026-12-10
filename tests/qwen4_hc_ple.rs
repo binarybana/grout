@@ -649,8 +649,8 @@ mod g2 {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
-    pub const MODEL: &str = "/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4";
-    pub const OPS: &str = "/home/jason/src/hf_models/qwen4_ref/ops_wt1538_emu";
+    pub const MODEL: &str = "../hf_models/qwen4_35b_a3b_nvfp4";
+    pub const OPS: &str = "../hf_models/qwen4_ref/ops_wt1538_emu";
 
     /// The checkpoint dir (`GROUT_QWEN4_MODEL`, default `MODEL`) and its config.
     pub fn model() -> Result<(Qwen4Config, PathBuf)> {

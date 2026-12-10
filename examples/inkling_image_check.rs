@@ -34,8 +34,9 @@ struct Args {
     /// Model directory with the full checkpoint.
     #[arg(long, default_value = "../hf_models/inkling_2_mini")]
     model: PathBuf,
-    /// The image to describe (one image per run).
-    #[arg(long, default_value = "/home/jason/.cache/grout/vision_ref/medium.png")]
+    /// The image to describe (one image per run), e.g. the `medium.png`
+    /// that scripts/inkling_vision_reference.py writes to ~/.cache/grout/vision_ref/.
+    #[arg(long)]
     image: PathBuf,
     /// Generated tokens (greedy).
     #[arg(long, default_value_t = 64)]

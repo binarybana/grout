@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 fn model_dir() -> PathBuf {
-    PathBuf::from(std::env::var("GROUT_QWEN4_MODEL").unwrap_or("/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into()))
+    PathBuf::from(std::env::var("GROUT_QWEN4_MODEL").unwrap_or("../hf_models/qwen4_35b_a3b_nvfp4".into()))
 }
 
 fn load(mtp: bool) -> Result<Qwen4Engine> {

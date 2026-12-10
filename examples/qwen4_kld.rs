@@ -1,7 +1,7 @@
 //! Qwen4 numerics study (cloned from `inkling_kld.rs`): teacher-forced KL
 //! divergence and top-1 agreement of grout's next-token distributions
 //! against a transformers reference dumped by `scripts/qwen4_kld_reference.py`
-//! (workstream F; `/home/jason/src/hf_models/kld/qwen4_*_k256.safetensors`,
+//! (workstream F; `../hf_models/kld/qwen4_*_k256.safetensors`,
 //! same format as Inkling's).
 //!
 //! ```text

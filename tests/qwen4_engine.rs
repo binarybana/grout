@@ -26,7 +26,7 @@
 //!   every 7th fed token overridden (reruns the speculative `g0`).
 //!
 //! `GROUT_QWEN4_MODEL` (default the RadixArk dir) and `GROUT_QWEN4_REF`
-//! (default `/home/jason/src/hf_models/qwen4_ref`).
+//! (default `../hf_models/qwen4_ref`).
 
 use anyhow::{Result, anyhow, ensure};
 use grout::qwen4::Qwen4Engine;
@@ -40,11 +40,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn model_dir() -> PathBuf {
-    PathBuf::from(std::env::var("GROUT_QWEN4_MODEL").unwrap_or("/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into()))
+    PathBuf::from(std::env::var("GROUT_QWEN4_MODEL").unwrap_or("../hf_models/qwen4_35b_a3b_nvfp4".into()))
 }
 
 fn ref_dir() -> PathBuf {
-    PathBuf::from(std::env::var("GROUT_QWEN4_REF").unwrap_or("/home/jason/src/hf_models/qwen4_ref".into()))
+    PathBuf::from(std::env::var("GROUT_QWEN4_REF").unwrap_or("../hf_models/qwen4_ref".into()))
 }
 
 /// Named f32 / i64 tensors of a safetensors file (f32 values, i64 as f64).

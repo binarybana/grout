@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn model_dir_config_if_present() {
         let dir = std::env::var("GROUT_QWEN4_MODEL")
-            .unwrap_or_else(|_| "/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into());
+            .unwrap_or_else(|_| "../hf_models/qwen4_35b_a3b_nvfp4".into());
         let dir = Path::new(&dir);
         if !dir.join("config.json").exists() {
             eprintln!("skipping: no {}", dir.display());

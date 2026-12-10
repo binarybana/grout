@@ -30,7 +30,7 @@ op dumps, layerwise dumps, stock-transformers validation, MTP draft dumps, NVFP4
   - **"Emulated reference"** = `--weights radixark --emulate q8,f16`. Use it for G2-G4.
   - **"BF16 reference"** = `--weights bf16`. Use it for G5.
 
-## Files (`/home/jason/src/hf_models/qwen4_ref/`, `/home/jason/src/hf_models/kld/`)
+## Files (`../hf_models/qwen4_ref/`, `../hf_models/kld/`)
 
 | path | what |
 |---|---|
@@ -187,7 +187,7 @@ code prompt. The output `y` and every row of `sel` are bitwise identical (rel-L2
 
 ## KL references and quantization attribution (G4 / G5)
 
-Files in `/home/jason/src/hf_models/kld/`, all top-256. Corpora: `corpora/wikitext2_test.txt` (wt2) and
+Files in `../hf_models/kld/`, all top-256. Corpora: `corpora/wikitext2_test.txt` (wt2) and
 `corpora/grout_code.txt` (code), tokens from offset 0.
 
 | file | weights | use |

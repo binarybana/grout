@@ -602,7 +602,7 @@ mod tests {
     /// turn mark starts the generation prompt.
     #[test]
     fn marks_real_template() {
-        let dir = std::env::var("GROUT_QWEN4_MODEL").unwrap_or("/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into());
+        let dir = std::env::var("GROUT_QWEN4_MODEL").unwrap_or("../hf_models/qwen4_35b_a3b_nvfp4".into());
         let path = std::path::Path::new(&dir).join("tokenizer-compat/tokenizer.json");
         let Ok(tok) = Tokenizer::from_file(&path) else { return };
         let sp = QwenSpecial::from_tokenizer(&tok).unwrap();

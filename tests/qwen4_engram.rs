@@ -44,7 +44,7 @@ fn hash_only() -> EngramStore {
 
 fn model_dir() -> Option<PathBuf> {
     let d = PathBuf::from(
-        std::env::var("GROUT_QWEN4_MODEL").unwrap_or_else(|_| "/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into()),
+        std::env::var("GROUT_QWEN4_MODEL").unwrap_or_else(|_| "../hf_models/qwen4_35b_a3b_nvfp4".into()),
     );
     if d.join("model.safetensors.index.json").exists() {
         Some(d)
@@ -237,7 +237,7 @@ fn e4m3(b: u8) -> f32 {
 fn rows_and_bytes_match_reference_dumps() -> Result<()> {
     let Some(dir) = model_dir() else { return Ok(()) };
     let rdir = PathBuf::from(
-        std::env::var("GROUT_QWEN4_REF").unwrap_or_else(|_| "/home/jason/src/hf_models/qwen4_ref".into()),
+        std::env::var("GROUT_QWEN4_REF").unwrap_or_else(|_| "../hf_models/qwen4_ref".into()),
     );
     let mut dumps: Vec<PathBuf> = match std::fs::read_dir(&rdir) {
         Ok(rd) => rd

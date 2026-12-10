@@ -850,10 +850,10 @@ fn g2_layer3_matches_reference() -> Result<()> {
     use std::path::PathBuf;
     let Some(s) = gpu() else { return Ok(()) };
     let model = PathBuf::from(
-        std::env::var("GROUT_QWEN4_MODEL").unwrap_or("/home/jason/src/hf_models/qwen4_35b_a3b_nvfp4".into()),
+        std::env::var("GROUT_QWEN4_MODEL").unwrap_or("../hf_models/qwen4_35b_a3b_nvfp4".into()),
     );
     let ops = PathBuf::from(
-        std::env::var("GROUT_QWEN4_OPS").unwrap_or("/home/jason/src/hf_models/qwen4_ref/ops_code3072_emu".into()),
+        std::env::var("GROUT_QWEN4_OPS").unwrap_or("../hf_models/qwen4_ref/ops_code3072_emu".into()),
     );
     let file = ops.join("L3.safetensors");
     if !file.exists() {

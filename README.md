@@ -1,8 +1,62 @@
 # Grout
 
-Qwen3, Inkling-2-Mini and Qwen4-35B-A3B inference engine built on
+Single-GPU LLM inference engine in Rust, with its GPU kernels written in
 [cuTile Rust](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs) 0.5.0
-(now developed in NVIDIA's `cuda-rust` repository).
+(now developed in NVIDIA's `cuda-rust` repository) and
+[cuda-oxide](https://github.com/NVIDIA/cuda-rust). It runs Qwen3,
+Inkling-2-Mini and Qwen4-35B-A3B, from a CLI or an OpenAI-compatible server.
+
+## About this fork
+
+This is a personal fork of [huggingface/grout](https://github.com/huggingface/grout).
+Upstream is a Qwen3 engine and benchmark harness (everything up to commit
+`a7ad2f0`, "Safe kernels, cutile autotuner, and cutile-rs 0.4.0"). The
+commits after that are mine and add:
+
+- **Inkling-2-Mini** (`src/inkling/`): a looped MoE model with NVFP4/MXFP8
+  experts, int8 KV cache, DSpark (MTP) and n-gram speculative decoding,
+  image input, and cuda-oxide SIMT kernels for decode glue, GEMVs and verify.
+- **Qwen4-35B-A3B** (`src/qwen4/`): the RadixArk NVFP4 checkpoint, with hybrid
+  GDN / QSA sparse attention, hyper-connections, engram/PLE, MTP drafting,
+  NVFP4 KV, prefix snapshots and the vision tower.
+- **`grout-server`** (`src/server/`): OpenAI-compatible chat completions
+  (streaming, tool calls, reasoning) for both models, tested with coding
+  agents.
+- **`grout-download`**: a small Hugging Face downloader (works with Xet).
+- An upgrade to cuTile Rust 0.5.0.
+
+Before you build on it, note:
+
+- **Hardware.** It is developed and tuned on one RTX 5090 (sm_120, 32 GB).
+  The Inkling and Qwen4 paths assume Blackwell features (FP4/FP8 block-scaled
+  MMA) and about 32 GB of device memory, and have not been tested on other
+  GPUs. The upstream Qwen3 path also targets B200 (sm_100).
+- **It is research code.** Correctness is checked against `transformers`
+  reference dumps and KL-divergence gates, not a release process. The
+  design notes, measurements and dead ends are in the per-model notes
+  (`src/inkling/TODO.md`, `src/inkling/NUMERICS.md`, `src/qwen4/TODO.md`,
+  `src/qwen4/PLAN.md`, `src/qwen4/REFERENCE.md`, `src/qwen4/CODEBASE_MAP.md`).
+  Read those before changing a kernel; most of the obvious alternatives
+  have been tried there.
+- **Tests need local data.** Many tests and examples read checkpoints from
+  `../hf_models/` (override with `GROUT_QWEN4_MODEL`, `GROUT_QWEN4_REF`
+  etc.) and reference outputs produced by the Python scripts in `scripts/`.
+  Most such tests skip or are `#[ignore]`d without it, but not all.
+- **Shared-GPU helpers.** `scripts/gpu-run` (a `flock` on `/tmp/gpu.lock`
+  plus a memory-capped systemd scope) is how runs were serialized on a
+  shared workstation. `run.sh` uses the lock only if it exists.
+- **Credits.** Several Inkling decode techniques (Q8_0 MMVQ GEMVs, fused
+  per-visit glue kernels, expert prefetch) follow
+  [Basalt](https://github.com/jesdga95/basalt) (MIT). The code here is a
+  separate implementation.
+- Most of this fork was written with AI coding agents (Claude Code) under
+  my direction. That's why the notes are so detailed.
+
+The license is Apache-2.0, as upstream (`LICENSE`).
+
+Quick start: [Inkling-2-Mini](#inkling-2-mini) (`./run.sh`) or
+[Qwen4-35B-A3B](#qwen4-35b-a3b) (`./run_qwen4.sh`). Both need the
+[requirements](#requirements) below, including cargo-oxide.
 
 ## Requirements
 
@@ -490,11 +544,13 @@ MAX_SEQ_LEN=131072 ./run_qwen4.sh --reasoning-effort off
 follow the model card (thinking T 1.0 / top-p 0.95 / top-k 20; off T 0.7 / top-p 0.8 /
 top-k 20 / presence 1.5).
 
-Current limits (RTX 5090, 2026-12-05): eager decode, no CUDA graphs or MTP yet (100-166 t/s
-CLI, 75-140 t/s server at short context, 86-115 t/s at 18-49K); prefill 5.9-8.0K t/s;
-f16 KV, context up to ~131K on a 32 GB card with a desktop running; text only; no prefix
-snapshots, so a history edit (e.g. pi compaction) re-prefills the whole prompt;
-`tool_choice` is not enforced.
+Defaults: decode runs as CUDA graphs (`GROUT_QWEN4_GRAPHS=0` for eager); MTP speculative
+decoding is on when the draft layer fits next to the context (`--mtp` / `--no-mtp`); the KV
+cache is NVFP4 (`--kv-dtype`); `--max-seq-len auto` picks the largest context that fits; the
+server keeps prefix snapshots, so an edited history resumes from the shared prefix instead of
+re-prefilling. Images are off unless `--image` is passed. Limits: tested only on an RTX 5090
+(32 GB); `tool_choice` values other than `"none"` are not enforced. Measurements and open
+items: `src/qwen4/TODO.md`.
 
 ## Architecture
 
