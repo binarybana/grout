@@ -4,7 +4,7 @@
 //! ```text
 //! cargo build --release --example nemo_load
 //! GROUT_MEMLOG=1 gpu-run -m "nemo load" -M 8 -- target/release/examples/nemo_load \
-//!     [model_dir] [--host-embed] [--layers A..B]
+//!     [model_dir] [--host-embed] [--native] [--layers A..B]
 //! ```
 
 use anyhow::{Context as _, Result, anyhow};
@@ -18,6 +18,7 @@ fn main() -> Result<()> {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--host-embed" => opts.embed_on_host = true,
+            "--native" => opts.mode = ArithMode::Native,
             "--layers" => {
                 let r = args.next().context("--layers A..B")?;
                 let (a, b) = r.split_once("..").context("--layers A..B")?;

@@ -192,7 +192,7 @@ fn upload(s: &Arc<Stream>, m: &Synth) -> Result<WeightsRef> {
         let t = up(s, h.w.iter().map(|&v| f16::from_f64(v)).collect::<Vec<f16>>())?;
         let p = t.device_pointer().cu_deviceptr();
         keep.push(t);
-        Ok(LinearRef { ptr: p, n: h.n, k: h.k, parts: h.parts.clone() })
+        Ok(LinearRef { ptr: p, n: h.n, k: h.k, parts: h.parts.clone(), native: None })
     };
     let mut layers = Vec::new();
     for l in &m.layers {

@@ -203,7 +203,7 @@ fn loader_fused_rows() -> Result<()> {
             assert_eq!(lin.parts.last().unwrap().rows.end, lin.n);
             // This checkpoint: one input group per fused Linear.
             assert_eq!(lin.input_groups().len(), 1, "layer {l}: {:?}", lin.input_groups());
-            let host = lin.w.clone().to_host_vec().sync_on(&s)?;
+            let host = lin.w.clone().expect("f16 weight").to_host_vec().sync_on(&s)?;
             for p in &lin.parts {
                 let sub = match p.name {
                     "q" | "k" | "v" | "o" => format!("self_attn.{}_proj", p.name),

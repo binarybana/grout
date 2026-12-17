@@ -5,7 +5,7 @@
 //! ```text
 //! cargo build --release --example nemo_kld
 //! gpu-run -m "nemo kld" -M 12 -- target/release/examples/nemo_kld \
-//!     [--model DIR] [--mode dequant|emulated] [--ref bf16|dequant_f16|emulated|<dir>] \
+//!     [--model DIR] [--mode dequant|emulated|native] [--ref bf16|dequant_f16|emulated|<dir>] \
 //!     [--prepared-dir DIR] [--cases a,b,..] [--max-len N] [--layers] [--chunk N | --chunk-qkv N --chunk-mlp N] \
 //!     [--max-seq N] [--json OUT]
 //! ```
@@ -44,6 +44,7 @@ fn main() -> Result<()> {
                 mode = match val()?.as_str() {
                     "dequant" | "dequant_f16" => ArithMode::DequantF16,
                     "emulated" => ArithMode::Emulated,
+                    "native" => ArithMode::Native,
                     o => bail!("--mode {o}"),
                 }
             }

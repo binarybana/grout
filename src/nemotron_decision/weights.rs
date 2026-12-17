@@ -7,6 +7,11 @@
 //!   `y[t, r] = sum_j x[t, j] * w[r, j]`). Both arithmetic modes use the same
 //!   f16 weights; `ArithMode::Emulated` only adds activation fake-quant at the
 //!   projection inputs (`quant_emu::fake_quant`).
+//! - `ArithMode::Native` (P4, `crate::dense_fp4`): no f16 copy (`Linear::w`
+//!   is `None`); each format-uniform Linear keeps the checkpoint bytes
+//!   fused by rows in `Linear::native` (NVFP4 codes `[n, k/2]` + e4m3
+//!   scales `[n, k/16]`, or FP8 codes `[n, k]`), copied raw from the file
+//!   (no repack, no staging). 4.60 GiB of linears instead of 13.81 GiB.
 //! - Fused rows: `qkv` = q `0..4096` | k `4096..5120` | v `5120..6144`;
 //!   `gate_up` = gate `0..14336` | up `14336..28672` (blocked, NOT
 //!   interleaved). Each original projection stays a [`ProjPart`] with its own
@@ -79,6 +84,10 @@ pub enum ArithMode {
     /// W4A4 / W8A8 emulated: as DequantF16 plus activation fake-quant at
     /// every projection input (per `Linear::input_groups`).
     Emulated,
+    /// W4A4 / W8A8 on the block-scaled tensor cores (`crate::dense_fp4`,
+    /// P4): the checkpoint's packed weights stay resident
+    /// ([`Linear::native`]); no f16 copy ([`Linear::w`] is `None`).
+    Native,
 }
 
 /// The checkpoint format of one original projection, with its scales.
@@ -138,19 +147,45 @@ pub struct InputGroup {
     pub act: Option<ActQuant>,
 }
 
-/// A dequantized projection: f16 `[n, k]` row-major on the device.
+/// A projection: f16 `[n, k]` row-major on the device (dequant-f16 /
+/// emulated modes), or the checkpoint's packed weights (native mode).
 pub struct Linear {
     pub n: usize,
     pub k: usize,
-    pub w: D<f16>,
+    /// The dequantized f16 weight; `None` in [`ArithMode::Native`].
+    pub w: Option<D<f16>>,
     /// In row order, covering `0..n` exactly.
     pub parts: Vec<ProjPart>,
+    /// The packed checkpoint weights ([`ArithMode::Native`] only).
+    pub native: Option<NativeLinear>,
+}
+
+/// Packed weights of a format-uniform Linear, fused by rows like the f16
+/// weight (part `p` owns rows `p.rows`), in the checkpoint layout that
+/// `crate::dense_fp4` consumes directly (no repack). The per-part scalar
+/// scales stay in [`ProjPart::format`].
+pub enum NativeLinear {
+    /// E2M1 codes `[n, k/2]` (U8, low nibble = even element) and e4m3 block
+    /// scales `[n, k/16]`.
+    Nvfp4 { codes: D<u8>, scales: D<u8> },
+    /// e4m3 codes `[n, k]`.
+    Fp8 { codes: D<u8> },
+}
+
+impl NativeLinear {
+    pub fn bytes(&self) -> usize {
+        let n = |t: &D<u8>| t.shape().iter().map(|&d| d as usize).product::<usize>();
+        match self {
+            NativeLinear::Nvfp4 { codes, scales } => n(codes) + n(scales),
+            NativeLinear::Fp8 { codes } => n(codes),
+        }
+    }
 }
 
 impl Linear {
-    /// Device address of weight row `r`.
+    /// Device address of f16 weight row `r` (panics in native mode).
     pub fn row_ptr(&self, r: usize) -> u64 {
-        self.w.device_pointer().cu_deviceptr() + (r * self.k * 2) as u64
+        self.w.as_ref().expect("no f16 weight in native mode").device_pointer().cu_deviceptr() + (r * self.k * 2) as u64
     }
 
     /// See [`input_groups`].
@@ -280,7 +315,7 @@ impl LoadStats {
         let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
         let total = self.device_total;
         format!(
-            "nemo weights: {:.2} GiB device (linears f16 {:.2} + embed {:.2} + norms {:.4}); \
+            "nemo weights: {:.2} GiB device (linears {:.2} + embed {:.2} + norms {:.4}); \
              transient {:.2} GiB scale staging + {:.0} MiB upload scratch; \
              device used before {:.2} / peak {:.2} / after {:.2} GiB of {:.2} (load delta peak {:.2}, final {:.2}); \
              read {:.2} GB in {:.1} s",
@@ -551,8 +586,11 @@ struct Pending {
     format: QuantFormat,
     n: usize,
     k: usize,
-    /// Destination: the fused tensor's address of the part's first row.
+    /// Destination: the fused tensor's address of the part's first row
+    /// (native mode: of its packed codes).
     dst: u64,
+    /// Native NVFP4: the address of the part's first row of block scales.
+    native_scales: Option<u64>,
     /// NVFP4: offset of the part's scales in the staging buffer.
     scale_off: usize,
 }
@@ -564,11 +602,15 @@ struct Planner<'a> {
     pending: Vec<Pending>,
     scale_bytes: usize,
     linear_bytes: usize,
+    native: bool,
 }
 
 impl Planner<'_> {
     /// Plans a Linear fusing `subs` (`(name, submodule, rows)`) of layer `l`.
     fn linear(&mut self, l: usize, subs: &[(&'static str, &str, usize)], k: usize) -> Result<Linear> {
+        if self.native {
+            return self.native_linear(l, subs, k);
+        }
         let n: usize = subs.iter().map(|s| s.2).sum();
         let w = alloc::<f16>(self.stream, &[n, k])?;
         self.linear_bytes += n * k * 2;
@@ -582,11 +624,44 @@ impl Planner<'_> {
             if algo == QuantAlgo::Nvfp4 {
                 self.scale_bytes += (rows * k / 16).next_multiple_of(256);
             }
-            self.pending.push(Pending { module, format, n: rows, k, dst: dptr(&w) + (r0 * k * 2) as u64, scale_off });
+            self.pending.push(Pending { module, format, n: rows, k, dst: dptr(&w) + (r0 * k * 2) as u64, native_scales: None, scale_off });
             parts.push(ProjPart { name, rows: r0..r0 + rows, format });
             r0 += rows;
         }
-        Ok(Linear { n, k, w, parts })
+        Ok(Linear { n, k, w: Some(w), parts, native: None })
+    }
+
+    /// Native mode: one packed buffer (+ block scales) per Linear; every
+    /// part must have the same format (NVFP4 or FP8), true for every fused
+    /// group of this checkpoint (REFERENCE_QUANT.md §1).
+    fn native_linear(&mut self, l: usize, subs: &[(&'static str, &str, usize)], k: usize) -> Result<Linear> {
+        let n: usize = subs.iter().map(|s| s.2).sum();
+        let algo = self.cfg.algo(l, subs[0].1)?;
+        for s in subs {
+            ensure!(self.cfg.algo(l, s.1)? == algo, "native mode: layer {l} mixes formats in one fused linear");
+        }
+        let (codes, scales) = match algo {
+            QuantAlgo::Nvfp4 => (alloc::<u8>(self.stream, &[n, k / 2])?, Some(alloc::<u8>(self.stream, &[n, k / 16])?)),
+            QuantAlgo::Fp8 => (alloc::<u8>(self.stream, &[n, k])?, None),
+            QuantAlgo::Bf16 => anyhow::bail!("native mode: layer {l} has a BF16 projection"),
+        };
+        let row_bytes = if algo == QuantAlgo::Nvfp4 { k / 2 } else { k };
+        let mut parts = Vec::new();
+        let mut r0 = 0;
+        for &(name, sub, rows) in subs {
+            let module = format!("model.layers.{l}.{sub}");
+            let format = self.ck.proj_format(&module, algo, rows, k)?;
+            let native_scales = scales.as_ref().map(|s| dptr(s) + (r0 * k / 16) as u64);
+            self.pending.push(Pending { module, format, n: rows, k, dst: dptr(&codes) + (r0 * row_bytes) as u64, native_scales, scale_off: 0 });
+            parts.push(ProjPart { name, rows: r0..r0 + rows, format });
+            r0 += rows;
+        }
+        let native = match scales {
+            Some(scales) => NativeLinear::Nvfp4 { codes, scales },
+            None => NativeLinear::Fp8 { codes },
+        };
+        self.linear_bytes += native.bytes();
+        Ok(Linear { n, k, w: None, parts, native: Some(native) })
     }
 }
 
@@ -615,7 +690,8 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
     let final_norm = norm("model.norm.weight".into())?;
     let lm_head = ck.host_rows("lm_head.weight", v, h)?;
 
-    let mut pl = Planner { ck: &ck, cfg: &cfg, stream, pending: Vec::new(), scale_bytes: 0, linear_bytes: 0 };
+    let native = opts.mode == ArithMode::Native;
+    let mut pl = Planner { ck: &ck, cfg: &cfg, stream, pending: Vec::new(), scale_bytes: 0, linear_bytes: 0, native };
     let mut layers = Vec::new();
     for l in range.clone() {
         let lp = format!("model.layers.{l}");
@@ -659,6 +735,16 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
         let w = ck.info(&format!("{}.weight", p.module))?;
         let (n, k, dst) = (p.n, p.k, p.dst);
         let st = stream.clone();
+        if native {
+            // Raw copies of the checkpoint bytes into the packed buffers.
+            if let Some(sd) = p.native_scales {
+                let s = ck.info(&format!("{}.weight_scale", p.module))?;
+                jobs.push(Job { file: s.file, off: s.off as u64, len: s.len, dst: Dst::Device(sd) });
+            }
+            jobs.push(Job { file: w.file, off: w.off as u64, len: w.len, dst: Dst::Device(dst) });
+            continue;
+        }
+        let _ = (n, k);
         match p.format {
             QuantFormat::Nvfp4 { weight_scale_2, .. } => {
                 let s = ck.info(&format!("{}.weight_scale", p.module))?;

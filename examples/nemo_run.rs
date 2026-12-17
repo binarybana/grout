@@ -5,7 +5,7 @@
 //! ```text
 //! cargo build --release --example nemo_run
 //! gpu-run -m "nemo run" -M 12 -- target/release/examples/nemo_run \
-//!     [--model DIR] [--mode dequant|emulated] [--max-seq N] [--chunk-qkv N] [--chunk-mlp N] \
+//!     [--model DIR] [--mode dequant|emulated|native] [--max-seq N] [--chunk-qkv N] [--chunk-mlp N] \
 //!     [--host-embed] [--prealloc] \
 //!     (--prepared FILE.json[.gz] [--read I] | --bench 1024,8192,65536,131072 [--repeat N])
 //! ```
@@ -57,7 +57,8 @@ fn parse() -> Result<Args> {
                 a.mode = match val()?.as_str() {
                     "dequant" | "dequant_f16" => ArithMode::DequantF16,
                     "emulated" => ArithMode::Emulated,
-                    o => bail!("--mode {o}: dequant | emulated"),
+                    "native" => ArithMode::Native,
+                    o => bail!("--mode {o}: dequant | emulated | native"),
                 }
             }
             "--max-seq" => a.max_seq = val()?.parse()?,
@@ -180,7 +181,7 @@ fn main() -> Result<()> {
             used_gib()
         );
         if memplan::memlog_enabled() {
-            print!("{}", memplan::plan_table(&eng.dims, len, a.chunks, a.mode == ArithMode::Emulated, a.max_seq));
+            print!("{}", memplan::plan_table(&eng.dims, len, a.chunks, a.mode != ArithMode::DequantF16, a.max_seq));
         }
     }
     println!("peak device used (sampled after reads) {peak_used:.2} GiB; load peak {:.2} GiB", (w.stats.device_total - w.stats.free_peak) as f64 / GIB);

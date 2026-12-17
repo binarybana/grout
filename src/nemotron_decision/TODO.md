@@ -198,3 +198,49 @@ Open:
   counts T^2 for a packed read (an over-estimate of the block-masked cost).
 - Emulated mode: the packed path is mode-agnostic (only rope + attention change) but Gate 5 ran dequant-f16 only
   (no emulated packed oracle dumps).
+
+## P4 native fast linears (agent F), 2026-12-16
+- `src/dense_fp4.rs` (shared, outside the model dir): dense NVFP4 W4A4 GEMM (one block-scaled `mmaf_scaled` per K
+  tile, checkpoint layout as is: codes U8 `[N, K/2]` + e4m3 `[N, K/16]`, no repack), FP8 W8A8 GEMM (MXFP8 MMA with
+  unit e8m0 scales = exact e4m3 products), scalar `alpha` epilogue, store or beta = 1 accumulate (any output row
+  stride), NVFP4 / FP8 activation quantizers (f16 or f32 in), and SwiGLU fused with the down-input quantization.
+  Tiles: NVFP4 128x128x128 LAT 3; FP8 128x128x64 LAT 4; quantizer 64x256 (sweep in `examples/dense_fp4_bench.rs`:
+  NVFP4 BN/BM 256 or BK 256/64 collapse to ~480 TF/s; FP8 BN or BM 256 -> 150 TF/s; quantizer 16x128 ran at 720 GB/s,
+  64x256 at ~1.6 TB/s).
+- Microbench (`dense_fp4_bench --rows 1024,8192,65536`; 64K = 8 chunks of 8192 rows; random data; TFLOP/s;
+  cuBLAS = `gemm_f16_f32out`; quantizer = f16 in -> packed out, us per call):
+
+  | shape (N x K) | rows | cuBLAS f16 | NVFP4 (x cuBLAS) | FP8 (x cuBLAS) | NVFP4 quant | FP8 quant |
+  |---|---|---|---|---|---|---|
+  | qkv 6144x4096 | 1K / 8K / 64K | 215 / 211 / 210 | 723 / 859 / 859 (3.4 / 4.1 / 4.1) | 494 / 635 / 617 (2.3 / 3.0 / 2.9) | 9 / 51 / 404 | 10 / 43 / 336 |
+  | o 4096x4096 | 1K / 8K / 64K | 219 / 225 / 223 | 718 / 866 / 849 (3.3 / 3.8 / 3.8) | 555 / 617 / 593 (2.5 / 2.7 / 2.7) | 9 / 51 / 405 | 10 / 42 / 331 |
+  | gate_up 28672x4096 | 1K / 8K / 64K | 210 / 236 / 237 | 799 / 836 / 828 (3.8 / 3.5 / 3.5) | 444 / 365 / 384 (2.1 / 1.6 / 1.6) | 10 / 56 / 406 | 10 / 46 / 331 |
+  | down 4096x14336 | 1K / 8K / 64K | 226 / 227 / 218 | 756 / 875 / 846 (3.4 / 3.9 / 3.9) | 563 / 646 / 610 (2.5 / 2.8 / 2.8) | 25 / 199 / 1565 | 21 / 233 / 1840 |
+
+  The quantizers run at ~1.5-1.7 TB/s (DRAM bound); the down input's quantization is fused into the SwiGLU in the
+  engine. FP8 gate_up (only layers 0-3, 33) is the weak spot at 1.6x. FP8 is still worth it: 99 linears = ~25% of
+  the linear FLOPs.
+- Kernel parity (`tests/nemo_fp4_gemm.rs`): quantizer codes + block scales bit-exact vs `quant_emu` host (synthetic
+  edge blocks incl. -0, ties, underflow, saturation, f16 subnormals), vs `quant_vectors.json`, and vs the oracle's
+  layer 0 / 20 `act_codes` (0 mismatches). GEMMs vs cuBLAS on identical (exactly representable) operands:
+  rel-L2 2.6e-8..1.6e-7 (NVFP4, real L20 weights + oracle activations), 5.9e-8..6.4e-6 (FP8, L0), 2-6e-7 synthetic
+  (tails M = 1/37/200/333, zero / saturated / subnormal-scale blocks, strided + accumulate output). Native vs the
+  emulated f16 GEMM (f16-rounded operands): 1.3-3.6e-4 rel-L2.
+- Engine `Arith::Native` / loader `ArithMode::Native` (opt-in; `nemo_run|nemo_kld --mode native`, server
+  `--mode native`): packed weights only (`Linear::w = None`), activations packed into the `xq` scratch.
+- Gate 4 (native vs emulated oracle): projections L0/L20 1.3-3.6e-4 rel-L2; teacher-forced layers 0/3/20/22/33
+  rel-L2 6.7e-3 / 4.5e-4 / 4.5e-3 / 3.7e-3 / 6.1e-3 (tol 1.2e-2), worst row <= 5.4e-2 (tol 0.16); set (59 questions,
+  reads <= 32K): KL mean 0.0178 (<= 0.03), median 0.0016 (<= 8e-3), top-1 96.6% (>= 93%). Grout emulated vs the same
+  oracle: 0.0097 / 0.0012 / 94.9%.
+- Quality vs BF16 (same 59 questions): dequant KL mean 0.0116 / median 7.2e-4 / top-1 100%; emulated 0.0146 /
+  2.3e-3 / 98.3%; native 0.0135 / 1.7e-3 / 100%.
+- End to end, ABBA (dequant, native, emulated, native, dequant), `nemo_run --prealloc --max-seq 131072 --bench
+  1024,8192,65536 --repeat 5`, median s per read: 1K 0.0792/0.0793 dequant, 0.0839 emulated, **0.0348/0.0349 native
+  (2.27x)**; 8K 0.744/0.761, 0.791, **0.402/0.405 (1.87x)**; 64K 15.77/15.92, 16.08, **13.02/13.03 (1.22x, attention
+  bound)**. Device used after reads: 23.51 GiB dequant, 23.69 emulated, **14.41 native (-9.1 GiB)**; load peak 18.66 ->
+  9.01 GiB. Linears 13.81 GiB f16 -> 4.60 GiB packed; the native activation scratch is +0.19 GiB vs dequant (it
+  reuses the emulated `xq` buffer, sized for f16, ~2x what packed needs).
+- SwiGLU + quantize fusion: 8K 0.395 s fused vs 0.400 unfused (`GROUT_NEMO_NATIVE_FUSE=0`), 1K 0.0344 vs 0.0339
+  (noise level; kept on).
+- Open: FP8 gate_up tiles (1.6x), fuse the RMSNorm -> NVFP4 quantization (qkv / gate_up inputs) and the attention output -> O quantization;
+  FP8 tiles for 1K rows; persistent / stream-K tiles for the 1K tail; offer `dense_fp4` to Qwen4 / Inkling prefill.

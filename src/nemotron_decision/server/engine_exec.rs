@@ -30,7 +30,8 @@ impl EngineExecConfig {
         match s {
             "dequant-f16" | "dequant_f16" | "dequant" => Ok(ArithMode::DequantF16),
             "emulated" => Ok(ArithMode::Emulated),
-            o => Err(anyhow!("--mode {o}: dequant-f16 | emulated")),
+            "native" => Ok(ArithMode::Native),
+            o => Err(anyhow!("--mode {o}: dequant-f16 | emulated | native")),
         }
     }
 

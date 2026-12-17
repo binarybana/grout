@@ -1,0 +1,681 @@
+//! `grout::dense_fp4` (PLAN_NEMOTRON_DECISION §3 P4, Gate 4 kernel level):
+//! - the NVFP4 / FP8 activation quantizers produce bit-exact codes and block
+//!   scales vs `nemotron_decision::quant_emu`'s host reference (synthetic edge
+//!   cases, `testdata/nemotron_decision/quant_vectors.json`, and the P0
+//!   oracle's real layer 0 / 20 activations);
+//! - the NVFP4 / FP8 GEMMs equal the f16 cuBLAS GEMM (`gemm_f16_f32out`,
+//!   f32 accumulate) on the identical dequantized operands within
+//!   accumulation-order noise (rel-L2 <= 2e-5), on synthetic data with tails
+//!   (M % tile != 0), zero blocks, saturated codes/scales, strided output and
+//!   the accumulate (beta = 1) epilogue, and on real checkpoint weights
+//!   (layer 20 NVFP4, layer 0 FP8) with real activations; plus the
+//!   difference to the contract-emulated GEMM (f16-rounded operands) and to
+//!   the oracle's projection outputs.
+//!
+//! Run under the GPU lock:
+//! `gpu-run -m "nemo fp4 gemm test" -M 8 -- <test binary> --test-threads 1`.
+
+use anyhow::{Result, anyhow};
+use cutile::api;
+use cutile::core::f16;
+use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
+use cutile::cuda_core::{Context, Stream, f4e2m1fnx2, f8e4m3fn};
+use cutile::tensor::{Reshape, Tensor, ToHostVec};
+use grout::dense_fp4::{self, Fp8Weight, Nvfp4Weight};
+use grout::nemotron_decision::dequant::{E2M1, e4m3_to_f32};
+use grout::nemotron_decision::quant_emu::{fp8_value_host, nvfp4_block_host};
+use std::path::Path;
+use std::sync::Arc;
+
+const CKPT: &str = "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4/model.safetensors";
+const CARD: &str = "/home/jason/src/hf_models/nemotron_decision_ref/quant_detail/card_pipeline_emulated.safetensors";
+
+fn gpu() -> Option<Arc<Stream>> {
+    match Context::device_count() {
+        Ok(n) if n > 0 => Some(Context::new(0).ok()?.new_stream().ok()?),
+        _ => {
+            eprintln!("skipping: no CUDA device");
+            None
+        }
+    }
+}
+
+fn up<T: cutile::DType>(s: &Arc<Stream>, v: Vec<T>, shape: &[usize]) -> Result<Arc<Tensor<T>>> {
+    let t = api::copy_host_vec_to_device(&Arc::new(v)).sync_on(s)?;
+    Ok(Arc::new(t.reshape(shape).map_err(|e| anyhow!("{e:?}"))?))
+}
+
+/// `base`'s bytes viewed as `T` `[rows, cols]` (contiguous).
+fn as_t<T: cutile::DType>(s: &Arc<Stream>, base: &Tensor<u8>, rows: usize, cols: usize) -> Tensor<T> {
+    unsafe {
+        Tensor::borrow_raw_parts(
+            base.device_pointer().cu_deviceptr(),
+            s.context().clone(),
+            vec![rows as i32, cols as i32],
+            vec![cols as i32, 1],
+        )
+    }
+}
+
+fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
+    t.device_pointer().cu_deviceptr()
+}
+
+fn host<T: cutile::DType + Default + Clone>(s: &Arc<Stream>, t: &Arc<Tensor<T>>) -> Result<Vec<T>> {
+    Ok(t.clone().to_host_vec().sync_on(s)?)
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
+    }
+}
+
+fn rel_l2(got: &[f32], want: &[f32]) -> (f64, f64) {
+    let (mut num, mut den, mut maxabs) = (0f64, 0f64, 0f64);
+    for (g, w) in got.iter().zip(want) {
+        let d = (*g as f64) - (*w as f64);
+        num += d * d;
+        den += (*w as f64) * (*w as f64);
+        maxabs = maxabs.max(d.abs());
+    }
+    ((num / den.max(1e-300)).sqrt(), maxabs)
+}
+
+/// Device NVFP4 quantization of f16 `x [m, k]`: (codes one per element with
+/// the sign in bit 3, block scale bytes).
+fn device_quant_nvfp4(s: &Arc<Stream>, x: &[f16], m: usize, k: usize, is: f32, f32_input: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    let ctx = ExecutionContext::new(s.clone());
+    let cb = up(s, vec![0xAAu8; m * k / 2], &[m * k / 2])?;
+    let sb = up(s, vec![0xAAu8; m * k / 16], &[m * k / 16])?;
+    let codes = as_t::<f4e2m1fnx2>(s, &cb, m, k / 2);
+    let scales = as_t::<f8e4m3fn>(s, &sb, m, k / 16);
+    if f32_input {
+        let xd = up(s, x.iter().map(|h| h.to_f32()).collect::<Vec<f32>>(), &[m, k])?;
+        dense_fp4::quantize_nvfp4_f32(&ctx, &xd, is, &codes, &scales)?;
+    } else {
+        let xd = up(s, x.to_vec(), &[m, k])?;
+        dense_fp4::quantize_nvfp4(&ctx, &xd, is, &codes, &scales)?;
+    }
+    let cbh = host(s, &cb)?;
+    let mut c = Vec::with_capacity(m * k);
+    for b in cbh {
+        c.push(b & 0xF);
+        c.push(b >> 4);
+    }
+    Ok((c, host(s, &sb)?))
+}
+
+/// Host reference (quant_emu) codes and scales.
+fn host_quant_nvfp4(x: &[f16], is: f32) -> (Vec<u8>, Vec<u8>) {
+    let mut c = Vec::with_capacity(x.len());
+    let mut sc = Vec::with_capacity(x.len() / 16);
+    let mut buf = [0f32; 16];
+    for blk in x.chunks_exact(16) {
+        for (o, h) in buf.iter_mut().zip(blk) {
+            *o = h.to_f32();
+        }
+        let b = nvfp4_block_host(&buf, is);
+        sc.push(b.scale_e4m3);
+        c.extend_from_slice(&b.codes);
+    }
+    (c, sc)
+}
+
+fn count_diff(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
+}
+
+/// Synthetic `[rows, k]` activations with the contract's edge-case blocks.
+fn activations(rows: usize, k: usize, gs: f32, seed: u64) -> Vec<f16> {
+    let mut r = Rng(seed);
+    let mut x: Vec<f32> = (0..rows * k)
+        .map(|i| {
+            let row = i / k;
+            let mag = 10f32.powf(-3.0 + 4.5 * row as f32 / rows as f32);
+            let v = r.unit();
+            mag * if i % 13 == 0 { v * v * v * 20.0 } else { v }
+        })
+        .collect();
+    let mut blk = |b: usize, vals: &[f32]| {
+        for (j, v) in vals.iter().enumerate() {
+            x[b * 16 + j] = *v;
+        }
+    };
+    blk(0, &[0.0, -0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -0.0, 0.0, 0.0]);
+    let t = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, 6.0, -0.25, -0.75, -1.25, -1.75, -2.5, -3.5, -5.0, -0.01];
+    blk(1, &t.map(|v| v * gs));
+    blk(2, &[gs * 1e-4; 16]);
+    blk(3, &(0..16).map(|j| 0.06 * gs * (j as f32 - 7.5) / 7.5).collect::<Vec<_>>());
+    blk(4, &(0..16).map(|j| if j == 3 { 6.0e4 } else { 448.0 * 6.0 * gs * (j as f32) / 4.0 }).collect::<Vec<_>>());
+    blk(5, &(0..16).map(|j| (j as f32 - 8.0) * 3.0e-7).collect::<Vec<_>>());
+    let mut v6 = [0.5 * gs; 16];
+    v6[0] = 1.0625 * 6.0 * gs;
+    blk(6, &v6);
+    x.iter().map(|&v| f16::from_f32(v)).collect()
+}
+
+#[test]
+fn nvfp4_quantizer_matches_quant_emu() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let (rows, k) = (37usize, 4096usize);
+    for gs in [2f32.powi(-6), 0.016_555_06, 0.007_347_47, 0.179_687_5] {
+        let x = activations(rows, k, gs, 7);
+        let (hc, hs) = host_quant_nvfp4(&x, gs);
+        for f32_input in [false, true] {
+            let (dc, ds) = device_quant_nvfp4(&s, &x, rows, k, gs, f32_input)?;
+            let (bc, bs) = (count_diff(&dc, &hc), count_diff(&ds, &hs));
+            if bc + bs > 0 {
+                for i in (0..dc.len()).filter(|&i| dc[i] != hc[i]).take(8) {
+                    eprintln!("gs {gs}: [{}, {}] x {} code dev {} host {} (scale dev {:#x} host {:#x})", i / k, i % k, x[i], dc[i], hc[i], ds[i / 16], hs[i / 16]);
+                }
+            }
+            assert_eq!((bc, bs), (0, 0), "gs {gs} f32_input {f32_input}: code / scale mismatches");
+        }
+        eprintln!("nvfp4 quantizer gs {gs:e}: {} codes + {} scales bit-exact (f16 and f32 inputs)", hc.len(), hs.len());
+    }
+    Ok(())
+}
+
+#[test]
+fn fp8_quantizer_matches_quant_emu() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let (rows, k) = (37usize, 4096usize);
+    let ctx = ExecutionContext::new(s.clone());
+    for is in [1.0f32, 0.029_854_912, 0.003_557_478, 21.0] {
+        let mut x = activations(rows, k, is, 9);
+        let specials = [1.0625f32, 1.1875, -1.0625, 448.0, 464.0, 1000.0, -1000.0, 2f32.powi(-10), 3.0 * 2f32.powi(-10), -0.0];
+        for (j, v) in specials.iter().enumerate() {
+            x[k + j] = f16::from_f32(v * is);
+        }
+        let want: Vec<u8> = x.iter().map(|h| fp8_value_host(h.to_f32(), is).0).collect();
+        let xd = up(&s, x.clone(), &[rows, k])?;
+        let cb = up(&s, vec![0xAAu8; rows * k], &[rows * k])?;
+        dense_fp4::quantize_fp8(&ctx, &xd, is, &as_t::<f8e4m3fn>(&s, &cb, rows, k))?;
+        let got = host(&s, &cb)?;
+        assert_eq!(count_diff(&got, &want), 0, "input_scale {is}");
+    }
+    Ok(())
+}
+
+/// `testdata/nemotron_decision/quant_vectors.json` NVFP4 / FP8 cases (padded
+/// with zero blocks to a multiple of `QBK`): codes and scales bit-exact.
+#[test]
+fn quantizers_oracle_vectors() -> Result<()> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nemotron_decision/quant_vectors.json");
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        eprintln!("skipping: no {}", p.display());
+        return Ok(());
+    };
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let v: serde_json::Value = serde_json::from_str(&text)?;
+    let u = |c: &serde_json::Value, k: &str| -> Vec<u64> {
+        c[k].as_array().map(|a| a.iter().map(|x| x.as_u64().unwrap()).collect()).unwrap_or_default()
+    };
+    let mut n = 0;
+    for c in v["cases"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap();
+        let is = f32::from_bits(c["input_scale_bits"].as_u64().unwrap() as u32);
+        let mut x: Vec<f16> = u(c, "x_f16_bits").iter().map(|&b| f16::from_bits(b as u16)).collect();
+        let len = x.len();
+        let k = len.next_multiple_of(dense_fp4::QBK);
+        x.resize(k, f16::from_f32(0.0));
+        match c["fmt"].as_str().unwrap() {
+            "NVFP4" => {
+                let (dc, ds) = device_quant_nvfp4(&s, &x, 1, k, is, false)?;
+                let codes: Vec<u8> = u(c, "codes").iter().map(|&v| v as u8).collect();
+                let scales: Vec<u8> = u(c, "block_scale_e4m3_bits").iter().map(|&v| v as u8).collect();
+                assert_eq!(&dc[..len], &codes[..], "{name} codes");
+                assert_eq!(&ds[..len / 16], &scales[..], "{name} scales");
+            }
+            "FP8" => {
+                let xd = up(&s, x.clone(), &[1, k])?;
+                let cb = up(&s, vec![0xAAu8; k], &[k])?;
+                dense_fp4::quantize_fp8(&ctx, &xd, is, &as_t::<f8e4m3fn>(&s, &cb, 1, k))?;
+                let got = host(&s, &cb)?;
+                let codes: Vec<u8> = u(c, "codes_e4m3_bits").iter().map(|&v| v as u8).collect();
+                assert_eq!(&got[..len], &codes[..], "{name} codes");
+            }
+            f => panic!("unknown fmt {f}"),
+        }
+        n += 1;
+    }
+    eprintln!("quant_vectors: {n} cases bit-exact");
+    Ok(())
+}
+
+// ---- GEMMs --------------------------------------------------------------------
+
+/// Random NVFP4 operand `[rows, k]`: (packed bytes, scale bytes). Block
+/// `zero_every`-th scales are 0, a few blocks are saturated (codes ±6, scale 448).
+fn rand_nvfp4(r: &mut Rng, rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    let packed: Vec<u8> = (0..rows * k / 2).map(|_| r.next() as u8).collect();
+    let mut sc: Vec<u8> = (0..rows * k / 16).map(|_| 0x28 + (r.next() % 40) as u8).collect();
+    let mut packed = packed;
+    for b in 0..rows * k / 16 {
+        match r.next() % 17 {
+            0 => sc[b] = 0,
+            1 => {
+                sc[b] = 0x7e; // 448
+                for j in 0..8 {
+                    packed[b * 8 + j] = if r.next() % 2 == 0 { 0x77 } else { 0xff };
+                }
+            }
+            2 => sc[b] = 0x01 + (r.next() % 7) as u8, // e4m3 subnormal
+            _ => {}
+        }
+    }
+    (packed, sc)
+}
+
+/// `f16(code * e4m3(scale) * g)` for every element (exact when `g` is a
+/// power of two and the result is in f16 range).
+fn deq_nvfp4(packed: &[u8], sc: &[u8], k: usize, g: f32) -> Vec<f16> {
+    let mut out = Vec::with_capacity(packed.len() * 2);
+    for (i, b) in packed.iter().enumerate() {
+        let s = e4m3_to_f32(sc[i * 2 / 16]);
+        let _ = k;
+        out.push(f16::from_f32(E2M1[(b & 0xF) as usize] * s * g));
+        out.push(f16::from_f32(E2M1[(b >> 4) as usize] * s * g));
+    }
+    out
+}
+
+struct Nv {
+    _cb: Arc<Tensor<u8>>,
+    _sb: Arc<Tensor<u8>>,
+    codes: Tensor<f4e2m1fnx2>,
+    scales: Tensor<f8e4m3fn>,
+}
+
+fn up_nvfp4(s: &Arc<Stream>, packed: &[u8], sc: &[u8], rows: usize, k: usize) -> Result<Nv> {
+    let cb = up(s, packed.to_vec(), &[packed.len()])?;
+    let sb = up(s, sc.to_vec(), &[sc.len()])?;
+    let codes = as_t(s, &cb, rows, k / 2);
+    let scales = as_t(s, &sb, rows, k / 16);
+    Ok(Nv { _cb: cb, _sb: sb, codes, scales })
+}
+
+impl Nv {
+    fn weight(&self, s: &Arc<Stream>, n: usize, k: usize, weight_scale_2: f32) -> Nvfp4Weight {
+        Nvfp4Weight { codes: as_t(s, &self._cb, n, k / 2), scales: as_t(s, &self._sb, n, k / 16), weight_scale_2, n, k }
+    }
+}
+
+/// cuBLAS f16 reference `[m, n] = x16 · w16ᵀ` (f32), times `alpha`.
+fn cublas_ref(s: &Arc<Stream>, w16: &[f16], x16: &[f16], m: usize, n: usize, k: usize, alpha: f32) -> Result<Vec<f32>> {
+    let ctx = ExecutionContext::new(s.clone());
+    let wd = up(s, w16.to_vec(), &[n, k])?;
+    let xd = up(s, x16.to_vec(), &[m, k])?;
+    let od = up(s, vec![0f32; m * n], &[m, n])?;
+    unsafe { dense_fp4::cublas_f16_f32out(&ctx, dptr(&wd), dptr(&xd), dptr(&od), n, m, k, n)? };
+    Ok(host(s, &od)?.iter().map(|v| v * alpha).collect())
+}
+
+#[test]
+fn nvfp4_gemm_synthetic() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let (n, k) = (384usize, 1024usize);
+    let mut r = Rng(0x1234_5678_9abc);
+    let (wp, wsc) = rand_nvfp4(&mut r, n, k);
+    let ws2 = 2f32.powi(-3);
+    let w16 = deq_nvfp4(&wp, &wsc, k, ws2);
+    let wn = up_nvfp4(&s, &wp, &wsc, n, k)?;
+    for m in [1usize, 37, 128, 200, 333] {
+        let (xp, xsc) = rand_nvfp4(&mut r, m, k);
+        let is = 2f32.powi(-4);
+        let x16 = deq_nvfp4(&xp, &xsc, k, is);
+        let xn = up_nvfp4(&s, &xp, &xsc, m, k)?;
+        let want = cublas_ref(&s, &w16, &x16, m, n, k, 1.0)?;
+        let w = wn.weight(&s, n, k, ws2);
+        // Plain store.
+        let od = up(&s, vec![f32::NAN; m * n], &[m, n])?;
+        dense_fp4::gemm_nvfp4(&ctx, &od, &xn.codes, &xn.scales, &w, is * ws2, false)?;
+        let got = host(&s, &od)?;
+        let (rl, ma) = rel_l2(&got, &want);
+        eprintln!("nvfp4 gemm m {m}: rel-L2 {rl:.2e} max abs {ma:.2e}");
+        assert!(rl <= 2e-5 && got.iter().all(|v| v.is_finite()), "m {m}: rel-L2 {rl}");
+        // Accumulate into a prefilled, strided output (ldc = n + 64, column offset 32).
+        let ldc = n + 64;
+        let prev: Vec<f32> = (0..m * ldc).map(|_| r.unit() * 100.0).collect();
+        let ob = up(&s, prev.clone(), &[m * ldc])?;
+        let ov: Tensor<f32> = unsafe {
+            Tensor::borrow_raw_parts(dptr(&ob) + 32 * 4, s.context().clone(), vec![m as i32, n as i32], vec![ldc as i32, 1])
+        };
+        dense_fp4::gemm_nvfp4(&ctx, &ov, &xn.codes, &xn.scales, &w, is * ws2, true)?;
+        let got = host(&s, &ob)?;
+        let mut acc_got = Vec::new();
+        let mut acc_want = Vec::new();
+        for i in 0..m {
+            for j in 0..ldc {
+                let g = got[i * ldc + j];
+                if j < 32 || j >= 32 + n {
+                    assert_eq!(g.to_bits(), prev[i * ldc + j].to_bits(), "untouched column [{i}, {j}]");
+                } else {
+                    acc_got.push(g - prev[i * ldc + j]);
+                    acc_want.push(want[i * n + j - 32]);
+                }
+            }
+        }
+        let (rl2, _) = rel_l2(&acc_got, &acc_want);
+        eprintln!("nvfp4 gemm acc m {m}: rel-L2 {rl2:.2e} (incl. prev rounding)");
+        assert!(rl2 <= 1e-4, "acc m {m}: rel-L2 {rl2}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fp8_gemm_synthetic() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let (n, k) = (256usize, 1024usize);
+    let mut r = Rng(0x55aa_1234);
+    let rand_e4m3 = |r: &mut Rng, len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|i| {
+                let b = r.next() as u8;
+                let b = if b & 0x7f == 0x7f { b & 0xfe } else { b };
+                if i % 97 == 0 { 0x7e | (b & 0x80) } else { b } // saturated 448
+            })
+            .collect()
+    };
+    let wc = rand_e4m3(&mut r, n * k);
+    let w16: Vec<f16> = wc.iter().map(|&b| f16::from_f32(e4m3_to_f32(b))).collect();
+    let wb = up(&s, wc.clone(), &[n * k])?;
+    let w = Fp8Weight { codes: as_t(&s, &wb, n, k), weight_scale: 0.5, n, k };
+    for m in [1usize, 77, 128, 300] {
+        let xc = rand_e4m3(&mut r, m * k);
+        let x16: Vec<f16> = xc.iter().map(|&b| f16::from_f32(e4m3_to_f32(b))).collect();
+        let xb = up(&s, xc, &[m * k])?;
+        let want = cublas_ref(&s, &w16, &x16, m, n, k, 0.25)?;
+        let od = up(&s, vec![f32::NAN; m * n], &[m, n])?;
+        dense_fp4::gemm_fp8(&ctx, &od, &as_t(&s, &xb, m, k), &w, 0.25, false)?;
+        let got = host(&s, &od)?;
+        let (rl, ma) = rel_l2(&got, &want);
+        eprintln!("fp8 gemm m {m}: rel-L2 {rl:.2e} max abs {ma:.2e}");
+        assert!(rl <= 2e-5, "m {m}: rel-L2 {rl}");
+        let prev: Vec<f32> = (0..m * n).map(|_| r.unit()).collect();
+        let ob = up(&s, prev.clone(), &[m, n])?;
+        dense_fp4::gemm_fp8(&ctx, &ob, &as_t(&s, &xb, m, k), &w, 0.25, true)?;
+        let got = host(&s, &ob)?;
+        let d: Vec<f32> = got.iter().zip(&prev).map(|(g, p)| g - p).collect();
+        let (rl2, _) = rel_l2(&d, &want);
+        assert!(rl2 <= 1e-4, "acc m {m}: rel-L2 {rl2}");
+    }
+    Ok(())
+}
+
+// ---- Real checkpoint weights + oracle activations -------------------------------
+
+fn f32_vec(t: &safetensors::tensor::TensorView) -> Vec<f32> {
+    t.data().chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+/// Layer 20 (NVFP4) q/k/v/o/gate/up/down with the oracle's real T = 132
+/// activations: native quantizer codes/scales vs the oracle; native GEMM vs
+/// cuBLAS on the identical (exact) operands, vs the contract-emulated f16
+/// GEMM, and vs the oracle's `y`.
+#[test]
+fn nvfp4_gemm_real_layer20() -> Result<()> {
+    let (Ok(ck), Ok(card)) = (std::fs::File::open(CKPT), std::fs::read(CARD)) else {
+        eprintln!("skipping: no checkpoint / oracle dump");
+        return Ok(());
+    };
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let mm = unsafe { memmap2::Mmap::map(&ck)? };
+    let st = safetensors::SafeTensors::deserialize(&mm)?;
+    let cd = safetensors::SafeTensors::deserialize(&card)?;
+    for m in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
+        let p = format!("model.layers.20.{m}");
+        let wt = st.tensor(&format!("{p}.weight"))?;
+        let (n, k) = (wt.shape()[0], wt.shape()[1] * 2);
+        let wp = wt.data().to_vec();
+        let wsc = st.tensor(&format!("{p}.weight_scale"))?.data().to_vec();
+        let ws2 = f32_vec(&st.tensor(&format!("{p}.weight_scale_2"))?)[0];
+        let is = f32_vec(&st.tensor(&format!("{p}.input_scale"))?)[0];
+        let is_oracle = f32_vec(&cd.tensor(&format!("{p}.input_scale"))?)[0];
+        assert_eq!(is.to_bits(), is_oracle.to_bits(), "{p} input_scale");
+        let x: Vec<f32> = f32_vec(&cd.tensor(&format!("{p}.x16"))?);
+        let xq: Vec<f32> = f32_vec(&cd.tensor(&format!("{p}.xq16"))?);
+        let y_or: Vec<f32> = f32_vec(&cd.tensor(&format!("{p}.y"))?);
+        let rows = x.len() / k;
+        let x16: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+
+        // Quantizer vs oracle codes / scales.
+        let (dc, ds) = device_quant_nvfp4(&s, &x16, rows, k, is, false)?;
+        let oc = cd.tensor(&format!("{p}.act_codes"))?.data().to_vec();
+        let os = cd.tensor(&format!("{p}.act_block_scale_e4m3_bits"))?.data().to_vec();
+        let (bc, bs) = (count_diff(&dc, &oc), count_diff(&ds, &os));
+
+        // Native GEMM.
+        let wn = up_nvfp4(&s, &wp, &wsc, n, k)?;
+        let w = wn.weight(&s, n, k, ws2);
+        let mut packed = vec![0u8; rows * k / 2];
+        for (i, pb) in packed.iter_mut().enumerate() {
+            *pb = dc[2 * i] | (dc[2 * i + 1] << 4);
+        }
+        let xn = up_nvfp4(&s, &packed, &ds, rows, k)?;
+        let od = up(&s, vec![f32::NAN; rows * n], &[rows, n])?;
+        let alpha = is * ws2;
+        dense_fp4::gemm_nvfp4(&ctx, &od, &xn.codes, &xn.scales, &w, alpha, false)?;
+        let got = host(&s, &od)?;
+
+        // (a) identical operands: f16(code * S) both sides (exact), alpha after.
+        let want_exact = cublas_ref(&s, &deq_nvfp4(&wp, &wsc, k, 1.0), &deq_nvfp4(&packed, &ds, k, 1.0), rows, n, k, alpha)?;
+        let (rl_exact, _) = rel_l2(&got, &want_exact);
+        // (b) contract-emulated f16 GEMM: f16(code*S*ws2) weights, oracle xq16.
+        let xq16: Vec<f16> = xq.iter().map(|&v| f16::from_f32(v)).collect();
+        let want_emu = cublas_ref(&s, &deq_nvfp4(&wp, &wsc, k, ws2), &xq16, rows, n, k, 1.0)?;
+        let (rl_emu, _) = rel_l2(&got, &want_emu);
+        let (rl_or, _) = rel_l2(&got, &y_or);
+        let (rl_emu_or, _) = rel_l2(&want_emu, &y_or);
+        eprintln!(
+            "{p} [{rows}x{k}] -> {n}: codes/scales mismatches {bc}/{bs}; rel-L2 native vs exact-operand cuBLAS {rl_exact:.2e}, vs emulated f16 {rl_emu:.2e}, vs oracle y {rl_or:.2e} (emulated f16 vs oracle y {rl_emu_or:.2e})"
+        );
+        assert_eq!((bc, bs), (0, 0), "{p}: quantizer differs from the oracle");
+        assert!(rl_exact <= 2e-5, "{p}: rel-L2 vs exact-operand cuBLAS {rl_exact}");
+        assert!(rl_emu <= 2e-3 && rl_or <= 2e-3, "{p}: native vs emulated {rl_emu} / oracle {rl_or}");
+    }
+    Ok(())
+}
+
+/// Layer 0 (FP8) projections with the oracle's real activations.
+#[test]
+fn fp8_gemm_real_layer0() -> Result<()> {
+    let (Ok(ck), Ok(card)) = (std::fs::File::open(CKPT), std::fs::read(CARD)) else {
+        eprintln!("skipping: no checkpoint / oracle dump");
+        return Ok(());
+    };
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let mm = unsafe { memmap2::Mmap::map(&ck)? };
+    let st = safetensors::SafeTensors::deserialize(&mm)?;
+    let cd = safetensors::SafeTensors::deserialize(&card)?;
+    for m in ["self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.down_proj"] {
+        let p = format!("model.layers.0.{m}");
+        let wt = st.tensor(&format!("{p}.weight"))?;
+        let (n, k) = (wt.shape()[0], wt.shape()[1]);
+        let wc = wt.data().to_vec();
+        let wsc = f32_vec(&st.tensor(&format!("{p}.weight_scale"))?)[0];
+        let is = f32_vec(&st.tensor(&format!("{p}.input_scale"))?)[0];
+        let x: Vec<f32> = f32_vec(&cd.tensor(&format!("{p}.x16"))?);
+        let xq: Vec<f32> = f32_vec(&cd.tensor(&format!("{p}.xq16"))?);
+        let y_or: Vec<f32> = f32_vec(&cd.tensor(&format!("{p}.y"))?);
+        let oc = cd.tensor(&format!("{p}.act_codes_e4m3_bits"))?.data().to_vec();
+        let rows = x.len() / k;
+        let x16: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+        let xd = up(&s, x16, &[rows, k])?;
+        let ab = up(&s, vec![0u8; rows * k], &[rows * k])?;
+        let a = as_t::<f8e4m3fn>(&s, &ab, rows, k);
+        dense_fp4::quantize_fp8(&ctx, &xd, is, &a)?;
+        let ac = host(&s, &ab)?;
+        let bc = count_diff(&ac, &oc);
+        let wb = up(&s, wc.clone(), &[n * k])?;
+        let w = Fp8Weight { codes: as_t(&s, &wb, n, k), weight_scale: wsc, n, k };
+        let od = up(&s, vec![f32::NAN; rows * n], &[rows, n])?;
+        dense_fp4::gemm_fp8(&ctx, &od, &a, &w, is * wsc, false)?;
+        let got = host(&s, &od)?;
+        let e = |c: &[u8]| -> Vec<f16> { c.iter().map(|&b| f16::from_f32(e4m3_to_f32(b))).collect() };
+        let want_exact = cublas_ref(&s, &e(&wc), &e(&ac), rows, n, k, is * wsc)?;
+        let w16: Vec<f16> = wc.iter().map(|&b| f16::from_f32(e4m3_to_f32(b) * wsc)).collect();
+        let xq16: Vec<f16> = xq.iter().map(|&v| f16::from_f32(v)).collect();
+        let want_emu = cublas_ref(&s, &w16, &xq16, rows, n, k, 1.0)?;
+        let (rl_exact, _) = rel_l2(&got, &want_exact);
+        let (rl_emu, _) = rel_l2(&got, &want_emu);
+        let (rl_or, _) = rel_l2(&got, &y_or);
+        eprintln!(
+            "{p} [{rows}x{k}] -> {n}: code mismatches {bc}; rel-L2 native vs exact-operand cuBLAS {rl_exact:.2e}, vs emulated f16 {rl_emu:.2e}, vs oracle y {rl_or:.2e}"
+        );
+        assert_eq!(bc, 0, "{p}: FP8 codes differ from the oracle");
+        assert!(rl_exact <= 2e-5, "{p}: {rl_exact}");
+        assert!(rl_emu <= 2e-3 && rl_or <= 2e-3, "{p}: native vs emulated {rl_emu} / oracle {rl_or}");
+    }
+    Ok(())
+}
+
+/// Fused SwiGLU + quantize vs the host (`f16(silu(g) * u)` in f32, then the
+/// quant_emu reference). The device SiLU uses cuTile's approximate division
+/// (as the engine's `nemo_silu_mul`), so a few f16 values may differ by an
+/// ulp from the host; the codes / scales must agree almost everywhere.
+#[test]
+fn silu_mul_quantize_matches_host() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let (rows, inter) = (77usize, 1024usize);
+    let mut r = Rng(42);
+    let gu: Vec<f32> = (0..rows * 2 * inter).map(|i| r.unit() * if i % 31 == 0 { 12.0 } else { 3.0 }).collect();
+    let h16: Vec<f16> = (0..rows * inter)
+        .map(|i| {
+            let (row, j) = (i / inter, i % inter);
+            let g = gu[row * 2 * inter + j];
+            let u = gu[row * 2 * inter + inter + j];
+            f16::from_f32(g / (1.0 + (-g).exp()) * u)
+        })
+        .collect();
+    let gud = up(&s, gu, &[rows, 2 * inter])?;
+    for is in [0.05f32, 0.6786] {
+        let (hc, hs) = host_quant_nvfp4(&h16, is);
+        let cb = up(&s, vec![0xAAu8; rows * inter / 2], &[rows * inter / 2])?;
+        let sb = up(&s, vec![0xAAu8; rows * inter / 16], &[rows * inter / 16])?;
+        dense_fp4::silu_mul_quantize_nvfp4(&ctx, &gud, is, &as_t(&s, &cb, rows, inter / 2), &as_t(&s, &sb, rows, inter / 16))?;
+        let mut dc = Vec::new();
+        for b in host(&s, &cb)? {
+            dc.push(b & 0xF);
+            dc.push(b >> 4);
+        }
+        let ds = host(&s, &sb)?;
+        let (bc, bs) = (count_diff(&dc, &hc), count_diff(&ds, &hs));
+        eprintln!("silu-mul nvfp4 is {is}: code mismatches {bc} / {}, scale mismatches {bs} / {}", hc.len(), hs.len());
+        assert!(bc * 1000 <= hc.len() && bs * 1000 <= hs.len());
+        let ab = up(&s, vec![0u8; rows * inter], &[rows * inter])?;
+        dense_fp4::silu_mul_quantize_fp8(&ctx, &gud, is, &as_t(&s, &ab, rows, inter))?;
+        let want: Vec<u8> = h16.iter().map(|h| fp8_value_host(h.to_f32(), is).0).collect();
+        let b8 = count_diff(&host(&s, &ab)?, &want);
+        eprintln!("silu-mul fp8 is {is}: code mismatches {b8} / {}", want.len());
+        assert!(b8 * 1000 <= want.len());
+    }
+    Ok(())
+}
+
+// ---- Gate 4 at model level (native engine vs the emulated P0 oracle) ----------
+
+mod gate4 {
+    use super::*;
+    use grout::nemotron_decision::engine::Engine;
+    use grout::nemotron_decision::memplan::Chunks;
+    use grout::nemotron_decision::readout::{RefDump, err_rows};
+    use grout::nemotron_decision::weights::{self, ArithMode, LoadOptions};
+
+    const REF: &str = "/home/jason/src/hf_models/nemotron_decision_ref";
+    const MODEL: &str = "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4";
+
+    fn engine() -> Result<Engine> {
+        grout::model::enable_jit_disk_cache();
+        let s = Context::new(0).map_err(|e| anyhow!("{e:?}"))?.new_stream().map_err(|e| anyhow!("{e:?}"))?;
+        let w = Arc::new(weights::load_with(Path::new(MODEL), &s, &LoadOptions { mode: ArithMode::Native, ..Default::default() })?);
+        Engine::for_weights(&s, &w, 4096, Chunks::default(), false)
+    }
+
+    fn tolerances() -> serde_json::Value {
+        let p = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/nemotron_decision/quant_tolerances.json");
+        serde_json::from_str(&std::fs::read_to_string(p).expect("quant_tolerances.json")).unwrap()
+    }
+
+    /// Every projection of layers 0 (FP8) and 20 (NVFP4) through the native
+    /// engine path on the oracle's f16 inputs, vs the emulated oracle's `y`.
+    /// The difference is the f16 rounding of the emulated operands (native
+    /// multiplies exact codes x block scales), ~2-4e-4 rel-L2; the bound is
+    /// 1e-3. (Identical-operand parity, <= 2e-5, is `nvfp4_gemm_real_layer20`
+    /// / `fp8_gemm_real_layer0`.)
+    #[test]
+    #[ignore]
+    fn gate4_projections() -> Result<()> {
+        let mut eng = engine()?;
+        let d = RefDump::open(&Path::new(REF).join("quant_detail/card_pipeline_emulated.safetensors"))?;
+        let mut worst = 0f64;
+        for l in [0usize, 20] {
+            for (module, part) in [
+                ("self_attn.q_proj", "q"),
+                ("self_attn.k_proj", "k"),
+                ("self_attn.v_proj", "v"),
+                ("self_attn.o_proj", "o"),
+                ("mlp.gate_proj", "gate"),
+                ("mlp.up_proj", "up"),
+                ("mlp.down_proj", "down"),
+            ] {
+                let key = format!("model.layers.{l}.{module}");
+                let (x, xs) = d.f32(&format!("{key}.x16"))?;
+                let x16: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+                let (y, _) = eng.project(l, part, &x16)?;
+                let (yw, ys) = d.f32(&format!("{key}.y"))?;
+                let e = err_rows(&y, &yw, ys[1]);
+                println!("native L{l} {part}: [{}x{}] y rel-L2 vs emulated oracle {:.2e}, worst row {:.2e}", xs[0], xs[1], e.rel_rms, e.max_row_rel);
+                worst = worst.max(e.rel_rms);
+            }
+        }
+        assert!(worst <= 1e-3, "worst projection rel-L2 {worst}");
+        Ok(())
+    }
+
+    /// Teacher-forced layers 0, 3, 20, 22, 33 (native engine) vs the
+    /// emulated oracle, within the emulated mode's frozen tolerances.
+    #[test]
+    #[ignore]
+    fn gate4_single_layers() -> Result<()> {
+        let tol = tolerances();
+        let t = &tol["single_layer_teacher_forced"]["emulated"];
+        let (tr, trow) = (t["tol_rel_l2"].as_f64().unwrap(), t["tol_row_rel_max"].as_f64().unwrap());
+        let mut eng = engine()?;
+        for case in ["card_pipeline", "card_example"] {
+            let p = Path::new(REF).join(format!("quant_detail/{case}_emulated.safetensors"));
+            if !p.exists() {
+                continue;
+            }
+            let d = RefDump::open(&p)?;
+            for l in [0usize, 3, 20, 22, 33] {
+                let inp = if l == 0 { "embed_full".to_string() } else { format!("layer_{}_hidden_full", l - 1) };
+                let outk = format!("layer_{l}_hidden_full");
+                if !d.has(&inp) || !d.has(&outk) {
+                    continue;
+                }
+                let (x, _) = d.f32(&inp)?;
+                let got = eng.layer_teacher_forced(l, &x)?;
+                let e = err_rows(&got, &d.f32(&outk)?.0, 4096);
+                let line = format!("native {case} layer {l}: rel-L2 {:.2e} (tol {tr:.1e}) worst row {:.2e} (tol {trow:.1e})", e.rel_rms, e.max_row_rel);
+                println!("{line}");
+                assert!(e.rel_rms <= tr && e.max_row_rel <= trow, "{line}");
+            }
+        }
+        Ok(())
+    }
+}

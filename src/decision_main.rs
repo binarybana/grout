@@ -28,7 +28,7 @@ struct Args {
     /// Longest read in tokens (engine arena size; at most the checkpoint's 131072).
     #[arg(long, env = "GROUT_DECISION_MAX_SEQ", default_value_t = 32768)]
     max_seq: usize,
-    /// Arithmetic mode of the engine: dequant-f16 or emulated.
+    /// Arithmetic mode of the engine: dequant-f16 (default), emulated, or native (W4A4/W8A8 tensor cores, opt-in).
     #[arg(long, env = "GROUT_DECISION_MODE", default_value = "dequant-f16")]
     mode: String,
     /// Serve with the CPU mock executor (no GPU, scripted logits): for API / load testing only.
