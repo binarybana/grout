@@ -1,0 +1,308 @@
+{
+ "source": "vllm/vllm-openai:nemotron-3.5-decision-8b structured_decisions + question_types",
+ "request_fields": [
+  "audio",
+  "cache_salt",
+  "chat_template_kwargs",
+  "images",
+  "instructions",
+  "joint",
+  "model",
+  "priority",
+  "questions",
+  "read_kwargs",
+  "request_id",
+  "state",
+  "videos"
+ ],
+ "answers": [
+  {
+   "name": "choice2",
+   "type": "choice",
+   "criteria": {
+    "billing": "Invoice and payment requests",
+    "operations": "Service issues"
+   },
+   "probs_option_order": [
+    0.25,
+    0.75
+   ],
+   "answer": {
+    "type": "choice",
+    "choice": "operations",
+    "probabilities": {
+     "billing": 0.25,
+     "operations": 0.75
+    },
+    "confidence": 0.75
+   }
+  },
+  {
+   "name": "choice3_tie",
+   "type": "choice",
+   "criteria": {
+    "a": null,
+    "b": "x",
+    "c": "y"
+   },
+   "probs_option_order": [
+    0.4,
+    0.4,
+    0.2
+   ],
+   "answer": {
+    "type": "choice",
+    "choice": "a",
+    "probabilities": {
+     "a": 0.4,
+     "b": 0.4,
+     "c": 0.2
+    },
+    "confidence": 0.4
+   }
+  },
+  {
+   "name": "choice_peaked",
+   "type": "choice",
+   "criteria": {
+    "x": "1",
+    "y": "2",
+    "z": "3",
+    "w": "4"
+   },
+   "probs_option_order": [
+    1e-09,
+    0.999999997,
+    1e-09,
+    1e-09
+   ],
+   "answer": {
+    "type": "choice",
+    "choice": "y",
+    "probabilities": {
+     "x": 1e-09,
+     "y": 0.999999997,
+     "z": 1e-09,
+     "w": 1e-09
+    },
+    "confidence": 0.999999997
+   }
+  },
+  {
+   "name": "noul_default",
+   "type": "noul",
+   "criteria": null,
+   "probs_option_order": [
+    0.125,
+    0.875
+   ],
+   "answer": {
+    "type": "noul",
+    "noul": 0.875,
+    "probabilities": {
+     "yes": 0.875,
+     "no": 0.125
+    },
+    "confidence": 0.875
+   }
+  },
+  {
+   "name": "noul_false",
+   "type": "noul",
+   "criteria": {
+    "true": "urgent",
+    "false": "not urgent"
+   },
+   "probs_option_order": [
+    0.9,
+    0.1
+   ],
+   "answer": {
+    "type": "noul",
+    "noul": 0.1,
+    "probabilities": {
+     "yes": 0.1,
+     "no": 0.9
+    },
+    "confidence": 0.9
+   }
+  },
+  {
+   "name": "noul_half",
+   "type": "noul",
+   "criteria": {},
+   "probs_option_order": [
+    0.5,
+    0.5
+   ],
+   "answer": {
+    "type": "noul",
+    "noul": 0.5,
+    "probabilities": {
+     "yes": 0.5,
+     "no": 0.5
+    },
+    "confidence": 0.5
+   }
+  },
+  {
+   "name": "score3",
+   "type": "score",
+   "criteria": [
+    "low",
+    "medium",
+    "high"
+   ],
+   "probs_option_order": [
+    0.1,
+    0.2,
+    0.7
+   ],
+   "answer": {
+    "type": "score",
+    "score": 1.5999999999999999,
+    "legend": {
+     "0": "low",
+     "1": "medium",
+     "2": "high"
+    },
+    "probabilities": {
+     "0": 0.1,
+     "1": 0.2,
+     "2": 0.7
+    },
+    "confidence": 0.7
+   }
+  },
+  {
+   "name": "score5_tie",
+   "type": "score",
+   "criteria": [
+    "a",
+    "b",
+    "c",
+    "d",
+    "e"
+   ],
+   "probs_option_order": [
+    0.3,
+    0.1,
+    0.3,
+    0.2,
+    0.1
+   ],
+   "answer": {
+    "type": "score",
+    "score": 1.7000000000000002,
+    "legend": {
+     "0": "a",
+     "1": "b",
+     "2": "c",
+     "3": "d",
+     "4": "e"
+    },
+    "probabilities": {
+     "0": 0.3,
+     "1": 0.1,
+     "2": 0.3,
+     "3": 0.2,
+     "4": 0.1
+    },
+    "confidence": 0.3
+   }
+  },
+  {
+   "name": "score2",
+   "type": "score",
+   "criteria": [
+    "no",
+    "yes"
+   ],
+   "probs_option_order": [
+    0.6,
+    0.4
+   ],
+   "answer": {
+    "type": "score",
+    "score": 0.4,
+    "legend": {
+     "0": "no",
+     "1": "yes"
+    },
+    "probabilities": {
+     "0": 0.6,
+     "1": 0.4
+    },
+    "confidence": 0.6
+   }
+  }
+ ],
+ "validation": [
+  {
+   "body": {
+    "state": "s",
+    "questions": {
+     "q": {
+      "type": "noul",
+      "instructions": "i"
+     }
+    }
+   },
+   "valid": true
+  },
+  {
+   "body": {
+    "model": "m",
+    "state": "s",
+    "questions": {
+     "q": {
+      "type": "noul",
+      "instructions": "i"
+     }
+    },
+    "priority": 3
+   },
+   "valid": true
+  },
+  {
+   "body": {
+    "state": "s",
+    "questions": {
+     "q": {
+      "type": "noul",
+      "instructions": "i"
+     }
+    },
+    "bogus": 1
+   },
+   "valid": false,
+   "error_kind": "ValidationError"
+  },
+  {
+   "body": {
+    "questions": {
+     "q": {
+      "type": "noul",
+      "instructions": "i"
+     }
+    }
+   },
+   "valid": false,
+   "error_kind": "ValidationError"
+  },
+  {
+   "body": {
+    "state": "s",
+    "questions": {
+     "q": {
+      "type": "noul",
+      "instructions": "i"
+     }
+    },
+    "joint": "yes"
+   },
+   "valid": false,
+   "error_kind": "ValidationError"
+  }
+ ]
+}

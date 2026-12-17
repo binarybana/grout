@@ -106,3 +106,22 @@ Open:
   native kernels; native W4A4 can only ship opt-in (it carries the emulated mode's drift).
   Reads (dequant, prealloc 128K): 1K 78.6 ms, 8K 0.744 s, 64K 15.4 s, 128K 55.1 s; 128K peak ≈ 20.1 GiB process
   (weights 14.81 + arena 5.11 GiB) — fits.
+
+## Server (agent S, P3)
+- Done: `grout-decision` (`src/decision_main.rs`, `src/nemotron_decision/server/`, `run_decision.sh`), API frozen in
+  `API.md`: `/v1/decisions` + `/api/v1/decisions` (hosted body, transformers answers), `/v1/systemone` (vLLM native
+  schema adapter, vLLM answer shapes; fixture `testdata/nemotron_decision/server/systemone_vllm.json` generated in
+  the vLLM image by `scripts/decision_systemone_fixtures.py`), `/v1/models`, `/health`. Bounded admission (429),
+  queue / request deadlines (503 / 504), read-granularity round-robin, disconnect cancellation, per-request
+  token / attention caps, RAII release. Gate 3 CPU part: `cargo test --release --test nemo_server` (12 tests,
+  ~1.3 s; mutation-checked: removing round-robin or the disconnect guard fails them).
+- Prepare cost (CPU, measured through the mock server, single request, no contention): 1K tokens 12.7 ms, 8K
+  106 ms, 64K 847 ms, 128K 1.75 s (~13 us/token). 90% of it is `Preparer::mark_control_tokens`, which tries all
+  1000 control tokens at every byte (32K-token state: mark 351 ms vs tokenizer encode 24 ms;
+  `cargo test --release --test nemo_server prepare_cost -- --ignored --nocapture`). Fix (prompt.rs, owner P): only
+  try tokens at positions whose byte is a first byte of some control token (index tokens by first byte, keeping
+  longest-first order); every control token starts with `<`, so ordinary text is skipped in O(1) per byte.
+  Preparation overlaps earlier requests' GPU reads (blocking pool, `--prepare-threads 2`) but adds to the latency of
+  a lone request (~14% of an 8K MVP read).
+- Open: wire the GPU executor (`ENGINE ADAPTER` in `decision_main.rs`; draft adapter in agent S's report), then run
+  `tests/nemo_server_e2e.rs` (ignored) and `scripts/decision_bench.py` for the 1K / 8K / 64K latency table.

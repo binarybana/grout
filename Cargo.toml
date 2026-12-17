@@ -15,7 +15,7 @@ exclude = ["oxide-kernels", "simt"]
 libloading = "0.8"
 libc = "0.2"
 anyhow = "1.0.102"
-clap = { version = "4.5.60", features = ["derive"] }
+clap = { version = "4.5.60", features = ["derive", "env"] }
 memmap2 = "0.9.10"
 rand = "0.8.5"
 rayon = "1.11.0"
@@ -60,6 +60,10 @@ path = "src/main.rs"
 [[bin]]
 name = "grout-server"
 path = "src/server_main.rs"
+
+[[bin]]
+name = "grout-decision"
+path = "src/decision_main.rs"
 
 [[bin]]
 name = "grout-download"

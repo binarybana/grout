@@ -17,4 +17,5 @@ pub mod pyjson;
 pub mod quant_emu;
 pub mod readout;
 pub mod rope;
+pub mod server;
 pub mod weights;

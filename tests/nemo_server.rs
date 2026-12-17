@@ -1,0 +1,755 @@
+//! Gate 3 (PLAN_NEMOTRON_DECISION.md Phase 3) with the CPU mock executor: schema / error / usage fixtures,
+//! saturation, aggregate limits, deadlines, disconnect cancellation, fairness, ordering and slot release.
+//! The contract under test is `src/nemotron_decision/API.md`.
+//!
+//! Needs the checkpoint's tokenizer files from `$GROUT_NEMO_MODEL` (default
+//! `/home/jason/src/hf_models/nemotron_decision_8b_nvfp4`; tests skip with a message when missing). No GPU.
+//!
+//! Run: `cargo test --release --test nemo_server`
+
+use grout::nemotron_decision::answer;
+use grout::nemotron_decision::prompt::{PreparedRead, Preparer};
+use grout::nemotron_decision::server::http::{AppState, router};
+use grout::nemotron_decision::server::mock::{MockExecutor, MockOutcome, default_logits};
+use grout::nemotron_decision::server::{self, ServerConfig};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+fn td() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nemotron_decision")
+}
+
+fn preparer() -> Option<Arc<Preparer>> {
+    static P: OnceLock<Option<Arc<Preparer>>> = OnceLock::new();
+    P.get_or_init(|| {
+        let dir = PathBuf::from(
+            std::env::var("GROUT_NEMO_MODEL")
+                .unwrap_or_else(|_| "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4".into()),
+        );
+        if !dir.join("tokenizer.json").exists() {
+            eprintln!("SKIP: no tokenizer.json in {} (set GROUT_NEMO_MODEL)", dir.display());
+            return None;
+        }
+        Some(Arc::new(Preparer::load(&dir).unwrap()))
+    })
+    .clone()
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
+}
+
+struct TestServer {
+    addr: String,
+    state: Arc<AppState>,
+    mock: MockExecutor,
+}
+
+impl TestServer {
+    async fn start(cfg: ServerConfig, mock: MockExecutor) -> Option<Self> {
+        let p = preparer()?;
+        let m = mock.clone();
+        let state = server::start(p, cfg, move || Ok(m)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let app = router(state.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Some(Self { addr, state, mock })
+    }
+
+    async fn post(&self, path: &str, body: &str) -> Resp {
+        http(&self.addr, "POST", path, body).await
+    }
+
+    async fn get(&self, path: &str) -> Resp {
+        http(&self.addr, "GET", path, "").await
+    }
+
+    /// Waits until the scheduler holds nothing (slots, queued requests, pending reads / tokens).
+    async fn wait_idle(&self) {
+        let t0 = Instant::now();
+        loop {
+            let c = self.state.scheduler.stats().counters;
+            if c.active_requests == 0 && c.queued_requests == 0 && c.pending_reads == 0 && c.pending_tokens == 0 {
+                return;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "scheduler not idle: {c:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn reads(&self) -> Vec<grout::nemotron_decision::server::mock::MockRead> {
+        self.mock.log.lock().unwrap().clone()
+    }
+}
+
+#[derive(Debug)]
+struct Resp {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Value,
+    raw: String,
+}
+
+/// Minimal HTTP/1.1 client (Connection: close).
+async fn http(addr: &str, method: &str, path: &str, body: &str) -> Resp {
+    let (addr, method, path, body) = (addr.to_string(), method.to_string(), path.to_string(), body.to_string());
+    tokio::task::spawn_blocking(move || http_blocking(&addr, &method, &path, &body)).await.unwrap()
+}
+
+/// Sends a request and returns the open connection without reading the response (disconnect tests).
+fn send_only(addr: &str, body: &str) -> TcpStream {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let req = format!(
+        "POST /v1/decisions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    s
+}
+
+fn http_blocking(addr: &str, method: &str, path: &str, body: &str) -> Resp {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    s.write_all(body.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.lines();
+    let status: u16 = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let body = serde_json::from_str(rest).unwrap_or(Value::Null);
+    Resp { status, headers, body, raw: rest.to_string() }
+}
+
+fn cfg() -> ServerConfig {
+    ServerConfig::default()
+}
+
+fn noul_request(names: &[String], state: &str) -> Value {
+    let q: serde_json::Map<String, Value> =
+        names.iter().map(|n| (n.clone(), json!({"type": "noul", "instructions": format!("Is {n} true?")}))).collect();
+    json!({"model": server::DEFAULT_MODEL_NAME, "state": state, "questions": q})
+}
+
+fn names(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}{i:03}")).collect()
+}
+
+fn err_msg(r: &Resp) -> &str {
+    r.body["error"]["message"].as_str().unwrap_or_else(|| panic!("no error body: {}", r.raw))
+}
+
+fn assert_err(r: &Resp, status: u16, kind: &str, msg_part: &str) {
+    assert_eq!(r.status, status, "{}", r.raw);
+    assert_eq!(r.body["error"]["type"], kind, "{}", r.raw);
+    assert_eq!(r.body["error"]["code"], status, "{}", r.raw);
+    assert!(err_msg(r).contains(msg_part), "{:?} does not contain {msg_part:?}", err_msg(r));
+}
+
+// ---- schema / usage fixtures -------------------------------------------------------------------------------
+
+/// Every small golden accuracy case through `/v1/decisions` (with `model` added, as hosted clients send it):
+/// usage counts the golden prepared reads, and the answers are `Question.answer` of the mock's logits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn golden_cases_usage_and_answers() {
+    let Some(srv) = TestServer::start(cfg(), MockExecutor::new(32768)).await else { return };
+    let sep = preparer().unwrap().settings.state_end_token_id;
+    let mut n = 0;
+    for entry in std::fs::read_dir(td().join("cases")).unwrap() {
+        let path = entry.unwrap().path();
+        let case = read_json(&path);
+        let name = case["name"].as_str().unwrap();
+        let prepared = td().join("prepared").join(format!("{name}.json"));
+        if case["layout"] != "accuracy" || case.get("generator").is_some() || !prepared.exists() {
+            continue;
+        }
+        let Some(mut req) = case["request"].as_object().cloned() else { continue };
+        let golden = read_json(&prepared);
+        if let Some(err) = golden.get("error").and_then(Value::as_str) {
+            if name == "err_model_field" {
+                // Upstream rejects `model`; the server strips it and checks it against the served names.
+                let r = srv.post("/v1/decisions", &Value::Object(req.clone()).to_string()).await;
+                assert_err(&r, 404, "NotFoundError", "The model `nvidia/x` does not exist. Valid aliases: ");
+                assert_eq!(r.body["error"]["param"], "model");
+                continue;
+            }
+            req.insert("model".into(), json!(server::DEFAULT_MODEL_NAME));
+            let r = srv.post("/v1/decisions", &Value::Object(req).to_string()).await;
+            assert_eq!(r.status, 400, "{name}: {}", r.raw);
+            assert_eq!(err_msg(&r), err, "{name}");
+            assert_eq!(r.body["error"]["type"], "BadRequestError");
+            n += 1;
+            continue;
+        }
+        if req.contains_key("model") {
+            continue;
+        }
+        req.insert("model".into(), json!(server::DEFAULT_MODEL_NAME));
+        let r = srv.post("/api/v1/decisions", &Value::Object(req).to_string()).await;
+        assert_eq!(r.status, 200, "{name}: {}", r.raw);
+        let reads = golden["reads"].as_array().unwrap();
+        let lens: Vec<usize> = reads.iter().map(|r| r["ids"].as_array().unwrap().len()).collect();
+        let total: usize = lens.iter().sum();
+        let u = &r.body["usage"];
+        assert_eq!(u["input_tokens"], total, "{name}");
+        assert_eq!(u["total_tokens"], total, "{name}");
+        assert_eq!(u["output_tokens"], 0);
+        assert_eq!(u["reads"], reads.len());
+        let ids0: Vec<u64> = reads[0]["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        let s = sep.and_then(|s| ids0.iter().position(|&t| t == s as u64)).map_or(0, |i| i + 1);
+        assert_eq!(u["unique_input_tokens"], total - s * (reads.len() - 1), "{name}");
+        assert_eq!(r.body["object"], "decision");
+        assert_eq!(r.body["model"], server::DEFAULT_MODEL_NAME);
+        assert!(r.body["id"].as_str().unwrap().starts_with("decision-"));
+        for k in ["x-grout-queue-ms", "x-grout-service-ms", "x-grout-prepare-ms", "x-grout-total-ms"] {
+            assert!(r.headers.contains_key(k), "{k}");
+        }
+        // Answers: request order, Question.answer of the mock logits of each golden read.
+        let answers = r.body["answers"].as_object().unwrap();
+        let qnames: Vec<&str> = case["request"]["questions"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(answers.keys().map(String::as_str).collect::<Vec<_>>(), qnames, "{name}");
+        for (read, (qname, got)) in reads.iter().zip(answers) {
+            let pq = &read["questions"][0];
+            let n_opt = pq["label_ids"].as_array().unwrap().len();
+            let len = read["ids"].as_array().unwrap().len();
+            let logits: Vec<f32> = (0..n_opt).map(|j| -(j as f32) * 0.5 + (len % 7) as f32 * 0.1).collect();
+            let kind = grout::nemotron_decision::prompt::QuestionType::parse(pq["type"].as_str().unwrap()).unwrap();
+            let opts: Vec<String> = pq["options"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().into()).collect();
+            let desc: Vec<Value> = pq["descriptions"].as_array().unwrap().clone();
+            let p: Vec<f64> = answer::option_probabilities(&logits, 1.0).into_iter().map(f64::from).collect();
+            let want = answer::answer_from_probabilities(kind, &opts, &desc, &p).to_transformers_json();
+            assert_eq!(&want, got, "{name}/{qname}");
+            // Key order is part of the contract (transformers dict order).
+            let keys: Vec<&String> = got.as_object().unwrap().keys().collect();
+            let want_keys: Vec<&String> = want.as_object().unwrap().keys().collect();
+            assert_eq!(keys, want_keys);
+        }
+        n += 1;
+    }
+    assert!(n >= 40, "only {n} cases ran");
+    srv.wait_idle().await;
+}
+
+/// The model-card pipeline example end to end, with fixed logits per question (exact transformers answers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decisions_response_fixture() {
+    let mut mock = MockExecutor::new(32768);
+    let table: HashMap<&str, Vec<f32>> =
+        [("team", vec![0.0, 2.0]), ("urgent", vec![-1.0, 1.0]), ("severity", vec![0.5, 1.0, 3.0])].into();
+    let table: HashMap<String, Vec<f32>> = table.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    mock.logits = Arc::new(move |r: &PreparedRead| {
+        r.questions.iter().map(|q| table.get(&q.name).cloned().unwrap_or_else(|| default_logits(r).remove(0))).collect()
+    });
+    let Some(srv) = TestServer::start(cfg(), mock).await else { return };
+    let case = read_json(&td().join("cases/card_pipeline.json"));
+    let mut req = case["request"].clone();
+    req["model"] = json!("nemotron_decision_8b_nvfp4x");
+    let r = srv.post("/v1/decisions", &req.to_string()).await;
+    assert_err(&r, 404, "NotFoundError", "nemotron_decision_8b_nvfp4x");
+    req["model"] = json!(server::DEFAULT_MODEL_NAME);
+    let r = srv.post("/v1/decisions", &req.to_string()).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let p = |l: &[f32]| -> Vec<f64> { answer::option_probabilities(l, 1.0).into_iter().map(f64::from).collect() };
+    let pt = p(&[0.0, 2.0]);
+    let a = &r.body["answers"];
+    assert_eq!(a["team"]["type"], "choice");
+    assert_eq!(a["team"]["choice"], "operations");
+    assert!((a["team"]["confidence"].as_f64().unwrap() - (pt[1] - 0.5) / 0.5).abs() < 1e-12);
+    assert_eq!(a["team"]["probabilities"]["billing"].as_f64().unwrap(), pt[0]);
+    let pu = p(&[-1.0, 1.0]);
+    assert_eq!(a["urgent"], json!({"type": "noul", "noul": pu[1]}));
+    let ps = p(&[0.5, 1.0, 3.0]);
+    assert_eq!(a["severity"]["score"].as_f64().unwrap(), answer::py_sum([ps[1], 2.0 * ps[2]]));
+    assert_eq!(a["severity"]["legend"], case["request"]["questions"]["severity"]["criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (i.to_string(), v.clone()))
+        .collect::<serde_json::Map<String, Value>>()
+        .into_iter()
+        .collect::<Value>());
+    srv.wait_idle().await;
+}
+
+/// `/v1/systemone` answers match vLLM's `QuestionType.answer` (fixture generated in the vLLM image).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn systemone_vllm_fixture() {
+    let fx = read_json(&td().join("server/systemone_vllm.json"));
+    let cases = fx["answers"].as_array().unwrap().clone();
+    let mut table: HashMap<String, Vec<f32>> = HashMap::new();
+    for c in &cases {
+        let probs: Vec<f32> =
+            c["probs_option_order"].as_array().unwrap().iter().map(|v| (v.as_f64().unwrap() as f32).ln()).collect();
+        table.insert(c["name"].as_str().unwrap().into(), probs);
+    }
+    let mut mock = MockExecutor::new(32768);
+    mock.logits = Arc::new(move |r: &PreparedRead| r.questions.iter().map(|q| table[&q.name].clone()).collect());
+    let Some(srv) = TestServer::start(cfg(), mock).await else { return };
+    let mut questions = serde_json::Map::new();
+    for c in &cases {
+        let mut q = json!({"type": c["type"], "instructions": "instructions"});
+        if !c["criteria"].is_null() {
+            q["criteria"] = c["criteria"].clone();
+        }
+        questions.insert(c["name"].as_str().unwrap().into(), q);
+    }
+    let body = json!({"model": server::DEFAULT_MODEL_NAME, "state": {"ticket": "x"}, "questions": questions,
+                      "request_id": "abc", "priority": 5, "cache_salt": "salt", "joint": false,
+                      "read_kwargs": {"decision_attention_layout": "state_sees_own_question"}, "images": [],
+                      "instructions": null, "chat_template_kwargs": {}});
+    let r = srv.post("/v1/systemone", &body.to_string()).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(r.body["id"], "decision-abc");
+    assert_eq!(r.body["object"], "structured_decision");
+    assert_eq!(r.body["joint"], Value::Null);
+    let keys: Vec<&String> = r.body.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["id", "object", "created", "model", "answers", "usage", "diagnostics", "joint"]);
+    let u = r.body["usage"].as_object().unwrap();
+    assert_eq!(u.keys().collect::<Vec<_>>(), ["input_tokens", "output_tokens"]);
+    for c in &cases {
+        let name = c["name"].as_str().unwrap();
+        let got = &r.body["answers"][name];
+        let want = &c["answer"];
+        let gk: Vec<&String> = got.as_object().unwrap().keys().collect();
+        let wk: Vec<&String> = want.as_object().unwrap().keys().collect();
+        assert_eq!(gk, wk, "{name}: key order");
+        close_json(got, want, 1e-6, name);
+        assert_eq!(r.body["diagnostics"][name], json!({"label_mass": 1.0, "argmax_is_label": true}));
+    }
+    srv.wait_idle().await;
+}
+
+fn close_json(got: &Value, want: &Value, tol: f64, ctx: &str) {
+    match (got, want) {
+        (Value::Number(a), Value::Number(b)) => {
+            let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+            assert!((a - b).abs() <= tol, "{ctx}: {a} vs {b}");
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            assert_eq!(a.len(), b.len(), "{ctx}");
+            for (k, v) in b {
+                close_json(&a[k], v, tol, &format!("{ctx}.{k}"));
+            }
+        }
+        _ => assert_eq!(got, want, "{ctx}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn envelope_errors() {
+    let mut c = cfg();
+    c.limits.max_body_bytes = 4096;
+    let Some(srv) = TestServer::start(c, MockExecutor::new(32768)).await else { return };
+    let ok_q = json!({"q": {"type": "noul", "instructions": "?"}});
+    let r = srv.post("/v1/decisions", "{not json").await;
+    assert_err(&r, 400, "BadRequestError", "invalid JSON body");
+    let r = srv.post("/v1/decisions", "[1, 2]").await;
+    assert_err(&r, 400, "BadRequestError", "must be a JSON object");
+    let r = srv.post("/v1/decisions", &json!({"model": 3, "state": "x", "questions": ok_q}).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "model must be a string");
+    // Python int range: serde_json would silently make this a float.
+    let r = srv.post("/v1/decisions", r#"{"state": 123456789012345678901234567890, "questions": {"q": {"type": "noul", "instructions": "?"}}}"#).await;
+    assert_eq!(r.status, 400, "{}", r.raw);
+    let r = srv
+        .post("/v1/decisions", &json!({"model": "", "input": "x", "questions": [{"type": "predicate", "instructions": "?"}]}).to_string())
+        .await;
+    assert_err(&r, 400, "BadRequestError", "OpenAI Decisions");
+    let r = srv.post("/v1/decisions", &json!({"state": "x", "questions": ok_q, "joint": false}).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "Unsupported request fields: ['joint']; this checkpoint accepts text decisions");
+    let big = json!({"state": "x".repeat(5000), "questions": ok_q}).to_string();
+    let r = srv.post("/v1/decisions", &big).await;
+    assert_err(&r, 413, "PayloadTooLargeError", "max_body_bytes=4096");
+    // systemone envelope.
+    let so = |extra: Value| {
+        let mut b = json!({"state": "x", "questions": ok_q});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b.to_string()
+    };
+    for (extra, part) in [
+        (json!({"joint": true}), "joint: this model reads each question on its own"),
+        (json!({"joint": 1}), "joint must be a boolean"),
+        (json!({"instructions": "be brief"}), "takes no instructions or chat_template_kwargs"),
+        (json!({"chat_template_kwargs": {"a": 1}}), "takes no instructions or chat_template_kwargs"),
+        (json!({"images": ["http://x/y.png"]}), "this model does not take image inputs"),
+        (json!({"audio": ["a"]}), "this model does not take audio inputs"),
+        (json!({"read_kwargs": {"decision_attention_layout": "state_sees_no_questions"}}), "does not run packed reads"),
+        (json!({"read_kwargs": {"decision_attention_layout": "x"}}), "not 'x'"),
+        (json!({"read_kwargs": {"foo": 1}}), "this model takes decision_attention_layout, not ['foo']"),
+        (json!({"bogus": 1}), "Unsupported request fields: ['bogus']"),
+        (json!({"request_id": 5}), "request_id must be a string"),
+        (json!({"priority": "high"}), "priority must be an integer"),
+    ] {
+        let r = srv.post("/v1/systemone", &so(extra.clone())).await;
+        assert_err(&r, 400, "BadRequestError", part);
+    }
+    let r = srv.post("/v1/systemone", &json!({"questions": ok_q}).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "state is required");
+    let r = srv.post("/v1/systemone", &json!({"state": 1, "questions": {}}).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "questions: needs at least one question");
+    let r = srv.post("/v1/systemone", &json!({"state": 1, "questions": []}).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "questions must be an object");
+    // Upstream question errors keep upstream's text on systemone too.
+    let r = srv.post("/v1/systemone", &json!({"state": 1, "questions": {"q": {"type": "maybe", "instructions": 1}}}).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "q: type must be choice, noul, or score, and instructions is required");
+    // models / health.
+    let r = srv.get("/v1/models").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body["data"][0]["id"], server::DEFAULT_MODEL_NAME);
+    assert_eq!(r.body["data"][0]["max_model_len"], 32768);
+    let r = srv.get("/health").await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body["status"], "ok");
+    assert_eq!(srv.mock.prewarm_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(srv.reads().is_empty(), "no read may run for rejected requests");
+    srv.wait_idle().await;
+}
+
+// ---- limits -------------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_limits() {
+    let mut c = cfg();
+    c.limits.max_request_tokens = 2000;
+    c.limits.max_request_attention = 300u128 * 300 * 4;
+    c.limits.max_questions = 8;
+    let Some(srv) = TestServer::start(c, MockExecutor::new(1024)).await else { return };
+    // Per-read limit: the executor's max_seq (1024) clamps max_read_tokens.
+    let long = noul_request(&names("q", 1), &"word ".repeat(1500));
+    let r = srv.post("/v1/decisions", &long.to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "tokens exceed max_input_tokens=1024 of this server; input is not truncated");
+    assert!(err_msg(&r).starts_with("q000: "), "{}", err_msg(&r));
+    // Question count limit below the checkpoint's 512 uses upstream's text.
+    let r = srv.post("/v1/decisions", &noul_request(&names("q", 9), "s").to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "questions must contain 1–8 named questions");
+    // Aggregate tokens: 8 reads of ~300 tokens > 2000.
+    let st = "alpha ".repeat(180);
+    let r = srv.post("/v1/decisions", &noul_request(&names("q", 8), &st).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "more than max_request_tokens=2000");
+    // Attention cost: 5 reads of ~300 tokens: Σ len² > 4·300² but Σ len < 2000.
+    let r = srv.post("/v1/decisions", &noul_request(&names("q", 5), &st).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "more than max_request_attention=360000");
+    // The early probe (state >= 4 KiB, >= 2 questions) rejects with "at least" before full preparation.
+    let big = "omega ".repeat(800); // ~4.8 KB serialized, ~800 tokens, fits one read
+    let r = srv.post("/v1/decisions", &noul_request(&names("q", 3), &big).to_string()).await;
+    assert_err(&r, 400, "BadRequestError", "request needs at least");
+    // Within limits.
+    let r = srv.post("/v1/decisions", &noul_request(&names("q", 2), "short").to_string()).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    assert_eq!(srv.reads().len(), 2, "rejected requests must not reach the executor");
+    srv.wait_idle().await;
+}
+
+// ---- saturation ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saturation_429_and_recovery() {
+    let mut c = cfg();
+    c.sched.max_active_requests = 2;
+    c.sched.max_pending_reads = 6;
+    let Some(srv) = TestServer::start(c, MockExecutor::new(4096).with_delay(Duration::from_millis(150))).await else {
+        return;
+    };
+    let srv = Arc::new(srv);
+    // More reads than the pending-read budget can ever hold -> 429 without queueing.
+    let r = srv.post("/v1/decisions", &noul_request(&names("big", 7), "s").to_string()).await;
+    assert_err(&r, 429, "TooManyRequestsError", "max_pending_reads=6");
+    assert_eq!(r.headers.get("retry-after").map(String::as_str), Some("1"));
+    // Two requests occupy both active slots; a third is refused immediately.
+    let mut hs = Vec::new();
+    for p in ["a", "b"] {
+        let s = srv.clone();
+        let body = noul_request(&names(p, 3), "s").to_string();
+        hs.push(tokio::spawn(async move { s.post("/v1/decisions", &body).await }));
+    }
+    let t0 = Instant::now();
+    loop {
+        if srv.state.scheduler.stats().counters.queued_requests == 2 {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let t = Instant::now();
+    let r = srv.post("/v1/decisions", &noul_request(&names("c", 1), "s").to_string()).await;
+    assert_err(&r, 429, "TooManyRequestsError", "max_active_requests=2");
+    assert!(t.elapsed() < Duration::from_millis(100), "a full server must reject at once");
+    for h in hs {
+        assert_eq!(h.await.unwrap().status, 200);
+    }
+    srv.wait_idle().await;
+    // Capacity is back.
+    let r = srv.post("/v1/decisions", &noul_request(&names("c", 1), "s").to_string()).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let st = srv.state.scheduler.stats();
+    assert_eq!(st.totals.rejected_full, 2);
+    srv.wait_idle().await;
+}
+
+// ---- deadlines ----------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_deadline_504() {
+    let mut c = cfg();
+    c.limits.request_timeout = Duration::from_millis(500);
+    let mut mock = MockExecutor::new(4096).with_delay(Duration::from_millis(200));
+    mock.layers = 10;
+    let Some(srv) = TestServer::start(c, mock).await else { return };
+    let t = Instant::now();
+    let r = srv.post("/v1/decisions", &noul_request(&names("d", 6), "s").to_string()).await;
+    assert_err(&r, 504, "GatewayTimeoutError", "request_timeout");
+    assert!(t.elapsed() < Duration::from_millis(800), "deadline must stop the request mid-read: {:?}", t.elapsed());
+    srv.wait_idle().await;
+    let reads = srv.reads();
+    assert_eq!(reads.iter().filter(|r| r.outcome == MockOutcome::Done).count(), 2);
+    let last = reads.last().unwrap();
+    assert_eq!(last.outcome, MockOutcome::Cancelled, "the third read stops between layers");
+    assert!(last.layers_run < 10);
+    srv.wait_idle().await;
+    assert_eq!(srv.state.scheduler.stats().totals.request_timeouts, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_deadline_503() {
+    let mut c = cfg();
+    c.sched.queue_timeout = Duration::from_millis(150);
+    let mut mock = MockExecutor::new(4096).with_delay(Duration::from_millis(1000));
+    mock.layers = 1; // a short read: not interruptible once started
+    let Some(srv) = TestServer::start(c, mock).await else { return };
+    let srv = Arc::new(srv);
+    let s = srv.clone();
+    let first = tokio::spawn(async move { s.post("/v1/decisions", &noul_request(&names("first", 1), "s").to_string()).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t = Instant::now();
+    let r = srv.post("/v1/decisions", &noul_request(&names("second", 2), "s").to_string()).await;
+    assert_err(&r, 503, "ServiceUnavailableError", "queue_timeout");
+    assert_eq!(r.headers.get("retry-after").map(String::as_str), Some("1"));
+    // Answered at the queue deadline, not when the busy worker gets to it.
+    assert!(t.elapsed() < Duration::from_millis(600), "queue timeout answered late: {:?}", t.elapsed());
+    assert_eq!(first.await.unwrap().status, 200);
+    srv.wait_idle().await;
+    assert!(srv.reads().iter().all(|r| r.question.starts_with("first")), "the timed-out request never ran");
+    assert_eq!(srv.state.scheduler.stats().totals.queue_timeouts, 1);
+}
+
+/// The request deadline is answered on time even while the worker runs an uninterruptible read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_deadline_while_worker_busy() {
+    let mut c = cfg();
+    c.limits.request_timeout = Duration::from_millis(300);
+    let mut mock = MockExecutor::new(4096).with_delay(Duration::from_millis(1000));
+    mock.layers = 1;
+    let Some(srv) = TestServer::start(c, mock).await else { return };
+    let t = Instant::now();
+    let r = srv.post("/v1/decisions", &noul_request(&names("slow", 2), "s").to_string()).await;
+    assert_err(&r, 504, "GatewayTimeoutError", "request_timeout");
+    assert!(t.elapsed() < Duration::from_millis(700), "{:?}", t.elapsed());
+    srv.wait_idle().await;
+    let reads = srv.reads();
+    assert_eq!(reads.len(), 1, "the second read never starts");
+    assert_eq!(srv.state.scheduler.stats().totals.request_timeouts, 1);
+}
+
+// ---- disconnect ---------------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disconnect_cancels_remaining_reads() {
+    let mut mock = MockExecutor::new(4096).with_delay(Duration::from_millis(200));
+    mock.layers = 20;
+    let Some(srv) = TestServer::start(cfg(), mock).await else { return };
+    let body = noul_request(&names("gone", 10), "s").to_string();
+    let s = send_only(&srv.addr, &body);
+    tokio::time::sleep(Duration::from_millis(300)).await; // inside the second read
+    drop(s);
+    srv.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let reads = srv.reads();
+    let done = reads.iter().filter(|r| r.outcome == MockOutcome::Done).count();
+    assert!(done <= 2, "reads kept running after the disconnect: {done} done");
+    assert_eq!(reads.last().unwrap().outcome, MockOutcome::Cancelled, "the running read stops between layers");
+    assert!(reads.len() < 10);
+    assert_eq!(srv.state.scheduler.stats().totals.cancelled, 1);
+    // The worker is free for the next client.
+    let r = srv.post("/v1/decisions", &noul_request(&names("next", 1), "s").to_string()).await;
+    assert_eq!(r.status, 200);
+    srv.wait_idle().await;
+}
+
+// ---- fairness and ordering ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round_robin_fairness_and_ordering() {
+    let mut mock = MockExecutor::new(4096).with_delay(Duration::from_millis(40));
+    // Logits encode the question: option 1 wins for names ending in an odd digit.
+    mock.logits = Arc::new(|r: &PreparedRead| {
+        r.questions
+            .iter()
+            .map(|q| {
+                let odd = q.name.as_bytes().last().unwrap() % 2 == 1;
+                if odd { vec![0.0, 3.0] } else { vec![3.0, 0.0] }
+            })
+            .collect()
+    });
+    let Some(srv) = TestServer::start(cfg(), mock).await else { return };
+    let srv = Arc::new(srv);
+    let s = srv.clone();
+    let long_names = names("long", 16);
+    let ln = long_names.clone();
+    let long = tokio::spawn(async move {
+        let t = Instant::now();
+        let r = s.post("/v1/decisions", &noul_request(&ln, "s").to_string()).await;
+        (r, t.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let t = Instant::now();
+    let short = srv.post("/v1/decisions", &noul_request(&names("short", 1), "s").to_string()).await;
+    let short_wall = t.elapsed();
+    assert_eq!(short.status, 200, "{}", short.raw);
+    let (long_r, long_wall) = long.await.unwrap();
+    assert_eq!(long_r.status, 200);
+    // The short request waits for at most the read in flight plus one more, not the 16-read request.
+    assert!(short_wall < Duration::from_millis(200), "short request starved: {short_wall:?}");
+    assert!(long_wall > short_wall + Duration::from_millis(300));
+    let first_wait: f64 = short.headers["x-grout-first-wait-ms"].parse().unwrap();
+    assert!(first_wait < 100.0, "first wait {first_wait} ms");
+    let order: Vec<String> = srv.reads().into_iter().map(|r| r.question).collect();
+    let pos_short = order.iter().position(|q| q == "short000").unwrap();
+    assert!(pos_short <= 3, "short read ran at position {pos_short}: {order:?}");
+    // Response ordering and answer mapping survive the interleaving.
+    let a = long_r.body["answers"].as_object().unwrap();
+    assert_eq!(a.keys().cloned().collect::<Vec<_>>(), long_names);
+    for (k, v) in a {
+        let odd = k.as_bytes().last().unwrap() % 2 == 1;
+        assert_eq!(v["noul"].as_f64().unwrap() > 0.5, odd, "{k}: {v}");
+    }
+    srv.wait_idle().await;
+}
+
+// ---- failures release everything ----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn engine_errors_release_slots() {
+    let mut mock = MockExecutor::new(4096);
+    mock.fail_on = Some("bad001".into());
+    mock.panic_on = Some("boom000".into());
+    let Some(srv) = TestServer::start(cfg(), mock).await else { return };
+    let r = srv.post("/v1/decisions", &noul_request(&names("bad", 3), "s").to_string()).await;
+    assert_err(&r, 500, "InternalServerError", "mock failure on bad001");
+    srv.wait_idle().await;
+    let r = srv.post("/v1/systemone", &noul_request(&names("boom", 2), "s").to_string()).await;
+    assert_err(&r, 500, "InternalServerError", "executor panicked: mock panic on boom000");
+    srv.wait_idle().await;
+    // The read after the failing one was skipped; the worker survives the panic.
+    let names_run: Vec<String> = srv.reads().into_iter().map(|r| r.question).collect();
+    assert_eq!(names_run, ["bad000", "bad001", "boom000"]);
+    let r = srv.post("/v1/decisions", &noul_request(&names("ok", 2), "s").to_string()).await;
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let h = srv.get("/health").await;
+    assert_eq!(h.status, 200);
+    assert_eq!(h.body["scheduler"]["totals"]["engine_errors"], 2);
+    assert_eq!(h.body["scheduler"]["counters"]["active_requests"], 0);
+    assert_eq!(h.body["scheduler"]["counters"]["pending_tokens"], 0);
+    srv.wait_idle().await;
+}
+
+/// Many concurrent requests with mixed outcomes: every slot and pending token comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_mix_releases_memory() {
+    let mut c = cfg();
+    c.sched.max_active_requests = 16;
+    c.limits.request_timeout = Duration::from_millis(400);
+    let Some(srv) = TestServer::start(c, MockExecutor::new(4096).with_delay(Duration::from_millis(5))).await else {
+        return;
+    };
+    let srv = Arc::new(srv);
+    let mut hs = Vec::new();
+    for i in 0..40 {
+        let s = srv.clone();
+        hs.push(tokio::spawn(async move {
+            let body = match i % 4 {
+                0 => noul_request(&names(&format!("r{i}_"), 3), "state").to_string(),
+                1 => "{broken".to_string(),
+                2 => noul_request(&names(&format!("r{i}_"), 1), "s").to_string(),
+                _ => noul_request(&names(&format!("r{i}_"), 30), "long").to_string(),
+            };
+            if i % 10 == 9 {
+                // Disconnect mid-request.
+                let st = send_only(&s.addr, &body);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(st);
+                return 0;
+            }
+            s.post("/v1/decisions", &body).await.status
+        }));
+    }
+    let mut statuses = Vec::new();
+    for h in hs {
+        statuses.push(h.await.unwrap());
+    }
+    assert!(statuses.iter().all(|s| [0, 200, 400, 429, 504].contains(s)), "{statuses:?}");
+    assert!(statuses.contains(&200));
+    srv.wait_idle().await;
+    let st = srv.state.scheduler.stats();
+    assert!(st.worker_alive);
+    eprintln!("{st:?}");
+}
+
+/// Measurement, not a gate: where request preparation time goes at long states (CPU).
+/// `cargo test --release --test nemo_server prepare_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "measurement"]
+fn prepare_cost_breakdown() {
+    let Some(p) = preparer() else { return };
+    let words = "the service report customer said that order was late and team will check status again today ";
+    for reps in [500usize, 4000, 32000] {
+        let text = words.repeat(reps / 16 + 1);
+        let content = format!("{{\"state\": {}", grout::nemotron_decision::pyjson::dumps(&json!(text)));
+        let t = Instant::now();
+        let ids = p.encode(&text).unwrap();
+        let enc = t.elapsed();
+        let t = Instant::now();
+        let marked = p.mark_control_tokens(&content);
+        let mark = t.elapsed();
+        let t = Instant::now();
+        let _ = p.encode_without_added_tokens(&text).unwrap();
+        let enc_raw = t.elapsed();
+        let t = Instant::now();
+        let r = p.render_tokens(&content, "state").unwrap();
+        let render = t.elapsed();
+        let req = json!({"state": text, "questions": {"q": {"type": "noul", "instructions": "?"}}});
+        let t = Instant::now();
+        let reads = p.prepare(&req, None).unwrap();
+        let prep = t.elapsed();
+        eprintln!(
+            "{} tokens ({} bytes): encode {:.1} ms, encode w/o added {:.1} ms, mark_control_tokens {:.1} ms ({} bytes), \
+             render_tokens {:.1} ms ({} ids), prepare {:.1} ms ({} ids)",
+            ids.len(),
+            text.len(),
+            enc.as_secs_f64() * 1e3,
+            enc_raw.as_secs_f64() * 1e3,
+            mark.as_secs_f64() * 1e3,
+            marked.len(),
+            render.as_secs_f64() * 1e3,
+            r.len(),
+            prep.as_secs_f64() * 1e3,
+            reads[0].ids.len()
+        );
+    }
+}
