@@ -452,8 +452,16 @@ impl Preparer {
         let mut out = String::with_capacity(s.len() + 16);
         let mut i = 0;
         let b = s.as_bytes();
+        // Only bytes that start some control token can begin a match (all of them start with `<` or `[`);
+        // skip the token scan elsewhere. Same first-match-in-list-order semantics as before.
+        let mut first = [false; 256];
+        for t in &self.control_tokens {
+            if let Some(&f) = t.as_bytes().first() {
+                first[f as usize] = true;
+            }
+        }
         'outer: while i < s.len() {
-            if s.is_char_boundary(i) {
+            if first[b[i] as usize] && s.is_char_boundary(i) {
                 for t in &self.control_tokens {
                     if b[i..].starts_with(t.as_bytes()) {
                         out.push(CONTROL_TOKEN_START);
