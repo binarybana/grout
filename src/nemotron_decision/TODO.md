@@ -93,3 +93,16 @@ Open:
   the cuBLAS-linear bound (~72 ms), at 128K attention dominates (~45 s of 55 s).
 - JIT warm-up: fmha variants per `kv_len` divisibility class and EVEN_K (P3 prewarm).
 - Packed layouts (P5) and per-token position ids are not implemented (`run_prepared` rejects masks).
+
+## Orchestrator checkpoint log
+
+- **CHECKPOINT 0 (user, 2026-12-16):** all PLAN §2 recommendations approved; unattended run, orchestrator decides later
+  checkpoints from gate data.
+- **CHECKPOINT A (orchestrator, 2026-12-17): ship dequant-f16 (W4A16/W8A16 + cuBLAS f32-acc) as the default mode.**
+  Both Gate 1a and 1b pass for both modes. Reasons: dequant-f16 is closer to BF16 (KL mean 1.16e-2 vs 1.46e-2,
+  top-1 100% vs 98.3% on 59 accuracy reads; Q's 99-question set 0.0092/99% vs 0.0120/96%), closer to NVIDIA's own
+  vLLM serving (KL 0.0081 vs 0.0120), tightly testable (same-mode KL 3e-7 vs a chaotic W4A4 mode whose legal variants
+  differ by KL 0.011), and ~4-7% faster than emulated. Emulated stays as an opt-in mode and the reference for P4
+  native kernels; native W4A4 can only ship opt-in (it carries the emulated mode's drift).
+  Reads (dequant, prealloc 128K): 1K 78.6 ms, 8K 0.744 s, 64K 15.4 s, 128K 55.1 s; 128K peak ≈ 20.1 GiB process
+  (weights 14.81 + arena 5.11 GiB) — fits.
