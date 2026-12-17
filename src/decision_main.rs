@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use grout::nemotron_decision::prompt::Preparer;
+use grout::nemotron_decision::prompt::{MAX_POSITIONS, Preparer};
 use grout::nemotron_decision::server::engine_exec::{EngineExecConfig, EngineExecutor};
 use grout::nemotron_decision::server::{self, Limits, SchedulerConfig, ServerConfig, mock::MockExecutor};
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ struct Args {
     /// checkpoint directory name.
     #[arg(long = "served-model-name", env = "GROUT_DECISION_SERVED_MODEL_NAME", value_delimiter = ',')]
     served_model_name: Vec<String>,
-    /// Longest read in tokens (engine arena size; at most the checkpoint's 131072).
+    /// Longest read in tokens (engine arena size; clamped to the checkpoint's maximum, 131072).
     #[arg(long, env = "GROUT_DECISION_MAX_SEQ", default_value_t = 32768)]
     max_seq: usize,
     /// Arithmetic mode of the engine: dequant-f16 (default), emulated, or native (W4A4/W8A8 tensor cores, opt-in).
@@ -50,8 +50,10 @@ struct Args {
     /// Sum over reads of len² per request (tokens²).
     #[arg(long, env = "GROUT_DECISION_MAX_REQUEST_ATTENTION", default_value_t = Limits::default().max_request_attention)]
     max_request_attention: u128,
+    /// End-to-end deadline per request in seconds, from arrival (body read, preparation, queue, reads).
     #[arg(long, env = "GROUT_DECISION_REQUEST_TIMEOUT_S", default_value_t = Limits::default().request_timeout.as_secs_f64())]
     request_timeout_s: f64,
+    /// Longest wait in seconds from submission to the start of a request's first read (503 after).
     #[arg(long, env = "GROUT_DECISION_QUEUE_TIMEOUT_S", default_value_t = SchedulerConfig::default().queue_timeout.as_secs_f64())]
     queue_timeout_s: f64,
     #[arg(long, env = "GROUT_DECISION_MAX_ACTIVE_REQUESTS", default_value_t = SchedulerConfig::default().max_active_requests)]
@@ -71,8 +73,47 @@ fn main() -> Result<()> {
     rt.block_on(run(args))
 }
 
+/// A timeout flag as a `Duration`: finite, > 0 and representable (`Duration::from_secs_f64` panics otherwise).
+fn timeout_arg(flag: &str, secs: f64) -> Result<Duration> {
+    anyhow::ensure!(secs.is_finite() && secs > 0.0, "{flag} must be a finite number of seconds > 0 (got {secs:?})");
+    Duration::try_from_secs_f64(secs).map_err(|e| anyhow::anyhow!("{flag} {secs:?}: {e}"))
+}
+
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM (systemd, Docker, Kubernetes stop).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                eprintln!("grout-decision: cannot listen for SIGTERM ({e}); Ctrl-C only");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+    eprintln!("grout-decision: shutting down (finishing requests in flight)");
+}
+
 async fn run(args: Args) -> Result<()> {
+    let request_timeout = timeout_arg("--request-timeout-s", args.request_timeout_s)?;
+    let queue_timeout = timeout_arg("--queue-timeout-s", args.queue_timeout_s)?;
+    anyhow::ensure!(args.max_seq >= 2, "--max-seq must be at least 2 (got {})", args.max_seq);
     let preparer = Arc::new(Preparer::load(&args.model).with_context(|| format!("loading {}", args.model.display()))?);
+    // The engine arena is sized for max_seq: never larger than the longest read the checkpoint accepts (the same
+    // bound server::start applies to max_read_tokens).
+    let ckpt_max = preparer.settings.max_input_tokens.min(MAX_POSITIONS);
+    let max_seq = args.max_seq.min(ckpt_max);
+    if max_seq < args.max_seq {
+        eprintln!("grout-decision: --max-seq {} clamped to the checkpoint maximum {ckpt_max}", args.max_seq);
+    }
     let mut models = args.served_model_name.clone();
     if models.is_empty() {
         models.push(server::DEFAULT_MODEL_NAME.into());
@@ -84,16 +125,16 @@ async fn run(args: Args) -> Result<()> {
         limits: Limits {
             max_body_bytes: args.max_body_bytes,
             max_questions: args.max_questions,
-            max_read_tokens: args.max_seq,
+            max_read_tokens: max_seq,
             max_request_tokens: args.max_request_tokens,
             max_request_attention: args.max_request_attention,
-            request_timeout: Duration::from_secs_f64(args.request_timeout_s),
+            request_timeout,
         },
         sched: SchedulerConfig {
             max_active_requests: args.max_active_requests,
             max_pending_reads: args.max_pending_reads,
             max_pending_tokens: args.max_pending_tokens,
-            queue_timeout: Duration::from_secs_f64(args.queue_timeout_s),
+            queue_timeout,
         },
         models,
         prepare_threads: args.prepare_threads,
@@ -101,7 +142,7 @@ async fn run(args: Args) -> Result<()> {
     eprintln!("grout-decision: {cfg:?}");
     let t0 = std::time::Instant::now();
     let state = if args.mock {
-        let mut m = MockExecutor::new(args.max_seq);
+        let mut m = MockExecutor::new(max_seq);
         m.read_delay = Duration::from_millis(args.mock_read_ms);
         m.per_token = Duration::from_micros(args.mock_token_us);
         eprintln!("grout-decision: MOCK executor (no model; scripted logits)");
@@ -110,9 +151,9 @@ async fn run(args: Args) -> Result<()> {
         // ENGINE ADAPTER: the GPU engine, built and prewarmed on the worker thread.
         let ecfg = EngineExecConfig {
             model: args.model.clone(),
-            max_seq: args.max_seq,
+            max_seq,
             mode: EngineExecConfig::parse_mode(&args.mode)?,
-            prewarm_lengths: EngineExecConfig::default_prewarm(args.max_seq),
+            prewarm_reads: EngineExecConfig::prewarm_reads(&preparer, max_seq)?,
         };
         server::start(preparer, cfg, move || EngineExecutor::load(&ecfg))?
     };
@@ -121,11 +162,11 @@ async fn run(args: Args) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await.with_context(|| format!("failed to bind {addr}"))?;
     eprintln!("grout-decision: serving {} on http://{addr}/v1/decisions", state.models.primary());
     let sched = state.scheduler.clone();
-    axum::serve(listener, server::http::router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    sched.shutdown();
+    let served = axum::serve(listener, server::http::router(state)).with_graceful_shutdown(shutdown_signal()).await;
+    // Stop the worker and wait for it: the read in flight ends and the engine (CUDA context) is dropped on its
+    // thread before the process exits.
+    tokio::task::spawn_blocking(move || sched.shutdown_and_join()).await?;
+    eprintln!("grout-decision: stopped");
+    served?;
     Ok(())
 }

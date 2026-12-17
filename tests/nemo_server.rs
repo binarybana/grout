@@ -11,7 +11,7 @@ use grout::nemotron_decision::answer;
 use grout::nemotron_decision::prompt::{PreparedRead, Preparer};
 use grout::nemotron_decision::server::http::{AppState, router};
 use grout::nemotron_decision::server::mock::{MockExecutor, MockOutcome, default_logits};
-use grout::nemotron_decision::server::{self, ServerConfig};
+use grout::nemotron_decision::server::{self, CancelToken, ServerConfig};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -119,6 +119,22 @@ fn http_blocking(addr: &str, method: &str, path: &str, body: &str) -> Resp {
     );
     s.write_all(req.as_bytes()).unwrap();
     s.write_all(body.as_bytes()).unwrap();
+    read_resp(s)
+}
+
+/// Sends raw request bytes (chunked bodies, incomplete bodies) and reads the response.
+async fn raw_http(addr: &str, req: Vec<u8>) -> Resp {
+    let addr = addr.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.write_all(&req).unwrap();
+        read_resp(s)
+    })
+    .await
+    .unwrap()
+}
+
+fn read_resp(mut s: TcpStream) -> Resp {
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).unwrap();
     let text = String::from_utf8(buf).unwrap();
@@ -414,6 +430,24 @@ async fn envelope_errors() {
     let big = json!({"state": "x".repeat(5000), "questions": ok_q}).to_string();
     let r = srv.post("/v1/decisions", &big).await;
     assert_err(&r, 413, "PayloadTooLargeError", "max_body_bytes=4096");
+    // The same body chunked (no Content-Length): refused while streaming, still a 413 (review 3.4: pin it).
+    let raw = format!(
+        "POST /v1/decisions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n{}",
+        big.as_bytes().chunks(1000).map(|c| format!("{:x}\r\n{}\r\n", c.len(), std::str::from_utf8(c).unwrap())).collect::<String>()
+            + "0\r\n\r\n"
+    );
+    let r = raw_http(&srv.addr, raw.into_bytes()).await;
+    assert_err(&r, 413, "PayloadTooLargeError", "max_body_bytes=4096");
+    // A chunked body under the limit is read whole and reaches the JSON parser (no read may run in this test).
+    let small = "{not json";
+    let raw = format!(
+        "POST /v1/decisions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n{:x}\r\n{small}\r\n0\r\n\r\n",
+        small.len()
+    );
+    let r = raw_http(&srv.addr, raw.into_bytes()).await;
+    assert_err(&r, 400, "BadRequestError", "invalid JSON body");
     // systemone envelope.
     let so = |extra: Value| {
         let mut b = json!({"state": "x", "questions": ok_q});
@@ -747,6 +781,259 @@ async fn concurrent_mix_releases_memory() {
     let st = srv.state.scheduler.stats();
     assert!(st.worker_alive);
     eprintln!("{st:?}");
+}
+
+// ---- review round: state machine races, worker death, shutdown, end-to-end deadline ----------------------------
+
+/// Review 1.2: the queue timeout and the first read's start are one CAS on one atomic, so exactly one side wins;
+/// likewise the request deadline and completion.
+#[test]
+fn cancel_token_transitions_are_exclusive() {
+    use grout::nemotron_decision::server::scheduler::CancelReason;
+    use std::sync::Barrier;
+    for i in 0..2000 {
+        let t = CancelToken::new(None);
+        let b = Arc::new(Barrier::new(2));
+        let (t2, b2) = (t.clone(), b.clone());
+        let h = std::thread::spawn(move || {
+            b2.wait();
+            t2.cancel_queued()
+        });
+        b.wait();
+        let started = t.try_start();
+        let queued = h.join().unwrap();
+        assert!(started.is_ok() != queued, "iteration {i}: start {started:?} vs queue timeout {queued}");
+        if queued {
+            assert_eq!(started, Err(CancelReason::QueueTimeout));
+            assert_eq!(t.reason(), Some(CancelReason::QueueTimeout));
+            assert!(!t.started());
+        } else {
+            assert!(t.started());
+            assert!(!t.cancel_queued(), "no queue timeout once started");
+            // Completion vs request deadline: exactly one wins too.
+            let b = Arc::new(Barrier::new(2));
+            let (t2, b2) = (t.clone(), b.clone());
+            let h = std::thread::spawn(move || {
+                b2.wait();
+                t2.expire()
+            });
+            b.wait();
+            let done = t.complete();
+            let expired = h.join().unwrap();
+            assert!(done.is_ok() != expired, "iteration {i}: complete {done:?} vs expire {expired}");
+            assert_eq!(t.is_cancelled(), expired);
+        }
+    }
+    // Disconnect after completion changes nothing; before it, completion reports the cancel.
+    let t = CancelToken::new(None);
+    t.try_start().unwrap();
+    t.complete().unwrap();
+    t.cancel();
+    assert_eq!(t.reason(), None);
+    let t = CancelToken::new(None);
+    t.try_start().unwrap();
+    t.cancel();
+    assert_eq!(t.complete(), Err(CancelReason::Cancelled));
+    let t = CancelToken::new(None);
+    t.cancel();
+    assert_eq!(t.try_start(), Err(CancelReason::Cancelled), "a settled token never starts");
+}
+
+fn one_read(p: &Preparer, name: &str) -> PreparedRead {
+    let req = json!({"state": "s", "questions": {name: {"type": "noul", "instructions": "?"}}});
+    p.prepare(&req, None).unwrap().pop().unwrap()
+}
+
+/// Review 1.2 through the scheduler: a handler's queue timeout racing the worker's start never runs the read and
+/// never counts a completion for a request answered 503, and the totals agree with what the clients saw.
+#[test]
+fn queue_timeout_race_agrees_with_worker() {
+    use grout::nemotron_decision::server::scheduler::{SchedError, Scheduler, SchedulerConfig};
+    let Some(p) = preparer() else { return };
+    let mock = MockExecutor::new(4096);
+    let log = mock.log.clone();
+    let (sched, _) = Scheduler::start(SchedulerConfig::default(), move || Ok(mock)).unwrap();
+    let (mut ok, mut timed_out) = (0u64, 0u64);
+    for i in 0..400 {
+        let name = format!("r{i:04}");
+        let cancel = CancelToken::new(None);
+        let rx = sched.reserve().unwrap().submit(vec![one_read(&p, &name)], cancel.clone()).unwrap();
+        // Spin a varying while so the cancel lands before, during and after the worker's start.
+        for _ in 0..(i % 40) * 50 {
+            std::hint::spin_loop();
+        }
+        let queued = cancel.cancel_queued();
+        let r = rx.blocking_recv().unwrap();
+        let ran = log.lock().unwrap().iter().any(|m| m.question == name);
+        if queued {
+            assert_eq!(r.unwrap_err(), SchedError::QueueTimeout, "{name}");
+            assert!(!ran, "{name}: the read ran although the handler answered queue_timeout");
+            timed_out += 1;
+        } else {
+            assert!(r.is_ok(), "{name}: {:?}", r.err());
+            assert!(ran);
+            ok += 1;
+        }
+    }
+    let t = sched.stats().totals;
+    assert_eq!((t.completed, t.queue_timeouts), (ok, timed_out));
+    eprintln!("{ok} started first, {timed_out} queue timeouts first");
+    sched.shutdown_and_join();
+}
+
+/// Review 1.2 (deadline half): the handler's request-deadline timer racing the worker's completion of the last
+/// read; a 504 answer is never counted as completed, and a completion is never turned into a 504.
+#[test]
+fn request_deadline_race_agrees_with_worker() {
+    use grout::nemotron_decision::server::scheduler::{SchedError, Scheduler, SchedulerConfig};
+    let Some(p) = preparer() else { return };
+    let mock = MockExecutor::new(4096);
+    let (sched, _) = Scheduler::start(SchedulerConfig::default(), move || Ok(mock)).unwrap();
+    let (mut ok, mut expired) = (0u64, 0u64);
+    for i in 0..400 {
+        let cancel = CancelToken::new(None);
+        let mut rx = sched.reserve().unwrap().submit(vec![one_read(&p, &format!("d{i:04}"))], cancel.clone()).unwrap();
+        for _ in 0..(i % 40) * 50 {
+            std::hint::spin_loop();
+        }
+        // As the handler: the reply may already be there (select picks it), else the timer fires.
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(_) if cancel.expire() => {
+                assert_eq!(rx.blocking_recv().unwrap().unwrap_err(), SchedError::RequestTimeout);
+                expired += 1;
+                continue;
+            }
+            Err(_) => rx.blocking_recv().unwrap(),
+        };
+        assert!(r.is_ok(), "{:?}", r.err());
+        ok += 1;
+    }
+    let t = sched.stats().totals;
+    assert_eq!((t.completed, t.request_timeouts), (ok, expired));
+    eprintln!("{ok} completed first, {expired} expired first");
+    sched.shutdown_and_join();
+}
+
+/// A panic payload whose own drop panics: the one way a read's panic escapes the worker's `catch_unwind`.
+struct DropBomb;
+impl Drop for DropBomb {
+    fn drop(&mut self) {
+        panic!("panic payload drop bomb");
+    }
+}
+
+struct BombExecutor(MockExecutor);
+impl grout::nemotron_decision::server::ReadExecutor for BombExecutor {
+    fn max_seq(&self) -> usize {
+        self.0.max_seq
+    }
+    fn run_read(&mut self, read: &PreparedRead, cancel: &CancelToken) -> anyhow::Result<Vec<Vec<f32>>> {
+        let r = self.0.run_read(read, cancel);
+        if read.questions[0].name.starts_with("bomb") {
+            std::panic::panic_any(DropBomb);
+        }
+        r
+    }
+}
+
+/// Review 1.4: when the worker thread dies, `/health` turns 503 with the panic in `worker_error`, the request in
+/// flight and the queued ones get 503 right away (not at their deadline), and new requests are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_death_turns_health_503() {
+    let Some(p) = preparer() else { return };
+    let mock = MockExecutor::new(4096).with_delay(Duration::from_millis(300));
+    let log = mock.log.clone();
+    let state = server::start(p, cfg(), move || Ok(BombExecutor(mock))).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    assert_eq!(http(&addr, "GET", "/health", "").await.status, 200);
+    let t = Instant::now();
+    let a = addr.clone();
+    let bomb =
+        tokio::spawn(async move { http(&a, "POST", "/v1/decisions", &noul_request(&names("bomb", 1), "s").to_string()).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let a = addr.clone();
+    let queued =
+        tokio::spawn(async move { http(&a, "POST", "/v1/decisions", &noul_request(&names("later", 1), "s").to_string()).await });
+    let (bomb, queued) = (bomb.await.unwrap(), queued.await.unwrap());
+    assert_err(&bomb, 503, "ServiceUnavailableError", "");
+    assert_err(&queued, 503, "ServiceUnavailableError", "panic payload drop bomb");
+    assert!(t.elapsed() < Duration::from_secs(3), "answered at once, not at the deadline: {:?}", t.elapsed());
+    let h = http(&addr, "GET", "/health", "").await;
+    assert_eq!(h.status, 503, "{}", h.raw);
+    assert_eq!(h.body["status"], "unavailable");
+    assert_eq!(h.body["scheduler"]["worker_alive"], false);
+    let err = h.body["scheduler"]["worker_error"].as_str().unwrap();
+    assert!(err.contains("the decision worker panicked: panic payload drop bomb"), "{err}");
+    assert_eq!(h.body["scheduler"]["counters"]["active_requests"], 0, "{}", h.raw);
+    assert_eq!(h.body["scheduler"]["counters"]["pending_tokens"], 0, "{}", h.raw);
+    let r = http(&addr, "POST", "/v1/decisions", &noul_request(&names("after", 1), "s").to_string()).await;
+    assert_err(&r, 503, "ServiceUnavailableError", "panic payload drop bomb");
+    assert!(log.lock().unwrap().iter().all(|m| m.question.starts_with("bomb")), "nothing ran after the bomb");
+}
+
+struct DropFlag(MockExecutor, Arc<std::sync::atomic::AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl grout::nemotron_decision::server::ReadExecutor for DropFlag {
+    fn max_seq(&self) -> usize {
+        self.0.max_seq
+    }
+    fn run_read(&mut self, read: &PreparedRead, cancel: &CancelToken) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.0.run_read(read, cancel)
+    }
+}
+
+/// Review 3.1: `shutdown_and_join` waits for the read in flight and for the executor (the CUDA context in the
+/// real server) to be dropped on the worker thread; queued requests fail with 503 Unavailable.
+#[test]
+fn shutdown_joins_worker_after_read_in_flight() {
+    use grout::nemotron_decision::server::scheduler::{SchedError, Scheduler, SchedulerConfig};
+    let Some(p) = preparer() else { return };
+    let mock = MockExecutor::new(4096).with_delay(Duration::from_millis(400));
+    let log = mock.log.clone();
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = dropped.clone();
+    let (sched, _) = Scheduler::start(SchedulerConfig::default(), move || Ok(DropFlag(mock, d))).unwrap();
+    let running = sched.reserve().unwrap().submit(vec![one_read(&p, "running")], CancelToken::new(None)).unwrap();
+    let queued = sched.reserve().unwrap().submit(vec![one_read(&p, "queued")], CancelToken::new(None)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    sched.shutdown_and_join();
+    assert!(t.elapsed() >= Duration::from_millis(200), "returned before the read in flight ended: {:?}", t.elapsed());
+    assert!(dropped.load(std::sync::atomic::Ordering::SeqCst), "executor not dropped before join returned");
+    assert!(running.blocking_recv().unwrap().is_ok(), "the read in flight completes");
+    assert!(matches!(queued.blocking_recv().unwrap(), Err(SchedError::Unavailable(_))));
+    let names: Vec<String> = log.lock().unwrap().iter().map(|m| m.question.clone()).collect();
+    assert_eq!(names, ["running"]);
+    let st = sched.stats();
+    assert!(!st.worker_alive);
+    assert_eq!(st.worker_error, None, "a clean shutdown is not an error");
+    assert!(matches!(sched.reserve().map(|_| ()), Err(SchedError::Unavailable(_))));
+    sched.shutdown_and_join(); // idempotent
+}
+
+/// Review 1.3: `request_timeout` also bounds reading the body (a client stalling it) and gives the active-request
+/// slot back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_timeout_covers_slow_body() {
+    let mut c = cfg();
+    c.limits.request_timeout = Duration::from_millis(300);
+    let Some(srv) = TestServer::start(c, MockExecutor::new(4096)).await else { return };
+    let req = "POST /v1/decisions HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\
+               Connection: close\r\n\r\n{\"state\": ";
+    let t = Instant::now();
+    let r = raw_http(&srv.addr, req.as_bytes().to_vec()).await;
+    assert_err(&r, 504, "GatewayTimeoutError", "request_timeout");
+    assert!(t.elapsed() < Duration::from_millis(900), "{:?}", t.elapsed());
+    srv.wait_idle().await;
+    assert_eq!(srv.state.scheduler.stats().totals.request_timeouts, 0, "never reached the queue");
+    assert!(srv.reads().is_empty());
 }
 
 /// Measurement, not a gate: where request preparation time goes at long states (CPU).
