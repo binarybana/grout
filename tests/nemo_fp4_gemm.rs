@@ -587,6 +587,128 @@ fn silu_mul_quantize_matches_host() -> Result<()> {
     Ok(())
 }
 
+/// Fused RMSNorm + quantize (review 2.7.2) vs the host: `f16(w · x ·
+/// rsqrt(mean(x²) + eps))` in f32, then the quant_emu
+/// reference. The device reduction order differs from the host's, so a few
+/// f16 values may differ by an ulp; codes / scales must agree almost
+/// everywhere. (Bit identity with the engine's unfused RMSNorm -> quantizer
+/// path: `dense_fp4_bench --rms`, and Gate 4 outputs are bit-identical.)
+#[test]
+fn rms_quantize_matches_host() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let (rows, h) = (37usize, 4096usize);
+    let eps = 1e-5f32;
+    let mut r = Rng(7);
+    let x: Vec<f32> = (0..rows * h).map(|i| r.unit() * (1.0 + (i / h) as f32) * if i % 509 == 0 { 30.0 } else { 1.0 }).collect();
+    let w: Vec<f32> = (0..h).map(|i| 0.4 + (i % 11) as f32 * 0.09).collect();
+    let mut y16 = Vec::with_capacity(rows * h);
+    for row in x.chunks_exact(h) {
+        let ss: f32 = row.iter().map(|v| v * v).sum();
+        let inv = 1.0 / (ss * (1.0 / h as f32) + eps).sqrt();
+        y16.extend(row.iter().zip(&w).map(|(v, g)| f16::from_f32(v * inv * g)));
+    }
+    let xd = up(&s, x, &[rows, h])?;
+    let wd = up(&s, w, &[h])?;
+    for is in [0.0123f32, 0.6786] {
+        let (hc, hs) = host_quant_nvfp4(&y16, is);
+        let cb = up(&s, vec![0xAAu8; rows * h / 2], &[rows * h / 2])?;
+        let sb = up(&s, vec![0xAAu8; rows * h / 16], &[rows * h / 16])?;
+        dense_fp4::rms_quantize_nvfp4(&ctx, &xd, &wd, eps, is, &as_t(&s, &cb, rows, h / 2), &as_t(&s, &sb, rows, h / 16))?;
+        let mut dc = Vec::new();
+        for b in host(&s, &cb)? {
+            dc.push(b & 0xF);
+            dc.push(b >> 4);
+        }
+        let (bc, bs) = (count_diff(&dc, &hc), count_diff(&host(&s, &sb)?, &hs));
+        eprintln!("rms nvfp4 is {is}: code mismatches {bc} / {}, scale mismatches {bs} / {}", hc.len(), hs.len());
+        assert!(bc * 1000 <= hc.len() && bs * 1000 <= hs.len());
+        let ab = up(&s, vec![0u8; rows * h], &[rows * h])?;
+        dense_fp4::rms_quantize_fp8(&ctx, &xd, &wd, eps, is, &as_t(&s, &ab, rows, h))?;
+        let want: Vec<u8> = y16.iter().map(|v| fp8_value_host(v.to_f32(), is).0).collect();
+        let b8 = count_diff(&host(&s, &ab)?, &want);
+        eprintln!("rms fp8 is {is}: code mismatches {b8} / {}", want.len());
+        assert!(b8 * 1000 <= want.len());
+    }
+    Ok(())
+}
+
+/// Regression test for the beta = 1 epilogue (review 4.4.2): the `_acc`
+/// kernels load and store the same f32 output tile in one cuTile kernel, a
+/// pattern that intermittently corrupted a few elements of an unrelated
+/// cuTile kernel (memory note "cutile-perf-pitfalls": O(1) errors, different
+/// elements each run). At an engine shape (8192 x 4096 output, 2048 CTAs,
+/// the O / down residual update) and with both CTA orders, every element of
+/// `prev + acc` must equal `prev` plus the stored (beta = 0) product of the
+/// same kernel family up to one rounding, over repeated launches and over a
+/// chain of accumulations into the same buffer.
+#[test]
+fn acc_epilogue_stress() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let (m, n, k) = (8192usize, 4096usize, 4096usize);
+    let mut r = Rng(0x0acc_5eed);
+    let (wp, wsc) = rand_nvfp4(&mut r, n, k);
+    let wn = up_nvfp4(&s, &wp, &wsc, n, k)?;
+    let w4 = wn.weight(&s, n, k, 2f32.powi(-3));
+    let (xp, xsc) = rand_nvfp4(&mut r, m, k);
+    let xn = up_nvfp4(&s, &xp, &xsc, m, k)?;
+    let w8b = up(&s, (0..n * k).map(|_| (r.next() as u8) & 0x77).collect::<Vec<u8>>(), &[n * k])?;
+    let w8 = Fp8Weight { codes: as_t(&s, &w8b, n, k), weight_scale: 2f32.powi(-6), n, k };
+    let x8b = up(&s, (0..m * k).map(|_| (r.next() as u8) & 0x77).collect::<Vec<u8>>(), &[m * k])?;
+    let x8 = as_t::<f8e4m3fn>(&s, &x8b, m, k);
+    let prev: Vec<f32> = (0..m * n).map(|_| r.unit() * 50.0).collect();
+    let alpha = 2f32.powi(-4);
+    for (fmt, gm) in [("nvfp4", 0usize), ("nvfp4", 16), ("fp8", 0), ("fp8", 16)] {
+        let run = |out: &Tensor<f32>, acc: bool| -> Result<()> {
+            if fmt == "nvfp4" {
+                let t = dense_fp4::Tiles { gm, ..dense_fp4::NVFP4_TILES };
+                dense_fp4::gemm_nvfp4_tiles(&ctx, out, &xn.codes, &xn.scales, &w4, alpha, acc, t)
+            } else {
+                let t = dense_fp4::Tiles { gm, ..dense_fp4::FP8_TILES };
+                dense_fp4::gemm_fp8_tiles(&ctx, out, &x8, &w8, alpha, acc, t)
+            }
+        };
+        let sd = up(&s, vec![f32::NAN; m * n], &[m, n])?;
+        run(&sd, false)?;
+        let st = host(&s, &sd)?;
+        assert!(st.iter().all(|v| v.is_finite()), "{fmt}: non-finite product");
+        let ob = up(&s, prev.clone(), &[m, n])?;
+        // Repeated single accumulations (fresh `prev` each time) ...
+        for rep in 0..6 {
+            if rep > 0 {
+                unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&ob), prev.as_ptr(), m * n, &s) }.map_err(|e| anyhow!("{e:?}"))?;
+            }
+            run(&ob, true)?;
+            let got = host(&s, &ob)?;
+            let bad: Vec<usize> = (0..m * n)
+                .filter(|&i| (got[i] - (prev[i] + st[i])).abs() > 1e-6 * (prev[i].abs() + st[i].abs()) + 1e-30)
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "{fmt} gm {gm} rep {rep}: {} corrupted elements, first [{}] = {} want {}",
+                bad.len(),
+                bad[0],
+                got[bad[0]],
+                prev[bad[0]] + st[bad[0]]
+            );
+        }
+        // ... and a chain of accumulations into the same buffer.
+        unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&ob), prev.as_ptr(), m * n, &s) }.map_err(|e| anyhow!("{e:?}"))?;
+        let chain = 5;
+        for _ in 0..chain {
+            run(&ob, true)?;
+        }
+        let got = host(&s, &ob)?;
+        let worst = (0..m * n)
+            .map(|i| ((got[i] - (prev[i] + chain as f32 * st[i])).abs() / (prev[i].abs() + chain as f32 * st[i].abs() + 1e-30)) as f64)
+            .fold(0.0, f64::max);
+        eprintln!("acc stress {fmt} gm {gm}: 6 x {m}x{n} single accumulations exact to 1 rounding; chain of {chain}: worst rel {worst:.2e}");
+        assert!(worst <= 1e-5, "{fmt} gm {gm}: chain worst rel {worst}");
+    }
+    Ok(())
+}
+
 // ---- Gate 4 at model level (native engine vs the emulated P0 oracle) ----------
 
 mod gate4 {

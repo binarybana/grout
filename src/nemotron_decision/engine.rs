@@ -858,9 +858,13 @@ impl Engine {
             let rows = c.qkv.min(t - c0);
             let xr = unsafe { view(&a.resid, c0 * h, &[rows, h]) };
             let xn = unsafe { view(&a.xn, 0, &[rows, h]) };
-            self.rms(ctx, &xn, &xr, w.attn_norm, rows)?;
             let qkv = unsafe { view(&a.f32s, 0, &[rows, qkvn]) };
-            self.linear(ctx, &w.qkv, &xn, rows, dptr(&qkv), qkvn, false, &a.xq)?;
+            if self.rms_quant_native(ctx, &w.qkv, &xr, w.attn_norm, rows, &a.xq)? {
+                self.linear_native(ctx, &w.qkv, None, rows, dptr(&qkv), qkvn, false, &a.xq)?;
+            } else {
+                self.rms(ctx, &xn, &xr, w.attn_norm, rows)?;
+                self.linear(ctx, &w.qkv, &xn, rows, dptr(&qkv), qkvn, false, &a.xq)?;
+            }
             let qv = unsafe { view(&a.q, c0 * qw, &[rows, d.nq, HEAD_DIM]) };
             let kst = [t * HEAD_DIM, HEAD_DIM, 1];
             let kv = unsafe { view_strided(&a.k, c0 * HEAD_DIM, &[d.nkv, rows, HEAD_DIM], &kst) };
@@ -933,9 +937,13 @@ impl Engine {
             let rows = c.mlp.min(t - c0);
             let xr = unsafe { view(&a.resid, c0 * h, &[rows, h]) };
             let xn = unsafe { view(&a.xn, 0, &[rows, h]) };
-            self.rms(ctx, &xn, &xr, w.mlp_norm, rows)?;
             let gu = unsafe { view(&a.f32s, 0, &[rows, 2 * inter]) };
-            self.linear(ctx, &w.gate_up, &xn, rows, dptr(&gu), 2 * inter, false, &a.xq)?;
+            if self.rms_quant_native(ctx, &w.gate_up, &xr, w.mlp_norm, rows, &a.xq)? {
+                self.linear_native(ctx, &w.gate_up, None, rows, dptr(&gu), 2 * inter, false, &a.xq)?;
+            } else {
+                self.rms(ctx, &xn, &xr, w.mlp_norm, rows)?;
+                self.linear(ctx, &w.gate_up, &xn, rows, dptr(&gu), 2 * inter, false, &a.xq)?;
+            }
             if self.cfg.mode == Arith::Native && w.down.parts.len() == 1 && std::env::var("GROUT_NEMO_NATIVE_FUSE").as_deref() != Ok("0") {
                 // SwiGLU fused with the down input's quantization (the same
                 // f16 values `nemo_silu_mul` would produce).
@@ -958,6 +966,40 @@ impl Engine {
 }
 
 impl Engine {
+    /// Native mode: RMSNorm of `x` (weight at `w`) quantized straight into
+    /// `xq` for `lin`'s input (review 2.7.2; the same codes as RMSNorm to
+    /// f16 then quantize). Returns false (nothing launched) outside native
+    /// mode, when `lin`'s parts do not share one input quantization, or with
+    /// `GROUT_NEMO_NATIVE_FUSE=0`; then the caller runs the unfused path.
+    fn rms_quant_native(&self, ctx: &ExecutionContext, lin: &LinearRef, x: &Tensor<f32>, w: u64, rows: usize, xq: &Tensor<f16>) -> Result<bool> {
+        use crate::dense_fp4 as df;
+        static FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let bits = |a: &ActQuant| match *a {
+            ActQuant::Nvfp4 { input_scale } | ActQuant::Fp8 { input_scale } => Some(input_scale.to_bits()),
+            ActQuant::None => None,
+        };
+        let Some(nr) = lin.native.as_ref() else { return Ok(false) };
+        let is = match bits(&lin.parts[0].act) {
+            Some(b) if lin.parts.iter().all(|p| bits(&p.act) == Some(b)) => f32::from_bits(b),
+            _ => return Ok(false),
+        };
+        if self.cfg.mode != Arith::Native || !*FUSE.get_or_init(|| std::env::var("GROUT_NEMO_NATIVE_FUSE").as_deref() != Ok("0")) {
+            return Ok(false);
+        }
+        let h = lin.k;
+        let xq_bytes = 2 * xq.shape().iter().map(|&d| d as usize).product::<usize>();
+        ensure!(rows * h * if nr.fp4 { 9 } else { 16 } / 16 <= xq_bytes, "native activation scratch too small ({rows}x{h})");
+        let wv = unsafe { raw_view::<f32>(x, w, &[h]) };
+        let base = dptr(xq);
+        let v = |off: usize, n: usize| unsafe { raw_as::<u8>(xq, base + off as u64, &[rows, n]) };
+        if nr.fp4 {
+            df::rms_quantize_nvfp4(ctx, x, &wv, RMS_EPS, is, &reint(&v(0, h / 2)), &reint(&v(rows * h / 2, h / 16)))?;
+        } else {
+            df::rms_quantize_fp8(ctx, x, &wv, RMS_EPS, is, &reint(&v(0, h)))?;
+        }
+        Ok(true)
+    }
+
     /// Native mode: `f16(silu(gate) · up)` of `gu` quantized straight into
     /// `xq` for `down`'s (single) part.
     fn silu_quant_native(&self, ctx: &ExecutionContext, down: &LinearRef, gu: &Tensor<f32>, rows: usize, xq: &Tensor<f16>) -> Result<()> {

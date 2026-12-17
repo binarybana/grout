@@ -274,3 +274,30 @@ Open items:
 - Python scripts hard-code /home/jason paths: strip before pushing to the public fork.
 - Later (plan): FP8/FP4 attention for long reads (128K = 55 s, ~83% attention); fuse quantizers into RMSNorm/attn-out;
   FP8 gate_up tile tuning; offer dense_fp4 to Qwen4/Inkling prefill; move fmha_noncausal_bench into benchmarks/.
+
+## Review round, kernels (agent K, 2026-12-17)
+
+`REVIEW_NEMOTRON_DECISION.md` items 1.1, 2.4, 2.7.1, 2.7.2, 4.4.2, 4.4.3. Outputs bit-identical to the base on Gate 4
+(native, 59 questions: every prob equal) and Gate 5 (packed, 128 questions x 2 runs: every logit bit equal).
+- 1.1 masked FMHA running max: the review's mechanism is right (a q tile straddling two reads of a block-diagonal
+  batch walks the first read's keys first; the second read's rows took the masked score -1.275e29 as their max,
+  `p = 1`, V summed into `acc`) but it never changed an output: every real row sees its own key, and the first
+  allowed key rescales by `alpha = exp2(-1.3e29 - m) = 0` exactly. Fixed anyway (floor -1e20, above the masked score,
+  bit-identical, no speed change): rows with no allowed key in masked tiles now give 0. Their only instance is
+  padding rows (unused). The "inf in V -> NaN" concern is not specific to this: any masked inf in a walked tile gives
+  0 * inf in the P·V MMA in every flash kernel. Test: `leading_masked_tile*` cases (key-less padding rows must be 0;
+  fails with the old floor).
+- 2.4: `MaskPlan::sched` / `runs_base` removed (`stats.runs` still counted; the test checks it by brute force).
+  Hoisting the q-row metadata loads out of the k loop measured 1.5-2% slower (ABBA, 8K+8x200 and 32K+32x200), so
+  they stay in the masked branch.
+- 2.7.1 CTA order: grouped m tiles (`Tiles::gm`, auto 16 for >= 128 n tiles). gate_up 8192 rows: FP8 375 -> 569-597
+  TF/s, NVFP4 813 -> 869; narrow shapes (o / down / qkv) keep row-major (grouping lost 1-5% there).
+- 2.7.2 RMSNorm -> quantize fusion (`dense_fp4::rms_quantize_*`, engine `rms_quant_native`, off with
+  `GROUT_NEMO_NATIVE_FUSE=0`): 8192 x 4096 99 us vs 182 us unfused (needs occupancy 2: 145 us without).
+- End to end native, ABBA base/new/new-without-RMS-fusion x2 (`nemo_run --mode native --prealloc --max-seq 131072
+  --bench 1024,8192,65536 --repeat 5`, median s): 1K 0.0346/0.0350 -> 0.0337/0.0340 (order only) -> 0.0331/0.0330
+  (-5%); 8K 0.397/0.405 -> 0.393/0.395 -> 0.389/0.390 (-3%); 64K 13.00/13.10 -> 12.99/12.95 -> 12.88/12.98 (-1%).
+- 4.4.2 beta = 1 same-tensor epilogue: kept, regression test `acc_epilogue_stress` (8192 x 4096 outputs, 2048 CTAs,
+  both CTA orders, NVFP4 and FP8: 6 single accumulations exact to one rounding per element vs prev + stored product,
+  plus a chain of 5). Removing the pattern needs a second f32 residual (2 GiB at 131K) or a separate add pass.
+- 4.4.3: `is_zero3` now broadcasts `is_zero` (quantizer tests bit-exact).
