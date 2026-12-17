@@ -2,12 +2,12 @@
 //!
 //! For each readout row (`endpoint - 1` of an upstream exclusive `mark`,
 //! where the token must be `<SPECIAL_100>`): copy the last layer's f32
-//! residual row to the host, apply the final RMSNorm (f32, eps 1e-5, plain
+//! residual row to the host, apply the final RMSNorm (f32, eps `rms_norm_eps`, plain
 //! `w·x̂`), dot it with the question's candidate `lm_head` rows (BF16
 //! checkpoint rows widened to f32; f64 accumulation) and softmax the
 //! temperature-scaled logits.
 
-use super::engine::{Engine, RMS_EPS};
+use super::engine::Engine;
 use anyhow::{Result, ensure};
 
 /// The readout token (`<SPECIAL_100>`).
@@ -47,10 +47,10 @@ pub struct OptionScores {
 
 /// Final RMSNorm of one f32 row (torch order: `x · rsqrt(mean(x²) + eps)`,
 /// then `· w`; f32 values, f64 sum of squares).
-pub fn final_norm(x: &[f32], w: &[f32]) -> Vec<f32> {
+pub fn final_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let ss: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
     let var = (ss / x.len() as f64) as f32;
-    let inv = 1.0f32 / (var + RMS_EPS).sqrt();
+    let inv = 1.0f32 / (var + eps).sqrt();
     x.iter().zip(w).map(|(&v, &wv)| wv * (v * inv)).collect()
 }
 
@@ -91,7 +91,7 @@ pub fn readout(
         .iter()
         .enumerate()
         .map(|(i, q)| {
-            let hid = final_norm(&x[i * h..(i + 1) * h], final_norm_w);
+            let hid = final_norm(&x[i * h..(i + 1) * h], final_norm_w, engine.rms_eps());
             let logits = q
                 .label_ids
                 .iter()

@@ -387,11 +387,15 @@ pub struct LoadOptions {
     pub layers: Option<Range<usize>>,
     /// Keep the embedding in the mmap instead of on the device.
     pub embed_on_host: bool,
+    /// Upload the NVFP4 `weight_scale` tensors in a pass of their own before
+    /// the packed weights are converted. Done automatically when a
+    /// checkpoint stores some scale after its weight; this forces it (tests).
+    pub separate_scale_pass: bool,
 }
 
 impl Default for LoadOptions {
     fn default() -> Self {
-        Self { mode: ArithMode::DequantF16, layers: None, embed_on_host: false }
+        Self { mode: ArithMode::DequantF16, layers: None, embed_on_host: false, separate_scale_pass: false }
     }
 }
 
@@ -731,6 +735,20 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
     stats.scale_staging_bytes = scale_bytes;
     let stage_ptr = staging.as_ref().map(|s| dptr(s)).unwrap_or(0);
 
+    // `upload::run` executes jobs in file order, so a weight's conversion
+    // sees its staged scales only if the scales come first in the file (true
+    // for this checkpoint: all scales precede the packed weights). If any
+    // scale follows its weight, stage all scales in a first pass instead.
+    let mut scale_pass = opts.separate_scale_pass;
+    if !native {
+        for p in pending.iter().filter(|p| matches!(p.format, QuantFormat::Nvfp4 { .. })) {
+            let w = ck.info(&format!("{}.weight", p.module))?;
+            let s = ck.info(&format!("{}.weight_scale", p.module))?;
+            scale_pass |= (s.file, s.off) > (w.file, w.off);
+        }
+    }
+    let mut scale_jobs: Vec<Job> = Vec::new();
+
     for p in pending {
         let w = ck.info(&format!("{}.weight", p.module))?;
         let (n, k, dst) = (p.n, p.k, p.dst);
@@ -744,19 +762,14 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
             jobs.push(Job { file: w.file, off: w.off as u64, len: w.len, dst: Dst::Device(dst) });
             continue;
         }
-        let _ = (n, k);
         match p.format {
             QuantFormat::Nvfp4 { weight_scale_2, .. } => {
                 let s = ck.info(&format!("{}.weight_scale", p.module))?;
                 // The scales must be copied (stream-ordered) before the packed
-                // weight's conversion runs; jobs run in file order.
-                ensure!(
-                    (s.file, s.off) < (w.file, w.off),
-                    "`{}`: weight_scale stored after its packed weight; the loader's staging order assumes scales first",
-                    p.module
-                );
+                // weight's conversion runs (see `scale_pass` above).
                 let sp = stage_ptr + p.scale_off as u64;
-                jobs.push(Job { file: s.file, off: s.off as u64, len: s.len, dst: Dst::Device(sp) });
+                let sj = Job { file: s.file, off: s.off as u64, len: s.len, dst: Dst::Device(sp) };
+                if scale_pass { scale_jobs.push(sj) } else { jobs.push(sj) }
                 jobs.push(Job {
                     file: w.file,
                     off: w.off as u64,
@@ -809,7 +822,14 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
     stats.scratch_bytes = jobs.iter().filter(|j| matches!(j.dst, Dst::Convert(_))).map(|j| j.len).max().unwrap_or(0);
     stream.synchronize().map_err(|e| anyhow!("stream sync: {e:?}"))?;
     memlog::mark("nemo allocated");
-    let up = upload::run(&ck.paths, jobs, stream)?;
+    let mut up = if scale_jobs.is_empty() { upload::Stats::default() } else { upload::run(&ck.paths, scale_jobs, stream)? };
+    let u2 = upload::run(&ck.paths, jobs, stream)?;
+    up.bytes += u2.bytes;
+    up.read_s += u2.read_s;
+    up.wait_s += u2.wait_s;
+    up.convert_s += u2.convert_s;
+    up.sync_s += u2.sync_s;
+    up.setup_s += u2.setup_s;
     // The upload scratch was freed by `run`; the staging is still live, so
     // this is the peak minus the scratch.
     stats.free_peak = mem_free().saturating_sub(stats.scratch_bytes as u64);

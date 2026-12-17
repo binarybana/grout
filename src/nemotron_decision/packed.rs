@@ -119,6 +119,11 @@ impl PackedBatch {
                 let q = &r.questions[qi];
                 readout.push(ReadoutQuestion { row: ids.len() + row.0, label_ids: q.label_ids.clone(), temperature: q.temperature });
             }
+            // Positions index the rope tables as i32 (checked against max_seq
+            // before the forward); reject values that would wrap.
+            if let Some(&p) = r.positions.iter().find(|&&p| p > i32::MAX as u32) {
+                anyhow::bail!("read {ri}: position {p} out of range");
+            }
             ids.extend_from_slice(&r.ids);
             positions.extend(r.positions.iter().map(|&p| p as i32));
             lay.push((n, r.mask.as_ref()));
@@ -147,8 +152,8 @@ impl PackedBatch {
 }
 
 /// Device state of one packed forward: per-token rope tables (gathered at the
-/// batch's positions) and the block mask. Lives in `Engine::packed` while
-/// the forward runs.
+/// batch's positions) and the block mask, passed to the engine's forward
+/// for one call.
 pub struct PackedForward {
     pub cos: Tensor<f32>,
     pub sin: Tensor<f32>,
@@ -188,10 +193,7 @@ impl Engine {
         cancel: &dyn Fn() -> bool,
     ) -> Result<Option<ForwardDump>> {
         let pf = self.prepare_packed(b)?;
-        self.packed = Some(pf);
-        let r = self.forward_cancellable(&b.ids, dump_rows, cancel);
-        self.packed = None;
-        r
+        self.forward_with(&b.ids, dump_rows, cancel, Some(&pf))
     }
 
     /// Untempered option logits of every question of the batch (batch

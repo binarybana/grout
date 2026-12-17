@@ -224,8 +224,9 @@ impl DecisionConfig {
         ensure!(kv_heads > 0 && heads % kv_heads == 0, "GQA: {heads} heads not divisible by {kv_heads} kv heads");
         let is_causal = get("is_causal").and_then(Value::as_bool);
         ensure!(is_causal == Some(false), "is_causal is {is_causal:?}; the decision engine is bidirectional only");
-        if let Some(sw) = root.get("sliding_window").or_else(|| tc.and_then(|t| t.get("sliding_window"))) {
-            ensure!(sw.is_null(), "sliding_window {sw} not supported");
+        // `get` skips nulls, so a null top level does not hide a nested window.
+        if let Some(sw) = get("sliding_window") {
+            bail!("sliding_window {sw} not supported");
         }
         for k in ["attention_bias", "mlp_bias"] {
             ensure!(get(k).and_then(Value::as_bool) != Some(true), "`{k}` = true not supported");
@@ -338,5 +339,11 @@ mod tests {
         assert_eq!(DecisionConfig::parse(&nested).unwrap().hidden, 4096);
         let bad_head = ok.replace("\"head_dim\":128", "\"head_dim\":64");
         assert!(DecisionConfig::parse(&bad_head).is_err());
+        // A null top-level sliding_window must not hide a nested one.
+        let nested_sw = ok.replace("\"is_causal\":false", "\"is_causal\":false,\"sliding_window\":4096");
+        let sw = format!("{{\"model_type\":\"ministral3\",\"sliding_window\":null,\"text_config\":{nested_sw}}}");
+        assert!(DecisionConfig::parse(&sw).is_err());
+        let sw_null = format!("{{\"model_type\":\"ministral3\",\"sliding_window\":null,\"text_config\":{ok}}}");
+        assert!(DecisionConfig::parse(&sw_null).is_ok());
     }
 }

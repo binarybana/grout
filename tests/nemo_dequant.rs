@@ -189,7 +189,7 @@ fn host_row(ck: &Checkpoint, module: &str, fmt: QuantFormat, k: usize, r: usize)
 #[test]
 fn loader_fused_rows() -> Result<()> {
     let Some(s) = setup() else { return Ok(()) };
-    let opts = LoadOptions { mode: ArithMode::DequantF16, layers: Some(19..23), embed_on_host: true };
+    let opts = LoadOptions { mode: ArithMode::DequantF16, layers: Some(19..23), embed_on_host: true, ..Default::default() };
     let w = weights::load_with(Path::new(DIR), &s, &opts)?;
     eprintln!("{}", w.stats.summary());
     eprint!("{}", w.format_table());
@@ -234,6 +234,27 @@ fn loader_fused_rows() -> Result<()> {
     let b = &raw[100 * 4096 * 2..];
     assert_eq!(r[1].to_bits(), (u16::from_le_bytes([b[2], b[3]]) as u32) << 16);
     assert_eq!(lm.dot(100, &vec![1.0; 4096]), r.iter().sum::<f32>());
+    Ok(())
+}
+
+/// The loader's separate NVFP4 scale pass (used when a checkpoint stores a
+/// `weight_scale` after its weight) gives bit-identical weights to the
+/// single in-file-order pass.
+#[test]
+fn loader_separate_scale_pass() -> Result<()> {
+    let Some(s) = setup() else { return Ok(()) };
+    let load = |separate| {
+        let opts = LoadOptions { layers: Some(19..21), embed_on_host: true, separate_scale_pass: separate, ..Default::default() };
+        weights::load_with(Path::new(DIR), &s, &opts)
+    };
+    let (a, b) = (load(false)?, load(true)?);
+    for (la, lb) in a.layers.iter().zip(&b.layers) {
+        for (x, y) in [(&la.qkv, &lb.qkv), (&la.o, &lb.o), (&la.gate_up, &lb.gate_up), (&la.down, &lb.down)] {
+            let hx = x.w.clone().expect("f16 weight").to_host_vec().sync_on(&s)?;
+            let hy = y.w.clone().expect("f16 weight").to_host_vec().sync_on(&s)?;
+            assert!(bits(&hx) == bits(&hy), "layer {} {}: weights differ between load passes", la.index, x.parts[0].name);
+        }
+    }
     Ok(())
 }
 

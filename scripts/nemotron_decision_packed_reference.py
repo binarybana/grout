@@ -5,8 +5,8 @@ with agent P's upstream `prepare_decisions` path, then dumps them with the BF16 
 dequant_f16 quant oracle (agent Q), alongside agent P's small throughput cases.
 
   prepare   (CPU) -> testdata/nemotron_decision/prepared_packed/<name>.json.gz (embeds the request)
-  bf16      (GPU) -> /home/jason/src/hf_models/nemotron_decision_ref/bf16_packed/
-  dequant   (GPU) -> /home/jason/src/hf_models/nemotron_decision_ref/dequant_f16_packed/
+  bf16      (GPU) -> $GROUT_NEMO_REF/bf16_packed/  (default ../hf_models/nemotron_decision_ref)
+  dequant   (GPU) -> $GROUT_NEMO_REF/dequant_f16_packed/
 
 Run (env python; one model load per process):
   PY=~/.cache/uv/environments-v2/qwen4-kld-reference-a54030ffb7bca06c/bin/python

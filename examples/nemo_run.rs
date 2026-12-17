@@ -1,5 +1,6 @@
 //! Runs Nemotron-Decision reads with the layer-major engine: prepared reads
-//! from a fixture (option probabilities out), or synthetic reads of given
+//! from a fixture (option probabilities out; packed layouts run as one
+//! block-masked forward), or synthetic reads of given
 //! lengths (benchmark: latency, reads/s, device memory).
 //!
 //! ```text
@@ -16,6 +17,7 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use grout::nemotron_decision::engine::Engine;
 use grout::nemotron_decision::memplan::{self, Chunks, GIB};
+use grout::nemotron_decision::prompt::PreparedRead;
 use grout::nemotron_decision::readout::{self, ReadoutQuestion, readout};
 use grout::nemotron_decision::weights::{self, ArithMode, LoadOptions};
 use std::path::PathBuf;
@@ -114,7 +116,27 @@ fn main() -> Result<()> {
                 continue;
             }
             if r.has_mask || !r.positions_are_iota() {
-                eprintln!("{} read {ri}: packed layout (P5), skipped", case.name);
+                // Packed layout (P5): one block-masked forward with explicit positions.
+                let v = readout::read_json(p)?;
+                let pr: PreparedRead = serde_json::from_value(v["reads"][ri].clone())?;
+                let t1 = Instant::now();
+                let logits = eng.run_prepared(&pr, &final_w, &head, &|| false)?;
+                let dt = t1.elapsed().as_secs_f64();
+                peak_used = peak_used.max(used_gib());
+                for (q, l) in r.questions.iter().zip(&logits) {
+                    let probs = readout::softmax_t(l, q.temperature);
+                    println!(
+                        "{} read {ri} q{} ({}, {}) packed: tokens {} probs {:?} logits {:?} ({:.3} s)",
+                        case.name,
+                        q.index,
+                        q.name,
+                        q.kind,
+                        r.ids.len(),
+                        probs,
+                        l,
+                        dt
+                    );
+                }
                 continue;
             }
             let qs = r.readout_questions()?;

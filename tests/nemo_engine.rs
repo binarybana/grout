@@ -208,7 +208,7 @@ fn upload(s: &Arc<Stream>, m: &Synth) -> Result<WeightsRef> {
     let e = up(s, m.embed.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<bf16>>())?;
     let embed = e.device_pointer().cu_deviceptr();
     keep.push(e);
-    Ok(WeightsRef { dims: DIMS, embed: EmbedRef::Device(embed), layers, keepalive: keep })
+    Ok(WeightsRef { dims: DIMS, rms_eps: 1e-5, embed: EmbedRef::Device(embed), layers, keepalive: keep })
 }
 
 fn rms_f16(x: &[f64], w: &[f32]) -> Vec<f64> {
@@ -342,7 +342,7 @@ fn ids_for(t: usize) -> Vec<u32> {
 
 fn engine(s: &Arc<Stream>, m: &Synth, mode: Arith, chunks: Chunks) -> Result<Engine> {
     let w = upload(s, m)?;
-    let cfg = EngineConfig { max_seq: 256, chunks, mode, prealloc: false };
+    let cfg = EngineConfig { max_seq: 256, chunks, mode, prealloc: false, native_fuse: true };
     let q: Option<Box<dyn ActQuantizer>> = if mode == Arith::Emulated { Some(Box::new(ScaleQuant)) } else { None };
     Engine::new(s, w, &RopeParams::default(), q, cfg)
 }

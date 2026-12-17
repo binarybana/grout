@@ -6,7 +6,7 @@
 //! (no KV cache). Per layer, on one stream:
 //!
 //! ```text
-//! for each QKV chunk c:   xn = f16(rms(resid[c]) · w_attn)                    (eps 1e-5, plain w·x̂)
+//! for each QKV chunk c:   xn = f16(rms(resid[c]) · w_attn)                    (eps = rms_norm_eps, plain w·x̂)
 //!                         [emulated: xq_g = fake_quant(xn, scale_g) per distinct input scale]
 //!                         qkv[c] = xn · Wqkvᵀ  (cuBLAS f16 → f32, COMPUTE_32F; split per scale group)
 //!                         qkv_rope_pack: Q[c] (YaRN rope · q-scale), K/V[:, c] (rope on K), f16
@@ -44,7 +44,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub const HEAD_DIM: usize = 128;
-pub const RMS_EPS: f32 = 1e-5;
 /// Reads of at least this many tokens synchronize after every layer
 /// (cancellation point); shorter reads run all layers in one context.
 pub const SYNC_LAYERS_FROM: usize = 16384;
@@ -182,6 +181,8 @@ pub enum EmbedRef {
 /// (shares) whatever holds the pointed-to buffers.
 pub struct WeightsRef {
     pub dims: Dims,
+    /// RMSNorm epsilon (`rms_norm_eps`; 1e-5 for this checkpoint).
+    pub rms_eps: f32,
     pub embed: EmbedRef,
     pub layers: Vec<LayerRef>,
     pub keepalive: Vec<Arc<dyn Any + Send + Sync>>,
@@ -191,6 +192,7 @@ impl WeightsRef {
     /// Checks shapes against `dims`.
     pub fn validate(&self) -> Result<()> {
         let d = &self.dims;
+        ensure!(self.rms_eps.is_finite() && self.rms_eps > 0.0, "rms_eps {} must be positive and finite", self.rms_eps);
         ensure!(self.layers.len() == d.layers, "weights: {} layers, dims say {}", self.layers.len(), d.layers);
         for (l, w) in self.layers.iter().enumerate() {
             let chk = |name: &str, lin: &LinearRef, n: usize, k: usize| -> Result<()> {
@@ -221,12 +223,21 @@ pub struct EngineConfig {
     /// Allocate the arena for `max_seq` up front (server); otherwise grow it
     /// lazily per read.
     pub prealloc: bool,
+    /// Native mode: fuse the SwiGLU with the down input's quantization
+    /// (default; `GROUT_NEMO_NATIVE_FUSE=0` turns it off, see
+    /// [`native_fuse_from_env`]).
+    pub native_fuse: bool,
 }
 
 impl EngineConfig {
     pub fn new(max_seq: usize, mode: Arith) -> Self {
-        Self { max_seq, chunks: Chunks::from_env(), mode, prealloc: false }
+        Self { max_seq, chunks: Chunks::from_env(), mode, prealloc: false, native_fuse: native_fuse_from_env() }
     }
+}
+
+/// `GROUT_NEMO_NATIVE_FUSE` (read once per engine; anything but `0` = on).
+pub fn native_fuse_from_env() -> bool {
+    std::env::var("GROUT_NEMO_NATIVE_FUSE").as_deref() != Ok("0")
 }
 
 #[cutile::module]
@@ -379,9 +390,6 @@ pub struct Engine {
     pub(crate) qs: Arc<Tensor<f32>>,
     /// Length of the last forward (rows of `resid` that are valid).
     last_t: usize,
-    /// P5 packed forward state (per-token rope tables + block mask), set by
-    /// `packed::Engine::forward_packed` for the duration of one forward.
-    pub(crate) packed: Option<super::packed::PackedForward>,
 }
 
 impl Engine {
@@ -421,11 +429,16 @@ impl Engine {
         };
         let (cos, sin, qs) = (up(cos)?, up(sin)?, up(qs)?);
         memplan::memlog("rope tables");
-        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, packed: None };
+        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0 };
         if cfg.prealloc {
             e.ensure_arena(cfg.max_seq)?;
         }
         Ok(e)
+    }
+
+    /// RMSNorm epsilon of the weights (`rms_norm_eps`).
+    pub fn rms_eps(&self) -> f32 {
+        self.w.rms_eps
     }
 
     /// Bytes of the current arena (0 before the first read).
@@ -473,6 +486,20 @@ impl Engine {
         ids: &[u32],
         dump_rows: Option<&[usize]>,
         cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<ForwardDump>> {
+        self.forward_with(ids, dump_rows, cancel, None)
+    }
+
+    /// The forward over `ids`; `packed` (P5) supplies per-token rope tables
+    /// and the block mask for a packed batch (`None` = positions `0..T`,
+    /// full bidirectional attention). Passed per call, so no packed state
+    /// outlives the forward (also on an error or a caught panic).
+    pub(crate) fn forward_with(
+        &mut self,
+        ids: &[u32],
+        dump_rows: Option<&[usize]>,
+        cancel: &dyn Fn() -> bool,
+        packed: Option<&super::packed::PackedForward>,
     ) -> Result<Option<ForwardDump>> {
         let t = ids.len();
         let d = self.dims;
@@ -543,7 +570,7 @@ impl Engine {
             for l in 0..d.layers {
                 {
                     let ctx = ExecutionContext::new(s.clone());
-                    self.layer(&ctx, l, t)?;
+                    self.layer(&ctx, l, t, packed)?;
                     // Drop the context with an idle stream (releases leases);
                     // the sync is also the cancellation point.
                     s.synchronize().map_err(|e| anyhow!("layer {l} sync failed: {e:?}"))?;
@@ -559,7 +586,7 @@ impl Engine {
         } else {
             let ctx = ExecutionContext::new(s.clone());
             for l in 0..d.layers {
-                self.layer(&ctx, l, t)?;
+                self.layer(&ctx, l, t, packed)?;
             }
             s.synchronize().map_err(|e| anyhow!("forward sync failed: {e:?}"))?;
         }
@@ -708,8 +735,9 @@ impl Engine {
         let k = lin.k;
         let nr = lin.native.as_ref().ok_or_else(|| anyhow!("native mode: linear without packed weights"))?;
         let xq_bytes = 2 * xq.shape().iter().map(|&d| d as usize).product::<usize>();
-        ensure!(rows * k * if nr.fp4 { 9 } else { 16 } / 16 <= xq_bytes, "native activation scratch too small ({rows}x{k})");
+        ensure!(native_act_bytes(rows, k, nr.fp4) <= xq_bytes, "native activation scratch too small ({rows}x{k})");
         let base = dptr(xq);
+        let sc_off = native_scale_off(rows, k);
         let a_codes = |w: usize| unsafe { raw_as::<u8>(xq, base, &[rows, w]) };
         let bits = |a: &ActQuant| match *a {
             ActQuant::Nvfp4 { input_scale } | ActQuant::Fp8 { input_scale } => input_scale.to_bits(),
@@ -731,7 +759,7 @@ impl Engine {
             if quantized != Some(bits(&act)) {
                 let x = x.ok_or_else(|| anyhow!("native: pre-quantized input does not match part {}", lin.parts[i].name))?;
                 if nr.fp4 {
-                    let (c, sc) = (a_codes(k / 2), unsafe { raw_as::<u8>(xq, base + (rows * k / 2) as u64, &[rows, k / 16]) });
+                    let (c, sc) = (a_codes(k / 2), unsafe { raw_as::<u8>(xq, base + sc_off as u64, &[rows, k / 16]) });
                     df::quantize_nvfp4(ctx, x, is, &reint(&c), &reint(&sc))?;
                 } else {
                     df::quantize_fp8(ctx, x, is, &reint(&a_codes(k)))?;
@@ -753,7 +781,7 @@ impl Engine {
                     n,
                     k,
                 };
-                let sc = unsafe { raw_as::<u8>(xq, base + (rows * k / 2) as u64, &[rows, k / 16]) };
+                let sc = unsafe { raw_as::<u8>(xq, base + sc_off as u64, &[rows, k / 16]) };
                 df::gemm_nvfp4(ctx, &o, &reint(&a_codes(k / 2)), &reint(&sc), &w, alpha, accumulate)?;
             } else {
                 let w = df::Fp8Weight { codes: unsafe { raw_as(xq, wc, &[n, k]) }, weight_scale: nr.wscale[i], n, k };
@@ -782,7 +810,7 @@ impl Engine {
                 .map_err(|e| anyhow!("H2D: {e:?}"))?;
             s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
             let ctx = ExecutionContext::new(s.clone());
-            self.layer(&ctx, l, t)?;
+            self.layer(&ctx, l, t, None)?;
             s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
         }
         self.last_t = t;
@@ -836,7 +864,7 @@ impl Engine {
         let h = self.dims.hidden;
         let wv = unsafe { raw_view::<f32>(x, w, &[h]) };
         unsafe {
-            nemo_rms_f16(out, x, &wv, 1.0f32 / h as f32, RMS_EPS)
+            nemo_rms_f16(out, x, &wv, 1.0f32 / h as f32, self.w.rms_eps)
                 .generics(vec![h.to_string()])
                 .grid((rows as u32, 1, 1))
                 .execute(ctx)
@@ -845,7 +873,7 @@ impl Engine {
         Ok(())
     }
 
-    fn layer(&self, ctx: &ExecutionContext, l: usize, t: usize) -> Result<()> {
+    fn layer(&self, ctx: &ExecutionContext, l: usize, t: usize, packed: Option<&super::packed::PackedForward>) -> Result<()> {
         let d = self.dims;
         let a = self.arena.as_ref().unwrap();
         let w = &self.w.layers[l];
@@ -866,7 +894,7 @@ impl Engine {
             let kv = unsafe { view_strided(&a.k, c0 * HEAD_DIM, &[d.nkv, rows, HEAD_DIM], &kst) };
             let vv = unsafe { view_strided(&a.v, c0 * HEAD_DIM, &[d.nkv, rows, HEAD_DIM], &kst) };
             // Packed forwards (P5) use per-token tables gathered at their positions.
-            let (tc, ts, tq) = match &self.packed {
+            let (tc, ts, tq) = match packed {
                 Some(p) => (&p.cos, &p.sin, &p.qs),
                 None => (&*self.cos, &*self.sin, &*self.qs),
             };
@@ -877,7 +905,7 @@ impl Engine {
         }
 
         // ---- Attention (non-causal; block-masked for packed forwards, P5).
-        if let Some(p) = &self.packed {
+        if let Some(p) = packed {
             let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
             let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
             let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };
@@ -936,7 +964,7 @@ impl Engine {
             self.rms(ctx, &xn, &xr, w.mlp_norm, rows)?;
             let gu = unsafe { view(&a.f32s, 0, &[rows, 2 * inter]) };
             self.linear(ctx, &w.gate_up, &xn, rows, dptr(&gu), 2 * inter, false, &a.xq)?;
-            if self.cfg.mode == Arith::Native && w.down.parts.len() == 1 && std::env::var("GROUT_NEMO_NATIVE_FUSE").as_deref() != Ok("0") {
+            if self.cfg.mode == Arith::Native && w.down.parts.len() == 1 && self.cfg.native_fuse {
                 // SwiGLU fused with the down input's quantization (the same
                 // f16 values `nemo_silu_mul` would produce).
                 self.silu_quant_native(ctx, &w.down, &gu, rows, &a.xq)?;
@@ -968,14 +996,29 @@ impl Engine {
             ActQuant::Nvfp4 { input_scale } | ActQuant::Fp8 { input_scale } => input_scale,
             ActQuant::None => bail!("native mode: BF16 down"),
         };
+        let xq_bytes = 2 * xq.shape().iter().map(|&d| d as usize).product::<usize>();
+        ensure!(native_act_bytes(rows, k, nr.fp4) <= xq_bytes, "native activation scratch too small ({rows}x{k})");
         let base = dptr(xq);
         let v = |off: usize, w: usize| unsafe { raw_as::<u8>(xq, base + off as u64, &[rows, w]) };
         if nr.fp4 {
-            df::silu_mul_quantize_nvfp4(ctx, gu, is, &reint(&v(0, k / 2)), &reint(&v(rows * k / 2, k / 16)))
+            df::silu_mul_quantize_nvfp4(ctx, gu, is, &reint(&v(0, k / 2)), &reint(&v(native_scale_off(rows, k), k / 16)))
         } else {
             df::silu_mul_quantize_fp8(ctx, gu, is, &reint(&v(0, k)))
         }
     }
+}
+
+/// Byte offset of the NVFP4 activation block scales `[rows, k/16]` in the
+/// native activation scratch (after the codes `[rows, k/2]`), 256-byte
+/// aligned whatever `rows` and `k` are.
+pub(crate) fn native_scale_off(rows: usize, k: usize) -> usize {
+    (rows * k / 2).next_multiple_of(256)
+}
+
+/// Bytes of one packed native activation: NVFP4 codes + aligned scales, or
+/// FP8 codes.
+pub(crate) fn native_act_bytes(rows: usize, k: usize, fp4: bool) -> usize {
+    if fp4 { native_scale_off(rows, k) + rows * k / 16 } else { rows * k }
 }
 
 /// A contiguous `shape` view of raw device memory at `ptr` (context of `like`).
@@ -1102,7 +1145,7 @@ pub fn weights_ref(w: &Arc<DecisionWeights>) -> Result<WeightsRef> {
         }
     };
     let keep: Arc<dyn Any + Send + Sync> = w.clone();
-    Ok(WeightsRef { dims, embed, layers, keepalive: vec![keep] })
+    Ok(WeightsRef { dims, rms_eps: w.cfg.rms_eps, embed, layers, keepalive: vec![keep] })
 }
 
 /// [`ActQuantizer`] over the loader's fake-quant kernels (`quant_emu.rs`).
@@ -1124,7 +1167,7 @@ impl Engine {
     /// The engine over loaded weights, in the weights' arithmetic mode.
     pub fn for_weights(stream: &Arc<Stream>, w: &Arc<DecisionWeights>, max_seq: usize, chunks: Chunks, prealloc: bool) -> Result<Self> {
         let mode: Arith = w.mode.into();
-        let cfg = EngineConfig { max_seq, chunks, mode, prealloc };
+        let cfg = EngineConfig { max_seq, chunks, mode, prealloc, native_fuse: native_fuse_from_env() };
         let quant: Option<Box<dyn ActQuantizer>> = if mode == Arith::Emulated { Some(Box::new(EmuQuant)) } else { None };
         Self::new(stream, weights_ref(w)?, &rope_of(&w.cfg)?, quant, cfg)
     }

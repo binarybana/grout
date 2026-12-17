@@ -26,9 +26,7 @@
 //! previous use (stream order), never across streams.
 
 use anyhow::{Result, anyhow};
-use cutile::api;
 use cutile::core::f16;
-use cutile::cuda_async::device_operation::DeviceOp;
 use cutile::cuda_core::Stream;
 use cutile::tensor::Tensor;
 use std::sync::Arc;
@@ -209,11 +207,25 @@ pub fn memlog(stage: &str) -> Option<u64> {
 
 type D<T> = Arc<Tensor<T>>;
 
-fn zeros<T: cutile::DType + cutile::cuda_core::DeviceCopy>(stream: &Arc<Stream>, n: usize) -> Result<D<T>> {
-    let t = api::zeros::<T>(&[n.max(1)])
-        .sync_on(stream)
-        .map_err(|e| anyhow!("nemo arena: device alloc of {n} elements failed: {e:?}"))?;
-    Ok(Arc::new(t))
+/// Whether `GROUT_NEMO_ARENA_POISON=1`: fill new arenas with 0xFF bytes
+/// (NaN in every f16 / f32 buffer) to check that no kernel reads arena
+/// memory it has not written (outputs must stay bit-identical).
+pub fn poison_enabled() -> bool {
+    std::env::var("GROUT_NEMO_ARENA_POISON").is_ok_and(|v| v == "1")
+}
+
+/// An uninitialized device buffer of `n` elements (`[n.max(1)]`). Every
+/// arena buffer is written before it is read (the engine zeroes the Q
+/// padding rows itself), so there is no memset.
+fn alloc<T: cutile::DType>(stream: &Arc<Stream>, n: usize, poison: bool) -> Result<D<T>> {
+    let n = n.max(1);
+    let bytes = n * size_of::<T>();
+    let ptr = unsafe { cutile::cuda_core::malloc_async(bytes, stream) }
+        .map_err(|e| anyhow!("nemo arena: device alloc of {bytes} bytes failed: {e:?}"))?;
+    if poison {
+        unsafe { cutile::cuda_core::memset_d8_async(ptr, 0xff, bytes, stream) }.map_err(|e| anyhow!("nemo arena: poison memset: {e:?}"))?;
+    }
+    Ok(Arc::new(unsafe { Tensor::from_raw_parts(ptr, bytes, stream.clone(), vec![n as i32], vec![1]) }))
 }
 
 /// The engine-owned activation arena (see the module doc). Holds capacity
@@ -237,20 +249,23 @@ pub struct Arena {
 impl Arena {
     pub fn new(stream: &Arc<Stream>, d: &Dims, cap: usize, c: Chunks, emulated: bool) -> Result<Self> {
         let s = Sizes::new(d, cap, c, emulated);
-        Ok(Self {
+        let p = poison_enabled();
+        let a = Self {
             cap,
             sizes: s,
-            resid: zeros(stream, s.resid)?,
-            q: zeros(stream, s.q)?,
-            k: zeros(stream, s.kv)?,
-            v: zeros(stream, s.kv)?,
-            att: zeros(stream, s.att)?,
-            ids: zeros(stream, s.ids)?,
-            xn: zeros(stream, s.xn)?,
-            f32s: zeros(stream, s.f32s)?,
-            h: zeros(stream, s.h)?,
-            xq: zeros(stream, s.xq)?,
-        })
+            resid: alloc(stream, s.resid, p)?,
+            q: alloc(stream, s.q, p)?,
+            k: alloc(stream, s.kv, p)?,
+            v: alloc(stream, s.kv, p)?,
+            att: alloc(stream, s.att, p)?,
+            ids: alloc(stream, s.ids, p)?,
+            xn: alloc(stream, s.xn, p)?,
+            f32s: alloc(stream, s.f32s, p)?,
+            h: alloc(stream, s.h, p)?,
+            xq: alloc(stream, s.xq, p)?,
+        };
+        stream.synchronize().map_err(|e| anyhow!("nemo arena: sync: {e:?}"))?;
+        Ok(a)
     }
 
     pub fn bytes(&self) -> usize {

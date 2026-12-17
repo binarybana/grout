@@ -63,10 +63,12 @@ from pathlib import Path
 
 import torch
 
-BF16_DIR = Path("/home/jason/src/hf_models/nemotron_decision_8b_bf16")
-NVFP4_DIR = Path("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4")
-REF_DIR = Path("/home/jason/src/hf_models/nemotron_decision_ref")
 REPO = Path(__file__).resolve().parent.parent
+# Checkpoints and reference dumps: env overrides, else next to the repo (`<repo>/../hf_models/...`, as run_decision.sh).
+HF_MODELS = REPO.parent / "hf_models"
+BF16_DIR = Path(os.environ.get("GROUT_NEMO_BF16", HF_MODELS / "nemotron_decision_8b_bf16"))
+NVFP4_DIR = Path(os.environ.get("GROUT_NEMO_MODEL", HF_MODELS / "nemotron_decision_8b_nvfp4"))
+REF_DIR = Path(os.environ.get("GROUT_NEMO_REF", HF_MODELS / "nemotron_decision_ref"))
 MAX_TORCH_TOKENS = 32768  # PLAN P0.2: cap PyTorch BF16 runs (unfused MLP intermediates)
 DETAIL_LAYERS = (0, 20)  # layer 0: all FP8; layer 20: all NVFP4 (attention + MLP) in the NVFP4 checkpoint
 
