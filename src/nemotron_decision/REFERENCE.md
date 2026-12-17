@@ -398,3 +398,11 @@ gate: `tests/nemo_prompt.rs`.
   `prepared/manifest.json` has versions and file hashes.
 - `answers.json`: `Question.answer` (through upstream `decode_decision`) on deterministic logits (random, uniform,
   first/last tie, peaked, huge) and on exact f64 probability vectors.
+
+## Engine numerics (agent B, P1)
+- Residual stream f32; RMSNorm in f32 (`w · (x · rsqrt(mean(x²) + 1e-5))`, no bf16 rounding of x̂) → f16 GEMM
+  input; cuBLAS f16 × f16 → f32 (`CUBLAS_COMPUTE_32F`); O and down accumulate into the residual (`beta = 1`).
+- RoPE in f32 from host tables (torch f32 angle order), q-scale = bf16 constant after RoPE, Q/K/V rounded to f16;
+  fmha f16 non-causal (f32 softmax), output f16; SiLU·up in f32 → f16.
+- Readout on the host: final norm f32 (f64 sum of squares), f64 dot with BF16 lm_head rows widened to f32, f64
+  softmax of `logits / temperature` → compare with `option_*_f32_<q>`.

@@ -19,6 +19,8 @@ struct DeviceGemmScalars {
     beta_f32: cu_sys::CUdeviceptr,
     alpha_f16: cu_sys::CUdeviceptr,
     beta_f16: cu_sys::CUdeviceptr,
+    /// 1.0f32: the `beta` of the accumulating f32-output GEMMs.
+    one_f32: cu_sys::CUdeviceptr,
 }
 
 const ALPHA_F32_VAL: f32 = 1.0;
@@ -248,6 +250,7 @@ unsafe fn get_or_create_device_scalars(
                 beta_f32: alloc_device_scalar(stream, BETA_F32_VAL)?,
                 alpha_f16: alloc_device_scalar(stream, ALPHA_F16_VAL)?,
                 beta_f16: alloc_device_scalar(stream, BETA_F16_VAL)?,
+                one_f32: alloc_device_scalar(stream, 1.0f32)?,
             }
         };
         scalars.push((key, created));
@@ -727,6 +730,29 @@ pub unsafe fn gemm_f16_f32out_ldbc_raw(
     ldb: usize,
     ldc: usize,
 ) -> Result<()> {
+    unsafe { gemm_f16_f32out_beta_raw(ctx, a_ptr, b_ptr, c_ptr, m, n, k, ldb, ldc, false) }
+}
+
+/// `gemm_f16_f32out_ldbc_raw` that accumulates into `C` when `accumulate`
+/// (`C += B · Aᵀ`, cuBLAS `beta = 1`), e.g. a residual-stream add fused into
+/// the output projection. `accumulate = false` is `gemm_f16_f32out_ldbc_raw`.
+///
+/// # Safety
+/// As `gemm_f16_f32out_ldbc_raw`; with `accumulate`, `C` must hold
+/// initialized f32 values.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_f16_f32out_beta_raw(
+    ctx: &cutile::cuda_async::device_operation::ExecutionContext,
+    a_ptr: u64,
+    b_ptr: u64,
+    c_ptr: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+    ldb: usize,
+    ldc: usize,
+    accumulate: bool,
+) -> Result<()> {
     ensure!(m > 0 && n > 0 && k > 0, "gemm requires positive dims, got m={m}, n={n}, k={k}");
     ensure!(ldb >= k, "gemm ldb {ldb} < k {k}");
     ensure!(ldc >= m && ldc <= i32::MAX as usize, "gemm ldc {ldc} < m {m}");
@@ -738,6 +764,7 @@ pub unsafe fn gemm_f16_f32out_ldbc_raw(
     let stream = ctx.get_cuda_stream().cu_stream() as cublas_sys::cudaStream_t;
     let handle = unsafe { get_or_create_handle(device_id, stream)? };
     let scalars = unsafe { get_or_create_device_scalars((device_id, stream as usize), stream)? };
+    let beta = if accumulate { scalars.one_f32 } else { scalars.beta_f32 };
     unsafe {
         cublas_result::gemm_ex(
             handle,
@@ -753,7 +780,7 @@ pub unsafe fn gemm_f16_f32out_ldbc_raw(
             b_ptr as usize as *const c_void,
             cublas_sys::cudaDataType_t::CUDA_R_16F,
             ldb as i32,
-            scalars.beta_f32 as usize as *const c_void,
+            beta as usize as *const c_void,
             c_ptr as usize as *mut c_void,
             cublas_sys::cudaDataType_t::CUDA_R_32F,
             ldc as i32,
@@ -761,5 +788,5 @@ pub unsafe fn gemm_f16_f32out_ldbc_raw(
             cublas_sys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
         )
     }
-    .map_err(|e| anyhow!("cublasGemmEx f16->f32 failed (m={m}, n={n}, k={k}): {e:?}"))
+    .map_err(|e| anyhow!("cublasGemmEx f16->f32 failed (m={m}, n={n}, k={k}, accumulate={accumulate}): {e:?}"))
 }

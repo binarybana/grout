@@ -47,3 +47,49 @@ Contract and numbers: `REFERENCE_QUANT.md`. Fixtures: `testdata/nemotron_decisio
 - Recommendation for CHECKPOINT A: dequant-f16.
 - Open: len_131072 has no oracle dump (32K PyTorch cap); grout's 128K read can only be checked against itself /
   chunk-size noise controls.
+
+## P1 engine (agent B), 2026-12-16
+Done (`engine.rs`, `rope.rs`, `readout.rs`, `memplan.rs`, additive `cublas::gemm_f16_f32out_beta_raw`,
+`tests/nemo_{rope,engine,reference}.rs`, `examples/nemo_{run,kld}.rs`):
+- Layer-major prefill engine per PLAN §3 P1.5 (arena grown lazily or `--prealloc`, chunked RMSNorm→QKV GEMM→
+  `qkv_rope_pack`, non-causal fmha BM=BN=64 occ 2, O/down GEMMs `beta = 1` into the f32 residual, chunked
+  gate|up→SiLU-mul→down). Emulated mode fake-quantizes once per distinct input scale and splits GEMMs per group.
+  Chunks: `GROUT_NEMO_CHUNK_QKV` (default 8192) / `GROUT_NEMO_CHUNK_MLP` (4096) or `--chunk*`.
+- Server entry points: `Engine::run_read(ids, questions, final_norm, head, cancel)` / `Engine::run_prepared(&PreparedRead, ..)`
+  → untempered option logits per question; `forward_cancellable` checks `cancel` between layers (reads ≥ 16384
+  tokens sync per layer, so a cancel stops the remaining layers; error `engine::Cancelled`).
+- q-scale uses the reference's bf16 constants (REFERENCE.md correction 2); host YaRN tables in torch f32 order
+  (inv_freq ≤ 1 ulp from the dump, cos/sin ≤ 1.2e-4 at 131072).
+- Gate 1a (vs Q's oracle, `quant_tolerances.json`), all pass:
+  - projections on identical operands, layers 0 (FP8) + 20 (NVFP4), 7 parts each: y rel-L2 ≤ 1.9e-6 (tol 2e-5);
+    emulated xq16 0 mismatches.
+  - teacher-forced layers 0/3/20/22/33: dequant rel-L2 ≤ 7.1e-5 (tol 2.5e-4), worst row 3.0e-4 (1.1e-3);
+    emulated ≤ 3.6e-3 (1.2e-2), worst row 3.9e-2 (0.16).
+  - dequant end to end, 59 accuracy reads ≤ 32K: KL mean 3.0e-7, max 4.2e-6 (tol 2e-5), max |Δp| 1.4e-3 (5e-3),
+    top-1 59/59, worst layer rel-L2 = 0.63 × tolerance, final-norm rel 4.9e-4 (2e-3), |Δlogit| 5.8e-3 (0.025).
+  - emulated set level: KL mean 9.7e-3 (≤ 0.03), median 1.2e-3 (≤ 8e-3), top-1 94.9% (≥ 93%).
+- Gate 1b vs BF16 (`option_probs_f32`, 59 accuracy questions): dequant KL mean 1.16e-2, median 7.2e-4, top-1
+  100%; emulated KL mean 1.46e-2, median 2.3e-3, top-1 98.3%. Chunk noise control (dequant, chunk 1024 vs
+  8192/4096): KL mean 7.4e-9, max 4.4e-7.
+- CHECKPOINT A numbers (RTX 5090, `nemo_run --bench`, `--prealloc --max-seq 131072`, random ids, forward +
+  readout wall, median):
+
+  | T | dequant-f16 | emulated |
+  |---|---|---|
+  | 1024 | 78.6 ms (12.7 reads/s) | 84.4 ms (11.9 reads/s) |
+  | 8192 | 0.744 s (1.34 reads/s) | 0.791 s (1.26 reads/s) |
+  | 65536 | 15.4 s | 16.0 s |
+  | 131072 | 55.1 s | 56.3 s |
+
+- Memory at 131072 (dequant): weights 14.81 GiB; arena 5.11 GiB (residual 2.0 + Q 1.0 + K/V 0.5 + attn 1.0 +
+  chunk scratch 0.61; emulated 5.30); rope tables 0.06 GiB. Device used by the process ≈ 20.1 GiB (23.50 GiB
+  device minus 3.38 GiB of other processes); load peak 15.28 GiB over the pre-load level. 128K fits with ~8 GiB
+  free. Table: `memplan::plan_table` (`GROUT_MEMLOG=1 nemo_run --bench ...`).
+- `len_131072` fixture (no oracle dump exists): runs in 55.5 s, p = [0.5779, 0.4221]; chunk 2048 vs default gives
+  the same probabilities to 7 digits.
+
+Open:
+- Glue kernels (RMSNorm one row per CTA, `qkv_rope_pack`, SiLU-mul) are untuned; at 1K the read is within ~10% of
+  the cuBLAS-linear bound (~72 ms), at 128K attention dominates (~45 s of 55 s).
+- JIT warm-up: fmha variants per `kv_len` divisibility class and EVEN_K (P3 prewarm).
+- Packed layouts (P5) and per-token position ids are not implemented (`run_prepared` rejects masks).
