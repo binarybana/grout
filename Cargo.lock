@@ -885,6 +885,7 @@ dependencies = [
  "clap",
  "cudarc",
  "cutile",
+ "flate2",
  "futures-util",
  "image",
  "indicatif",
