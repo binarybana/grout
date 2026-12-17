@@ -7,7 +7,7 @@
 Usage (CPU only, ~4 GB RAM):
   systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 -- \
     $PY scripts/nemotron_decision_quant_inventory.py \
-      --ckpt /home/jason/src/hf_models/nemotron_decision_8b_nvfp4 \
+      --ckpt ../hf_models/nemotron_decision_8b_nvfp4 \
       --out testdata/nemotron_decision/quant_inventory.json [--weights-stats]
 """
 

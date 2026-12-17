@@ -12,7 +12,7 @@ use grout::nemotron_decision::weights::{self, ArithMode, LoadOptions};
 use std::path::PathBuf;
 
 fn main() -> Result<()> {
-    let mut dir = PathBuf::from("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4");
+    let mut dir = grout::nemotron_decision::eval::model_dir();
     let mut opts = LoadOptions { mode: ArithMode::DequantF16, ..Default::default() };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {

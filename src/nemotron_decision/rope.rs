@@ -147,7 +147,10 @@ impl RopeParams {
         let af = self.attention_factor();
         let mut cos = vec![0f32; n * half];
         let mut sin = vec![0f32; n * half];
-        let threads = 16usize;
+        // One thread for small tables (tests, short max_seq); otherwise up to
+        // 16, capped at the available cores. Rows are independent, so the
+        // split does not change any value.
+        let threads = if n < 4096 { 1 } else { std::thread::available_parallelism().map_or(1, |p| p.get()).min(16) };
         let rows_per = n.div_ceil(threads).max(1);
         std::thread::scope(|sc| {
             for (ci, (cc, ss)) in cos.chunks_mut(rows_per * half).zip(sin.chunks_mut(rows_per * half)).enumerate() {

@@ -2,7 +2,7 @@
 //!
 //! Goldens come from `scripts/decision_prompt_reference.py` (the checkpoint's own `prepare_decisions`,
 //! transformers 5.26). CPU only. Tests that need `tokenizer.json` read it from `$GROUT_NEMO_MODEL`
-//! (default `/home/jason/src/hf_models/nemotron_decision_8b_nvfp4`) and skip with a message when it is missing.
+//! (default `../hf_models/nemotron_decision_8b_nvfp4`) and skip with a message when it is missing.
 //!
 //! Run: `cargo test --release --test nemo_prompt`
 
@@ -18,9 +18,7 @@ fn td() -> PathBuf {
 }
 
 fn model_dir() -> Option<PathBuf> {
-    let dir = PathBuf::from(
-        std::env::var("GROUT_NEMO_MODEL").unwrap_or_else(|_| "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4".into()),
-    );
+    let dir = grout::nemotron_decision::eval::model_dir();
     if dir.join("tokenizer.json").exists() {
         Some(dir)
     } else {

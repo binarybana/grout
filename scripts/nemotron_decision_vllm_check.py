@@ -19,14 +19,17 @@ import math
 import subprocess
 import sys
 import time
+import os
 import urllib.request
 from pathlib import Path
 
 IMAGE = "docker.io/vllm/vllm-openai:nemotron-3.5-decision-8b"
-CKPT = Path("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4")
-REF = Path("/home/jason/src/hf_models/nemotron_decision_ref")
-CASES = Path("/home/jason/src/grout-nemo-prompt/testdata/nemotron_decision/cases")
-PROMPT_SCRIPT = Path("/home/jason/src/grout-nemo-prompt/scripts/decision_prompt_reference.py")
+REPO = Path(__file__).resolve().parent.parent
+# Env overrides, else next to the repo (`<repo>/../hf_models/...`).
+CKPT = Path(os.environ.get("GROUT_NEMO_MODEL", REPO.parent / "hf_models" / "nemotron_decision_8b_nvfp4"))
+REF = Path(os.environ.get("GROUT_NEMO_REF", REPO.parent / "hf_models" / "nemotron_decision_ref"))
+CASES = REPO / "testdata/nemotron_decision/cases"
+PROMPT_SCRIPT = REPO / "scripts/decision_prompt_reference.py"
 NAME = "nemoq-vllm"
 SERVED = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4"
 

@@ -271,6 +271,26 @@ Open items:
 - Native beta=1 epilogue loads and stores the same f32 tensor in one cuTile kernel (known same-tensor hazard, see
   memory cutile-perf-pitfalls); tests pass, watch for drift.
 - No PyTorch reference above 32K tokens: q-scale steps ≥2 (positions ≥32768) are only checked vs formula/rope_reference.json.
-- Python scripts hard-code /home/jason paths: strip before pushing to the public fork.
+- (Done in the review round: checkpoint / dump paths default to `../hf_models/...` with `GROUT_NEMO_MODEL` / `GROUT_NEMO_BF16` / `GROUT_NEMO_REF` overrides, in Rust (`eval::model_dir` etc.) and the Python scripts.)
 - Later (plan): FP8/FP4 attention for long reads (128K = 55 s, ~83% attention); fuse quantizers into RMSNorm/attn-out;
   FP8 gate_up tile tuning; offer dense_fp4 to Qwen4/Inkling prefill; move fmha_noncausal_bench into benchmarks/.
+
+## Review round, engine / loader (agent E, 2026-12-17)
+
+REVIEW_NEMOTRON_DECISION.md items 1.5-1.7, 1.9, 1.11, 1.12, 2.3, 2.5, 2.6, 2.8, 4.1-4.3, 4.4.1, 4.5, 4.6.
+- Bit-identity vs the pre-review build (`nemo_run --prepared`, 8 fixtures incl. 16385 tokens and two packed
+  reads, x dequant / emulated / native = 24 runs, 72 option-logit lines): identical, also with
+  `GROUT_NEMO_ARENA_POISON=1` (arena filled with NaN bytes: no kernel reads arena memory it did not write, so
+  the arena is now allocated without a memset). `rms_norm_eps` is now read from config.json (1e-5 here).
+- Gates on the review tip: Gate 1a/1b unchanged (dequant same-mode KL mean 2.98e-7, emulated set 9.73e-3 /
+  94.9%, BF16 1.16e-2 / 1.46e-2), Gate 4 (2/2), Gate 5 packed (KL 5.9e-7), unit tests all pass.
+- Native arena: `xq` sized for one packed activation (bytes, not the emulated f16 groups) and no SwiGLU `h`
+  buffer with the fused quantizer: 5.30 -> 5.06 GiB at 128K (-242 MiB; memlog -226 MiB). Device used after a
+  128K prealloc: 22.76 GiB dequant vs 13.51 native (-9.25 GiB). `memplan::plan_table` takes the ArithMode.
+- prepare_packed (2.5, not changed): 0.10-0.23 ms per packed forward (T = 256 .. 15K) vs 151 ms (1K state +
+  4 questions) / 925 ms (8K + 8): <= 0.1% of a request.
+- ABBA (`nemo_run --prealloc --max-seq 131072 --bench 1024,8192 --repeat 5`, medians): dequant 1K 0.0792 /
+  0.0788 / 0.0792 / 0.0792 s (A B B A), 8K 0.754 / 0.748 / 0.753 / 0.753; native 1K 0.0348 / 0.0347 / 0.0350 /
+  0.0348, 8K 0.402 / 0.401 / 0.401 / 0.401: no change.
+- Paths: `eval::{model_dir, bf16_dir, ref_dir}` (`GROUT_NEMO_MODEL` / `GROUT_NEMO_BF16` / `GROUT_NEMO_REF`,
+  default `<repo>/../hf_models/...`); the Python scripts use the same variables and defaults.

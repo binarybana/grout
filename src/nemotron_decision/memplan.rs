@@ -15,8 +15,9 @@
 //! | `att` | f16 `[T_pad, Hq·128]` | per layer: fmha output → O GEMM input |
 //! | `xn` | f16 `[max(C_q, C_m), H]` | per chunk: RMSNorm output (attention and MLP phases) |
 //! | `f32s` | f32 `max(C_q·QKV, C_m·2I)` | per chunk: QKV GEMM out (→ rope pack), alias: gate|up GEMM out (→ SiLU-mul) |
-//! | `h` | f16 `[C_m, I]` | per chunk: SiLU-mul output → down GEMM |
-//! | `xq` (emulated) | f16 `max(3·C_q·H, 2·C_m·H, C_m·I)` | per chunk: fake-quantized projection inputs (QKV groups, O chunk, gate/up groups, down) |
+//! | `h` | f16 `[C_m, I]` (none in native mode with the fused SwiGLU quantizer) | per chunk: SiLU-mul output → down GEMM |
+//! | `xq` (emulated) | f16 `max(3·C_q·H, C_q·Hq·128, 2·C_m·H, C_m·I)` | per chunk: fake-quantized projection inputs (QKV groups, O chunk, gate/up groups, down) |
+//! | `xq` (native) | bytes `max(C_q·H, C_q·Hq·128, C_m·H, C_m·I) + 256` | per chunk: one packed activation (FP8 codes, or NVFP4 codes + 256-aligned scales) |
 //! | `ids` | u32 `[T]` | embedding gather |
 //! | rope tables | f32 `cos`/`sin` `[max_seq, 64]`, `qs` `[max_seq]` | persistent (built once for `max_seq`) |
 //!
@@ -25,10 +26,9 @@
 //! (`f32s`, `xq`, `xn`) are reused only after the stream has consumed the
 //! previous use (stream order), never across streams.
 
+use super::config::ArithMode;
 use anyhow::{Result, anyhow};
-use cutile::api;
 use cutile::core::f16;
-use cutile::cuda_async::device_operation::DeviceOp;
 use cutile::cuda_core::Stream;
 use cutile::tensor::Tensor;
 use std::sync::Arc;
@@ -112,10 +112,14 @@ pub struct Sizes {
 }
 
 impl Sizes {
-    pub fn new(d: &Dims, t: usize, c: Chunks, emulated: bool) -> Self {
+    /// Buffers for `mode`; `fused_swiglu` = native mode quantizes the SwiGLU
+    /// output straight from the gate|up GEMM output (no `h`).
+    pub fn new(d: &Dims, t: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool) -> Self {
         let tp = t.next_multiple_of(64);
         let c = c.for_len(t);
         let cmax = c.qkv.max(c.mlp);
+        // Largest projection input of one chunk, in elements.
+        let max_in = (c.qkv * d.hidden).max(c.qkv * d.q_width()).max(c.mlp * d.hidden).max(c.mlp * d.inter);
         Self {
             resid: t * d.hidden,
             q: tp * d.q_width(),
@@ -124,11 +128,16 @@ impl Sizes {
             ids: t,
             xn: cmax * d.hidden.max(d.q_width()),
             f32s: (c.qkv * d.qkv_rows()).max(c.mlp * 2 * d.inter),
-            h: c.mlp * d.inter,
-            xq: if emulated {
-                (3 * c.qkv * d.hidden).max(c.qkv * d.q_width()).max(2 * c.mlp * d.hidden).max(c.mlp * d.inter)
-            } else {
-                0
+            h: if mode == ArithMode::Native && fused_swiglu { 0 } else { c.mlp * d.inter },
+            xq: match mode {
+                ArithMode::DequantF16 => 0,
+                // Up to three input-scale groups of the QKV input (one f16
+                // copy each), two for gate|up.
+                ArithMode::Emulated => (3 * c.qkv * d.hidden).max(2 * c.mlp * d.hidden).max(max_in),
+                // One packed activation at a time, <= 1 byte per element
+                // (FP8), plus the 256-byte alignment of the NVFP4 scales;
+                // counted in f16 elements.
+                ArithMode::Native => (max_in + 256).div_ceil(2),
             },
         }
     }
@@ -144,8 +153,8 @@ pub fn table_bytes(max_seq: usize) -> usize {
 }
 
 /// The peak-live activation table for a read of `t` tokens.
-pub fn plan(d: &Dims, t: usize, c: Chunks, emulated: bool, max_seq: usize) -> Vec<PlanRow> {
-    let s = Sizes::new(d, t, c, emulated);
+pub fn plan(d: &Dims, t: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool, max_seq: usize) -> Vec<PlanRow> {
+    let s = Sizes::new(d, t, c, mode, fused_swiglu);
     vec![
         PlanRow { name: "f32 residual [T, H]", bytes: 4 * s.resid, lifetime: "whole read" },
         PlanRow { name: "f16 Q [T_pad, Hq, 128]", bytes: 2 * s.q, lifetime: "per layer (pack -> fmha)" },
@@ -154,7 +163,11 @@ pub fn plan(d: &Dims, t: usize, c: Chunks, emulated: bool, max_seq: usize) -> Ve
         PlanRow { name: "f16 norm chunk [C, H]", bytes: 2 * s.xn, lifetime: "per chunk" },
         PlanRow { name: "f32 QKV chunk / gate|up chunk (alias)", bytes: 4 * s.f32s, lifetime: "per chunk" },
         PlanRow { name: "f16 SiLU-mul chunk [C_m, I]", bytes: 2 * s.h, lifetime: "per chunk" },
-        PlanRow { name: "f16 fake-quant inputs (emulated)", bytes: 2 * s.xq, lifetime: "per chunk" },
+        PlanRow {
+            name: if mode == ArithMode::Native { "packed activation (native)" } else { "f16 fake-quant inputs (emulated)" },
+            bytes: 2 * s.xq,
+            lifetime: "per chunk",
+        },
         PlanRow { name: "ids u32 [T]", bytes: 4 * s.ids, lifetime: "embedding" },
         PlanRow { name: "rope cos/sin/q-scale tables", bytes: table_bytes(max_seq), lifetime: "persistent" },
         PlanRow { name: "O / down output", bytes: 0, lifetime: "accumulated into the residual (beta = 1)" },
@@ -162,13 +175,13 @@ pub fn plan(d: &Dims, t: usize, c: Chunks, emulated: bool, max_seq: usize) -> Ve
 }
 
 /// Renders [`plan`] as a markdown table (bytes and GiB).
-pub fn plan_table(d: &Dims, t: usize, c: Chunks, emulated: bool, max_seq: usize) -> String {
-    let rows = plan(d, t, c, emulated, max_seq);
+pub fn plan_table(d: &Dims, t: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool, max_seq: usize) -> String {
+    let rows = plan(d, t, c, mode, fused_swiglu, max_seq);
     let mut s = format!(
-        "| buffer at {t} tokens (C_q {}, C_m {}, {}) | bytes | GiB | lifetime |\n|---|---|---|---|\n",
+        "| buffer at {t} tokens (C_q {}, C_m {}, {mode:?}{}) | bytes | GiB | lifetime |\n|---|---|---|---|\n",
         c.for_len(t).qkv,
         c.for_len(t).mlp,
-        if emulated { "emulated" } else { "dequant-f16" }
+        if mode == ArithMode::Native && fused_swiglu { ", fused SwiGLU" } else { "" }
     );
     let mut total = 0;
     for r in &rows {
@@ -209,11 +222,25 @@ pub fn memlog(stage: &str) -> Option<u64> {
 
 type D<T> = Arc<Tensor<T>>;
 
-fn zeros<T: cutile::DType + cutile::cuda_core::DeviceCopy>(stream: &Arc<Stream>, n: usize) -> Result<D<T>> {
-    let t = api::zeros::<T>(&[n.max(1)])
-        .sync_on(stream)
-        .map_err(|e| anyhow!("nemo arena: device alloc of {n} elements failed: {e:?}"))?;
-    Ok(Arc::new(t))
+/// Whether `GROUT_NEMO_ARENA_POISON=1`: fill new arenas with 0xFF bytes
+/// (NaN in every f16 / f32 buffer) to check that no kernel reads arena
+/// memory it has not written (outputs must stay bit-identical).
+pub fn poison_enabled() -> bool {
+    std::env::var("GROUT_NEMO_ARENA_POISON").is_ok_and(|v| v == "1")
+}
+
+/// An uninitialized device buffer of `n` elements (`[n.max(1)]`). Every
+/// arena buffer is written before it is read (the engine zeroes the Q
+/// padding rows itself), so there is no memset.
+fn alloc<T: cutile::DType>(stream: &Arc<Stream>, n: usize, poison: bool) -> Result<D<T>> {
+    let n = n.max(1);
+    let bytes = n * size_of::<T>();
+    let ptr = unsafe { cutile::cuda_core::malloc_async(bytes, stream) }
+        .map_err(|e| anyhow!("nemo arena: device alloc of {bytes} bytes failed: {e:?}"))?;
+    if poison {
+        unsafe { cutile::cuda_core::memset_d8_async(ptr, 0xff, bytes, stream) }.map_err(|e| anyhow!("nemo arena: poison memset: {e:?}"))?;
+    }
+    Ok(Arc::new(unsafe { Tensor::from_raw_parts(ptr, bytes, stream.clone(), vec![n as i32], vec![1]) }))
 }
 
 /// The engine-owned activation arena (see the module doc). Holds capacity
@@ -235,22 +262,25 @@ pub struct Arena {
 }
 
 impl Arena {
-    pub fn new(stream: &Arc<Stream>, d: &Dims, cap: usize, c: Chunks, emulated: bool) -> Result<Self> {
-        let s = Sizes::new(d, cap, c, emulated);
-        Ok(Self {
+    pub fn new(stream: &Arc<Stream>, d: &Dims, cap: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool) -> Result<Self> {
+        let s = Sizes::new(d, cap, c, mode, fused_swiglu);
+        let p = poison_enabled();
+        let a = Self {
             cap,
             sizes: s,
-            resid: zeros(stream, s.resid)?,
-            q: zeros(stream, s.q)?,
-            k: zeros(stream, s.kv)?,
-            v: zeros(stream, s.kv)?,
-            att: zeros(stream, s.att)?,
-            ids: zeros(stream, s.ids)?,
-            xn: zeros(stream, s.xn)?,
-            f32s: zeros(stream, s.f32s)?,
-            h: zeros(stream, s.h)?,
-            xq: zeros(stream, s.xq)?,
-        })
+            resid: alloc(stream, s.resid, p)?,
+            q: alloc(stream, s.q, p)?,
+            k: alloc(stream, s.kv, p)?,
+            v: alloc(stream, s.kv, p)?,
+            att: alloc(stream, s.att, p)?,
+            ids: alloc(stream, s.ids, p)?,
+            xn: alloc(stream, s.xn, p)?,
+            f32s: alloc(stream, s.f32s, p)?,
+            h: alloc(stream, s.h, p)?,
+            xq: alloc(stream, s.xq, p)?,
+        };
+        stream.synchronize().map_err(|e| anyhow!("nemo arena: sync: {e:?}"))?;
+        Ok(a)
     }
 
     pub fn bytes(&self) -> usize {

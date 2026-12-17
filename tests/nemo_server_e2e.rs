@@ -8,7 +8,7 @@
 //! gpu-run -m "nemo server e2e" -M 18 -- target/release/deps/nemo_server_e2e-<hash> --ignored --nocapture --test-threads 1
 //! ```
 //! Env: `GROUT_NEMO_MODEL` (checkpoint dir), `GROUT_NEMO_REF` (default
-//! `/home/jason/src/hf_models/nemotron_decision_ref`), `GROUT_NEMO_REF_MODE` (`dequant_f16` default, or
+//! `../hf_models/nemotron_decision_ref`), `GROUT_NEMO_REF_MODE` (`dequant_f16` default, or
 //! `emulated`; the server runs the matching `--mode`), `GROUT_NEMO_E2E_TOL` (max |Δp|, default from
 //! `testdata/nemotron_decision/quant_tolerances.json` `<mode>.option_prob_max_abs.tol`, else 0.005),
 //! `GROUT_NEMO_E2E_MAX_SEQ` (default 32768; longer golden cases are skipped).
@@ -115,7 +115,7 @@ fn start_server(model: &Path, max_seq: usize, mode: &str) -> (Server, String) {
 }
 
 fn model_dir() -> PathBuf {
-    PathBuf::from(env_or("GROUT_NEMO_MODEL", "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4"))
+    grout::nemotron_decision::eval::model_dir()
 }
 
 /// GPU cancellation: a client that disconnects during a long read (>= 16384 tokens, per-layer sync) frees the
@@ -162,7 +162,7 @@ fn disconnect_stops_long_read_on_gpu() {
 #[ignore = "needs the checkpoint, reference dumps and the GPU"]
 fn golden_requests_match_reference() {
     let model = model_dir();
-    let refdir = PathBuf::from(env_or("GROUT_NEMO_REF", "/home/jason/src/hf_models/nemotron_decision_ref"));
+    let refdir = grout::nemotron_decision::eval::ref_dir();
     let mode = env_or("GROUT_NEMO_REF_MODE", "dequant_f16");
     let max_seq: usize = env_or("GROUT_NEMO_E2E_MAX_SEQ", "32768").parse().unwrap();
     let tol: f64 = std::env::var("GROUT_NEMO_E2E_TOL").ok().map(|s| s.parse().unwrap()).unwrap_or_else(|| {
@@ -254,7 +254,7 @@ fn golden_requests_match_reference() {
 #[ignore = "needs the checkpoint, packed reference dumps and the GPU"]
 fn packed_requests_match_reference() {
     let model = model_dir();
-    let refdir = PathBuf::from(env_or("GROUT_NEMO_REF", "/home/jason/src/hf_models/nemotron_decision_ref"));
+    let refdir = grout::nemotron_decision::eval::ref_dir();
     let mode = env_or("GROUT_NEMO_REF_MODE", "dequant_f16");
     let tol: f64 = std::fs::read_to_string(td().join("quant_tolerances.json"))
         .ok()

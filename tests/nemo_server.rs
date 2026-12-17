@@ -3,7 +3,7 @@
 //! The contract under test is `src/nemotron_decision/API.md`.
 //!
 //! Needs the checkpoint's tokenizer files from `$GROUT_NEMO_MODEL` (default
-//! `/home/jason/src/hf_models/nemotron_decision_8b_nvfp4`; tests skip with a message when missing). No GPU.
+//! `../hf_models/nemotron_decision_8b_nvfp4`; tests skip with a message when missing). No GPU.
 //!
 //! Run: `cargo test --release --test nemo_server`
 
@@ -27,10 +27,7 @@ fn td() -> PathBuf {
 fn preparer() -> Option<Arc<Preparer>> {
     static P: OnceLock<Option<Arc<Preparer>>> = OnceLock::new();
     P.get_or_init(|| {
-        let dir = PathBuf::from(
-            std::env::var("GROUT_NEMO_MODEL")
-                .unwrap_or_else(|_| "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4".into()),
-        );
+        let dir = grout::nemotron_decision::eval::model_dir();
         if !dir.join("tokenizer.json").exists() {
             eprintln!("SKIP: no tokenizer.json in {} (set GROUT_NEMO_MODEL)", dir.display());
             return None;

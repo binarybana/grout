@@ -43,8 +43,14 @@ import struct
 import sys
 from pathlib import Path
 
-BF16 = Path(os.environ.get("NEMO_BF16", "/home/jason/src/hf_models/nemotron_decision_8b_bf16"))
 REPO = Path(__file__).resolve().parent.parent
+# The BF16 checkpoint (tokenizer, template, remote code): GROUT_NEMO_BF16 (or the older NEMO_BF16), else
+# `<repo>/../hf_models/nemotron_decision_8b_bf16`.
+BF16 = Path(
+    os.environ.get("GROUT_NEMO_BF16")
+    or os.environ.get("NEMO_BF16")
+    or REPO.parent / "hf_models" / "nemotron_decision_8b_bf16"
+)
 TD = REPO / "testdata" / "nemotron_decision"
 CASES, PREPARED = TD / "cases", TD / "prepared"
 GZIP_ABOVE = 4096  # total ids per case above which the prepared file is gzip'd

@@ -135,7 +135,7 @@ the meta device, every quantized linear replaced by `QLinear`:
 - readout: final norm f32 at the readout rows, f32 dot with BF16 lm_head rows, softmax / temperature
   (`option_*_f32_<q>` = grout's host readout; `option_*_<q>` = upstream `decide` path, identical here).
 
-Dumps: `/home/jason/src/hf_models/nemotron_decision_ref/{dequant_f16,emulated}/<name>.safetensors` + `.json`
+Dumps: `$GROUT_NEMO_REF/{dequant_f16,emulated}/<name>.safetensors` + `.json`
 (shared dump format; layer rows = `default_sample_rows`: all rows ≤ 1024, else first/last 8, readout, 64 spread,
 chunk and q-scale boundaries); `{dequant_f16,emulated}_alt/` = noise-control variant; `quant_detail/`:
 - `weights.safetensors`: raw bytes (`packed_u8`, `weight_scale_e4m3_bits`, `weight_e4m3_bits`), scales, and decoded

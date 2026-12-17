@@ -27,8 +27,13 @@ use grout::nemotron_decision::quant_emu::{fp8_value_host, nvfp4_block_host};
 use std::path::Path;
 use std::sync::Arc;
 
-const CKPT: &str = "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4/model.safetensors";
-const CARD: &str = "/home/jason/src/hf_models/nemotron_decision_ref/quant_detail/card_pipeline_emulated.safetensors";
+/// The checkpoint file (`GROUT_NEMO_MODEL`) and the oracle's card capture (`GROUT_NEMO_REF`).
+fn ckpt() -> std::path::PathBuf {
+    grout::nemotron_decision::eval::model_dir().join("model.safetensors")
+}
+fn card() -> std::path::PathBuf {
+    grout::nemotron_decision::eval::ref_dir().join("quant_detail/card_pipeline_emulated.safetensors")
+}
 
 fn gpu() -> Option<Arc<Stream>> {
     match Context::device_count() {
@@ -305,8 +310,8 @@ fn up_nvfp4(s: &Arc<Stream>, packed: &[u8], sc: &[u8], rows: usize, k: usize) ->
 }
 
 impl Nv {
-    fn weight(&self, s: &Arc<Stream>, n: usize, k: usize, weight_scale_2: f32) -> Nvfp4Weight {
-        Nvfp4Weight { codes: as_t(s, &self._cb, n, k / 2), scales: as_t(s, &self._sb, n, k / 16), weight_scale_2, n, k }
+    fn weight(&self, s: &Arc<Stream>, n: usize, k: usize) -> Nvfp4Weight {
+        Nvfp4Weight { codes: as_t(s, &self._cb, n, k / 2), scales: as_t(s, &self._sb, n, k / 16), n, k }
     }
 }
 
@@ -336,7 +341,7 @@ fn nvfp4_gemm_synthetic() -> Result<()> {
         let x16 = deq_nvfp4(&xp, &xsc, k, is);
         let xn = up_nvfp4(&s, &xp, &xsc, m, k)?;
         let want = cublas_ref(&s, &w16, &x16, m, n, k, 1.0)?;
-        let w = wn.weight(&s, n, k, ws2);
+        let w = wn.weight(&s, n, k);
         // Plain store.
         let od = up(&s, vec![f32::NAN; m * n], &[m, n])?;
         dense_fp4::gemm_nvfp4(&ctx, &od, &xn.codes, &xn.scales, &w, is * ws2, false)?;
@@ -391,7 +396,7 @@ fn fp8_gemm_synthetic() -> Result<()> {
     let wc = rand_e4m3(&mut r, n * k);
     let w16: Vec<f16> = wc.iter().map(|&b| f16::from_f32(e4m3_to_f32(b))).collect();
     let wb = up(&s, wc.clone(), &[n * k])?;
-    let w = Fp8Weight { codes: as_t(&s, &wb, n, k), weight_scale: 0.5, n, k };
+    let w = Fp8Weight { codes: as_t(&s, &wb, n, k), n, k };
     for m in [1usize, 77, 128, 300] {
         let xc = rand_e4m3(&mut r, m * k);
         let x16: Vec<f16> = xc.iter().map(|&b| f16::from_f32(e4m3_to_f32(b))).collect();
@@ -426,7 +431,7 @@ fn f32_vec(t: &safetensors::tensor::TensorView) -> Vec<f32> {
 /// GEMM, and vs the oracle's `y`.
 #[test]
 fn nvfp4_gemm_real_layer20() -> Result<()> {
-    let (Ok(ck), Ok(card)) = (std::fs::File::open(CKPT), std::fs::read(CARD)) else {
+    let (Ok(ck), Ok(card)) = (std::fs::File::open(ckpt()), std::fs::read(card())) else {
         eprintln!("skipping: no checkpoint / oracle dump");
         return Ok(());
     };
@@ -459,7 +464,7 @@ fn nvfp4_gemm_real_layer20() -> Result<()> {
 
         // Native GEMM.
         let wn = up_nvfp4(&s, &wp, &wsc, n, k)?;
-        let w = wn.weight(&s, n, k, ws2);
+        let w = wn.weight(&s, n, k);
         let mut packed = vec![0u8; rows * k / 2];
         for (i, pb) in packed.iter_mut().enumerate() {
             *pb = dc[2 * i] | (dc[2 * i + 1] << 4);
@@ -492,7 +497,7 @@ fn nvfp4_gemm_real_layer20() -> Result<()> {
 /// Layer 0 (FP8) projections with the oracle's real activations.
 #[test]
 fn fp8_gemm_real_layer0() -> Result<()> {
-    let (Ok(ck), Ok(card)) = (std::fs::File::open(CKPT), std::fs::read(CARD)) else {
+    let (Ok(ck), Ok(card)) = (std::fs::File::open(ckpt()), std::fs::read(card())) else {
         eprintln!("skipping: no checkpoint / oracle dump");
         return Ok(());
     };
@@ -521,7 +526,7 @@ fn fp8_gemm_real_layer0() -> Result<()> {
         let ac = host(&s, &ab)?;
         let bc = count_diff(&ac, &oc);
         let wb = up(&s, wc.clone(), &[n * k])?;
-        let w = Fp8Weight { codes: as_t(&s, &wb, n, k), weight_scale: wsc, n, k };
+        let w = Fp8Weight { codes: as_t(&s, &wb, n, k), n, k };
         let od = up(&s, vec![f32::NAN; rows * n], &[rows, n])?;
         dense_fp4::gemm_fp8(&ctx, &od, &a, &w, is * wsc, false)?;
         let got = host(&s, &od)?;
@@ -593,16 +598,14 @@ mod gate4 {
     use super::*;
     use grout::nemotron_decision::engine::Engine;
     use grout::nemotron_decision::memplan::Chunks;
-    use grout::nemotron_decision::readout::{RefDump, err_rows};
+    use grout::nemotron_decision::eval::{RefDump, err_rows};
     use grout::nemotron_decision::weights::{self, ArithMode, LoadOptions};
 
-    const REF: &str = "/home/jason/src/hf_models/nemotron_decision_ref";
-    const MODEL: &str = "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4";
 
     fn engine() -> Result<Engine> {
         grout::model::enable_jit_disk_cache();
         let s = Context::new(0).map_err(|e| anyhow!("{e:?}"))?.new_stream().map_err(|e| anyhow!("{e:?}"))?;
-        let w = Arc::new(weights::load_with(Path::new(MODEL), &s, &LoadOptions { mode: ArithMode::Native, ..Default::default() })?);
+        let w = Arc::new(weights::load_with(&grout::nemotron_decision::eval::model_dir(), &s, &LoadOptions { mode: ArithMode::Native, ..Default::default() })?);
         Engine::for_weights(&s, &w, 4096, Chunks::default(), false)
     }
 
@@ -621,7 +624,7 @@ mod gate4 {
     #[ignore]
     fn gate4_projections() -> Result<()> {
         let mut eng = engine()?;
-        let d = RefDump::open(&Path::new(REF).join("quant_detail/card_pipeline_emulated.safetensors"))?;
+        let d = RefDump::open(&card())?;
         let mut worst = 0f64;
         for l in [0usize, 20] {
             for (module, part) in [
@@ -657,7 +660,7 @@ mod gate4 {
         let (tr, trow) = (t["tol_rel_l2"].as_f64().unwrap(), t["tol_row_rel_max"].as_f64().unwrap());
         let mut eng = engine()?;
         for case in ["card_pipeline", "card_example"] {
-            let p = Path::new(REF).join(format!("quant_detail/{case}_emulated.safetensors"));
+            let p = grout::nemotron_decision::eval::ref_dir().join(format!("quant_detail/{case}_emulated.safetensors"));
             if !p.exists() {
                 continue;
             }

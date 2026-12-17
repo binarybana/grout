@@ -221,7 +221,7 @@ Script: `scripts/nemotron_decision_reference.py`. It is importable; agent Q's or
     case request (agent P's `cases/` + generator) and must match;
   - reads of up to 4K tokens are also cross-checked against the end-to-end `system_one` path. The largest
     probability difference is ≤1.2e-7, from the batched-vs-separate softmax.
-- **Files**, under `/home/jason/src/hf_models/nemotron_decision_ref/`:
+- **Files**, under `$GROUT_NEMO_REF` (default `../hf_models/nemotron_decision_ref/`):
   - `bf16/<name>.safetensors`: agent P's `testdata/nemotron_decision/prepared` set. Multi-read cases use
     `<name>__r<i>.safetensors`. The JSON sidecar `<name>.json` holds the answers, per-read probabilities, timing
     and peak memory, plus `prepared_sha256`.

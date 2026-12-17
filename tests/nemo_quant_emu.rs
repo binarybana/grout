@@ -239,7 +239,7 @@ fn oracle_quant_vectors() -> Result<()> {
 /// oracle's `xq16`, host codes / block scales vs `act_codes*`.
 #[test]
 fn oracle_card_activations() -> Result<()> {
-    let p = Path::new("/home/jason/src/hf_models/nemotron_decision_ref/quant_detail/card_example_emulated.safetensors");
+    let p = &grout::nemotron_decision::eval::ref_dir().join("quant_detail/card_example_emulated.safetensors");
     let Ok(bytes) = std::fs::read(p) else {
         eprintln!("skipping: no {}", p.display());
         return Ok(());

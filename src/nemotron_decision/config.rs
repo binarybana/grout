@@ -14,6 +14,40 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Arithmetic mode (PLAN §2b), shared by the loader, the engine and the
+/// server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArithMode {
+    /// W4A16 / W8A16: f16 weights (dequantized at load), f16 activations,
+    /// cuBLAS f32 accumulation.
+    DequantF16,
+    /// W4A4 / W8A8 emulated: as DequantF16 plus activation fake-quant at
+    /// every projection input (per `weights::Linear::input_groups`).
+    Emulated,
+    /// W4A4 / W8A8 on the block-scaled tensor cores (`crate::dense_fp4`,
+    /// P4): the checkpoint's packed weights stay resident
+    /// (`weights::LinearWeights::Native`), activations quantized per the
+    /// same contract as `Emulated`, f32 accumulation.
+    Native,
+}
+
+impl std::str::FromStr for ArithMode {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "dequant" | "dequant_f16" | "dequant-f16" => Ok(ArithMode::DequantF16),
+            "emulated" | "emu" => Ok(ArithMode::Emulated),
+            "native" => Ok(ArithMode::Native),
+            o => bail!("unknown arithmetic mode `{o}` (dequant-f16 | emulated | native)"),
+        }
+    }
+}
+
+/// Granularity of `hidden_size` and `intermediate_size` the engine supports
+/// (its row-kernel column tile; also satisfies the dequant, quantizer and
+/// GEMM K tiles).
+pub const SHAPE_ALIGN: usize = 1024;
+
 /// Readout marker (`<SPECIAL_100>`, `mask_token_id`).
 pub const READOUT_TOKEN: u32 = 100;
 /// State separator (`state_end_token_id`).
@@ -224,8 +258,9 @@ impl DecisionConfig {
         ensure!(kv_heads > 0 && heads % kv_heads == 0, "GQA: {heads} heads not divisible by {kv_heads} kv heads");
         let is_causal = get("is_causal").and_then(Value::as_bool);
         ensure!(is_causal == Some(false), "is_causal is {is_causal:?}; the decision engine is bidirectional only");
-        if let Some(sw) = root.get("sliding_window").or_else(|| tc.and_then(|t| t.get("sliding_window"))) {
-            ensure!(sw.is_null(), "sliding_window {sw} not supported");
+        // `get` skips nulls, so a null top level does not hide a nested window.
+        if let Some(sw) = get("sliding_window") {
+            bail!("sliding_window {sw} not supported");
         }
         for k in ["attention_bias", "mlp_bias"] {
             ensure!(get(k).and_then(Value::as_bool) != Some(true), "`{k}` = true not supported");
@@ -273,7 +308,17 @@ impl DecisionConfig {
             state_end_token: get("state_end_token_id").and_then(Value::as_u64).map(|v| v as u32).unwrap_or(STATE_END_TOKEN),
             quant,
         };
-        ensure!(cfg.hidden % 64 == 0 && cfg.intermediate % 64 == 0, "hidden/intermediate must be multiples of 64");
+        // One check for every consumer's tiling, at parse time instead of mid-load: the engine's row
+        // kernels tile hidden / intermediate by SHAPE_ALIGN (1024), which covers the dequant kernels
+        // (K % 128), the native quantizers (K % 256) and GEMMs (K % 128). The o_proj input is the
+        // q width (heads x 128), which must also suit the quantizers.
+        ensure!(
+            cfg.hidden % SHAPE_ALIGN == 0 && cfg.intermediate % SHAPE_ALIGN == 0,
+            "hidden {} / intermediate {} must be multiples of {SHAPE_ALIGN}",
+            cfg.hidden,
+            cfg.intermediate
+        );
+        ensure!(cfg.q_rows() % 256 == 0, "q width {} (heads x head_dim) must be a multiple of 256", cfg.q_rows());
         ensure!(!cfg.tie_word_embeddings, "tied lm_head not supported (loader reads lm_head.weight)");
         // Every projection must have a format.
         if let Some(q) = &cfg.quant {
@@ -305,11 +350,11 @@ mod tests {
 
     #[test]
     fn parses_checkpoint_config() {
-        let dir = Path::new("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4");
+        let dir = crate::nemotron_decision::eval::model_dir();
         if !dir.join("config.json").exists() {
             return;
         }
-        let c = DecisionConfig::load(dir).unwrap();
+        let c = DecisionConfig::load(&dir).unwrap();
         assert_eq!((c.hidden, c.layers, c.heads, c.kv_heads, c.head_dim), (4096, 34, 32, 8, 128));
         assert_eq!((c.intermediate, c.vocab), (14336, 131072));
         assert_eq!(c.rope.original_max_position_embeddings, 16384);
@@ -338,5 +383,11 @@ mod tests {
         assert_eq!(DecisionConfig::parse(&nested).unwrap().hidden, 4096);
         let bad_head = ok.replace("\"head_dim\":128", "\"head_dim\":64");
         assert!(DecisionConfig::parse(&bad_head).is_err());
+        // A null top-level sliding_window must not hide a nested one.
+        let nested_sw = ok.replace("\"is_causal\":false", "\"is_causal\":false,\"sliding_window\":4096");
+        let sw = format!("{{\"model_type\":\"ministral3\",\"sliding_window\":null,\"text_config\":{nested_sw}}}");
+        assert!(DecisionConfig::parse(&sw).is_err());
+        let sw_null = format!("{{\"model_type\":\"ministral3\",\"sliding_window\":null,\"text_config\":{ok}}}");
+        assert!(DecisionConfig::parse(&sw_null).is_ok());
     }
 }

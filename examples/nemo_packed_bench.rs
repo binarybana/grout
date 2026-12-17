@@ -20,7 +20,7 @@ use grout::nemotron_decision::engine::Engine;
 use grout::nemotron_decision::memplan::Chunks;
 use grout::nemotron_decision::packed::PackedBatch;
 use grout::nemotron_decision::prompt::{Endpoint, Layout, MaskLayout, PreparedRead, ReadoutRow};
-use grout::nemotron_decision::readout;
+use grout::nemotron_decision::eval;
 use grout::nemotron_decision::weights::{self, ArithMode, LoadOptions};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,8 +31,8 @@ fn td(sub: &str) -> PathBuf {
 }
 
 fn load_read(dir: &str, name: &str) -> Result<PreparedRead> {
-    let p = readout::prepared_path(&td(dir), name).ok_or_else(|| anyhow!("{name}: no prepared file"))?;
-    let v = readout::read_json(&p)?;
+    let p = eval::prepared_path(&td(dir), name).ok_or_else(|| anyhow!("{name}: no prepared file"))?;
+    let v = eval::read_json(&p)?;
     Ok(serde_json::from_value(v["reads"][0].clone())?)
 }
 
@@ -102,7 +102,7 @@ fn main() -> Result<()> {
     let acc_samples: usize = env("ACC_SAMPLES", "2").parse()?;
     let batches: Vec<usize> = env("BATCHES", "1,4,16,64").split(',').filter(|c| !c.is_empty()).map(|x| x.parse().unwrap()).collect();
     let s = Context::new(0)?.new_stream()?;
-    let dir = PathBuf::from(env("GROUT_NEMO_MODEL", "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4"));
+    let dir = eval::model_dir();
     let w = Arc::new(weights::load_with(&dir, &s, &LoadOptions { mode: ArithMode::DequantF16, ..Default::default() })?);
     let final_w = cutile::api::copy_device_to_host_vec(&w.final_norm).sync_on(&s).map_err(|e| anyhow!("{e:?}"))?;
     let head = |id: u32| -> Result<Vec<f32>> { Ok(w.lm_head.row_f32(id as usize)) };

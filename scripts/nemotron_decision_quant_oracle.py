@@ -53,11 +53,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import nemotron_decision_quant as nq  # noqa: E402
 
-try:
-    import nemotron_decision_reference as ndr  # noqa: E402
-except ImportError:  # before the P0 merge, R's script lives in its own workspace
-    sys.path.insert(0, "/home/jason/src/grout-nemo-ref/scripts")
-    import nemotron_decision_reference as ndr  # noqa: E402
+import nemotron_decision_reference as ndr  # noqa: E402
 
 BF16_DIR = ndr.BF16_DIR
 NVFP4_DIR = ndr.NVFP4_DIR
@@ -729,7 +725,7 @@ def main():
     p.add_argument("--skip-existing", action="store_true")
     p.add_argument("--max-tokens", type=int, default=32768)
     p = sub.add_parser("detail")
-    p.add_argument("--prepared", type=Path, default=Path("/home/jason/src/grout-nemo-prompt/testdata/nemotron_decision/prepared/card_pipeline.json"))
+    p.add_argument("--prepared", type=Path, default=REPO / "testdata/nemotron_decision/prepared/card_pipeline.json")
     p.add_argument("--out", type=Path, default=REF_DIR / "quant_detail")
     p = sub.add_parser("vectors")
     p.add_argument("--out", type=Path, default=REPO / "testdata/nemotron_decision/quant_vectors.json")

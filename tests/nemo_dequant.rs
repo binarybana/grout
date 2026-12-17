@@ -11,8 +11,8 @@
 //!   19-21, FP8 attn 22; NVFP4 MLP) checks fused q|k|v and gate|up row
 //!   placement, part metadata and input groups, plus the norms.
 //!
-//! Needs the checkpoint at `/home/jason/src/hf_models/nemotron_decision_8b_nvfp4`
-//! (skips otherwise). Run under the GPU lock:
+//! Needs the checkpoint (`GROUT_NEMO_MODEL`, default
+//! `../hf_models/nemotron_decision_8b_nvfp4`; skips otherwise). Run under the GPU lock:
 //! `gpu-run -m "nemo dequant test" -M 8 -- <test binary> --test-threads 1`.
 
 use anyhow::{Result, anyhow};
@@ -24,14 +24,16 @@ use cutile::tensor::{Reshape, Tensor, ToHostVec};
 use grout::nemotron_decision::config::{DecisionConfig, QuantAlgo};
 use grout::nemotron_decision::dequant::{fp8_row_host, fp8_to_f16, nvfp4_row_host, nvfp4_to_f16_order};
 use grout::nemotron_decision::weights::{self, ArithMode, Checkpoint, LoadOptions, QuantFormat};
-use std::path::Path;
 use std::sync::Arc;
 
-const DIR: &str = "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4";
+/// The checkpoint (`GROUT_NEMO_MODEL`, default `../hf_models/nemotron_decision_8b_nvfp4`).
+fn dir() -> std::path::PathBuf {
+    grout::nemotron_decision::eval::model_dir()
+}
 
 fn setup() -> Option<Arc<Stream>> {
-    if !Path::new(DIR).join("model.safetensors").exists() {
-        eprintln!("skipping: no checkpoint at {DIR}");
+    if !&dir().join("model.safetensors").exists() {
+        eprintln!("skipping: no checkpoint at {}", dir().display());
         return None;
     }
     match Context::device_count() {
@@ -73,8 +75,8 @@ fn bits(v: &[f16]) -> Vec<u16> {
 #[test]
 fn dequant_modules() -> Result<()> {
     let Some(s) = setup() else { return Ok(()) };
-    let ck = Checkpoint::open(Path::new(DIR))?;
-    let cfg = DecisionConfig::load(Path::new(DIR))?;
+    let ck = Checkpoint::open(&dir())?;
+    let cfg = DecisionConfig::load(&dir())?;
     let ctx = ExecutionContext::new(s.clone());
     let cases = [
         (20, "self_attn.q_proj"),
@@ -189,11 +191,11 @@ fn host_row(ck: &Checkpoint, module: &str, fmt: QuantFormat, k: usize, r: usize)
 #[test]
 fn loader_fused_rows() -> Result<()> {
     let Some(s) = setup() else { return Ok(()) };
-    let opts = LoadOptions { mode: ArithMode::DequantF16, layers: Some(19..23), embed_on_host: true };
-    let w = weights::load_with(Path::new(DIR), &s, &opts)?;
+    let opts = LoadOptions { mode: ArithMode::DequantF16, layers: Some(19..23), embed_on_host: true, ..Default::default() };
+    let w = weights::load_with(&dir(), &s, &opts)?;
     eprintln!("{}", w.stats.summary());
     eprint!("{}", w.format_table());
-    let ck = Checkpoint::open(Path::new(DIR))?;
+    let ck = Checkpoint::open(&dir())?;
     assert_eq!(w.layers.len(), 4);
     for lw in &w.layers {
         let l = lw.index;
@@ -203,7 +205,7 @@ fn loader_fused_rows() -> Result<()> {
             assert_eq!(lin.parts.last().unwrap().rows.end, lin.n);
             // This checkpoint: one input group per fused Linear.
             assert_eq!(lin.input_groups().len(), 1, "layer {l}: {:?}", lin.input_groups());
-            let host = lin.w.clone().expect("f16 weight").to_host_vec().sync_on(&s)?;
+            let host = lin.f16().expect("f16 weight").clone().to_host_vec().sync_on(&s)?;
             for p in &lin.parts {
                 let sub = match p.name {
                     "q" | "k" | "v" | "o" => format!("self_attn.{}_proj", p.name),
@@ -237,21 +239,42 @@ fn loader_fused_rows() -> Result<()> {
     Ok(())
 }
 
+/// The loader's separate NVFP4 scale pass (used when a checkpoint stores a
+/// `weight_scale` after its weight) gives bit-identical weights to the
+/// single in-file-order pass.
+#[test]
+fn loader_separate_scale_pass() -> Result<()> {
+    let Some(s) = setup() else { return Ok(()) };
+    let load = |separate| {
+        let opts = LoadOptions { layers: Some(19..21), embed_on_host: true, separate_scale_pass: separate, ..Default::default() };
+        weights::load_with(&dir(), &s, &opts)
+    };
+    let (a, b) = (load(false)?, load(true)?);
+    for (la, lb) in a.layers.iter().zip(&b.layers) {
+        for (x, y) in [(&la.qkv, &lb.qkv), (&la.o, &lb.o), (&la.gate_up, &lb.gate_up), (&la.down, &lb.down)] {
+            let hx = x.f16().expect("f16 weight").clone().to_host_vec().sync_on(&s)?;
+            let hy = y.f16().expect("f16 weight").clone().to_host_vec().sync_on(&s)?;
+            assert!(bits(&hx) == bits(&hy), "layer {} {}: weights differ between load passes", la.index, x.parts[0].name);
+        }
+    }
+    Ok(())
+}
+
 /// The P0 oracle's decoded weight rows (`quant_detail/weights.safetensors`:
 /// rows {0, 1, 2, N/2, N-2, N-1} of l0 q / l0 down / l33 down (FP8) and l20
 /// q / k / down (NVFP4)) vs the device dequant of the full checkpoint module,
 /// bit-exact; also checks the dump's raw bytes are the checkpoint's.
 #[test]
 fn oracle_weight_rows() -> Result<()> {
-    let p = Path::new("/home/jason/src/hf_models/nemotron_decision_ref/quant_detail/weights.safetensors");
+    let p = &grout::nemotron_decision::eval::ref_dir().join("quant_detail/weights.safetensors");
     let Ok(bytes) = std::fs::read(p) else {
         eprintln!("skipping: no {}", p.display());
         return Ok(());
     };
     let Some(s) = setup() else { return Ok(()) };
     let st = safetensors::SafeTensors::deserialize(&bytes)?;
-    let ck = Checkpoint::open(Path::new(DIR))?;
-    let cfg = DecisionConfig::load(Path::new(DIR))?;
+    let ck = Checkpoint::open(&dir())?;
+    let cfg = DecisionConfig::load(&dir())?;
     let ctx = ExecutionContext::new(s.clone());
     let mut mods: Vec<String> = st.names().iter().filter_map(|n| n.strip_suffix(".deq_f16").map(str::to_string)).collect();
     mods.sort();
