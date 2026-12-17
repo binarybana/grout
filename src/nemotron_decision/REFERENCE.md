@@ -406,3 +406,17 @@ gate: `tests/nemo_prompt.rs`.
   fmha f16 non-causal (f32 softmax), output f16; SiLU·up in f32 → f16.
 - Readout on the host: final norm f32 (f64 sum of squares), f64 dot with BF16 lm_head rows widened to f32, f64
   softmax of `logits / temperature` → compare with `option_*_f32_<q>`.
+
+## Packed-mode reference (agent T, P5)
+
+- Script `scripts/nemotron_decision_packed_reference.py` (`prepare` / `bf16` / `dequant`) reuses agent P's
+  preparation (`decision_prompt_reference.prepare_case`), agent R's `dump_case` and agent Q's `dump_cases`; outputs
+  `nemotron_decision_ref/{bf16,dequant_f16}_packed/` for P's 6 shared-layout cases and 6 larger ones
+  (`testdata/nemotron_decision/prepared_packed/pk_{1k_4q,8k_8q,24k_32q}_{none,all}.json.gz`, request embedded;
+  questions of 193-237 tokens; 24K cases put every question position beyond 16384, so the q-scale is exercised at
+  restarted positions).
+- Upstream's SDPA path for shared layouts builds a dense `[T, T]` bool mask that SDPA (efficient backend) turns
+  into an additive bias: O(T^2) bytes but no `[heads, T, T]` score tensor. Measured peak extra GPU memory at
+  T = 28906: 5.34 GiB (BF16), 7.20 GiB (dequant oracle), vs ~53 GB a score tensor would need.
+- The packed BF16 vs dequant oracle drift (f32 readout, 128 questions): KL mean 6.66e-3, top-1 95.3%. That is the
+  quality floor for packed-mode comparisons; never compare packed against accuracy-mode dumps.

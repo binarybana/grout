@@ -6,12 +6,15 @@
 //! - `engine.rs`, `rope.rs`, `readout.rs`, `memplan.rs`: engine agent (P1 B)
 //! - `prompt.rs`, `answer.rs`, `pyjson.rs`: prompt agent (P2)
 //! - `server/`: server agent (P3)
+//! - `packed.rs`, `fmha_masked.rs`: packed-mode agent (P5 T)
 
 pub mod answer;
 pub mod config;
 pub mod dequant;
 pub mod engine;
+pub mod fmha_masked;
 pub mod memplan;
+pub mod packed;
 pub mod prompt;
 pub mod pyjson;
 pub mod quant_emu;

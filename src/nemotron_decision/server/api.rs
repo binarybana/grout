@@ -10,7 +10,7 @@
 
 use super::scheduler::{Completed, SchedError};
 use crate::nemotron_decision::answer::{self, Answer};
-use crate::nemotron_decision::prompt::{PreparedQuestion, PreparedRead, Preparer, QuestionType};
+use crate::nemotron_decision::prompt::{Layout, PreparedQuestion, PreparedRead, Preparer, QuestionType};
 use crate::nemotron_decision::pyjson;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -93,6 +93,8 @@ pub struct Envelope {
     /// `request_id` (systemone) for the response `id`.
     pub request_id: Option<String>,
     pub question_count: usize,
+    /// `read_kwargs.decision_attention_layout` (None = the checkpoint default, accuracy).
+    pub layout: Option<Layout>,
 }
 
 /// Served model names; the first is reported in responses.
@@ -162,6 +164,13 @@ pub fn parse_envelope(schema: Schema, body: &[u8], models: &ModelNames, limits: 
         ));
     }
     let mut request_id = None;
+    let mut layout = None;
+    if schema == Schema::Decisions {
+        // grout extension: the hosted body may carry vLLM's `read_kwargs` to choose a shared-state layout.
+        if let Some(v) = obj.remove("read_kwargs") {
+            layout = check_read_kwargs(&v)?;
+        }
+    }
     if schema == Schema::SystemOne {
         for key in SYSTEMONE_EXTRA {
             let Some(v) = obj.remove(*key) else { continue };
@@ -186,7 +195,7 @@ pub fn parse_envelope(schema: Schema, body: &[u8], models: &ModelNames, limits: 
                         return Err(ApiError::bad_request(format!("{key} has the wrong type")));
                     }
                 }
-                "read_kwargs" => check_read_kwargs(&v)?,
+                "read_kwargs" => layout = check_read_kwargs(&v)?,
                 "joint" => match v {
                     Value::Bool(false) => {}
                     Value::Bool(true) => {
@@ -239,12 +248,12 @@ pub fn parse_envelope(schema: Schema, body: &[u8], models: &ModelNames, limits: 
             limits.max_questions
         )));
     }
-    Ok(Envelope { schema, prepare_value: Value::Object(obj), request_id, question_count })
+    Ok(Envelope { schema, prepare_value: Value::Object(obj), request_id, question_count, layout })
 }
 
-fn check_read_kwargs(v: &Value) -> Result<(), ApiError> {
+fn check_read_kwargs(v: &Value) -> Result<Option<Layout>, ApiError> {
     let m = match v {
-        Value::Null => return Ok(()),
+        Value::Null => return Ok(None),
         Value::Object(m) => m,
         _ => return Err(ApiError::bad_request("read_kwargs must be an object")),
     };
@@ -256,14 +265,14 @@ fn check_read_kwargs(v: &Value) -> Result<(), ApiError> {
         )));
     }
     match m.get("decision_attention_layout") {
-        None => Ok(()),
-        Some(Value::String(s)) if s == "state_sees_own_question" => Ok(()),
-        Some(Value::String(s)) if s == "state_sees_no_questions" => Err(ApiError::bad_request(
-            "read_kwargs: this server does not run packed reads: state_sees_no_questions is not supported yet \
-             (accuracy layout state_sees_own_question only)",
-        )),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "state_sees_own_question" => Ok(Some(Layout::StateSeesOwnQuestion)),
+        // Shared-state (packed) reads (P5): one block-masked read per request.
+        Some(Value::String(s)) if s == "state_sees_no_questions" => Ok(Some(Layout::StateSeesNoQuestions)),
+        Some(Value::String(s)) if s == "state_sees_all_questions" => Ok(Some(Layout::StateSeesAllQuestions)),
         Some(other) => Err(ApiError::bad_request(format!(
-            "read_kwargs: decision_attention_layout is state_sees_own_question or state_sees_no_questions, not {}",
+            "read_kwargs: decision_attention_layout is state_sees_own_question, state_sees_no_questions or \
+             state_sees_all_questions, not {}",
             match other {
                 Value::String(s) => pyjson::py_str_repr(s),
                 o => pyjson::dumps(o),
@@ -284,7 +293,8 @@ pub fn prepare_limited(preparer: &Preparer, env: &Envelope, limits: &Limits) -> 
     let sep = preparer.settings.state_end_token_id;
     let n = env.question_count;
     const PROBE_STATE_BYTES: usize = 4096;
-    if n >= 2 {
+    let shared = matches!(env.layout, Some(Layout::StateSeesNoQuestions | Layout::StateSeesAllQuestions));
+    if n >= 2 && !shared {
         let state = env.prepare_value.get("state");
         if state.is_some_and(|s| pyjson::dumps(s).len() >= PROBE_STATE_BYTES) {
             let mut probe = env.prepare_value.as_object().cloned().unwrap_or_default();
@@ -316,7 +326,7 @@ pub fn prepare_limited(preparer: &Preparer, env: &Envelope, limits: &Limits) -> 
             }
         }
     }
-    let reads = preparer.prepare(&env.prepare_value, None).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+    let reads = preparer.prepare(&env.prepare_value, env.layout).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     check_read_lengths(&reads, limits)?;
     let tokens: usize = reads.iter().map(|r| r.ids.len()).sum();
     if tokens > limits.max_request_tokens {

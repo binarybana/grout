@@ -436,8 +436,8 @@ pub fn questions_of(read: &super::prompt::PreparedRead) -> Result<Vec<ReadoutQue
 
 impl super::engine::Engine {
     /// [`super::engine::Engine::run_read`] for a prompt-prepared accuracy
-    /// read: untempered option logits per question. Rejects packed layouts
-    /// (P5) and non-`0..T` positions.
+    /// read: untempered option logits per question. Packed layouts go
+    /// through [`super::engine::Engine::run_packed`] (P5).
     pub fn run_prepared(
         &mut self,
         read: &super::prompt::PreparedRead,
@@ -445,7 +445,11 @@ impl super::engine::Engine {
         head: &dyn LmHead,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<Vec<f32>>> {
-        ensure!(read.mask.is_none(), "packed decision layouts are not supported yet (P5)");
+        if read.mask.is_some() {
+            // Shared-state layouts (P5): one block-masked forward with explicit positions.
+            let b = super::packed::PackedBatch::new(&[read])?;
+            return self.run_packed(&b, final_norm_w, head, cancel);
+        }
         ensure!(read.positions.iter().enumerate().all(|(i, &p)| p as usize == i), "positions must be 0..T in accuracy mode");
         let qs = questions_of(read)?;
         self.run_read(&read.ids, &qs, final_norm_w, head, cancel)

@@ -4,7 +4,8 @@ Owner: server agent (P3). Code: `src/nemotron_decision/server/` (`api.rs` = sche
 `http.rs` = routes), binary `src/decision_main.rs`, launcher `run_decision.sh`, tests `tests/nemo_server*.rs`.
 
 The server answers decision requests for Nemotron-3.5-Decision-8B with the checkpoint's own prompt preparation
-(`prompt.rs`, a byte-exact port of upstream `prepare_decisions`, accuracy layout `state_sees_own_question`) and
+(`prompt.rs`, a byte-exact port of upstream `prepare_decisions`; accuracy layout `state_sees_own_question` by
+default, shared-state layouts on request, see "Layouts") and
 transformers `Question.answer` decoding (`answer.rs`). JSON only, no streaming, no generated text.
 
 Sources the shapes come from:
@@ -27,8 +28,8 @@ Sources the shapes come from:
 | `GET /health` | 200 `{"status": "ok", "scheduler": {counters, totals, worker_alive, worker_error}}`; 503 with `"status": "unavailable"` when the worker thread is gone |
 
 Not supported: streaming, the OpenAI Decisions schema (`{model, input, questions: [...]}`, which vLLM and SGLang
-serve at *their* `/v1/decisions`; we answer it with a 400 that says so), throughput / packed reads
-(`state_sees_no_questions`, planned for P5), images / audio / video, LoRA, `joint` reads.
+serve at *their* `/v1/decisions`; we answer it with a 400 that says so), images / audio / video, LoRA, `joint`
+reads.
 
 Request bodies: any `Content-Type` is accepted; the body must be UTF-8 JSON (an object). Parsing follows Python
 `json.loads` as far as the prompt can tell (`pyjson::parse_python_compatible`: correctly rounded floats, integral
@@ -48,6 +49,19 @@ Request: `{"model"?: string, "state": any JSON, "questions": {name: question}, "
   criteria?}`; choice `criteria` = object with >= 2 non-empty keys (option -> description), score `criteria` =
   array of >= 2 levels, noul `criteria` = null/missing or object with keys in {false, true}; <= 256 options.
 - A body with `input` and an array `questions` (OpenAI Decisions schema) gets a 400 pointing here.
+- `read_kwargs` (grout extension, same field and validation as `/v1/systemone`): `{"decision_attention_layout":
+  ...}` selects the layout (see "Layouts"); removed before preparation.
+
+### Layouts (`read_kwargs.decision_attention_layout`)
+- `state_sees_own_question` (default, the checkpoint's `decision.json`): one fully bidirectional read per question
+  (state + that question). Most accurate; cost grows with questions x state.
+- `state_sees_no_questions` (throughput / packed, P5): **one** read `state ++ q_1 ++ ... ++ q_n`; the state attends
+  only to itself, each question to the state and itself; question positions restart at the state length. The
+  state is evaluated once, so an 8K state with 8 questions is ~8x and a 32K state with 32 questions ~26x faster than
+  the accuracy layout. Answers differ from the accuracy layout (a different attention layout, as upstream).
+- `state_sees_all_questions`: as above, but the state also attends to every question.
+- Shared layouts are limited like upstream: the whole read <= the per-read token limit, Σ options <= 1024
+  (`max_candidates_per_read`), else 400 with upstream's text (no automatic split).
 
 Response 200:
 ```json
@@ -77,7 +91,9 @@ Response 200:
     (= per question). This is what latency and cost scale with.
   - `unique_input_tokens`: logical tokens = the state (through the state separator `<SPECIAL_101>`) once plus each
     question's own tokens = `input_tokens - (reads - 1) * state_tokens`.
-  - `reads`: number of model reads (= questions in the accuracy layout).
+  - `reads`: number of model reads (= questions in the accuracy layout, 1 in a shared-state layout).
+  - Shared-state layouts: the one read holds the state once, so `input_tokens` counts the state **once** and
+    `input_tokens == unique_input_tokens`.
 - Response headers (timing, for `scripts/decision_bench.py`): `x-grout-prepare-ms` (parse + tokenize),
   `x-grout-queue-ms` (time runnable but not running: from submission to the queue until the last read finished,
   minus service time; includes waiting behind other requests' reads between this request's reads),
@@ -95,7 +111,7 @@ The vLLM `StructuredDecisionRequest` schema with vLLM `NemotronDecisionStrategy`
 | `questions` | required object (400 `questions must be an object of named questions`); empty -> 400 `questions: needs at least one question`; then upstream preparation as above |
 | `instructions`, `chat_template_kwargs` | null / empty only, else 400 `this model reads the checkpoint's own prompt, so it takes no instructions or chat_template_kwargs` (vLLM text) |
 | `images`, `audio`, `videos` | null / empty only, else 400 `this model does not take image inputs` (etc.) |
-| `read_kwargs` | null, `{}` or `{"decision_attention_layout": "state_sees_own_question"}`; `state_sees_no_questions` -> 400 (packed reads not implemented yet); other keys / values -> 400 with vLLM's text |
+| `read_kwargs` | null, `{}` or `{"decision_attention_layout": L}` with L = `state_sees_own_question` (default), `state_sees_no_questions` or `state_sees_all_questions` (see "Layouts"; vLLM accepts the first two); other keys / values -> 400 with vLLM's text |
 | `joint` | `false` only; `true` -> 400 `joint: this model reads each question on its own; joint reads need DiffusionGemma` |
 | `cache_salt` | accepted and ignored (no prefix cache) |
 | `priority` | accepted (integer) and ignored (FIFO) |
@@ -165,7 +181,9 @@ buffers are freed as soon as it has run.
 
 ## Scheduling
 
-- One GPU worker thread runs one read at a time (`ReadExecutor::run_read`; batching is P5).
+- One GPU worker thread runs one read at a time (`ReadExecutor::run_read`; a shared-state request is one read).
+  Multi-read batching exists in the engine (`packed::PackedBatch`, block-diagonal) but is not used by the
+  scheduler: it gains only 1.05-1.28x at 128-1K tokens (reads are already GEMM-bound, TODO.md P5).
 - Runnable FIFO at read granularity: the worker pops the head request, runs its next read, and requeues it at the
   tail if reads remain (round-robin). A request with many questions alternates with every other queued request
   read by read; a 1-question request waits at most one read per request ahead of it. Answers keep request order.

@@ -1,0 +1,210 @@
+//! Packed (shared-state) reads and multi-read batches (PLAN P5, agent T).
+//!
+//! A [`PackedBatch`] concatenates one or more prepared reads into one
+//! forward:
+//! - ids and explicit per-token positions (question blocks restart at the
+//!   state length, as upstream `packed_positions`);
+//! - an attention [`MaskPlan`] (`fmha_masked.rs`): block-diagonal across
+//!   reads, `MaskLayout` rules within a shared-state read;
+//! - the readout rows of every question, as offsets into the concatenation.
+//!
+//! RoPE with explicit positions: the engine's YaRN tables (`cos`, `sin`
+//! `[max_seq, 64]`, q-scale `[max_seq]`, f32) are indexed by position, so a
+//! packed forward gathers the rows of its positions into per-forward tables
+//! ([`gather_rows_f32`]) and runs the unchanged `qkv_rope_pack` on them.
+//! The q-scale therefore uses each token's own (restarted) position id,
+//! exactly as upstream (`get_llama_4_attn_scale(position_ids)`).
+
+use anyhow::{Result, anyhow, ensure};
+use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
+use cutile::tensor::Tensor;
+use cutile::tile_kernel::TileKernel;
+
+use super::engine::{Engine, ForwardDump};
+use super::fmha_masked::{DeviceMask, MaskPlan};
+use super::prompt::PreparedRead;
+use super::readout::{LmHead, ReadoutQuestion};
+use super::rope;
+
+#[cutile::module]
+pub mod nemo_packed_kernels {
+    use cutile::core::*;
+
+    /// `out[t, :] = table[idx[t], :]` for W f32 columns. Grid: (T, 1, 1).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn nemo_gather_rows_f32<const W: i32>(
+        out: &Tensor<f32, { [-1, -1] }>,
+        idx: &Tensor<i32, { [-1] }>,
+        table: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: i32 = pid.0;
+        let it: Tile<i32, { [1] }> = idx.partition(const_shape![1]).load([t]);
+        let i: i32 = tile_to_scalar(it.reshape(const_shape![]));
+        let x: Tile<f32, { [1, W] }> = table.partition(const_shape![1, W]).load([i, 0i32]);
+        let mut op = unsafe { out.partition_full_mut(const_shape![1, W]) };
+        op.store(x, [t, 0i32]);
+    }
+}
+
+pub use nemo_packed_kernels::nemo_gather_rows_f32;
+
+/// Gathers `out[t] = table[idx[t]]` (`table` `[N, w]`, `out` `[T, w]`,
+/// `idx` `[T]` i32, all f32 rows of `w` = a power of two ≤ 256 columns).
+pub fn gather_rows_f32(ctx: &ExecutionContext, out: &Tensor<f32>, idx: &Tensor<i32>, table: &Tensor<f32>) -> Result<()> {
+    let t = idx.shape()[0] as usize;
+    let w = table.shape()[1] as usize;
+    ensure!(out.shape()[0] as usize >= t && out.shape()[1] as usize == w, "gather_rows_f32: out {:?}", out.shape());
+    ensure!(w.is_power_of_two() && w <= 256, "gather_rows_f32: width {w}");
+    if t == 0 {
+        return Ok(());
+    }
+    unsafe {
+        nemo_gather_rows_f32(out, idx, table)
+            .generics(vec![w.to_string()])
+            .grid((t as u32, 1, 1))
+            .execute(ctx)
+    }
+    .map_err(|e| anyhow!("nemo_gather_rows_f32 failed: {e:?}"))?;
+    Ok(())
+}
+
+/// Where one question's readout lives in a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchQuestion {
+    /// Index of the read in the batch.
+    pub read: usize,
+    /// Question index within that read.
+    pub question: usize,
+    /// Row in the concatenated sequence.
+    pub row: usize,
+}
+
+/// One forward over several prepared reads (one read = accuracy or packed).
+#[derive(Clone, Debug)]
+pub struct PackedBatch {
+    pub ids: Vec<u32>,
+    pub positions: Vec<i32>,
+    /// Start offset of each read in the concatenation.
+    pub offsets: Vec<usize>,
+    pub questions: Vec<BatchQuestion>,
+    /// Readout questions (rows in the concatenation), parallel to `questions`.
+    pub readout: Vec<ReadoutQuestion>,
+    pub plan: MaskPlan,
+}
+
+impl PackedBatch {
+    pub fn new(reads: &[&PreparedRead]) -> Result<Self> {
+        ensure!(!reads.is_empty(), "empty batch");
+        let mut ids = Vec::new();
+        let mut positions = Vec::new();
+        let mut offsets = Vec::new();
+        let mut questions = Vec::new();
+        let mut readout = Vec::new();
+        let mut lay = Vec::new();
+        for (ri, r) in reads.iter().enumerate() {
+            let n = r.ids.len();
+            ensure!(n > 0 && r.positions.len() == n, "read {ri}: ids/positions length");
+            ensure!(r.readout_rows.len() == r.questions.len(), "read {ri}: readout rows vs questions");
+            if r.mask.is_none() {
+                ensure!(
+                    r.positions.iter().enumerate().all(|(i, &p)| p as usize == i),
+                    "read {ri}: accuracy read with non-identity positions"
+                );
+            }
+            offsets.push(ids.len());
+            for (qi, row) in r.readout_rows.iter().enumerate() {
+                ensure!(row.0 < n, "read {ri}: readout row out of range");
+                questions.push(BatchQuestion { read: ri, question: qi, row: ids.len() + row.0 });
+                let q = &r.questions[qi];
+                readout.push(ReadoutQuestion { row: ids.len() + row.0, label_ids: q.label_ids.clone(), temperature: q.temperature });
+            }
+            ids.extend_from_slice(&r.ids);
+            positions.extend(r.positions.iter().map(|&p| p as i32));
+            lay.push((n, r.mask.as_ref()));
+        }
+        let plan = MaskPlan::batched(&lay)?;
+        Ok(Self { ids, positions, offsets, questions, readout, plan })
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Largest position id (the RoPE tables must cover it).
+    pub fn max_position(&self) -> usize {
+        self.positions.iter().copied().max().unwrap_or(0) as usize
+    }
+
+    /// Readout rows in question order (batch order).
+    pub fn readout_rows(&self) -> Vec<usize> {
+        self.questions.iter().map(|q| q.row).collect()
+    }
+}
+
+/// Device state of one packed forward: per-token rope tables (gathered at the
+/// batch's positions) and the block mask. Lives in `Engine::packed` while
+/// the forward runs.
+pub struct PackedForward {
+    pub cos: Tensor<f32>,
+    pub sin: Tensor<f32>,
+    /// `[T, 1]` (read by the engine as a flat `[T]`).
+    pub qs: Tensor<f32>,
+    pub mask: DeviceMask,
+}
+
+impl Engine {
+    /// Uploads `b`'s positions and mask and gathers its rope tables.
+    fn prepare_packed(&self, b: &PackedBatch) -> Result<PackedForward> {
+        use cutile::api;
+        use std::sync::Arc;
+        let t = b.len();
+        ensure!(b.max_position() < self.cfg.max_seq, "position {} beyond the rope tables ({})", b.max_position(), self.cfg.max_seq);
+        let s = &self.stream;
+        let ctx = ExecutionContext::new(s.clone());
+        let pos = api::copy_host_vec_to_device(&Arc::new(b.positions.clone())).sync_on(s).map_err(|e| anyhow!("{e:?}"))?;
+        let z = |w: usize| api::zeros::<f32>(&[t, w]).sync_on(s).map_err(|e| anyhow!("{e:?}"));
+        let (cos, sin, qs) = (z(rope::HALF)?, z(rope::HALF)?, z(1)?);
+        let n = self.cfg.max_seq;
+        let tab = |x: &Tensor<f32>, w: usize| -> Result<Tensor<f32>> { Ok(unsafe { super::fmha_masked::view_as(x, &[n, w]) }) };
+        gather_rows_f32(&ctx, &cos, &pos, &tab(&self.cos, rope::HALF)?)?;
+        gather_rows_f32(&ctx, &sin, &pos, &tab(&self.sin, rope::HALF)?)?;
+        gather_rows_f32(&ctx, &qs, &pos, &tab(&self.qs, 1)?)?;
+        let mask = DeviceMask::upload(&ctx, &b.plan)?;
+        s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
+        Ok(PackedForward { cos, sin, qs, mask })
+    }
+
+    /// [`Engine::forward_cancellable`] over a packed batch: explicit
+    /// positions and the block mask (state evaluated once per read).
+    pub fn forward_packed(
+        &mut self,
+        b: &PackedBatch,
+        dump_rows: Option<&[usize]>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Option<ForwardDump>> {
+        let pf = self.prepare_packed(b)?;
+        self.packed = Some(pf);
+        let r = self.forward_cancellable(&b.ids, dump_rows, cancel);
+        self.packed = None;
+        r
+    }
+
+    /// Untempered option logits of every question of the batch (batch
+    /// order, see [`PackedBatch::questions`]).
+    pub fn run_packed(
+        &mut self,
+        b: &PackedBatch,
+        final_norm_w: &[f32],
+        head: &dyn LmHead,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<Vec<f32>>> {
+        self.forward_packed(b, None, cancel)?;
+        let s = super::readout::readout(self, &b.ids, &b.readout, final_norm_w, head)?;
+        Ok(s.into_iter().map(|q| q.logits).collect())
+    }
+}

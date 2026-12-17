@@ -340,11 +340,14 @@ pub struct Engine {
     w: WeightsRef,
     quant: Option<Box<dyn ActQuantizer>>,
     arena: Option<Arena>,
-    cos: Arc<Tensor<f32>>,
-    sin: Arc<Tensor<f32>>,
-    qs: Arc<Tensor<f32>>,
+    pub(crate) cos: Arc<Tensor<f32>>,
+    pub(crate) sin: Arc<Tensor<f32>>,
+    pub(crate) qs: Arc<Tensor<f32>>,
     /// Length of the last forward (rows of `resid` that are valid).
     last_t: usize,
+    /// P5 packed forward state (per-token rope tables + block mask), set by
+    /// `packed::Engine::forward_packed` for the duration of one forward.
+    pub(crate) packed: Option<super::packed::PackedForward>,
 }
 
 impl Engine {
@@ -371,7 +374,7 @@ impl Engine {
         };
         let (cos, sin, qs) = (up(cos)?, up(sin)?, up(qs)?);
         memplan::memlog("rope tables");
-        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0 };
+        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, packed: None };
         if cfg.prealloc {
             e.ensure_arena(cfg.max_seq)?;
         }
@@ -724,14 +727,25 @@ impl Engine {
             let kst = [t * HEAD_DIM, HEAD_DIM, 1];
             let kv = unsafe { view_strided(&a.k, c0 * HEAD_DIM, &[d.nkv, rows, HEAD_DIM], &kst) };
             let vv = unsafe { view_strided(&a.v, c0 * HEAD_DIM, &[d.nkv, rows, HEAD_DIM], &kst) };
-            let cos = unsafe { view(&self.cos, c0 * rope::HALF, &[rows, rope::HALF]) };
-            let sin = unsafe { view(&self.sin, c0 * rope::HALF, &[rows, rope::HALF]) };
-            let qs = unsafe { view(&self.qs, c0, &[rows]) };
+            // Packed forwards (P5) use per-token tables gathered at their positions.
+            let (tc, ts, tq) = match &self.packed {
+                Some(p) => (&p.cos, &p.sin, &p.qs),
+                None => (&*self.cos, &*self.sin, &*self.qs),
+            };
+            let cos = unsafe { view(tc, c0 * rope::HALF, &[rows, rope::HALF]) };
+            let sin = unsafe { view(ts, c0 * rope::HALF, &[rows, rope::HALF]) };
+            let qs = unsafe { view(tq, c0, &[rows]) };
             rope::launch_qkv_rope_pack(ctx, &qv, &kv, &vv, &qkv, &cos, &sin, &qs, rows, d.nq, d.nkv)?;
         }
 
-        // ---- Attention (non-causal).
-        {
+        // ---- Attention (non-causal; block-masked for packed forwards, P5).
+        if let Some(p) = &self.packed {
+            let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
+            let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
+            let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };
+            let att = unsafe { view(&a.att, 0, &[tp, d.nq, HEAD_DIM]) };
+            super::fmha_masked::launch_fmha_block_masked(ctx, &att, &q, &k, &v, &p.mask, d.nq, d.nkv, 1.0f32 / (HEAD_DIM as f32).sqrt())?;
+        } else {
             let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
             let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
             let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };

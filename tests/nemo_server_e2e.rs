@@ -244,3 +244,95 @@ fn golden_requests_match_reference() {
     assert!(cases >= 10, "only {cases} reference cases found in {}", refdir.join(&mode).display());
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
+
+/// P5: shared-state (packed) requests through `read_kwargs.decision_attention_layout` on `/v1/decisions`
+/// (grout extension) and `/v1/systemone`, against the same-mode packed reference
+/// (`<ref>/<mode>_packed/`, written by scripts/nemotron_decision_packed_reference.py): agent P's throughput
+/// cases plus the large `prepared_packed/` set (state 1K/8K/24K, 4/8/32 questions). One read per request; the
+/// state counts once in `usage`.
+#[test]
+#[ignore = "needs the checkpoint, packed reference dumps and the GPU"]
+fn packed_requests_match_reference() {
+    let model = model_dir();
+    let refdir = PathBuf::from(env_or("GROUT_NEMO_REF", "/home/jason/src/hf_models/nemotron_decision_ref"));
+    let mode = env_or("GROUT_NEMO_REF_MODE", "dequant_f16");
+    let tol: f64 = std::fs::read_to_string(td().join("quant_tolerances.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v[&mode]["option_prob_max_abs"]["tol"].as_f64())
+        .unwrap_or(0.005);
+    let packed_ref = refdir.join(format!("{mode}_packed"));
+    assert!(packed_ref.is_dir(), "no packed reference dumps in {}", packed_ref.display());
+    let (_server, addr) = start_server(&model, 32768, &mode);
+
+    // (name, request, layout)
+    let mut cases: Vec<(String, Value, String)> = Vec::new();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(td().join("cases")).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    for path in files {
+        let case: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if case["layout"] != "throughput" || case["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == "reject" || x == "error")) {
+            continue;
+        }
+        let mut request = case["request"].clone();
+        if let Some(g) = case.get("generator").filter(|g| !g.is_null()) {
+            let t = fill_text(g["seed"].as_u64().unwrap(), g["words"].as_u64().unwrap() as usize, g["tail"].as_u64().unwrap() as usize);
+            request = substitute(&request, &t);
+        }
+        let layout = case["decision_attention_layout"].as_str().unwrap_or("state_sees_no_questions").to_string();
+        cases.push((case["name"].as_str().unwrap().into(), request, layout));
+    }
+    let mut pk: Vec<PathBuf> = std::fs::read_dir(td().join("prepared_packed")).unwrap().map(|e| e.unwrap().path()).collect();
+    pk.sort();
+    for path in pk {
+        let out = Command::new("gzip").arg("-dc").arg(&path).output().unwrap();
+        let p: Value = serde_json::from_slice(&out.stdout).unwrap();
+        cases.push((p["name"].as_str().unwrap().into(), p["request"].clone(), p["decision_attention_layout"].as_str().unwrap().into()));
+    }
+
+    let (mut n, mut worst) = (0, 0f64);
+    let mut failures = Vec::new();
+    for (i, (name, request, layout)) in cases.iter().enumerate() {
+        let Ok(text) = std::fs::read_to_string(packed_ref.join(format!("{name}.json"))) else {
+            eprintln!("{name}: no packed reference, skipped");
+            continue;
+        };
+        let reference: Value = serde_json::from_str(&text).unwrap();
+        let mut body = request.clone();
+        body["model"] = json!("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4");
+        body["read_kwargs"] = json!({"decision_attention_layout": layout});
+        // Alternate routes; answers are compared on /v1/decisions (transformers format).
+        let route = if i % 3 == 2 { "/v1/systemone" } else { "/v1/decisions" };
+        let t = Instant::now();
+        let (status, got) = post(&addr, route, &body.to_string());
+        assert_eq!(status, 200, "{name}: {got}");
+        let tokens = reference["reads"][0]["tokens"].as_u64().unwrap();
+        assert_eq!(got["usage"]["input_tokens"].as_u64().unwrap(), tokens, "{name}: one read, state counted once");
+        if route == "/v1/decisions" {
+            assert_eq!(got["usage"]["reads"], 1, "{name}");
+            assert_eq!(got["usage"]["unique_input_tokens"].as_u64().unwrap(), tokens, "{name}");
+        }
+        n += 1;
+        for ra in reference["answers"].as_array().unwrap() {
+            let qn = ra["name"].as_str().unwrap();
+            let want = &ra["answer"];
+            let g = &got["answers"][qn];
+            let err = match want["type"].as_str().unwrap() {
+                "noul" => (g["noul"].as_f64().unwrap() - want["noul"].as_f64().unwrap()).abs(),
+                _ => {
+                    let wp = want["probabilities"].as_object().unwrap();
+                    let gp = g["probabilities"].as_object().unwrap();
+                    wp.iter().map(|(k, w)| (gp[k].as_f64().unwrap() - w.as_f64().unwrap()).abs()).fold(0.0, f64::max)
+                }
+            };
+            worst = worst.max(err);
+            if err > tol {
+                failures.push(format!("{name}/{qn} ({route}): max |dp| {err:.2e} > {tol:.1e}"));
+            }
+        }
+        eprintln!("{name} [{layout}] via {route}: ok in {:.3} s ({tokens} tokens)", t.elapsed().as_secs_f64());
+    }
+    eprintln!("{n} packed requests, worst max |dp| {worst:.2e} (tol {tol:.1e}, mode {mode})");
+    assert!(n >= 10, "only {n} packed reference cases");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}

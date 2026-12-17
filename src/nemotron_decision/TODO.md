@@ -92,7 +92,7 @@ Open:
 - Glue kernels (RMSNorm one row per CTA, `qkv_rope_pack`, SiLU-mul) are untuned; at 1K the read is within ~10% of
   the cuBLAS-linear bound (~72 ms), at 128K attention dominates (~45 s of 55 s).
 - JIT warm-up: fmha variants per `kv_len` divisibility class and EVEN_K (P3 prewarm).
-- Packed layouts (P5) and per-token position ids are not implemented (`run_prepared` rejects masks).
+- Packed layouts and per-token position ids: done in P5 (see "P5 packed mode").
 
 ## Orchestrator checkpoint log
 
@@ -144,3 +144,57 @@ Open:
 
   4 concurrent clients at 1K: wall p50 319 ms = queue 216 ms + service 80 ms + prepare 23 ms (one read at a time).
   Hosted (2026-12-16): Jev 1K ~135 ms / 8K ~160 ms / 64K ~540 ms; Gemini 163 / 265 / 850 ms.
+
+## P5 packed mode (agent T, 2026-12-17)
+
+Code: `fmha_masked.rs` (block-mask attention + host tile plan), `packed.rs` (`PackedBatch`, rope table gather,
+`Engine::forward_packed` / `run_packed`), engine hooks in `engine.rs::layer` (per-token rope tables, masked
+attention when `Engine::packed` is set), `readout.rs::run_prepared` routes masks, server `read_kwargs` layouts.
+Tests `tests/nemo_packed.rs`; benches `examples/nemo_fmha_masked_bench.rs`, `examples/nemo_packed_bench.rs`;
+reference `scripts/nemotron_decision_packed_reference.py` -> `nemotron_decision_ref/{bf16,dequant_f16}_packed/`,
+fixtures `testdata/nemotron_decision/prepared_packed/` (state 1K/8K/24K x 4/8/32 questions x both layouts).
+
+- Mask model: per token (group, segment); `allowed(i,j) = g_i == g_j && (s_j == 0 || s_i == s_j || all_i)`. One
+  group per read (block-diagonal batches), segment 0 = state, `all_i` = state rows of `state_sees_all_questions`.
+  Host classifies each (64 q x 64 k) tile full / partial / empty and reduces a q tile to <= 2 k-tile ranges + a
+  masked set (range + 3 points); the kernel walks only those, builds the element mask only on masked tiles.
+  Pad keys are in no group (no EVEN_K variant). Plan cost 0.2 ms (8K) - 5 ms (39K).
+- Unit tests: plan vs brute force (all layouts, tiny/aligned/unaligned blocks, mixed batches); kernel vs f64 host
+  reference, max |err| <= 2.7e-4, rel 2.5e-4.
+- Kernel throughput (one layer, 32 q / 8 kv heads): per visited tile ~4-5% below the dense non-causal kernel
+  (210 vs 221 TFLOP/s; a nested-runs variant was the same, a split masked/unmasked loop was worse: 178).
+  State 8K + 8x200: none 6.17 ms vs dense 6.99 ms (0.88x), all 7.15 ms (1.02x); state 32K + 32x200: none 100.3 vs
+  113.9 ms (0.88x), all 116.7 (1.03x). Accuracy mode for the same request: 8 x 5.3 = 42 ms / 32 x 82 = 2624 ms.
+- RoPE with explicit positions: the engine's position-indexed tables (cos/sin/q-scale) are gathered per token
+  (`nemo_gather_rows_f32`) into per-forward tables, then the unchanged `qkv_rope_pack` runs. The q-scale uses each
+  token's own restarted position, as upstream.
+- Gate 5 (`gate5_packed_vs_oracle`, dequant-f16): 12 packed cases / 128 questions up to 28.9K tokens vs the
+  dequant_f16 packed oracle: KL mean 5.9e-7, max 6.4e-6, top-1 100%, max |dp| 1.7e-3 (tol 5e-3), worst |dlogit|
+  8.3e-3 (tol 0.025), worst layer rel / tolerance 0.76. Quality vs BF16 packed: KL mean 6.68e-3, top-1 95.3% ==
+  the oracle's own drift on the same set (6.66e-3, 95.3%).
+- End to end (dequant-f16, `nemo_packed_bench`, accuracy = mean of 2 reads x questions):
+
+  | state x questions | packed T | accuracy | packed none | packed all |
+  |---|---|---|---|---|
+  | 8K x 8 | 9979 | 7.94 s | 0.93 s (8.5x) | 0.97 s (8.2x) |
+  | 8K x 32 | 15259 | 25.1 s | 1.42 s (17.7x) | 1.57 s (16.0x) |
+  | 32K x 8 | 34555 | 41.7 s | 5.52 s (7.5x) | 5.69 s (7.3x) |
+  | 32K x 32 | 39835 | 166.8 s | 6.42 s (26.0x) | 7.04 s (23.7x) |
+
+- Multi-read batching (block-diagonal `PackedBatch` of accuracy reads; same plan/kernel): reads/s one at a time
+  vs batch 4/16/32: 128 tokens 86 -> 105/108/110 (1.28x); 256: 48 -> 52/55/55 (1.14x); 1K: 12.6 -> 13.3 (1.05x).
+  Small because a single read is already GEMM-bound at >= 128 tokens (~14K tok/s either way). Not wired into the
+  server scheduler (not worth the complexity at these gains); batched logits differ from single reads by <= 1e-3
+  (GEMM shape-dependent summation).
+- Server: `read_kwargs.decision_attention_layout` (both `/v1/systemone` and, as an extension, `/v1/decisions`)
+  accepts `state_sees_no_questions` / `state_sees_all_questions`; the executor runs them via `run_prepared`.
+  `nemo_server_e2e packed_requests_match_reference`: 12 packed requests through the real binary, worst |dp|
+  1.69e-3, usage counts the state once.
+
+Open:
+- Server prewarm covers only the accuracy kernels; the first packed request at a new length divisibility class
+  pays the masked-kernel / gather JIT (~0.3-0.5 s). Add packed prewarm reads if packed traffic matters.
+- Packed reads are length-limited like accuracy reads (whole read <= max_seq); the request attention-cost limit
+  counts T^2 for a packed read (an over-estimate of the block-masked cost).
+- Emulated mode: the packed path is mode-agnostic (only rope + attention change) but Gate 5 ran dequant-f16 only
+  (no emulated packed oracle dumps).

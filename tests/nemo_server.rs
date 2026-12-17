@@ -335,6 +335,48 @@ async fn systemone_vllm_fixture() {
     srv.wait_idle().await;
 }
 
+/// Shared-state (packed, P5) layouts through `read_kwargs` on both routes: one read per request, the state
+/// counted once in `usage`, same answers as the accuracy layout for layout-independent logits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn packed_layouts_via_read_kwargs() {
+    let fx = read_json(&td().join("server/systemone_vllm.json"));
+    let cases = fx["answers"].as_array().unwrap().clone();
+    let mut table: HashMap<String, Vec<f32>> = HashMap::new();
+    for c in &cases {
+        let probs: Vec<f32> =
+            c["probs_option_order"].as_array().unwrap().iter().map(|v| (v.as_f64().unwrap() as f32).ln()).collect();
+        table.insert(c["name"].as_str().unwrap().into(), probs);
+    }
+    let mut mock = MockExecutor::new(32768);
+    mock.logits = Arc::new(move |r: &PreparedRead| r.questions.iter().map(|q| table[&q.name].clone()).collect());
+    let Some(srv) = TestServer::start(cfg(), mock).await else { return };
+    let mut questions = serde_json::Map::new();
+    for c in &cases {
+        let mut q = json!({"type": c["type"], "instructions": "instructions"});
+        if !c["criteria"].is_null() {
+            q["criteria"] = c["criteria"].clone();
+        }
+        questions.insert(c["name"].as_str().unwrap().into(), q);
+    }
+    let state = json!({"ticket": "a long enough ticket text to have a state"});
+    let acc = srv.post("/v1/decisions", &json!({"state": state, "questions": questions}).to_string()).await;
+    assert_eq!(acc.status, 200, "{}", acc.raw);
+    for layout in ["state_sees_no_questions", "state_sees_all_questions"] {
+        let body = json!({"state": state, "questions": questions, "read_kwargs": {"decision_attention_layout": layout}});
+        let r = srv.post("/v1/decisions", &body.to_string()).await;
+        assert_eq!(r.status, 200, "{layout}: {}", r.raw);
+        close_json(&r.body["answers"], &acc.body["answers"], 1e-6, layout);
+        let u = &r.body["usage"];
+        assert_eq!(u["reads"], 1, "{layout}");
+        assert_eq!(u["input_tokens"], u["unique_input_tokens"], "{layout}: a packed read counts its state once");
+        assert_eq!(u["unique_input_tokens"], acc.body["usage"]["unique_input_tokens"], "{layout}");
+        let r = srv.post("/v1/systemone", &body.to_string()).await;
+        assert_eq!(r.status, 200, "{layout} systemone: {}", r.raw);
+        assert_eq!(r.body["usage"]["input_tokens"], u["input_tokens"]);
+    }
+    srv.wait_idle().await;
+}
+
 fn close_json(got: &Value, want: &Value, tol: f64, ctx: &str) {
     match (got, want) {
         (Value::Number(a), Value::Number(b)) => {
@@ -390,7 +432,6 @@ async fn envelope_errors() {
         (json!({"chat_template_kwargs": {"a": 1}}), "takes no instructions or chat_template_kwargs"),
         (json!({"images": ["http://x/y.png"]}), "this model does not take image inputs"),
         (json!({"audio": ["a"]}), "this model does not take audio inputs"),
-        (json!({"read_kwargs": {"decision_attention_layout": "state_sees_no_questions"}}), "does not run packed reads"),
         (json!({"read_kwargs": {"decision_attention_layout": "x"}}), "not 'x'"),
         (json!({"read_kwargs": {"foo": 1}}), "this model takes decision_attention_layout, not ['foo']"),
         (json!({"bogus": 1}), "Unsupported request fields: ['bogus']"),

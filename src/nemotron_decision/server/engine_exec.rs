@@ -1,5 +1,5 @@
 //! [`ReadExecutor`] over the GPU engine (`engine.rs`, agent P1 B): loads the checkpoint on the worker thread, runs
-//! one accuracy-layout read per call, reads out option logits on the host (`readout.rs`, BF16 `lm_head` rows).
+//! one read per call (accuracy layout, or a shared-state packed read through the P5 block-masked path), reads out option logits on the host (`readout.rs`, BF16 `lm_head` rows).
 
 use super::scheduler::{CancelToken, ReadExecutor};
 use crate::nemotron_decision::engine::Engine;
@@ -102,7 +102,12 @@ impl ReadExecutor for EngineExecutor {
     }
 
     fn run_read(&mut self, read: &PreparedRead, cancel: &CancelToken) -> Result<Vec<Vec<f32>>> {
-        ensure!(read.mask.is_none(), "packed (shared-state) reads are not supported by this engine yet");
+        if read.mask.is_some() {
+            // Shared-state layout (P5): one block-masked forward with the read's restarted positions.
+            let w = self.weights.clone();
+            let head = move |id: u32| -> Result<Vec<f32>> { Ok(w.lm_head.row_f32(id as usize)) };
+            return self.engine.run_prepared(read, &self.final_norm, &head, &|| cancel.is_cancelled());
+        }
         ensure!(
             read.positions.iter().enumerate().all(|(i, &p)| p as usize == i),
             "accuracy reads have positions 0..T"
