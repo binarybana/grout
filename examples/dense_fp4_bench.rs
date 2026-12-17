@@ -7,8 +7,11 @@
 //! ```text
 //! cargo build --release --example dense_fp4_bench
 //! gpu-run -m "dense fp4 bench" -M 8 -- ./target/release/examples/dense_fp4_bench --rows 1024,8192,65536
-//! # tile sweep (bm,bn,bk,lat;...):
+//! # tile sweep (bm,bn,bk,lat[,gm];...; gm = CTA order group, default 0 = auto):
 //! gpu-run -m "dense fp4 bench" -M 8 -- ./target/release/examples/dense_fp4_bench --rows 8192 --tiles "128,128,128,2;128,256,128,2"
+//! # RMSNorm -> quantize fusion (review 2.7.2): unfused (engine RMSNorm
+//! # kernel copy + quantizer) vs fused, H = 4096, plus a bit-identity check:
+//! gpu-run -m "dense fp4 bench" -M 8 -- ./target/release/examples/dense_fp4_bench --rms --rows 1024,8192
 //! ```
 
 use anyhow::{Result, anyhow};
@@ -46,6 +49,101 @@ fn view<T: cutile::DType>(s: &Arc<Stream>, base: &Tensor<T>, off: usize, rows: u
             vec![cols as i32, 1],
         )
     }
+}
+
+/// Copy of the Nemotron-Decision engine's `nemo_rms_f16` (private there).
+#[cutile::module]
+mod bench_rms_kernels {
+    use cutile::core::*;
+
+    #[cutile::entry(print_ir = false)]
+    unsafe fn bench_rms_f16<const H: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<f32, { [-1] }>,
+        inv_n: f32,
+        eps: f32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let r: i32 = pid.0;
+        let xv: Tile<f32, { [1, H] }> = x.partition(const_shape![1, H]).load([r, 0i32]);
+        let ss: Tile<f32, { [1] }> = reduce_sum(xv * xv, 1i32);
+        let ss_s: f32 = tile_to_scalar(ss.reshape(const_shape![]));
+        let ms: f32 = ss_s * inv_n + eps;
+        let inv_t: Tile<f32, { [] }> = rsqrt(scalar_to_tile(ms), ftz::Disabled);
+        let inv: f32 = tile_to_scalar(inv_t);
+        let wv: Tile<f32, { [H] }> = w.partition(const_shape![H]).load([0i32]);
+        let xh: Tile<f32, { [1, H] }> = xv * inv.broadcast(const_shape![1, H]);
+        let y: Tile<f32, { [1, H] }> = xh * wv.reshape(const_shape![1, H]);
+        let y16: Tile<f16, { [1, H] }> = convert_tile(y);
+        let mut op = unsafe { out.partition_full_mut(const_shape![1, H]) };
+        op.store(y16, [r, 0i32]);
+    }
+}
+
+/// Unfused (RMSNorm to f16, then quantize) vs fused RMSNorm + quantize at
+/// `H = 4096`: time per call and whether the codes / scales are identical.
+fn rms_bench(s: &Arc<Stream>, rows_list: &[usize]) -> Result<()> {
+    use cutile::tile_kernel::TileKernel;
+    const H: usize = 4096;
+    let eps = 1e-5f32;
+    let mut r = Rng(0x5eed_0f_4a5e);
+    let mmax = *rows_list.iter().max().unwrap();
+    // Residual-like rows: varied magnitudes, a few outlier channels.
+    let xh: Vec<f32> = (0..mmax * H)
+        .map(|i| {
+            let u = (r.next() >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+            u * (1.0 + (i / H % 7) as f32) * if i % H % 512 == 3 { 40.0 } else { 1.0 }
+        })
+        .collect();
+    let wv: Vec<f32> = (0..H).map(|i| 0.5 + (i % 13) as f32 * 0.07).collect();
+    let x = up(s, xh, &[mmax, H])?;
+    let w = up(s, wv, &[H])?;
+    let xn = up(s, vec![f16::from_f32(0.0); mmax * H], &[mmax, H])?;
+    let mk = |len: usize| up(s, vec![0u8; len], &[len]);
+    let (c_a, s_a, c_b, s_b, f_a, f_b) = (mk(mmax * H / 2)?, mk(mmax * H / 16)?, mk(mmax * H / 2)?, mk(mmax * H / 16)?, mk(mmax * H)?, mk(mmax * H)?);
+    let ctx = ExecutionContext::new(s.clone());
+    for &m in rows_list {
+        let xv = view(s, &*x, 0, m, H);
+        let xnv = view(s, &*xn, 0, m, H);
+        let rms = || -> Result<()> {
+            unsafe { bench_rms_kernels::bench_rms_f16(&xnv, &xv, &*w, 1.0 / H as f32, eps).generics(vec![H.to_string()]).grid((m as u32, 1, 1)).execute(&ctx) }
+                .map_err(|e| anyhow!("{e:?}"))?;
+            Ok(())
+        };
+        for is in [0.0123f32, 0.6786] {
+            let iters = 50;
+            let t_rms = time(s, iters, || rms())?;
+            let t_un4 = time(s, iters, || {
+                rms()?;
+                dense_fp4::quantize_nvfp4(&ctx, &xnv, is, &as_t(s, &c_a, m, H / 2), &as_t(s, &s_a, m, H / 16))
+            })?;
+            let t_fu4 = time(s, iters, || dense_fp4::rms_quantize_nvfp4(&ctx, &xv, &w, eps, is, &as_t(s, &c_b, m, H / 2), &as_t(s, &s_b, m, H / 16)))?;
+            let t_un8 = time(s, iters, || {
+                rms()?;
+                dense_fp4::quantize_fp8(&ctx, &xnv, is, &as_t(s, &f_a, m, H))
+            })?;
+            let t_fu8 = time(s, iters, || dense_fp4::rms_quantize_fp8(&ctx, &xv, &w, eps, is, &as_t(s, &f_b, m, H)))?;
+            let get = |t: &Arc<Tensor<u8>>, n: usize| -> Result<Vec<u8>> {
+                let v: Vec<u8> = api::copy_device_to_host_vec(t).sync_on(s)?;
+                Ok(v[..n].to_vec())
+            };
+            let diff = |a: Vec<u8>, b: Vec<u8>| a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            let d4 = diff(get(&c_a, m * H / 2)?, get(&c_b, m * H / 2)?) + diff(get(&s_a, m * H / 16)?, get(&s_b, m * H / 16)?);
+            let d8 = diff(get(&f_a, m * H)?, get(&f_b, m * H)?);
+            println!(
+                "rms m {m} is {is}: rms {:.1} us | nvfp4 unfused {:.1} us fused {:.1} us ({:.2}x, byte diffs {d4}) | fp8 unfused {:.1} us fused {:.1} us ({:.2}x, byte diffs {d8})",
+                t_rms * 1e6,
+                t_un4 * 1e6,
+                t_fu4 * 1e6,
+                t_un4 / t_fu4,
+                t_un8 * 1e6,
+                t_fu8 * 1e6,
+                t_un8 / t_fu8
+            );
+        }
+    }
+    Ok(())
 }
 
 fn dptr<T: cutile::DType>(t: &Tensor<T>) -> u64 {
@@ -94,7 +192,7 @@ fn main() -> Result<()> {
             .split(';')
             .map(|x| {
                 let v = parse_list(x);
-                Tiles { bm: v[0], bn: v[1], bk: v[2], lat: v[3] }
+                Tiles { bm: v[0], bn: v[1], bk: v[2], lat: v[3], gm: v.get(4).copied().unwrap_or(0) }
             })
             .collect(),
         None => vec![dense_fp4::NVFP4_TILES],
@@ -104,7 +202,7 @@ fn main() -> Result<()> {
             .split(';')
             .map(|x| {
                 let v = parse_list(x);
-                Tiles { bm: v[0], bn: v[1], bk: v[2], lat: v[3] }
+                Tiles { bm: v[0], bn: v[1], bk: v[2], lat: v[3], gm: v.get(4).copied().unwrap_or(0) }
             })
             .collect(),
         None => vec![dense_fp4::FP8_TILES],
@@ -116,6 +214,9 @@ fn main() -> Result<()> {
 
     let dev = Context::new(0).map_err(|e| anyhow!("{e:?}"))?;
     let s = dev.new_stream().map_err(|e| anyhow!("{e:?}"))?;
+    if args.iter().any(|a| a == "--rms") {
+        return rms_bench(&s, &rows_list);
+    }
     let shapes: [(&str, usize, usize); 4] = [("qkv", 6144, 4096), ("o", 4096, 4096), ("gate_up", 28672, 4096), ("down", 4096, 14336)];
     let mut r = Rng(0x9e37_79b9_7f4a_7c15);
     println!("shape     rows   | cuBLAS f16 TF/s | NVFP4 tiles          TF/s  x-cuBLAS | quant4 us (GB/s) | FP8 TF/s x-cuBLAS | quant8 us");

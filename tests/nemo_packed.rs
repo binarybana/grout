@@ -60,20 +60,14 @@ fn check_plan(reads: &[(usize, Option<&MaskLayout>)]) {
             assert_eq!(plan.allowed(i, j), want, "allowed({i},{j})");
         }
     }
-    // Tile classes vs brute force.
+    // Tile classes vs brute force: the descriptor walks every visible tile
+    // and masks every walked tile that is not full; stats match.
     let nt = plan.t_pad / TILE;
-    let sched = &plan.sched;
     let mut visible = 0;
     let mut partial = 0;
+    let mut runs = 0;
     for qt in 0..nt {
-        let mut got = vec![0u8; nt]; // 0 empty, 1 full, 2 partial
-        for r in sched[qt]..sched[qt + 1] {
-            let b = plan.runs_base + 3 * r as usize;
-            for kt in sched[b]..sched[b + 1] {
-                assert_eq!(got[kt as usize], 0, "k tile listed twice");
-                got[kt as usize] = if sched[b + 2] != 0 { 2 } else { 1 };
-            }
-        }
+        let mut prev = 0u8;
         for kt in 0..nt {
             let (mut any, mut all) = (false, true);
             for i in qt * TILE..((qt + 1) * TILE).min(t) {
@@ -83,8 +77,7 @@ fn check_plan(reads: &[(usize, Option<&MaskLayout>)]) {
                     all &= a;
                 }
             }
-            let want = if qt * TILE >= t || !any { 0 } else if all { 1 } else { 2 };
-            assert_eq!(got[kt], want, "q tile {qt} k tile {kt}");
+            let want: u8 = if qt * TILE >= t || !any { 0 } else if all { 1 } else { 2 };
             if qt * TILE < t {
                 let (walked, masked) = plan.desc_class(qt, kt);
                 assert!(want == 0 || walked, "desc misses q tile {qt} k tile {kt}");
@@ -92,10 +85,13 @@ fn check_plan(reads: &[(usize, Option<&MaskLayout>)]) {
             }
             visible += (want != 0) as usize;
             partial += (want == 2) as usize;
+            runs += (want != 0 && want != prev) as usize;
+            prev = want;
         }
     }
     assert_eq!(plan.stats.visible, visible);
     assert_eq!(plan.stats.partial, partial);
+    assert_eq!(plan.stats.runs, runs);
 }
 
 #[test]
@@ -163,7 +159,8 @@ fn gpu_case(ctx: &ExecutionContext, name: &str, reads: &[(usize, Option<&MaskLay
     let q = upload(ctx, qh.clone(), &[t, NQ, D])?;
     let k = upload(ctx, kh.clone(), &[NKV, t, D])?;
     let v = upload(ctx, vh.clone(), &[NKV, t, D])?;
-    let out = api::zeros::<f16>(&[plan.t_pad, NQ, D]).sync_on(ctx.get_cuda_stream())?;
+    // NaN-filled: every row, padding included, must be written.
+    let out = upload(ctx, vec![f16::NAN; plan.t_pad * NQ * D], &[plan.t_pad, NQ, D])?;
     let dm = DeviceMask::upload(ctx, &plan)?;
     let scale = 1.0 / (D as f32).sqrt();
     launch_fmha_block_masked(ctx, &out, &q, &k, &v, &dm, NQ, NKV, scale)?;
@@ -203,6 +200,25 @@ fn gpu_case(ctx: &ExecutionContext, name: &str, reads: &[(usize, Option<&MaskLay
             }
         }
     }
+    // Padding rows see no key. Their output is unused (and on full tiles,
+    // which skip the mask, it is a plain mean of V), but where every walked
+    // tile of their q tile is masked they are the kernel's only rows with no
+    // allowed key: those must come out exactly 0 (review 1.1; the old -1e30
+    // running-max floor let masked scores become the max, giving a mean of V).
+    let nt = plan.t_pad / TILE;
+    let all_masked = t % TILE != 0
+        && (0..nt).all(|kt| {
+            let (w, m) = plan.desc_class(t / TILE, kt);
+            !w || m
+        });
+    if all_masked {
+        for i in t..plan.t_pad {
+            for x in &got[i * NQ * D..(i + 1) * NQ * D] {
+                assert!(x.to_bits() == 0, "{name}: padding row {i} (no allowed key) = {x}");
+            }
+        }
+        eprintln!("{name}: {} key-less padding rows are 0", plan.t_pad - t);
+    }
     let rel = (e2 / r2).sqrt();
     eprintln!("{name}: T={t} stats={:?} max_abs={emax:.2e} rel_rms={rel:.2e}", plan.stats);
     assert!(emax < 2e-2 && rel < 5e-3, "{name}: max_abs {emax} rel {rel}");
@@ -241,6 +257,16 @@ fn block_masked_attention_matches_reference() -> Result<()> {
         8,
     )?;
     gpu_case(&ctx, "batch_short", &[(64, None), (64, None), (1, None), (127, None), (300, None)], 9)?;
+    // Review 1.1: q tile 1 holds rows of both reads; it walks k tiles 0..5 in
+    // order, so the second read's rows meet a fully masked tile (k tile 0)
+    // before any allowed key.
+    let reads: &[(usize, Option<&MaskLayout>)] = &[(100, None), (200, None)];
+    let plan = MaskPlan::batched(reads)?;
+    let (walked, _) = plan.desc_class(1, 0);
+    assert!(walked && (0..TILE).all(|j| !plan.allowed(127, j)), "case does not cover a leading masked tile");
+    gpu_case(&ctx, "leading_masked_tile", reads, 10)?;
+    // Two straddling q tiles (rows 64..127: reads 0|1; 192..255: reads 1|2).
+    gpu_case(&ctx, "leading_masked_tile_b", &[(70, None), (130, None), (3, None)], 11)?;
     Ok(())
 }
 
@@ -349,6 +375,15 @@ fn run_packed_set(m: &Model, sub: &str, layers: bool) -> Result<(Vec<QRes>, Vec<
         let fn_err = err_rows(&fng, &fnw, h).rel_rms;
         eprintln!("{name} [{sub}]: T={} {secs:.2}s final_norm rel {fn_err:.2e} worst layer rel {:.2e}", b.len(), lerr.iter().cloned().fold(0.0, f64::max));
         lres.push((name.to_string(), lerr, fn_err));
+        if let Ok(path) = std::env::var("GROUT_NEMO_DUMP_LOGITS") {
+            // Bit-identity checks across builds: one line per question, logits as f32 bits.
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            for (qi, s) in scores.iter().enumerate() {
+                let bits: Vec<String> = s.logits.iter().map(|v| format!("{:08x}", v.to_bits())).collect();
+                writeln!(f, "{sub} {name} q{qi} {}", bits.join(" "))?;
+            }
+        }
         for (qi, s) in scores.iter().enumerate() {
             qres.push(QRes {
                 name: format!("{name} q{qi}"),

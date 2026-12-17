@@ -38,6 +38,22 @@
 //! (e8m0 = 1.0) block scales: an exact e4m3 x e4m3 -> f32 product, at twice
 //! the rate of plain e4m3 `mma.sync` on sm_120. Epilogue
 //! `alpha = input_scale * weight_scale`.
+//!
+//! # CTA order
+//! Wide GEMMs (>= [`WIDE_N_TILES`] n tiles, i.e. gate_up) walk m tiles in
+//! groups of [`WIDE_GM`] so a wave of CTAs reuses weight tiles from L2
+//! (`Tiles::gm`; review 2.7.1). The order does not change any output bit.
+//!
+//! # Beta = 1 epilogue
+//! `dense_gemm_*_acc` load and store the CTA's own output tile in one kernel
+//! (the same-tensor pattern that once corrupted an unrelated cuTile kernel).
+//! Kept (separate in/out buffers would cost a second residual stream or an
+//! extra pass); guarded by `tests/nemo_fp4_gemm.rs::acc_epilogue_stress`.
+//!
+//! # Fused input quantizers
+//! [`silu_mul_quantize_nvfp4`] / `_fp8` (down input) and
+//! [`rms_quantize_nvfp4`] / `_fp8` (RMSNorm -> qkv / gate_up input) produce
+//! the codes of the unfused f16 path bit for bit.
 
 use anyhow::{Result, anyhow, ensure};
 use cutile::core::f16;
@@ -73,10 +89,9 @@ pub mod dense_fp4_kernels {
         let safe: Tile<f32, { [BR, BKS] }> = select(is_zero, one, sc);
         let safe3: Tile<f32, { [BR, BKS, 16] }> =
             safe.reshape(const_shape![BR, BKS, 1]).broadcast(const_shape![BR, BKS, 16]);
-        let sc3: Tile<f32, { [BR, BKS, 16] }> =
-            sc.reshape(const_shape![BR, BKS, 1]).broadcast(const_shape![BR, BKS, 16]);
         let z16: Tile<f32, { [BR, BKS, 16] }> = constant(0.0f32, const_shape![BR, BKS, 16]);
-        let is_zero3: Tile<bool, { [BR, BKS, 16] }> = eq_tile(sc3, z16);
+        let is_zero3: Tile<bool, { [BR, BKS, 16] }> =
+            is_zero.reshape(const_shape![BR, BKS, 1]).broadcast(const_shape![BR, BKS, 16]);
         let lim6: Tile<f32, { [BR, BKS, 16] }> = constant(6.0f32, const_shape![BR, BKS, 16]);
         let nlim6: Tile<f32, { [BR, BKS, 16] }> = constant(-6.0f32, const_shape![BR, BKS, 16]);
         let a: Tile<f32, { [BR, BKS, 16] }> = min_tile(max_tile(x3 / safe3, nlim6), lim6);
@@ -132,6 +147,68 @@ pub mod dense_fp4_kernels {
         cp.store(packed, [pid.0, pid.1]);
         let mut sp = unsafe { scales.partition_full_mut(const_shape![BR, BKS]) };
         sp.store(s8, [pid.0, pid.1]);
+    }
+
+    /// `f32(f16(w · (x[r] · rsqrt(mean(x[r]²) + eps))))` of f32 row `r`
+    /// (the arithmetic of the Nemotron-Decision engine's `nemo_rms_f16`).
+    fn rms_row_tile<const H: i32>(x: &Tensor<f32, { [-1, -1] }>, w: &Tensor<f32, { [-1] }>, r: i32, inv_n: f32, eps: f32) -> Tile<f32, { [1, H] }> {
+        let xv: Tile<f32, { [1, H] }> = x.partition(const_shape![1, H]).load([r, 0i32]);
+        let ss: Tile<f32, { [1] }> = reduce_sum(xv * xv, 1i32);
+        let ss_s: f32 = tile_to_scalar(ss.reshape(const_shape![]));
+        let ms: f32 = ss_s * inv_n + eps;
+        let inv_t: Tile<f32, { [] }> = rsqrt(scalar_to_tile(ms), ftz::Disabled);
+        let inv: f32 = tile_to_scalar(inv_t);
+        let wv: Tile<f32, { [H] }> = w.partition(const_shape![H]).load([0i32]);
+        let xh: Tile<f32, { [1, H] }> = xv * inv.broadcast(const_shape![1, H]);
+        let y: Tile<f32, { [1, H] }> = xh * wv.reshape(const_shape![1, H]);
+        let y16: Tile<f16, { [1, H] }> = convert_tile(y);
+        let yf: Tile<f32, { [1, H] }> = convert_tile(y16);
+        yf
+    }
+
+    /// RMSNorm of f32 `x [rows, H]` (weight `w [H]`) fused with the NVFP4
+    /// quantization of its f16 result: codes `[rows, H/2]`, scales
+    /// `[rows, H/16]`. Grid: (rows, 1, 1).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn dense_rms_quant_nvfp4<const H: i32, const HP: i32, const HS: i32>(
+        codes: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
+        scales: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<f32, { [-1] }>,
+        inv_n: f32,
+        eps: f32,
+        s: f32,
+        six_s: f32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let xf: Tile<f32, { [1, H] }> = rms_row_tile::<H>(x, w, pid.0, inv_n, eps);
+        let (c, s8): (Tile<f4e2m1fn, { [1, H] }>, Tile<f8e4m3fn, { [1, HS] }>) = nvfp4_quant_tile::<1, H, HS>(xf, s, six_s);
+        let packed: Tile<f4e2m1fnx2, { [1, HP] }> = c.pack(const_shape![1, HP]);
+        let mut cp = unsafe { codes.partition_full_mut(const_shape![1, HP]) };
+        cp.store(packed, [pid.0, 0i32]);
+        let mut sp = unsafe { scales.partition_full_mut(const_shape![1, HS]) };
+        sp.store(s8, [pid.0, 0i32]);
+    }
+
+    /// As `dense_rms_quant_nvfp4` with per-tensor FP8 codes `[rows, H]`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn dense_rms_quant_fp8<const H: i32>(
+        codes: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        x: &Tensor<f32, { [-1, -1] }>,
+        w: &Tensor<f32, { [-1] }>,
+        inv_n: f32,
+        eps: f32,
+        s: f32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let xf: Tile<f32, { [1, H] }> = rms_row_tile::<H>(x, w, pid.0, inv_n, eps);
+        let st: Tile<f32, { [1, H] }> = broadcast_scalar(s, const_shape![1, H]);
+        let lim: Tile<f32, { [1, H] }> = constant(448.0f32, const_shape![1, H]);
+        let nlim: Tile<f32, { [1, H] }> = constant(-448.0f32, const_shape![1, H]);
+        let v: Tile<f32, { [1, H] }> = min_tile(max_tile(xf / st, nlim), lim);
+        let c8: Tile<f8e4m3fn, { [1, H] }> = convert_tile(v);
+        let mut cp = unsafe { codes.partition_full_mut(const_shape![1, H]) };
+        cp.store(c8, [pid.0, 0i32]);
     }
 
     /// `f32(f16(silu(g) * u))` of the `[BR, BK]` gate tile `(r, c)` and up
@@ -200,6 +277,26 @@ pub mod dense_fp4_kernels {
         cp.store(c8, [pid.0, pid.1]);
     }
 
+    /// `(m tile, n tile)` of this CTA. The grid is `(N / BN, M tiles)`;
+    /// CTAs are numbered in launch order (x fastest) and walk groups of `GM`
+    /// m tiles column by column, so a wave of resident CTAs shares about
+    /// `GM` activation tiles and `waves / GM` weight tiles (L2 reuse of the
+    /// weights on wide-N GEMMs). `GM = 1` is the plain row-major order.
+    fn gemm_tile_coords<const GM: i32>() -> (i32, i32) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let nb: (i32, i32, i32) = get_num_tile_blocks();
+        let n_n: i32 = nb.0;
+        let lin: i32 = pid.1 * n_n + pid.0;
+        let per_group: i32 = GM * n_n;
+        let g: i32 = lin / per_group;
+        let first_m: i32 = g * GM;
+        let gsz: i32 = min(nb.1 - first_m, GM);
+        let r: i32 = lin - g * per_group;
+        let nt: i32 = r / gsz;
+        let mt: i32 = first_m + (r - nt * gsz);
+        (mt, nt)
+    }
+
     /// `[BM, BN]` NVFP4 product of activation tile `mt` and weight tile `nt`.
     fn nvfp4_tile_product<const BM: i32, const BN: i32, const BK: i32, const BKP: i32, const BKS: i32, const LAT: i32>(
         a: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
@@ -233,7 +330,7 @@ pub mod dense_fp4_kernels {
     /// Grid: (N / BN, ceil(M / BM)): weight tiles vary fastest, so a wave of
     /// CTAs shares activation tiles and the weights stay in L2.
     #[cutile::entry(print_ir = false)]
-    unsafe fn dense_gemm_nvfp4<const BM: i32, const BN: i32, const BK: i32, const BKP: i32, const BKS: i32, const LAT: i32>(
+    unsafe fn dense_gemm_nvfp4<const BM: i32, const BN: i32, const BK: i32, const BKP: i32, const BKS: i32, const LAT: i32, const GM: i32>(
         out: &Tensor<f32, { [-1, -1] }>,
         a: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
         asc: &Tensor<f8e4m3fn, { [-1, -1] }>,
@@ -242,18 +339,18 @@ pub mod dense_fp4_kernels {
         alpha: f32,
         k_tiles: i32,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
+        let (mt, nt): (i32, i32) = gemm_tile_coords::<GM>();
         let acc: Tile<f32, { [BM, BN] }> =
-            nvfp4_tile_product::<BM, BN, BK, BKP, BKS, LAT>(a, asc, w, ws, pid.1, pid.0, k_tiles);
+            nvfp4_tile_product::<BM, BN, BK, BKP, BKS, LAT>(a, asc, w, ws, mt, nt, k_tiles);
         let al: Tile<f32, { [BM, BN] }> = broadcast_scalar(alpha, const_shape![BM, BN]);
         let y: Tile<f32, { [BM, BN] }> = acc * al;
         let mut op = unsafe { out.partition_full_mut(const_shape![BM, BN]) };
-        op.store(y, [pid.1, pid.0]);
+        op.store(y, [mt, nt]);
     }
 
     /// `out[m, n] += alpha * sum_k a[m, k] w[n, k]` (beta = 1).
     #[cutile::entry(print_ir = false)]
-    unsafe fn dense_gemm_nvfp4_acc<const BM: i32, const BN: i32, const BK: i32, const BKP: i32, const BKS: i32, const LAT: i32>(
+    unsafe fn dense_gemm_nvfp4_acc<const BM: i32, const BN: i32, const BK: i32, const BKP: i32, const BKS: i32, const LAT: i32, const GM: i32>(
         out: &Tensor<f32, { [-1, -1] }>,
         a: &Tensor<f4e2m1fnx2, { [-1, -1] }>,
         asc: &Tensor<f8e4m3fn, { [-1, -1] }>,
@@ -262,14 +359,14 @@ pub mod dense_fp4_kernels {
         alpha: f32,
         k_tiles: i32,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
+        let (mt, nt): (i32, i32) = gemm_tile_coords::<GM>();
         let acc: Tile<f32, { [BM, BN] }> =
-            nvfp4_tile_product::<BM, BN, BK, BKP, BKS, LAT>(a, asc, w, ws, pid.1, pid.0, k_tiles);
+            nvfp4_tile_product::<BM, BN, BK, BKP, BKS, LAT>(a, asc, w, ws, mt, nt, k_tiles);
         let al: Tile<f32, { [BM, BN] }> = broadcast_scalar(alpha, const_shape![BM, BN]);
         let mut op = unsafe { out.partition_full_mut(const_shape![BM, BN]) };
-        let prev: Tile<f32, { [BM, BN] }> = unsafe { op.load([pid.1, pid.0]) };
+        let prev: Tile<f32, { [BM, BN] }> = unsafe { op.load([mt, nt]) };
         let y: Tile<f32, { [BM, BN] }> = prev + acc * al;
-        op.store(y, [pid.1, pid.0]);
+        op.store(y, [mt, nt]);
     }
 
     /// FP8 per-tensor activation quantization: `e4m3(clamp(x / s, ±448))`.
@@ -320,59 +417,81 @@ pub mod dense_fp4_kernels {
     /// `out[m, n] = alpha * sum_k a[m, k] w[n, k]` (e4m3 x e4m3, f32 out).
     /// Grid: (N / BN, ceil(M / BM)).
     #[cutile::entry(print_ir = false)]
-    unsafe fn dense_gemm_fp8<const BM: i32, const BN: i32, const BK: i32, const BKS: i32, const LAT: i32>(
+    unsafe fn dense_gemm_fp8<const BM: i32, const BN: i32, const BK: i32, const BKS: i32, const LAT: i32, const GM: i32>(
         out: &Tensor<f32, { [-1, -1] }>,
         a: &Tensor<f8e4m3fn, { [-1, -1] }>,
         w: &Tensor<f8e4m3fn, { [-1, -1] }>,
         alpha: f32,
         k_tiles: i32,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let acc: Tile<f32, { [BM, BN] }> = fp8_tile_product::<BM, BN, BK, BKS, LAT>(a, w, pid.1, pid.0, k_tiles);
+        let (mt, nt): (i32, i32) = gemm_tile_coords::<GM>();
+        let acc: Tile<f32, { [BM, BN] }> = fp8_tile_product::<BM, BN, BK, BKS, LAT>(a, w, mt, nt, k_tiles);
         let al: Tile<f32, { [BM, BN] }> = broadcast_scalar(alpha, const_shape![BM, BN]);
         let y: Tile<f32, { [BM, BN] }> = acc * al;
         let mut op = unsafe { out.partition_full_mut(const_shape![BM, BN]) };
-        op.store(y, [pid.1, pid.0]);
+        op.store(y, [mt, nt]);
     }
 
     /// `out[m, n] += alpha * sum_k a[m, k] w[n, k]` (beta = 1).
     #[cutile::entry(print_ir = false)]
-    unsafe fn dense_gemm_fp8_acc<const BM: i32, const BN: i32, const BK: i32, const BKS: i32, const LAT: i32>(
+    unsafe fn dense_gemm_fp8_acc<const BM: i32, const BN: i32, const BK: i32, const BKS: i32, const LAT: i32, const GM: i32>(
         out: &Tensor<f32, { [-1, -1] }>,
         a: &Tensor<f8e4m3fn, { [-1, -1] }>,
         w: &Tensor<f8e4m3fn, { [-1, -1] }>,
         alpha: f32,
         k_tiles: i32,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let acc: Tile<f32, { [BM, BN] }> = fp8_tile_product::<BM, BN, BK, BKS, LAT>(a, w, pid.1, pid.0, k_tiles);
+        let (mt, nt): (i32, i32) = gemm_tile_coords::<GM>();
+        let acc: Tile<f32, { [BM, BN] }> = fp8_tile_product::<BM, BN, BK, BKS, LAT>(a, w, mt, nt, k_tiles);
         let al: Tile<f32, { [BM, BN] }> = broadcast_scalar(alpha, const_shape![BM, BN]);
         let mut op = unsafe { out.partition_full_mut(const_shape![BM, BN]) };
-        let prev: Tile<f32, { [BM, BN] }> = unsafe { op.load([pid.1, pid.0]) };
+        let prev: Tile<f32, { [BM, BN] }> = unsafe { op.load([mt, nt]) };
         let y: Tile<f32, { [BM, BN] }> = prev + acc * al;
-        op.store(y, [pid.1, pid.0]);
+        op.store(y, [mt, nt]);
     }
 }
 
 pub use dense_fp4_kernels::{
     dense_gemm_fp8, dense_gemm_fp8_acc, dense_gemm_nvfp4, dense_gemm_nvfp4_acc, dense_quant_fp8_f16,
-    dense_quant_nvfp4_f16, dense_quant_nvfp4_f32, dense_silu_mul_quant_fp8, dense_silu_mul_quant_nvfp4,
+    dense_quant_nvfp4_f16, dense_quant_nvfp4_f32, dense_rms_quant_fp8, dense_rms_quant_nvfp4, dense_silu_mul_quant_fp8,
+    dense_silu_mul_quant_nvfp4,
 };
 
-/// GEMM tile shape (`bm` tokens x `bn` weight rows x `bk` along K) and load
-/// pipeline depth `lat` (>= 1).
+/// GEMM tile shape (`bm` tokens x `bn` weight rows x `bk` along K), load
+/// pipeline depth `lat` (>= 1) and CTA order group `gm` (m tiles per group,
+/// see `gemm_tile_coords`; 1 = row-major, 0 = auto: [`WIDE_GM`] when the
+/// GEMM has at least [`WIDE_N_TILES`] n tiles, else 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tiles {
     pub bm: usize,
     pub bn: usize,
     pub bk: usize,
     pub lat: usize,
+    pub gm: usize,
 }
 
 /// Default NVFP4 GEMM tiles (sweep: `examples/dense_fp4_bench.rs`).
-pub const NVFP4_TILES: Tiles = Tiles { bm: 128, bn: 128, bk: 128, lat: 3 };
+pub const NVFP4_TILES: Tiles = Tiles { bm: 128, bn: 128, bk: 128, lat: 3, gm: 0 };
 /// Default FP8 GEMM tiles.
-pub const FP8_TILES: Tiles = Tiles { bm: 128, bn: 128, bk: 64, lat: 4 };
+pub const FP8_TILES: Tiles = Tiles { bm: 128, bn: 128, bk: 64, lat: 4, gm: 0 };
+/// Auto CTA order: m-tile group of wide GEMMs. Review 2.7.1 sweep
+/// (`dense_fp4_bench`, 128x128 tiles, 8192 rows): gate_up 28672x4096 (224 n
+/// tiles) FP8 375 -> 569 TF/s, NVFP4 813 -> 869 at `gm` 16 (the row-major
+/// wave of ~170 CTAs streams the whole 117 MB FP8 weight through the 96 MB
+/// L2 once per m tile). Narrow GEMMs (32-48 n tiles: o, down, qkv) keep the
+/// weight resident anyway and lost 1-5% with grouping.
+pub const WIDE_GM: usize = 16;
+/// See [`WIDE_GM`].
+pub const WIDE_N_TILES: usize = 128;
+
+/// The CTA order group for an `n`-wide GEMM with tiles `t`.
+fn group_m(t: &Tiles, n: usize) -> usize {
+    match t.gm {
+        0 if n / t.bn >= WIDE_N_TILES => WIDE_GM,
+        0 => 1,
+        g => g,
+    }
+}
 /// Quantizer tile: `QBR` rows x `QBK` columns per CTA (`K % QBK == 0`).
 pub const QBR: usize = 64;
 pub const QBK: usize = 256;
@@ -489,6 +608,57 @@ pub fn quantize_fp8(ctx: &ExecutionContext, x: &Tensor<f16>, input_scale: f32, c
     Ok(())
 }
 
+/// Occupancy hint of the one-row-per-CTA fused RMSNorm quantizers: the
+/// default (1 CTA/SM, 255 registers) ran at 145 us for 8192 x 4096 NVFP4,
+/// occupancy 2 at 99 us (4: 96-103 us); unfused RMSNorm + quantizer 182 us.
+fn rms_occ() -> i32 {
+    2
+}
+
+/// Fused RMSNorm + NVFP4 quantization: f32 `x [M, H]`, weight `w [H]` ->
+/// codes `[M, H/2]` + scales `[M, H/16]` of
+/// `f16(w · x · rsqrt(mean(x²) + eps))` (one row per CTA).
+pub fn rms_quantize_nvfp4(
+    ctx: &ExecutionContext,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    eps: f32,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+) -> Result<()> {
+    let (m, h) = dims2(x)?;
+    check_act_nvfp4(m, h, codes, scales)?;
+    ensure!(w.shape() == [h as i32], "RMSNorm weight {:?}, want [{h}]", w.shape());
+    if m == 0 {
+        return Ok(());
+    }
+    let gens = vec![h.to_string(), (h / 2).to_string(), (h / 16).to_string()];
+    unsafe {
+        dense_rms_quant_nvfp4(codes, scales, x, w, 1.0f32 / h as f32, eps, input_scale, 6.0f32 * input_scale)
+            .generics(gens)
+            .grid((m as u32, 1, 1))
+            .compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(rms_occ()))
+            .execute(ctx)
+    }
+    .map_err(kerr("dense_rms_quant_nvfp4"))?;
+    Ok(())
+}
+
+/// Fused RMSNorm + per-tensor FP8 quantization: `x [M, H]` -> codes `[M, H]`.
+pub fn rms_quantize_fp8(ctx: &ExecutionContext, x: &Tensor<f32>, w: &Tensor<f32>, eps: f32, input_scale: f32, codes: &Tensor<f8e4m3fn>) -> Result<()> {
+    let (m, h) = dims2(x)?;
+    ensure!(h % QBK == 0, "FP8 RMSNorm quantize: H = {h} not a multiple of {QBK}");
+    ensure!(dims2(codes)? == (m, h), "FP8 codes {:?}, want {m}x{h}", codes.shape());
+    ensure!(w.shape() == [h as i32], "RMSNorm weight {:?}, want [{h}]", w.shape());
+    if m == 0 {
+        return Ok(());
+    }
+    unsafe { dense_rms_quant_fp8(codes, x, w, 1.0f32 / h as f32, eps, input_scale).generics(vec![h.to_string()]).grid((m as u32, 1, 1)).compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(rms_occ())).execute(ctx) }
+        .map_err(kerr("dense_rms_quant_fp8"))?;
+    Ok(())
+}
+
 /// Fused SwiGLU + NVFP4 quantization: `gu [M, 2I]` f32 (gate | up) ->
 /// codes `[M, I/2]` + scales `[M, I/16]` of `f16(silu(gate) * up)` (the
 /// value the unfused path would quantize, bit for bit).
@@ -581,6 +751,7 @@ pub fn gemm_nvfp4_tiles(
         (t.bk / 2).to_string(),
         (t.bk / 16).to_string(),
         t.lat.to_string(),
+        group_m(&t, n).to_string(),
     ];
     let kt = (k / t.bk) as i32;
     if accumulate {
@@ -620,7 +791,7 @@ pub fn gemm_fp8_tiles(
         return Ok(());
     }
     let grid = ((n / t.bn) as u32, m.div_ceil(t.bm) as u32, 1);
-    let gens = vec![t.bm.to_string(), t.bn.to_string(), t.bk.to_string(), (t.bk / 32).to_string(), t.lat.to_string()];
+    let gens = vec![t.bm.to_string(), t.bn.to_string(), t.bk.to_string(), (t.bk / 32).to_string(), t.lat.to_string(), group_m(&t, n).to_string()];
     let kt = (k / t.bk) as i32;
     if accumulate {
         unsafe { dense_gemm_fp8_acc(out, a, &w.codes, alpha, kt).generics(gens).grid(grid).execute(ctx) }

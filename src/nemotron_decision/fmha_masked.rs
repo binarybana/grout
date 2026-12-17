@@ -81,7 +81,15 @@ pub mod nemo_fmha_masked_kernels {
         let mask_true: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
         let zero_k: Tile<i32, { [BM, BN] }> = constant(0i32, const_shape![BM, BN]);
         let all_k: Tile<i32, { [BM, BN] }> = constant(-2i32, const_shape![BM, BN]);
-        let max_mag: Tile<f32, { [BM, 1] }> = constant(1.0e30f32, const_shape![BM, 1]);
+        // Running-max floor: finite and strictly above every masked score
+        // (`-1e30 * qk_scale_log2`, see `launch_fmha_block_masked`), far
+        // below any real one. A row whose visited tiles so far are all
+        // masked then gets `p = exp2(masked - floor) = 0` (it accumulates
+        // nothing), and a row with no allowed key at all ends with `l = 0`,
+        // `acc = 0` -> output 0. (With a -1e30 floor the masked scores became
+        // the running max, `p = 1`, and the tile's V summed into `acc` until
+        // the row's first allowed key rescaled it by `alpha = 0`.)
+        let m_floor: Tile<f32, { [BM, 1] }> = constant(1.0e20f32, const_shape![BM, 1]);
 
         let q_part: Partition<f16, { [BM, 1, D] }> = q.partition(const_shape![BM, 1, D]);
         let k_part = k.partition(const_shape![1, BN, D]);
@@ -119,7 +127,7 @@ pub mod nemo_fmha_masked_kernels {
             let n: i32 = na + b1 - b0;
             let jump: i32 = b0 - a1;
 
-            let mut m_i: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]) - max_mag;
+            let mut m_i: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]) - m_floor;
             let mut l_i: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]);
             let mut acc: Tile<f32, { [BM, D] }> = constant(0.0f32, const_shape![BM, D]);
 
@@ -140,12 +148,15 @@ pub mod nemo_fmha_masked_kernels {
                 let dist: i32 = min(min(max(j - p0, p0 - j), max(j - p1, p1 - j)), max(j - p2, p2 - j));
                 let masked: i32 = in_r + 1i32 - min(dist, 1i32);
                 if masked > 0i32 {
-                    let qg: Tile<i32, { [1, BM] }> = mq_part.load([0i32, q_m_idx]);
-                    let qs: Tile<i32, { [1, BM] }> = mq_part.load([1i32, q_m_idx]);
+                    // Query-row metadata: reloaded per masked tile (L1 hits);
+                    // hoisting the two loads out of the loop measured ~1.5%
+                    // slower (review 2.4).
+                    let qg_row: Tile<i32, { [1, BM] }> = mq_part.load([0i32, q_m_idx]);
+                    let qs_row: Tile<i32, { [1, BM] }> = mq_part.load([1i32, q_m_idx]);
                     let qg: Tile<i32, { [BM, BN] }> =
-                        qg.reshape(const_shape![BM, 1]).broadcast(const_shape![BM, BN]);
+                        qg_row.reshape(const_shape![BM, 1]).broadcast(const_shape![BM, BN]);
                     let qs: Tile<i32, { [BM, BN] }> =
-                        qs.reshape(const_shape![BM, 1]).broadcast(const_shape![BM, BN]);
+                        qs_row.reshape(const_shape![BM, 1]).broadcast(const_shape![BM, BN]);
                     let q_all: Tile<bool, { [BM, BN] }> = eq_tile(qs, all_k);
                     let kg: Tile<i32, { [1, BN] }> = mk_part.load([2i32, j]);
                     let ks: Tile<i32, { [1, BN] }> = mk_part.load([3i32, j]);
@@ -213,6 +224,7 @@ pub struct MaskStats {
     pub visible: usize,
     /// Of which need the element mask.
     pub partial: usize,
+    /// Maximal runs of consecutive visible k tiles with the same class.
     pub runs: usize,
     /// k tiles walked by the descriptor kernel (≥ visible when > 2 ranges merge).
     pub visited: usize,
@@ -235,9 +247,6 @@ pub struct MaskPlan {
     pub segments: Vec<Segment>,
     /// `[4, t_pad]`: q group, q segment, k group, k segment.
     pub meta: Vec<i32>,
-    /// Run offsets (`q_tiles + 1`) followed by `(j0, j1, partial)` triples.
-    pub sched: Vec<i32>,
-    pub runs_base: usize,
     /// Per q tile [`DESC`] ints: `a0, a1, b0, b1` (two k-tile ranges walked
     /// in order), `pr0, pr1` (masked k-tile range), `p0, p1, p2` (masked
     /// single k tiles, -1 = none), padding.
@@ -250,9 +259,11 @@ pub const DESC: usize = 16;
 
 /// Two-range + masked-set descriptor of one q tile's visible k tiles
 /// (`vis` sorted, `(k tile, needs mask)`). More than two ranges are merged
-/// over their smallest gaps (gap tiles are then walked with the mask: fully
-/// masked rows there contribute nothing once a later tile has a valid key,
-/// and every row's first visited tile has one). The masked set is one range
+/// over their smallest gaps (gap tiles are then walked with the mask; a row
+/// with no allowed key in a walked tile accumulates nothing there, see the
+/// kernel's running-max floor). A row's first walked tile need not hold an
+/// allowed key: in a block-diagonal batch a q tile straddling two reads walks
+/// the first read's keys before the second's. The masked set is one range
 /// plus up to three single tiles, else widened to its hull.
 fn tile_desc(vis: &[(usize, bool)]) -> [i32; DESC] {
     let mut d = [-1i32; DESC];
@@ -405,12 +416,9 @@ impl MaskPlan {
             a.group == b.group && (b.seg == 0 || a.seg == b.seg || a.sees_group)
         };
 
-        let mut offsets = Vec::with_capacity(nt + 1);
-        let mut runs: Vec<[i32; 3]> = Vec::new();
         let mut desc = vec![-1i32; nt * DESC];
         let mut stats = MaskStats { q_tiles: nt, k_tiles: nt, ..Default::default() };
         for qt in 0..nt {
-            offsets.push(runs.len() as i32);
             let q0 = qt * TILE;
             let q1 = ((qt + 1) * TILE).min(t);
             if q0 >= t {
@@ -441,7 +449,8 @@ impl MaskPlan {
                     _ => merged.push((s, e)),
                 }
             }
-            let mut cur: Option<[i32; 3]> = None;
+            // Current run: (next k tile, partial).
+            let mut cur: Option<(usize, bool)> = None;
             let mut vis: Vec<(usize, bool)> = Vec::new();
             for (ts, te) in merged {
                 for kt in ts..te {
@@ -460,41 +469,23 @@ impl MaskPlan {
                         }
                     }
                     if !any {
-                        if let Some(c) = cur.take() {
-                            runs.push(c);
-                        }
                         continue;
                     }
-                    let partial = (pad || !all) as i32;
-                    vis.push((kt, partial != 0));
+                    let partial = pad || !all;
+                    vis.push((kt, partial));
                     stats.visible += 1;
                     stats.partial += partial as usize;
-                    match &mut cur {
-                        Some(c) if c[1] as usize == kt && c[2] == partial => c[1] += 1,
-                        _ => {
-                            if let Some(c) = cur.take() {
-                                runs.push(c);
-                            }
-                            cur = Some([kt as i32, kt as i32 + 1, partial]);
-                        }
+                    if cur != Some((kt, partial)) {
+                        stats.runs += 1;
                     }
+                    cur = Some((kt + 1, partial));
                 }
-            }
-            if let Some(c) = cur.take() {
-                runs.push(c);
             }
             let d = tile_desc(&vis);
             stats.visited += (d[1] - d[0] + d[3] - d[2]) as usize;
             desc[qt * DESC..(qt + 1) * DESC].copy_from_slice(&d);
         }
-        offsets.push(runs.len() as i32);
-        stats.runs = runs.len();
-        let runs_base = offsets.len();
-        let mut sched = offsets;
-        for r in &runs {
-            sched.extend_from_slice(r);
-        }
-        Ok(Self { t, t_pad, segments: segs, meta, sched, runs_base, desc, stats })
+        Ok(Self { t, t_pad, segments: segs, meta, desc, stats })
     }
 
     /// Host reference predicate (from the per-token metadata).
@@ -527,7 +518,8 @@ impl DeviceMask {
 
 /// Launches the block-masked attention. `q` `[t, nq, 128]`, `k`/`v`
 /// `[nkv, t, 128]` (views of exactly `t` rows), `out` `[t_pad, nq, 128]`
-/// (padded rows receive garbage).
+/// (padded rows receive unused values: 0 where all their walked tiles are
+/// masked, else a mean of V).
 pub fn launch_fmha_block_masked(
     ctx: &ExecutionContext,
     out: &Tensor<f16>,
@@ -542,6 +534,9 @@ pub fn launch_fmha_block_masked(
     const D: usize = 128;
     ensure!(q.shape()[0] as usize == mask.t, "q rows {} != plan t {}", q.shape()[0], mask.t);
     ensure!(out.shape()[0] as usize == mask.t_pad, "out rows {} != t_pad {}", out.shape()[0], mask.t_pad);
+    // The kernel's running-max floor (-1e20) must sit above the masked score
+    // (-1e30 · qk_scale / ln 2).
+    ensure!(qk_scale.is_finite() && qk_scale > 1e-9, "qk_scale {qk_scale} out of range");
     let ntb = (mask.t_pad / TILE * nq) as u32;
     // The output is consumed by value; launch on a view sharing `out`'s memory.
     let o = unsafe { alias(out) };
