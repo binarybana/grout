@@ -1,6 +1,9 @@
 # Nemotron-3.5-Decision-8B-NVFP4 in grout: implementation plan
 
-Status 2026-12-16: CHECKPOINT 0 approved by the user ("implement the plan", unattended run): all §2 recommendations
+Status 2026-12-17: **P0–P5 implemented and gated** (unattended run; summary and open items in
+`src/nemotron_decision/TODO.md` "Final integration"). CHECKPOINT A: dequant-f16 default, native W4A4 opt-in.
+
+History 2026-12-16: CHECKPOINT 0 approved by the user ("implement the plan", unattended run): all §2 recommendations
 (a)–(e) taken as written. The orchestrator makes later checkpoint calls from the gate data and records them in
 `src/nemotron_decision/TODO.md`.
 

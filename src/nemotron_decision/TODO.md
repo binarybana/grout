@@ -244,3 +244,33 @@ Open:
   (noise level; kept on).
 - Open: FP8 gate_up tiles (1.6x), fuse the RMSNorm -> NVFP4 quantization (qkv / gate_up inputs) and the attention output -> O quantization;
   FP8 tiles for 1K rows; persistent / stream-K tiles for the 1K tail; offer `dense_fp4` to Qwen4 / Inkling prefill.
+
+## Final integration (orchestrator, 2026-12-17)
+
+Stack (linear): plan xupoyozq → bench rymqwvxk → skeleton xoqmtxxq → P0/P2/P1 merges (loypuqvy, ourutvqs, qwwzrmol)
+→ P1 engine mrqmrmpp → CHECKPOINT A ouzyzzrr → P3 server wtulvrpy, trqyttxk → prompt speedup lotvoorn → P5 packed
+qqumpmnm → P4 native kozqxtrp → this record.
+
+Re-verified on the final tip (logs `~/.cache/grout-nemo/final/`):
+- CPU: nemo_prompt 5/5 (Gate 2), nemo_server 14/14 (Gate 3, mock).
+- GPU unit: nemo_rope 3/3, nemo_engine 4/4, nemo_dequant 3/3, nemo_quant_emu 4/4, nemo_fp4_gemm 10/10, nemo_packed 4/4.
+- Gate 1a/1b (nemo_reference --ignored): 5/5 pass (dequant same-mode KL mean 3.0e-7, max|dp| 1.39e-3).
+- Gate 4 (nemo_kld --mode native --ref emulated): KL mean 1.78e-2 ≤ 0.03, top-1 57/59 = 96.6% ≥ 93%.
+- Gate 5 packed: KL mean 5.9e-7 vs oracle, quality equal to the oracle's own BF16 drift.
+- Server e2e (real binary): 50 cases/56 questions worst |dp| 1.39e-3; 12 packed requests 1.69e-3; disconnect test pass.
+
+Modes: dequant-f16 is the default (CHECKPOINT A). `--mode native` (W4A4/W8A8 tensor-core GEMMs) is opt-in:
+2.27x faster at 1K, 1.85x at 8K, 1.22x at 64K, -9.1 GiB device memory, KL vs BF16 0.0135 vs 0.0116 (top-1 100% both
+on 59 questions). Making native the default is a user decision (speed/memory vs slightly higher drift).
+
+Open items:
+- Server prewarm doesn't cover the packed (masked fmha + gather) kernels: first packed request per length class pays
+  ~0.3-0.5 s JIT. A JIT seed for grout-decision (like qwen4_jit_seed.sh) would cover all.
+- Attention-cost request limit counts T² for packed reads (overestimates).
+- Multi-read batching (`PackedBatch`) exists in the engine but is not wired into the scheduler (only 1.05-1.28x at ≥128 tokens).
+- Native beta=1 epilogue loads and stores the same f32 tensor in one cuTile kernel (known same-tensor hazard, see
+  memory cutile-perf-pitfalls); tests pass, watch for drift.
+- No PyTorch reference above 32K tokens: q-scale steps ≥2 (positions ≥32768) are only checked vs formula/rope_reference.json.
+- Python scripts hard-code /home/jason paths: strip before pushing to the public fork.
+- Later (plan): FP8/FP4 attention for long reads (128K = 55 s, ~83% attention); fuse quantizers into RMSNorm/attn-out;
+  FP8 gate_up tile tuning; offer dense_fp4 to Qwen4/Inkling prefill; move fmha_noncausal_bench into benchmarks/.
