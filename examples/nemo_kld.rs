@@ -7,7 +7,7 @@
 //! gpu-run -m "nemo kld" -M 12 -- target/release/examples/nemo_kld \
 //!     [--model DIR] [--mode dequant|emulated|native] [--ref bf16|dequant_f16|emulated|<dir>] \
 //!     [--prepared-dir DIR] [--cases a,b,..] [--max-len N] [--layers] [--chunk N | --chunk-qkv N --chunk-mlp N] \
-//!     [--max-seq N] [--json OUT]
+//!     [--max-seq N] [--attn f16|fp8] [--json OUT]
 //! ```
 //! Per read: tokens, seconds, KL(ref ‖ grout) per question, max |Δp|, max
 //! |Δlogit|, top-1 agreement; with `--layers` also the embedding / per-layer
@@ -16,6 +16,7 @@
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use grout::nemotron_decision::engine::Engine;
+use grout::nemotron_decision::fmha_fp8::AttnPrecision;
 use grout::nemotron_decision::memplan::Chunks;
 use grout::nemotron_decision::eval::{self, RefDump, compare_read};
 use grout::nemotron_decision::weights::{self, ArithMode, LoadOptions};
@@ -33,6 +34,7 @@ fn main() -> Result<()> {
     let mut chunks = Chunks::from_env();
     let mut max_seq = 131072usize;
     let mut json_out: Option<PathBuf> = None;
+    let mut attn = AttnPrecision::from_env()?;
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         let mut val = || it.next().with_context(|| format!("{k} needs a value"));
@@ -62,6 +64,7 @@ fn main() -> Result<()> {
             "--chunk-mlp" => chunks.mlp = val()?.parse()?,
             "--max-seq" => max_seq = val()?.parse()?,
             "--json" => json_out = Some(PathBuf::from(val()?)),
+            "--attn" => attn = AttnPrecision::parse(&val()?)?,
             o => bail!("unknown argument {o}"),
         }
     }
@@ -81,14 +84,14 @@ fn main() -> Result<()> {
         }
     };
     names.retain(|n| eval::prepared_path(&prepared, n).is_some());
-    eprintln!("{} cases, ref {}, mode {mode:?}, chunks {chunks:?}", names.len(), refdir.display());
+    eprintln!("{} cases, ref {}, mode {mode:?}, attn {}, chunks {chunks:?}", names.len(), refdir.display(), attn.name());
 
     grout::model::enable_jit_disk_cache();
     let ctx = cutile::cuda_core::Context::new(0).map_err(|e| anyhow!("CUDA init: {e:?}"))?;
     let stream = ctx.new_stream().map_err(|e| anyhow!("stream: {e:?}"))?;
     let opts = LoadOptions { mode, ..Default::default() };
     let w = Arc::new(weights::load_with(&model, &stream, &opts)?);
-    let mut eng = Engine::for_weights(&stream, &w, max_seq, chunks, false)?;
+    let mut eng = Engine::for_weights_attn(&stream, &w, max_seq, chunks, false, attn)?;
     let final_w: Vec<f32> = {
         use cutile::cuda_async::device_operation::DeviceOp;
         cutile::api::copy_device_to_host_vec(&w.final_norm).sync_on(&stream).map_err(|e| anyhow!("{e:?}"))?
@@ -159,14 +162,15 @@ fn main() -> Result<()> {
     let mean = kls.iter().sum::<f64>() / kls.len().max(1) as f64;
     let maxk = kls.iter().cloned().fold(0.0, f64::max);
     println!(
-        "SUMMARY mode={mode:?} ref={} chunks={}/{} questions={nq} mean KL {mean:.3e} max KL {maxk:.3e} max |dp| {max_dp:.3e} top-1 {agree}/{nq}",
+        "SUMMARY mode={mode:?} attn={} ref={} chunks={}/{} questions={nq} mean KL {mean:.3e} max KL {maxk:.3e} max |dp| {max_dp:.3e} top-1 {agree}/{nq}",
+        attn.name(),
         refdir.display(),
         chunks.qkv,
         chunks.mlp
     );
     if let Some(p) = json_out {
         let v = serde_json::json!({
-            "mode": format!("{mode:?}"), "ref": refdir, "chunks": [chunks.qkv, chunks.mlp],
+            "mode": format!("{mode:?}"), "attn": attn.name(), "ref": refdir, "chunks": [chunks.qkv, chunks.mlp],
             "mean_kl": mean, "max_kl": maxk, "max_dp": max_dp, "top1": agree, "questions": nq, "reads": rows_json,
         });
         std::fs::write(&p, serde_json::to_string_pretty(&v)?)?;

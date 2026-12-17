@@ -342,7 +342,7 @@ fn ids_for(t: usize) -> Vec<u32> {
 
 fn engine(s: &Arc<Stream>, m: &Synth, mode: ArithMode, chunks: Chunks) -> Result<Engine> {
     let w = upload(s, m)?;
-    let cfg = EngineConfig { max_seq: 256, chunks, mode, prealloc: false, native_fuse: true };
+    let cfg = EngineConfig { max_seq: 256, chunks, mode, prealloc: false, native_fuse: true, attn: Default::default() };
     let q: Option<Box<dyn ActQuantizer>> = if mode == ArithMode::Emulated { Some(Box::new(ScaleQuant)) } else { None };
     Engine::new(s, w, &RopeParams::default(), q, cfg)
 }

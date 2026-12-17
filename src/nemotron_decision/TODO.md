@@ -339,3 +339,55 @@ REVIEW_NEMOTRON_DECISION.md items 1.2, 1.3, 1.4, 1.8, 3.1, 3.2, 3.4 (http/engine
   both CTA orders, NVFP4 and FP8: 6 single accumulations exact to one rounding per element vs prev + stored product,
   plus a chain of 5). Removing the pattern needs a second f32 residual (2 GiB at 131K) or a separate add pass.
 - 4.4.3: `is_zero3` now broadcasts `is_zero` (quantizer tests bit-exact).
+
+## Review round, FP8 attention + O-quant fusion (agent A, 2026-12-17)
+
+`REVIEW_NEMOTRON_DECISION.md` 2.7.3 (FP8/FP4 attention for long reads) and the second half of 2.7.2 (fuse the
+attention output -> O-projection quantization). Flag off, outputs are bit-identical to the base: Gate 4 (native vs
+emulated, 59 questions, every prob equal, KL mean 1.778e-2 57/59 as before), Gate 5 (128 packed questions, every
+dumped logit bit equal to agent K's `packed_logits_new.txt`), `nemo_run --prepared` option logits on 8 fixtures x
+{dequant, native} equal to a build of the base change; `nemo_engine`, `nemo_packed`, `nemo_fp4_gemm` pass.
+
+- **FP8 attention, opt-in** (`--attn fp8` / `GROUT_NEMO_ATTN=fp8` on `nemo_run`, `nemo_kld` and `grout-decision`;
+  `EngineConfig::attn`; `src/nemotron_decision/fmha_fp8.rs`, test `tests/nemo_fmha_fp8.rs`, bench
+  `examples/nemo_fmha_fp8_bench.rs`). Both products on the sm_120 MXFP8 block-scaled MMA: Q, K e4m3 with e8m0 scales
+  per (token, 32 dims) after a 128 x 128 Hadamard rotation (`GROUT_NEMO_ATTN_ROT=0` off), V e4m3 with e8m0 scales
+  per (32 keys, channel), P as e4m3(P * 256) with a constant 2^-8 scale, f32 accumulation, the f16 kernel's online
+  softmax. Q/K/V are quantized once per layer into an arena buffer (`kv8`, 0.77 GiB extra at 131K). The packed
+  (block-masked) variant uses the `fmha_masked` plan walk; with an accuracy-mode plan it is bit-identical to the plain
+  kernel (test).
+- Kernel (`nemo_fmha_fp8_bench`, 32 q / 8 kv heads, random data): 8K 4.98 -> 2.67 ms/layer (220 -> 412 TFLOP/s),
+  32K 80.0 -> 42.4 ms (220 -> 415 TFLOP/s); quantize 0.16 ms (8K) / 0.60 ms (32K). Tile sweep: 64x64, latency 2,
+  occupancy 2 is best (64x128 +1.6%, occupancy 3 344, BM 128 110-150 TFLOP/s).
+- End to end native (`nemo_run --mode native --prealloc --max-seq 131072 --bench 1024,8192,65536,131072 --repeat
+  3`, ABBA f16/fp8/fp8/f16, median s): 1K 0.0327/0.0331 -> 0.0321/0.0322 (-2%); 8K 0.379/0.390 -> 0.3145/0.3149
+  (-18%); 64K 12.80/13.00 -> 7.93/7.98 (-38%); 128K 50.3/50.6 -> 28.75/28.91 (-43%).
+- Accuracy, dequant mode (clean, implementation noise ~1e-8): KL(f16 attention || fp8) mean 9.0e-4 over 59
+  questions (max 1.4e-2 control_tokens, top-1 59/59); vs BF16 1.362e-2 (f16 1.163e-2), top-1 59/59. Without the
+  rotation 1.21e-3 and 57/59 vs BF16.
+- Accuracy, native mode vs BF16. Native is chaotic (W4A4 rounding amplifies 1-ulp changes: KL(native f16 || native
+  f16 with qk_scale - 1 ulp) = 1.16e-2), so each configuration was run at four qk_scale nudges
+  (`GROUT_NEMO_QK_SCALE_ULP` = 0, -1, -2, +3; KL mean, top-1):
+
+  | attention | u0 | u-1 | u-2 | u+3 | mean | top-1 avg | max KL, T >= 16K |
+  |---|---|---|---|---|---|---|---|
+  | f16 | 0.0135 59/59 | 0.0116 59/59 | 0.0166 58/59 | 0.0171 57/59 | 0.0147 | 58.25 | 2.6e-2 |
+  | fp8, no rotation | 0.0234 57/59 | 0.0131 55/59 | 0.0193 57/59 | 0.0242 56/59 | 0.0200 | 56.25 | 4.0e-2 |
+  | fp8 (rotated, shipped) | 0.0164 58/59 | 0.0156 58/59 | 0.0107 58/59 | 0.0192 55/59 | 0.0155 | 57.25 | 2.4e-2 |
+
+  The brief's gate (KL mean <= 0.016, top-1 100%) is inside the noise: f16 itself misses top-1 100% at 2 of 4
+  nudges. The flips are the same low-margin questions in both (control_tokens margin 0.25 but KL-heavy, len_00192
+  0.08, syn_choice_20k 0.07, state_null 0.07). No long-context outlier (max KL at T >= 16K 2.4e-2 vs 2.6e-2).
+- Packed (Gate 5 set, dequant, `GROUT_NEMO_ATTN=fp8`): KL vs the f16 packed oracle mean 6.7e-4 (max 5.1e-3, top-1
+  99.2%); vs BF16 packed 7.51e-3 / 94.53% (f16 6.68e-3 / 95.31%, oracle drift 6.66e-3), inside Gate 5's quality bar
+  (1.5x oracle drift, -2 points). The strict same-arithmetic layer / logit bars fail by design.
+- Dropped variants (dequant KL vs f16, kernel TFLOP/s at 8K): f16 P·V 1.28e-3 / 269; second e4m3 term for Q 1.23e-3 /
+  343, for K 8.0e-4 / 288; K mean smoothing 4.0e-3 (worse); Q quantized and rotated inside each attention CTA 9.0e-4 /
+  308 (the separate Q pass is cheaper).
+- Recommendation: make fp8 the native default for long reads (it is within the native-mode noise and 1.7x faster at
+  64K-128K), or default for T >= 8K if a strictly unchanged short-read path is wanted. Left opt-in in this round.
+- **2.7.2 O-projection quantize fusion: not done (push back).** Upper bound measured with a hack build that skips the
+  O-input quantization entirely (wrong outputs, timing only; ABBA, `--max-seq 16384 --bench 1024,8192 --repeat 7`):
+  1K 0.0330 -> 0.0324 s (-1.9%), 8K 0.3886 -> 0.3844 s (-1.1%), the same size as run-to-run drift (f16 ABBA arms
+  differ 2.7% at 8K). A fused epilogue would recover only part of that and needs quantizing epilogues in three
+  attention kernels (the f16 one is shared with Qwen4). Revisit if the attention epilogue changes for other reasons.

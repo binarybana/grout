@@ -19,6 +19,8 @@ pub struct EngineExecConfig {
     pub model: PathBuf,
     pub max_seq: usize,
     pub mode: ArithMode,
+    /// Attention arithmetic (`--attn`).
+    pub attn: crate::nemotron_decision::fmha_fp8::AttnPrecision,
     /// Reads run once at prewarm (JIT variants + arena), built by [`EngineExecConfig::prewarm_reads`] from the
     /// checkpoint's own template and label ids. Reads longer than `max_seq` are skipped.
     pub prewarm_reads: Vec<PreparedRead>,
@@ -126,14 +128,15 @@ impl EngineExecutor {
         let opts = LoadOptions { mode: cfg.mode, ..Default::default() };
         let w = Arc::new(weights::load_with(&cfg.model, &stream, &opts)?);
         eprintln!("grout-decision: {}", w.stats.summary());
-        let engine = Engine::for_weights(&stream, &w, cfg.max_seq, Chunks::from_env(), true)?;
+        let engine = Engine::for_weights_attn(&stream, &w, cfg.max_seq, Chunks::from_env(), true, cfg.attn)?;
         let final_norm: Vec<f32> =
             cutile::api::copy_device_to_host_vec(&w.final_norm).sync_on(&stream).map_err(|e| anyhow!("{e:?}"))?;
         eprintln!(
-            "grout-decision: engine ready in {:.1} s (max_seq {}, mode {:?}, arena {:.2} GiB)",
+            "grout-decision: engine ready in {:.1} s (max_seq {}, mode {:?}, attention {}, arena {:.2} GiB)",
             t0.elapsed().as_secs_f64(),
             cfg.max_seq,
             cfg.mode,
+            cfg.attn.name(),
             engine.arena_bytes() as f64 / (1u64 << 30) as f64
         );
         Ok(Self { engine, weights: w, final_norm, prewarm_reads: cfg.prewarm_reads.clone(), _ctx: ctx })
