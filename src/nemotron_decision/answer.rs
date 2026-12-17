@@ -100,6 +100,13 @@ pub fn py_sum(xs: impl IntoIterator<Item = f64>) -> f64 {
 }
 
 /// Temperature-scaled softmax in f32 (max-subtracted), like `(logits / t).float().softmax(-1)`.
+///
+/// This is f32 on purpose: it mirrors upstream's answer path, whose probabilities are f32 softmax outputs widened
+/// to f64, so answers match transformers to f32 rounding. `readout::softmax_t` (f64) is a different thing: the
+/// oracle-comparison path used by the reference gates, kept in f64 so it adds no error of its own. Do not unify.
+///
+/// No input checks (a mirror, like upstream): non-finite logits or an overflowing `logits / t` give NaN. Use
+/// [`checked_option_probabilities`] (or [`decide`]) to reject those.
 pub fn option_probabilities(logits: &[f32], temperature: f32) -> Vec<f32> {
     let scores: Vec<f32> = logits.iter().map(|&x| x / temperature).collect();
     let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -108,11 +115,39 @@ pub fn option_probabilities(logits: &[f32], temperature: f32) -> Vec<f32> {
     exps.iter().map(|&e| e / sum).collect()
 }
 
+/// [`option_probabilities`] with its inputs and outputs checked: the temperature must be finite and positive, the
+/// logits finite, and the probabilities finite (a tiny temperature can overflow `logits / t` to infinity, which
+/// the softmax turns into NaN). Errors name the problem; serializing NaN would otherwise give JSON `null`.
+pub fn checked_option_probabilities(logits: &[f32], temperature: f32) -> Result<Vec<f32>, String> {
+    if !(temperature.is_finite() && temperature > 0.0) {
+        return Err(format!("temperature {temperature} is not finite and positive"));
+    }
+    if logits.is_empty() {
+        return Err("no option logits".into());
+    }
+    if let Some(x) = logits.iter().find(|x| !x.is_finite()) {
+        return Err(format!("non-finite option logit {x}"));
+    }
+    let p = option_probabilities(logits, temperature);
+    if p.iter().any(|x| !x.is_finite()) {
+        return Err(format!("non-finite option probabilities (logits / temperature {temperature} overflow)"));
+    }
+    Ok(p)
+}
+
 /// Decode a question from its option logits (label-row dot products at the readout row), in option order.
-pub fn decide(q: &PreparedQuestion, logits: &[f32]) -> Answer {
-    assert_eq!(logits.len(), q.options.len(), "one logit per option");
-    let p: Vec<f64> = option_probabilities(logits, q.temperature).into_iter().map(f64::from).collect();
-    answer_from_probabilities(q.kind, &q.options, &q.descriptions, &p)
+/// Fails (instead of answering with NaN / `null`) when the logits, the temperature or the probabilities are not
+/// finite; see [`checked_option_probabilities`].
+pub fn decide(q: &PreparedQuestion, logits: &[f32]) -> Result<Answer, String> {
+    if logits.len() != q.options.len() {
+        return Err(format!("{}: {} logits for {} options", q.name, logits.len(), q.options.len()));
+    }
+    let p: Vec<f64> = checked_option_probabilities(logits, q.temperature)
+        .map_err(|e| format!("{}: {e}", q.name))?
+        .into_iter()
+        .map(f64::from)
+        .collect();
+    Ok(answer_from_probabilities(q.kind, &q.options, &q.descriptions, &p))
 }
 
 /// `Question.answer(probabilities)`.
@@ -170,6 +205,31 @@ mod tests {
             }
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn non_finite_inputs_are_errors() {
+        let q = PreparedQuestion {
+            index: 0,
+            name: "q".into(),
+            kind: QuestionType::Noul,
+            options: vec!["false".into(), "true".into()],
+            descriptions: vec![Value::Null; 2],
+            labels: vec!["A".into(), "B".into()],
+            label_ids: vec![0, 1],
+            temperature: 1.0,
+        };
+        assert!(decide(&q, &[0.5, 1.5]).is_ok());
+        assert!(decide(&q, &[f32::NAN, 1.5]).unwrap_err().contains("non-finite option logit"));
+        assert!(decide(&q, &[f32::INFINITY, 1.5]).is_err());
+        assert!(decide(&q, &[1.0]).is_err());
+        for t in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(decide(&PreparedQuestion { temperature: t, ..q.clone() }, &[0.5, 1.5]).is_err(), "t = {t}");
+        }
+        // Finite logits and temperature, but logits / t overflows f32: upstream would answer NaN.
+        let tiny = PreparedQuestion { temperature: 1e-38, ..q.clone() };
+        assert!(option_probabilities(&[100.0, 50.0], 1e-38).iter().any(|p| p.is_nan()));
+        assert!(decide(&tiny, &[100.0, 50.0]).unwrap_err().contains("overflow"));
     }
 
     #[test]

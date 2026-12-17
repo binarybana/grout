@@ -487,10 +487,10 @@ async fn request_limits() {
     // Attention cost: 5 reads of ~300 tokens: Σ len² > 4·300² but Σ len < 2000.
     let r = srv.post("/v1/decisions", &noul_request(&names("q", 5), &st).to_string()).await;
     assert_err(&r, 400, "BadRequestError", "more than max_request_attention=360000");
-    // The early probe (state >= 4 KiB, >= 2 questions) rejects with "at least" before full preparation.
+    // Limits are checked on the read shapes before the per-question copies of the state are built (exact counts).
     let big = "omega ".repeat(800); // ~4.8 KB serialized, ~800 tokens, fits one read
     let r = srv.post("/v1/decisions", &noul_request(&names("q", 3), &big).to_string()).await;
-    assert_err(&r, 400, "BadRequestError", "request needs at least");
+    assert_err(&r, 400, "BadRequestError", "over 3 reads, more than max_request_tokens=2000");
     // Within limits.
     let r = srv.post("/v1/decisions", &noul_request(&names("q", 2), "short").to_string()).await;
     assert_eq!(r.status, 200, "{}", r.raw);

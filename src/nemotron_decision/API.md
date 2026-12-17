@@ -109,8 +109,8 @@ The vLLM `StructuredDecisionRequest` schema with vLLM `NemotronDecisionStrategy`
 | `model` | as above (404 for unknown names) |
 | `state` | required (400 `state is required`) |
 | `questions` | required object (400 `questions must be an object of named questions`); empty -> 400 `questions: needs at least one question`; then upstream preparation as above |
-| `instructions`, `chat_template_kwargs` | null / empty only, else 400 `this model reads the checkpoint's own prompt, so it takes no instructions or chat_template_kwargs` (vLLM text) |
-| `images`, `audio`, `videos` | null / empty only, else 400 `this model does not take image inputs` (etc.) |
+| `instructions` (string), `chat_template_kwargs` (object) | null / empty only (another JSON type: 400 `instructions must be a string or null` etc.), else 400 `this model reads the checkpoint's own prompt, so it takes no instructions or chat_template_kwargs` (vLLM text) |
+| `images`, `audio`, `videos` (lists) | null / `[]` only (another JSON type: 400 `images must be a list or null` etc.), else 400 `this model does not take image inputs` (etc.) |
 | `read_kwargs` | null, `{}` or `{"decision_attention_layout": L}` with L = `state_sees_own_question` (default), `state_sees_no_questions` or `state_sees_all_questions` (see "Layouts"; vLLM accepts the first two); other keys / values -> 400 with vLLM's text |
 | `joint` | `false` only; `true` -> 400 `joint: this model reads each question on its own; joint reads need DiffusionGemma` |
 | `cache_salt` | accepted and ignored (no prefix cache) |
@@ -164,7 +164,7 @@ A client that disconnects gets nothing; its request is cancelled (counted in `/h
 | single-token labels | checkpoint tokenizer | all labels are single tokens | upstream (400) |
 | tokens per read | `--max-seq` / `GROUT_DECISION_MAX_SEQ` | 32768 (clamped to the executor's max_seq and the checkpoint's 131072) | 400 `"<question>: <T> tokens exceed max_input_tokens=<N> of this server; input is not truncated"` |
 | prepared tokens per request (Σ read lengths) | `--max-request-tokens` / `GROUT_DECISION_MAX_REQUEST_TOKENS` | 1048576 | 400 |
-| attention cost per request (Σ read length², tokens²) | `--max-request-attention` / `GROUT_DECISION_MAX_REQUEST_ATTENTION` | 34359738368 (= 2 · 131072², about two full-length reads, ~110 s MVP) | 400 |
+| attention cost per request (attended token pairs over all reads: length² for an accuracy read, the pairs the block mask allows for a shared-state read) | `--max-request-attention` / `GROUT_DECISION_MAX_REQUEST_ATTENTION` | 34359738368 (= 2 · 131072², about two full-length reads, ~110 s MVP) | 400 |
 | request deadline (from arrival) | `--request-timeout-s` / `GROUT_DECISION_REQUEST_TIMEOUT_S` | 600 s | 504 |
 | queue deadline (submission to first read) | `--queue-timeout-s` / `GROUT_DECISION_QUEUE_TIMEOUT_S` | 60 s | 503 |
 | active requests (reading body, preparing, queued, running) | `--max-active-requests` / `GROUT_DECISION_MAX_ACTIVE_REQUESTS` | 64 | 429 |
@@ -173,11 +173,10 @@ A client that disconnects gets nothing; its request is cancelled (counted in `/h
 | concurrent preparations | `--prepare-threads` / `GROUT_DECISION_PREPARE_THREADS` | 2 | waits (bounded by active requests) |
 
 Bounded preprocessing memory: at most `max_active_requests` bodies (<= `max_body_bytes` each) and at most
-`prepare_threads` preparations at once. A request with >= 2 questions whose serialized state is >= 4 KiB is first
-prepared with only its first question to measure the state's token count `S`; when `questions · S` or
-`questions · S²` already exceeds the request limits it is rejected (400, "at least ...") before the per-question
-copies of the state are built. Queued prepared reads are bounded by the pending-token budget and each read's
-buffers are freed as soon as it has run.
+`prepare_threads` preparations at once. Preparation tokenizes the state and each question once, then checks the
+per-read, per-request token and attention limits on the read lengths (and masks) before the per-question copies of
+the state are built, so a rejected request never allocates them. Queued prepared reads are bounded by the
+pending-token budget and each read's buffers are freed as soon as it has run.
 
 ## Scheduling
 

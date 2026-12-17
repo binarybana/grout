@@ -10,7 +10,7 @@
 
 use super::scheduler::{Completed, SchedError};
 use crate::nemotron_decision::answer::{self, Answer};
-use crate::nemotron_decision::prompt::{Layout, PreparedQuestion, PreparedRead, Preparer, QuestionType};
+use crate::nemotron_decision::prompt::{Layout, PreparedQuestion, PreparedRead, Preparer, QuestionType, ReadShape};
 use crate::nemotron_decision::pyjson;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -26,7 +26,8 @@ pub struct Limits {
     pub max_read_tokens: usize,
     /// Sum of prepared read lengths per request (the state counts once per read).
     pub max_request_tokens: usize,
-    /// Sum over reads of `len²` per request (estimated attention cost, tokens²).
+    /// Attention cost per request: attended token pairs summed over reads (`len²` for an accuracy read, the
+    /// mask's allowed pairs for a shared-state read; see `ReadShape::attention_pairs`).
     pub max_request_attention: u128,
     /// End-to-end deadline per request (from arrival).
     pub request_timeout: Duration,
@@ -62,6 +63,14 @@ impl ApiError {
         json!({"error": {"message": self.message, "type": self.kind, "param": self.param, "code": self.status}})
     }
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}: {}", self.status, self.kind, self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 impl From<SchedError> for ApiError {
     fn from(e: SchedError) -> Self {
@@ -148,6 +157,18 @@ fn empty_or_null(v: &Value) -> bool {
     }
 }
 
+/// The JSON type each optional `StructuredDecisionRequest` input field has (null is always allowed): `instructions`
+/// is a string, `chat_template_kwargs` an object, `images` / `audio` / `videos` lists. Checked before the
+/// emptiness rules, as a typed schema would.
+fn systemone_type_ok(key: &str, v: &Value) -> bool {
+    match key {
+        "instructions" => v.is_null() || v.is_string(),
+        "chat_template_kwargs" => v.is_null() || v.is_object(),
+        "images" | "audio" | "videos" => v.is_null() || v.is_array(),
+        _ => true,
+    }
+}
+
 /// Parse and validate the body up to (not including) preparation.
 pub fn parse_envelope(schema: Schema, body: &[u8], models: &ModelNames, limits: &Limits) -> Result<Envelope, ApiError> {
     let text = std::str::from_utf8(body).map_err(|_| ApiError::bad_request("request body is not valid UTF-8"))?;
@@ -174,6 +195,14 @@ pub fn parse_envelope(schema: Schema, body: &[u8], models: &ModelNames, limits: 
     if schema == Schema::SystemOne {
         for key in SYSTEMONE_EXTRA {
             let Some(v) = obj.remove(*key) else { continue };
+            if !systemone_type_ok(key, &v) {
+                let want = match *key {
+                    "instructions" => "a string",
+                    "chat_template_kwargs" => "an object",
+                    _ => "a list",
+                };
+                return Err(ApiError::bad_request(format!("{key} must be {want} or null")));
+            }
             match *key {
                 // vLLM's NemotronDecisionStrategy rejects these for this checkpoint.
                 "instructions" | "chat_template_kwargs" if !empty_or_null(&v) => {
@@ -190,11 +219,7 @@ pub fn parse_envelope(schema: Schema, body: &[u8], models: &ModelNames, limits: 
                     };
                     return Err(ApiError::bad_request(format!("this model does not take {m} inputs")));
                 }
-                "images" | "audio" | "videos" | "instructions" | "chat_template_kwargs" => {
-                    if !(v.is_null() || v.is_array() || v.is_string() || v.is_object()) {
-                        return Err(ApiError::bad_request(format!("{key} has the wrong type")));
-                    }
-                }
+                "images" | "audio" | "videos" | "instructions" | "chat_template_kwargs" => {}
                 "read_kwargs" => layout = check_read_kwargs(&v)?,
                 "joint" => match v {
                     Value::Bool(false) => {}
@@ -211,7 +236,7 @@ pub fn parse_envelope(schema: Schema, body: &[u8], models: &ModelNames, limits: 
                     }
                 }
                 "priority" => {
-                    if !(v.is_i64() || v.is_u64()) || v.as_i64().is_none() {
+                    if !v.is_i64() {
                         return Err(ApiError::bad_request("priority must be an integer"));
                     }
                 }
@@ -286,78 +311,46 @@ pub fn state_len(read: &PreparedRead, separator: Option<u32>) -> usize {
     separator.and_then(|s| read.ids.iter().position(|&t| t == s)).map_or(0, |i| i + 1)
 }
 
-/// Prepare with request-cost limits. For multi-question requests with a large state, a one-question probe first
-/// measures the state's token count, so a request whose aggregate cost provably exceeds the limits is rejected
-/// before every per-question copy of the state is built (bounded preparation memory).
+/// Prepare with request-cost limits. The limits are checked on the shapes of the reads (lengths, masks) once the
+/// state and the questions are tokenized, each once, and before the per-question copies of the state are built
+/// (`Preparer::prepare_checked`), so a request over the limits costs one tokenization of its body and bounded
+/// memory. Upstream's own errors come first, as in a plain `prepare`.
 pub fn prepare_limited(preparer: &Preparer, env: &Envelope, limits: &Limits) -> Result<Vec<PreparedRead>, ApiError> {
-    let sep = preparer.settings.state_end_token_id;
-    let n = env.question_count;
-    const PROBE_STATE_BYTES: usize = 4096;
-    let shared = matches!(env.layout, Some(Layout::StateSeesNoQuestions | Layout::StateSeesAllQuestions));
-    if n >= 2 && !shared {
-        let state = env.prepare_value.get("state");
-        if state.is_some_and(|s| pyjson::dumps(s).len() >= PROBE_STATE_BYTES) {
-            let mut probe = env.prepare_value.as_object().cloned().unwrap_or_default();
-            let first = probe.get("questions").and_then(Value::as_object).and_then(|q| q.iter().next());
-            if let Some((k, v)) = first {
-                let mut one = Map::new();
-                one.insert(k.clone(), v.clone());
-                probe.insert("questions".into(), Value::Object(one));
-                // Errors here are the same the full preparation would give for the first question.
-                let reads = preparer.prepare(&Value::Object(probe), None).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-                check_read_lengths(&reads, limits)?;
-                let s = reads.first().map_or(0, |r| state_len(r, sep));
-                let tokens = n.saturating_mul(s);
-                let attention = n as u128 * (s as u128) * (s as u128);
-                if tokens > limits.max_request_tokens {
-                    return Err(ApiError::bad_request(format!(
-                        "request needs at least {tokens} prepared tokens ({n} reads of a {s}-token state), more \
-                         than max_request_tokens={}; send fewer questions per request",
-                        limits.max_request_tokens
-                    )));
-                }
-                if attention > limits.max_request_attention {
-                    return Err(ApiError::bad_request(format!(
-                        "request attention cost is at least {attention} tokens² ({n} reads of a {s}-token state), \
-                         more than max_request_attention={}; send fewer questions per request",
-                        limits.max_request_attention
-                    )));
-                }
-            }
+    preparer
+        .prepare_checked(&env.prepare_value, env.layout, |shapes| Ok(check_shapes(shapes, limits)?))
+        .map_err(|e| match e.downcast::<ApiError>() {
+            Ok(api) => api,
+            Err(e) => ApiError::bad_request(format!("{e:#}")),
+        })
+}
+
+/// The request-cost limits on the reads of one request.
+pub fn check_shapes(shapes: &[ReadShape], limits: &Limits) -> Result<(), ApiError> {
+    for r in shapes {
+        if r.len > limits.max_read_tokens {
+            let name = if r.first_question.is_empty() { "request" } else { r.first_question.as_str() };
+            return Err(ApiError::bad_request(format!(
+                "{name}: {} tokens exceed max_input_tokens={} of this server; input is not truncated",
+                r.len, limits.max_read_tokens
+            )));
         }
     }
-    let reads = preparer.prepare(&env.prepare_value, env.layout).map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    check_read_lengths(&reads, limits)?;
-    let tokens: usize = reads.iter().map(|r| r.ids.len()).sum();
+    let tokens: usize = shapes.iter().map(|r| r.len).sum();
     if tokens > limits.max_request_tokens {
         return Err(ApiError::bad_request(format!(
             "request prepares {tokens} tokens over {} reads, more than max_request_tokens={}; send fewer questions \
              per request",
-            reads.len(),
+            shapes.len(),
             limits.max_request_tokens
         )));
     }
-    let attention: u128 = reads.iter().map(|r| (r.ids.len() as u128).pow(2)).sum();
+    let attention: u128 = shapes.iter().map(ReadShape::attention_pairs).sum();
     if attention > limits.max_request_attention {
         return Err(ApiError::bad_request(format!(
-            "request attention cost is {attention} tokens² (sum of read length²), more than \
+            "request attention cost is {attention} tokens² (attended token pairs over all reads), more than \
              max_request_attention={}; send fewer or shorter questions per request",
             limits.max_request_attention
         )));
-    }
-    Ok(reads)
-}
-
-fn check_read_lengths(reads: &[PreparedRead], limits: &Limits) -> Result<(), ApiError> {
-    for r in reads {
-        if r.ids.len() > limits.max_read_tokens {
-            let name = r.questions.first().map_or("request", |q| q.name.as_str());
-            return Err(ApiError::bad_request(format!(
-                "{name}: {} tokens exceed max_input_tokens={} of this server; input is not truncated",
-                r.ids.len(),
-                limits.max_read_tokens
-            )));
-        }
     }
     Ok(())
 }
@@ -468,11 +461,16 @@ pub fn response_body(
             .get(*ri)
             .and_then(|r| r.get(*qi))
             .ok_or_else(|| ApiError { status: 500, kind: "InternalServerError", message: "missing logits".into(), param: None })?;
+        let internal =
+            |m: String| ApiError { status: 500, kind: "InternalServerError", message: format!("decision read failed: {m}"), param: None };
         let a = match schema {
-            Schema::Decisions => answer::decide(q, logits).to_transformers_json(),
+            Schema::Decisions => answer::decide(q, logits).map_err(internal)?.to_transformers_json(),
             Schema::SystemOne => {
-                let p: Vec<f64> =
-                    answer::option_probabilities(logits, q.temperature).into_iter().map(f64::from).collect();
+                let p: Vec<f64> = answer::checked_option_probabilities(logits, q.temperature)
+                    .map_err(|e| internal(format!("{}: {e}", q.name)))?
+                    .into_iter()
+                    .map(f64::from)
+                    .collect();
                 diagnostics.insert(q.name.clone(), json!({"label_mass": 1.0, "argmax_is_label": true}));
                 systemone_answer(q, &p)
             }
@@ -509,6 +507,61 @@ pub fn response_body(
 }
 
 /// transformers answers (for tests and tools): name -> `Question.answer` dict.
-pub fn transformers_answers(plan: &AnswerPlan, logits: &[Vec<Vec<f32>>]) -> Vec<(String, Answer)> {
-    plan.questions.iter().map(|(ri, qi, q)| (q.name.clone(), answer::decide(q, &logits[*ri][*qi]))).collect()
+pub fn transformers_answers(plan: &AnswerPlan, logits: &[Vec<Vec<f32>>]) -> Result<Vec<(String, Answer)>, String> {
+    plan.questions.iter().map(|(ri, qi, q)| Ok((q.name.clone(), answer::decide(q, &logits[*ri][*qi])?))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(body: Value) -> Result<Envelope, ApiError> {
+        let mut b = json!({"state": 1, "questions": {"q": {"type": "noul", "instructions": "?"}}});
+        for (k, v) in body.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        parse_envelope(Schema::SystemOne, b.to_string().as_bytes(), &ModelNames(vec!["m".into()]), &Limits::default())
+    }
+
+    #[test]
+    fn systemone_field_types() {
+        for ok in [
+            json!({"instructions": null}),
+            json!({"instructions": ""}),
+            json!({"chat_template_kwargs": {}}),
+            json!({"images": []}),
+            json!({"audio": null}),
+            json!({"videos": []}),
+            json!({"priority": -3}),
+            json!({"priority": 0}),
+        ] {
+            assert!(parse(ok.clone()).is_ok(), "{ok}");
+        }
+        for (bad, msg) in [
+            (json!({"images": ""}), "images must be a list or null"),
+            (json!({"images": {}}), "images must be a list or null"),
+            (json!({"instructions": []}), "instructions must be a string or null"),
+            (json!({"instructions": {}}), "instructions must be a string or null"),
+            (json!({"chat_template_kwargs": ""}), "chat_template_kwargs must be an object or null"),
+            (json!({"chat_template_kwargs": []}), "chat_template_kwargs must be an object or null"),
+            (json!({"audio": 1}), "audio must be a list or null"),
+            (json!({"videos": "a"}), "videos must be a list or null"),
+            (json!({"instructions": "x"}), "takes no instructions"),
+            (json!({"images": ["x"]}), "does not take image inputs"),
+            (json!({"priority": 1.5}), "priority must be an integer"),
+            (json!({"priority": 18446744073709551615u64}), "priority must be an integer"),
+            (json!({"priority": "1"}), "priority must be an integer"),
+        ] {
+            let e = parse(bad.clone()).unwrap_err();
+            assert!(e.message.contains(msg), "{bad}: {}", e.message);
+            assert_eq!(e.status, 400);
+        }
+    }
+
+    #[test]
+    fn malformed_json_is_a_syntax_error() {
+        let e = parse_envelope(Schema::Decisions, br#"{"state": -}"#, &ModelNames(vec!["m".into()]), &Limits::default())
+            .unwrap_err();
+        assert!(e.message.starts_with("invalid JSON body: ") && e.message.contains("line 1 column"), "{}", e.message);
+    }
 }

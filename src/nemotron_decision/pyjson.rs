@@ -69,20 +69,33 @@ pub fn write_value(out: &mut String, value: &Value) {
 
 /// Python's `py_encode_basestring` (the `ensure_ascii=False` string encoder), quotes included.
 pub fn write_str(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            c => out.push(c),
+    // Every escaped character is ASCII (`"`, `\`, U+0000..U+001F), so scan bytes and copy the runs between them;
+    // UTF-8 continuation and lead bytes are >= 0x80 and never split.
+    let b = s.as_bytes();
+    let mut run = 0;
+    for (i, &c) in b.iter().enumerate() {
+        let esc = match c {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            c if c < 0x20 => "",
+            _ => continue,
+        };
+        out.push_str(&s[run..i]);
+        if esc.is_empty() {
+            write!(out, "\\u{:04x}", c).unwrap();
+        } else {
+            out.push_str(esc);
         }
+        run = i + 1;
     }
+    out.push_str(&s[run..]);
     out.push('"');
 }
 
@@ -153,7 +166,8 @@ pub fn parse_python_compatible(raw: &str) -> Result<Value, String> {
 
 /// Scan raw JSON text for integer literals that `serde_json::Value` cannot hold exactly (outside i64 and u64);
 /// returns the first such literal as the error. Returns `Ok(Some(text))` with integral `-0` literals rewritten to
-/// `0` when there are any. The scan skips string contents, so it works on any syntactically valid JSON document.
+/// `0` when there are any. The scan skips string contents, so it works on any syntactically valid JSON document;
+/// malformed number-like tokens are left alone for serde_json to reject with a syntax error.
 pub fn check_raw_numbers(raw: &str) -> Result<Option<String>, String> {
     let b = raw.as_bytes();
     let mut neg_zero = Vec::new();
@@ -178,7 +192,9 @@ pub fn check_raw_numbers(raw: &str) -> Result<Option<String>, String> {
                     i += 1;
                 }
                 let lit = &raw[start..i];
-                if integral {
+                // Only judge well-formed integer literals (`-?(0|[1-9][0-9]*)`); anything else (`-`, `1--2`, `01`)
+                // is a syntax error that serde_json reports with its position.
+                if integral && is_json_int(lit) {
                     if lit == "-0" {
                         neg_zero.push(start);
                     } else if lit.parse::<i64>().is_err() && lit.parse::<u64>().is_err() {
@@ -201,6 +217,16 @@ pub fn check_raw_numbers(raw: &str) -> Result<Option<String>, String> {
     }
     out.push_str(&raw[last..]);
     Ok(Some(out))
+}
+
+/// JSON integer syntax: `-?(0|[1-9][0-9]*)`.
+fn is_json_int(lit: &str) -> bool {
+    let d = lit.strip_prefix('-').unwrap_or(lit).as_bytes();
+    match d {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
 }
 
 /// Python `repr(str)`, used only to mirror upstream error messages (`sorted(unknown)`, `list(labels)`).
@@ -276,5 +302,41 @@ mod tests {
         assert_eq!(check_raw_numbers("[1e300, 123456789012345678901234567890.0]"), Ok(None));
         assert_eq!(check_raw_numbers(r#"[-0, -0.0, "-0"]"#), Ok(Some(r#"[ 0, -0.0, "-0"]"#.into())));
         assert_eq!(dumps(&parse_python_compatible("[-0, -0.0, -0e0]").unwrap()), "[0, -0.0, -0.0]");
+    }
+
+    #[test]
+    fn malformed_numbers_are_syntax_errors() {
+        // Review 1.10: these used to come back as the bare token ("-", "1--2") instead of a JSON syntax error.
+        for raw in [r#"{"a": -}"#, r#"{"a": 1--2}"#, "[01]", "[-01]", "[--5]", "[1-]", "[00000000000000000000000]"] {
+            assert_eq!(check_raw_numbers(raw), Ok(None), "{raw}");
+            let e = parse_python_compatible(raw).unwrap_err();
+            assert!(e.contains("line 1 column"), "{raw}: {e}");
+        }
+        // Well-formed but out of range: still rejected by the scan, with the literal.
+        assert_eq!(check_raw_numbers("[-9223372036854775809]"), Err("-9223372036854775809".into()));
+        assert_eq!(check_raw_numbers("[-0]"), Ok(Some("[ 0]".into())));
+    }
+
+    #[test]
+    fn write_str_escapes() {
+        let s: String = (0u32..0x80).filter_map(char::from_u32).chain("é\u{7f}\u{F0000}\"\\".chars()).collect();
+        let mut got = String::new();
+        write_str(&mut got, &s);
+        let mut want = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => want.push_str("\\\""),
+                '\\' => want.push_str("\\\\"),
+                '\n' => want.push_str("\\n"),
+                '\r' => want.push_str("\\r"),
+                '\t' => want.push_str("\\t"),
+                '\u{08}' => want.push_str("\\b"),
+                '\u{0c}' => want.push_str("\\f"),
+                c if (c as u32) < 0x20 => want.push_str(&format!("\\u{:04x}", c as u32)),
+                c => want.push(c),
+            }
+        }
+        want.push('"');
+        assert_eq!(got, want);
     }
 }

@@ -17,9 +17,11 @@
 //!   every question block appended; question positions restart at `state_length`.
 
 use super::pyjson;
+use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use tokenizers::{Model, Normalizer, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer};
@@ -140,6 +142,45 @@ impl MaskLayout {
         }
         self.question_blocks.iter().any(|&(s, e)| (s..e).contains(&q) && (s..e).contains(&k))
     }
+
+    /// Number of `(q, k)` pairs with [`allowed`](Self::allowed)`(q, k)` in a read of `len` tokens: every row sees
+    /// the state (`len · S`), the state rows see the question tokens in `state_sees_all_questions`
+    /// (`S · (len − S)`), and each question block sees itself (`Σ Q_i²`; blocks are disjoint and start at or after
+    /// `S`). This is the attention work of the block-masked read, up to the kernel skipping whole masked tiles.
+    pub fn allowed_pairs(&self, len: usize) -> u128 {
+        let (t, st) = (len as u128, self.state_length.min(len) as u128);
+        let mut pairs = t * st;
+        if self.state_reads_questions {
+            pairs += st * (t - st);
+        }
+        for &(s, e) in &self.question_blocks {
+            let q = (e.min(len).saturating_sub(s.max(self.state_length))) as u128;
+            pairs += q * q;
+        }
+        pairs
+    }
+}
+
+/// What request-cost limits need to know about a read, before its token buffers are built
+/// (see [`Preparer::prepare_checked`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadShape {
+    /// Tokens in the read.
+    pub len: usize,
+    /// Name of the read's first question (for error messages).
+    pub first_question: String,
+    /// Block layout of a shared-state read (None: fully bidirectional).
+    pub mask: Option<MaskLayout>,
+}
+
+impl ReadShape {
+    /// Attention token pairs the read computes: `len²` for a bidirectional read, the allowed pairs of a masked one.
+    pub fn attention_pairs(&self) -> u128 {
+        match &self.mask {
+            None => (self.len as u128).pow(2),
+            Some(m) => m.allowed_pairs(self.len),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -168,6 +209,16 @@ pub struct PreparedRead {
     pub readout_rows: Vec<ReadoutRow>,
     pub mask: Option<MaskLayout>,
     pub questions: Vec<PreparedQuestion>,
+}
+
+impl PreparedRead {
+    pub fn shape(&self) -> ReadShape {
+        ReadShape {
+            len: self.ids.len(),
+            first_question: self.questions.first().map_or_else(String::new, |q| q.name.clone()),
+            mask: self.mask.clone(),
+        }
+    }
 }
 
 /// The hosted decision API body (`POST /api/v1/decisions` / `/v1/systemone`): `{model, state, questions}`
@@ -249,10 +300,13 @@ impl DecisionSettings {
             }
             labels.insert(kind, l);
             let t = d["temperature"][kind.as_str()].as_f64().unwrap_or(1.0);
-            if !t.is_finite() || t <= 0.0 {
+            // Checked after the f32 conversion the answer path uses: 1e-50 or 1e300 pass upstream's f64 check but
+            // become 0 / inf in f32 (and then NaN probabilities).
+            let t32 = t as f32;
+            if !t.is_finite() || t <= 0.0 || !t32.is_finite() || t32 <= 0.0 {
                 bail!("Temperatures must be finite and positive");
             }
-            temperature.insert(kind, t as f32);
+            temperature.insert(kind, t32);
         }
         let get_usize = |k: &str, def: usize| -> Result<usize> {
             match d.get(k) {
@@ -311,10 +365,18 @@ pub struct Preparer {
     tok: Tokenizer,
     pub settings: DecisionSettings,
     env: minijinja::Environment<'static>,
-    /// Control tokens sorted longest first (upstream `_get_control_token_patterns`).
-    control_tokens: Vec<String>,
+    /// Leftmost-longest automaton over the non-empty control tokens (None if there are none). Upstream's regex is
+    /// the alternation of the tokens longest first, so at the leftmost position where any token matches it takes
+    /// the longest one; leftmost-longest Aho-Corasick picks the same match. Matches start and end on char
+    /// boundaries because the tokens are valid UTF-8.
+    control_ac: Option<AhoCorasick>,
     /// All added tokens, longest first (`encode_marked_chat` splits on markers around any added token).
     added_tokens: Vec<String>,
+    /// No added token contains a marker character: a marked token is then exactly the text between a start marker
+    /// and the next end marker, so `encode_marked_chat` can look it up instead of scanning `added_tokens`.
+    added_marker_free: bool,
+    /// Longest added token, in bytes.
+    max_added_len: usize,
     added_ids: HashMap<String, u32>,
     newline_ids: Vec<u32>,
     label_ids: HashMap<QuestionType, std::result::Result<Vec<u32>, String>>,
@@ -365,14 +427,31 @@ impl Preparer {
             v.sort_by_key(|s| std::cmp::Reverse(s.len()));
             v
         };
+        // Control tokens sorted longest first (upstream `_get_control_token_patterns`).
         let control_tokens = longest_first(control);
         let added_tokens = longest_first(added.iter().map(|(_, t)| t.content.clone()).collect());
+        // Empty tokens never match (as before; a tokenizer has none).
+        let nonempty: Vec<&str> = control_tokens.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+        let control_ac = if nonempty.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasick::builder()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&nonempty)
+                    .map_err(|e| anyhow!("control-token automaton: {e}"))?,
+            )
+        };
+        let added_marker_free = !added_tokens.iter().any(|t| t.contains([CONTROL_TOKEN_START, CONTROL_TOKEN_END]));
+        let max_added_len = added_tokens.iter().map(String::len).max().unwrap_or(0);
         let mut p = Self {
             tok,
             settings,
             env,
-            control_tokens,
+            control_ac,
             added_tokens,
+            added_marker_free,
+            max_added_len,
             added_ids,
             newline_ids: Vec::new(),
             label_ids: HashMap::new(),
@@ -447,73 +526,78 @@ impl Preparer {
     }
 
     /// `mark_control_tokens` on one string: drop stray markers, then wrap each control token (leftmost, longest).
-    pub fn mark_control_tokens(&self, s: &str) -> String {
-        let s: String = s.chars().filter(|&c| c != CONTROL_TOKEN_START && c != CONTROL_TOKEN_END).collect();
-        let mut out = String::with_capacity(s.len() + 16);
-        let mut i = 0;
-        let b = s.as_bytes();
-        // Only bytes that start some control token can begin a match (all of them start with `<` or `[`);
-        // skip the token scan elsewhere. Same first-match-in-list-order semantics as before.
-        let mut first = [false; 256];
-        for t in &self.control_tokens {
-            if let Some(&f) = t.as_bytes().first() {
-                first[f as usize] = true;
-            }
+    /// Borrows `s` when there is nothing to change (no markers, no control tokens).
+    pub fn mark_control_tokens<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        let s: Cow<'a, str> = if s.contains([CONTROL_TOKEN_START, CONTROL_TOKEN_END]) {
+            Cow::Owned(s.chars().filter(|&c| c != CONTROL_TOKEN_START && c != CONTROL_TOKEN_END).collect())
+        } else {
+            Cow::Borrowed(s)
+        };
+        let Some(ac) = &self.control_ac else { return s };
+        let mut matches = ac.find_iter(s.as_ref()).peekable();
+        if matches.peek().is_none() {
+            return s;
         }
-        'outer: while i < s.len() {
-            if first[b[i] as usize] && s.is_char_boundary(i) {
-                for t in &self.control_tokens {
-                    if b[i..].starts_with(t.as_bytes()) {
-                        out.push(CONTROL_TOKEN_START);
-                        out.push_str(t);
-                        out.push(CONTROL_TOKEN_END);
-                        i += t.len();
-                        continue 'outer;
-                    }
-                }
-            }
-            let c = s[i..].chars().next().unwrap();
-            out.push(c);
-            i += c.len_utf8();
+        let mut out = String::with_capacity(s.len() + 64);
+        let mut last = 0;
+        for m in matches {
+            out.push_str(&s[last..m.start()]);
+            out.push(CONTROL_TOKEN_START);
+            out.push_str(&s[m.start()..m.end()]);
+            out.push(CONTROL_TOKEN_END);
+            last = m.end();
         }
-        out
+        out.push_str(&s[last..]);
+        Cow::Owned(out)
+    }
+
+    /// The marked added token right after a start marker at byte `after` (upstream `markers_re` first branch:
+    /// the first token, longest first, that is followed by an end marker), or None for a lone marker.
+    fn marked_token_at<'c>(&self, chat: &'c str, after: usize) -> Option<&'c str> {
+        if !self.added_marker_free {
+            return self
+                .added_tokens
+                .iter()
+                .find(|t| chat[after..].starts_with(t.as_str()) && chat[after + t.len()..].starts_with(CONTROL_TOKEN_END))
+                .map(|t| &chat[after..after + t.len()]);
+        }
+        // A marker-free token followed by the end marker ends at the first end marker after `after`, so the only
+        // candidate is the text up to it, which must lie within the longest token's length.
+        let mut end = [0u8; 4];
+        let end = CONTROL_TOKEN_END.encode_utf8(&mut end).as_bytes();
+        let window = &chat.as_bytes()[after..(after + self.max_added_len + end.len()).min(chat.len())];
+        let len = window.windows(end.len()).position(|w| w == end)?;
+        let t = &chat[after..after + len];
+        self.added_ids.contains_key(t).then_some(t)
     }
 
     /// `encode_marked_chat`: split at markers; marked control tokens are encoded as plain text.
     pub fn encode_marked_chat(&self, chat: &str) -> Result<Vec<u32>> {
+        let markers = [CONTROL_TOKEN_START, CONTROL_TOKEN_END];
+        let Some(first) = chat.find(markers) else {
+            // `markers_re.split` gives the whole chat as the only piece.
+            return self.encode(chat);
+        };
         // pieces = [text, marked token | None, text, ...] like `markers_re.split(chat)`.
         let mut pieces: Vec<Option<&str>> = Vec::new();
         let mut text_start = 0;
-        let mut i = 0;
-        while i < chat.len() {
+        let mut next = Some(first);
+        while let Some(i) = next {
             let c = chat[i..].chars().next().unwrap();
-            if c == CONTROL_TOKEN_START {
-                let after = i + c.len_utf8();
-                let tok = self.added_tokens.iter().find(|t| {
-                    chat[after..].starts_with(t.as_str()) && chat[after + t.len()..].starts_with(CONTROL_TOKEN_END)
-                });
-                pieces.push(Some(&chat[text_start..i]));
-                match tok {
-                    Some(t) => {
-                        pieces.push(Some(&chat[after..after + t.len()]));
-                        i = after + t.len() + CONTROL_TOKEN_END.len_utf8();
-                    }
-                    None => {
-                        pieces.push(None);
-                        i = after;
-                    }
+            let after = i + c.len_utf8();
+            pieces.push(Some(&chat[text_start..i]));
+            let resume = match (c == CONTROL_TOKEN_START).then(|| self.marked_token_at(chat, after)).flatten() {
+                Some(t) => {
+                    pieces.push(Some(t));
+                    after + t.len() + CONTROL_TOKEN_END.len_utf8()
                 }
-                text_start = i;
-                continue;
-            }
-            if c == CONTROL_TOKEN_END {
-                pieces.push(Some(&chat[text_start..i]));
-                pieces.push(None);
-                i += c.len_utf8();
-                text_start = i;
-                continue;
-            }
-            i += c.len_utf8();
+                None => {
+                    pieces.push(None);
+                    after
+                }
+            };
+            text_start = resume;
+            next = chat[resume..].find(markers).map(|k| resume + k);
         }
         pieces.push(Some(&chat[text_start..]));
 
@@ -552,7 +636,7 @@ impl Preparer {
         let tmpl = self.env.get_template("decision").unwrap();
         let text = tmpl
             .render(minijinja::context! {
-                decision_content => marked,
+                decision_content => marked.as_ref(),
                 decision_part => part,
                 add_generation_prompt => false,
             })
@@ -641,6 +725,19 @@ impl Preparer {
     /// Port of `prepare_decisions(request, tokenizer, config, 262144, decision_attention_layout=layout)`.
     /// `request` is the `{state, questions[, assets]}` object (no `model`; see [`DecisionRequest`]).
     pub fn prepare(&self, request: &Value, layout: Option<Layout>) -> Result<Vec<PreparedRead>> {
+        self.prepare_checked(request, layout, |_| Ok(()))
+    }
+
+    /// [`prepare`](Self::prepare) with a hook for serving limits: `check` sees the shape of every read (length,
+    /// mask) after the state and the questions are tokenized (each once) and upstream's own checks passed, but
+    /// before the per-read token buffers (one copy of the state per accuracy read) are built. An error from
+    /// `check` is returned as is.
+    pub fn prepare_checked(
+        &self,
+        request: &Value,
+        layout: Option<Layout>,
+        check: impl FnOnce(&[ReadShape]) -> Result<()>,
+    ) -> Result<Vec<PreparedRead>> {
         let s = &self.settings;
         let layout = layout.unwrap_or(s.decision_attention_layout);
         let questions = self.questions(request)?;
@@ -719,19 +816,15 @@ impl Preparer {
 
         if shared {
             let state_length = state_ids.len();
-            let mut ids = state_ids.clone();
-            let mut positions: Vec<u32> = (0..state_length as u32).collect();
-            let mut endpoints = Vec::new();
-            let mut blocks = Vec::new();
+            let total = state_length + prompts.iter().map(Vec::len).sum::<usize>();
+            let mut blocks = Vec::with_capacity(prompts.len());
+            let mut end = state_length;
             for suffix in &prompts {
-                let start = ids.len();
-                ids.extend_from_slice(suffix);
-                positions.extend((state_length..state_length + suffix.len()).map(|p| p as u32));
-                endpoints.push(Endpoint(ids.len()));
-                blocks.push((start, ids.len()));
+                blocks.push((end, end + suffix.len()));
+                end += suffix.len();
             }
             let total_candidates: usize = candidates.iter().map(Vec::len).sum();
-            if ids.len() > limit || total_candidates > s.max_candidates_per_read {
+            if total > limit || total_candidates > s.max_candidates_per_read {
                 if layout == Layout::StateSeesAllQuestions {
                     bail!(
                         "state_sees_all_questions request exceeds the read limit; splitting can change predictions"
@@ -739,15 +832,26 @@ impl Preparer {
                 }
                 bail!("state_sees_no_questions request exceeds the read limit");
             }
+            let mask = MaskLayout {
+                decision_attention_layout: layout,
+                state_length,
+                question_blocks: blocks,
+                state_reads_questions: layout == Layout::StateSeesAllQuestions,
+            };
+            check(&[ReadShape { len: total, first_question: questions[0].name.clone(), mask: Some(mask.clone()) }])?;
+            let mut ids = state_ids;
+            ids.reserve_exact(total - state_length);
+            let mut positions: Vec<u32> = Vec::with_capacity(total);
+            positions.extend(0..state_length as u32);
+            for suffix in &prompts {
+                ids.extend_from_slice(suffix);
+                positions.extend((state_length..state_length + suffix.len()).map(|p| p as u32));
+            }
+            let endpoints: Vec<Endpoint> = mask.question_blocks.iter().map(|&(_, e)| Endpoint(e)).collect();
             let read = PreparedRead {
                 readout_rows: endpoints.iter().map(|e| e.readout_row()).collect(),
                 endpoints,
-                mask: Some(MaskLayout {
-                    decision_attention_layout: layout,
-                    state_length,
-                    question_blocks: blocks,
-                    state_reads_questions: layout == Layout::StateSeesAllQuestions,
-                }),
+                mask: Some(mask),
                 questions: questions
                     .iter()
                     .zip(candidates)
@@ -761,14 +865,29 @@ impl Preparer {
             return Ok(vec![read]);
         }
 
-        let mut reads = Vec::with_capacity(questions.len());
-        for ((q, prompt), codes) in questions.iter().zip(prompts).zip(candidates) {
-            if codes.len() > s.max_candidates_per_read {
-                bail!("A question exceeds max_candidates_per_read");
-            }
-            let mut ids = state_ids.clone();
+        if candidates.iter().any(|c| c.len() > s.max_candidates_per_read) {
+            bail!("A question exceeds max_candidates_per_read");
+        }
+        let shapes: Vec<ReadShape> = questions
+            .iter()
+            .zip(&prompts)
+            .map(|(q, p)| ReadShape { len: state_ids.len() + p.len(), first_question: q.name.clone(), mask: None })
+            .collect();
+        check(&shapes)?;
+        let n_reads = questions.len();
+        let mut reads = Vec::with_capacity(n_reads);
+        for (k, ((q, prompt), codes)) in questions.iter().zip(prompts).zip(candidates).enumerate() {
+            let n = state_ids.len() + prompt.len();
+            // The last read takes the state buffer itself; the others copy it into an exactly sized buffer.
+            let mut ids = if k + 1 == n_reads {
+                std::mem::take(&mut state_ids)
+            } else {
+                let mut v = Vec::with_capacity(n);
+                v.extend_from_slice(&state_ids);
+                v
+            };
+            ids.reserve_exact(prompt.len());
             ids.extend(prompt);
-            let n = ids.len();
             reads.push(PreparedRead {
                 positions: (0..n as u32).collect(),
                 endpoints: vec![Endpoint(n)],
@@ -779,5 +898,35 @@ impl Preparer {
             });
         }
         Ok(reads)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allowed_pairs_counts_the_mask() {
+        for (state, qs) in [(5usize, vec![3usize, 1, 4]), (1, vec![1]), (7, vec![2, 2]), (0, vec![3, 5]), (4, vec![])] {
+            let mut blocks = Vec::new();
+            let mut end = state;
+            for q in &qs {
+                blocks.push((end, end + q));
+                end += q;
+            }
+            for all in [false, true] {
+                let m = MaskLayout {
+                    decision_attention_layout: if all { Layout::StateSeesAllQuestions } else { Layout::StateSeesNoQuestions },
+                    state_length: state,
+                    question_blocks: blocks.clone(),
+                    state_reads_questions: all,
+                };
+                let brute = (0..end).flat_map(|q| (0..end).map(move |k| (q, k))).filter(|&(q, k)| m.allowed(q, k)).count();
+                assert_eq!(m.allowed_pairs(end), brute as u128, "S={state} Q={qs:?} all={all}");
+                let shape = ReadShape { len: end, first_question: String::new(), mask: Some(m) };
+                assert_eq!(shape.attention_pairs(), brute as u128);
+            }
+        }
+        assert_eq!(ReadShape { len: 9, first_question: String::new(), mask: None }.attention_pairs(), 81);
     }
 }
