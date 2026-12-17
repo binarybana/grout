@@ -1078,3 +1078,270 @@ fn prepare_cost_breakdown() {
         );
     }
 }
+
+// ---- multi-read batching (scheduler side, mock executor with `batching`) -------------------------------------
+
+fn batching_mock(delay_ms: u64) -> MockExecutor {
+    let mut mock = MockExecutor::new(8192).with_delay(Duration::from_millis(delay_ms));
+    mock.batching = true;
+    // Logits encode the question: option 1 wins for names ending in an odd digit.
+    mock.logits = Arc::new(|r: &PreparedRead| {
+        r.questions
+            .iter()
+            .map(|q| if q.name.as_bytes().last().unwrap() % 2 == 1 { vec![0.0, 3.0] } else { vec![3.0, 0.0] })
+            .collect()
+    });
+    mock
+}
+
+fn batch_cfg(max_reads: usize, max_tokens: usize) -> ServerConfig {
+    let mut c = cfg();
+    c.sched.batch_max_reads = max_reads;
+    c.sched.batch_max_tokens = max_tokens;
+    c
+}
+
+fn assert_parity_answers(r: &Resp, names: &[String]) {
+    assert_eq!(r.status, 200, "{}", r.raw);
+    let a = r.body["answers"].as_object().unwrap();
+    assert_eq!(a.keys().cloned().collect::<Vec<_>>(), names, "answer order");
+    for (k, v) in a {
+        let odd = k.as_bytes().last().unwrap() % 2 == 1;
+        assert_eq!(v["noul"].as_f64().unwrap() > 0.5, odd, "{k}: {v}");
+    }
+}
+
+/// Concurrent short requests queued behind a running read run together in one forward (bounded by the read and
+/// token limits); every request gets its own answers in order, and the accounting returns to zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn batching_coalesces_queued_short_reads() {
+    let Some(srv) = TestServer::start(batch_cfg(4, 8192), batching_mock(150)).await else { return };
+    let srv = Arc::new(srv);
+    let mut hs = Vec::new();
+    for i in 0..9 {
+        let s = srv.clone();
+        hs.push(tokio::spawn(async move {
+            let n = names(&format!("c{i}_"), 2);
+            let r = s.post("/v1/decisions", &noul_request(&n, "s").to_string()).await;
+            (n, r)
+        }));
+        if i == 0 {
+            tokio::time::sleep(Duration::from_millis(40)).await; // the first request starts alone
+        }
+    }
+    for h in hs {
+        let (n, r) = h.await.unwrap();
+        assert_parity_answers(&r, &n);
+    }
+    srv.wait_idle().await;
+    let reads = srv.reads();
+    assert_eq!(reads.len(), 18);
+    assert!(reads.iter().all(|r| r.batch <= 4), "batch over max_reads");
+    let max_batch = reads.iter().map(|r| r.batch).max().unwrap();
+    assert_eq!(max_batch, 4, "queued reads were not batched: {:?}", reads.iter().map(|r| r.batch).collect::<Vec<_>>());
+    let st = srv.state.scheduler.stats();
+    assert!(st.totals.batches >= 3, "{st:?}");
+    assert_eq!(st.totals.reads, 18);
+    assert_eq!(st.totals.completed, 9);
+    // 9 requests x 2 reads at 150 ms per forward: batches of up to 4 need far fewer than 18 forwards.
+    let forwards = reads.iter().map(|r| r.start).collect::<std::collections::BTreeSet<_>>().len();
+    assert!(forwards <= 7, "{forwards} forwards for 18 reads");
+}
+
+/// Batching keeps round-robin fairness: a request with many reads fills batches on its own, but a short request
+/// arriving meanwhile joins the next batch (it does not wait for the long request's remaining reads), and the
+/// token budget keeps long reads alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batching_keeps_fairness_and_token_budget() {
+    let Some(srv) = TestServer::start(batch_cfg(4, 8192), batching_mock(60)).await else { return };
+    let srv = Arc::new(srv);
+    let s = srv.clone();
+    let long_names = names("long", 16);
+    let ln = long_names.clone();
+    let long = tokio::spawn(async move { s.post("/v1/decisions", &noul_request(&ln, "s").to_string()).await });
+    tokio::time::sleep(Duration::from_millis(80)).await; // inside the long request's second batch
+    let t = Instant::now();
+    let short = srv.post("/v1/decisions", &noul_request(&names("short", 1), "s").to_string()).await;
+    let short_wall = t.elapsed();
+    assert_parity_answers(&short, &names("short", 1));
+    assert_parity_answers(&long.await.unwrap(), &long_names);
+    assert!(short_wall < Duration::from_millis(200), "short request starved: {short_wall:?}");
+    let reads = srv.reads();
+    // The lone 16-read request runs as batches of 4 of its own reads.
+    assert_eq!(reads[0].batch, 4, "{:?}", reads.iter().map(|r| (&r.question, r.batch)).collect::<Vec<_>>());
+    let pos_short = reads.iter().position(|r| r.question == "short000").unwrap();
+    assert!(pos_short < 12, "short read ran at position {pos_short}");
+    srv.wait_idle().await;
+
+    // A token budget below the read length: every read runs alone.
+    let len = reads[0].tokens;
+    let Some(srv) = TestServer::start(batch_cfg(8, len - 1), batching_mock(5)).await else { return };
+    let r = srv.post("/v1/decisions", &noul_request(&names("big", 4), "s").to_string()).await;
+    assert_parity_answers(&r, &names("big", 4));
+    assert!(srv.reads().iter().all(|r| r.batch == 1));
+    assert_eq!(srv.state.scheduler.stats().totals.batches, 0);
+    // Exactly two reads fit the budget.
+    let Some(srv) = TestServer::start(batch_cfg(8, 2 * len), batching_mock(5)).await else { return };
+    let r = srv.post("/v1/decisions", &noul_request(&names("two", 4), "s").to_string()).await;
+    assert_parity_answers(&r, &names("two", 4));
+    assert!(srv.reads().iter().all(|r| r.batch == 2), "{:?}", srv.reads().iter().map(|r| r.batch).collect::<Vec<_>>());
+}
+
+/// A failing or panicking batch is re-run read by read: only the request with the bad read fails, the others in
+/// the same batch succeed, and every slot / charge is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn batch_failure_falls_back_to_single_reads() {
+    for panic in [false, true] {
+        let mut mock = batching_mock(100);
+        if panic {
+            mock.panic_on = Some("bad001".into());
+        } else {
+            mock.fail_on = Some("bad001".into());
+        }
+        let Some(srv) = TestServer::start(batch_cfg(8, 8192), mock).await else { return };
+        let srv = Arc::new(srv);
+        let s = srv.clone();
+        let first = tokio::spawn(async move { s.post("/v1/decisions", &noul_request(&names("first", 1), "s").to_string()).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut hs = Vec::new();
+        for prefix in ["ok_a", "bad", "ok_b"] {
+            let s = srv.clone();
+            hs.push(tokio::spawn(async move {
+                (prefix, s.post("/v1/decisions", &noul_request(&names(prefix, 2), "s").to_string()).await)
+            }));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_parity_answers(&first.await.unwrap(), &names("first", 1));
+        for h in hs {
+            let (prefix, r) = h.await.unwrap();
+            if prefix == "bad" {
+                let msg = if panic { "mock panic on bad001" } else { "mock failure on bad001" };
+                assert_err(&r, 500, "InternalServerError", msg);
+            } else {
+                assert_parity_answers(&r, &names(prefix, 2));
+            }
+        }
+        srv.wait_idle().await;
+        let st = srv.state.scheduler.stats();
+        assert!(st.totals.batch_fallbacks >= 1, "{st:?}");
+        assert_eq!(st.totals.engine_errors, 1, "{st:?}");
+        assert_eq!(st.totals.completed, 3, "{st:?}");
+        assert!(st.worker_alive);
+    }
+}
+
+/// Cancellation and deadlines stay per request inside a batch: a client that disconnects while its read is in a
+/// batch does not stop the batch for the others, gets nothing more run, and counts as cancelled; a request whose
+/// queue deadline passed is not pulled into a batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn batching_cancellation_and_deadlines_per_request() {
+    let mut mock = batching_mock(200);
+    mock.layers = 20;
+    let mut c = batch_cfg(8, 8192);
+    c.sched.queue_timeout = Duration::from_millis(100);
+    let Some(srv) = TestServer::start(c, mock).await else { return };
+    let srv = Arc::new(srv);
+    let s = srv.clone();
+    let blocker = tokio::spawn(async move { s.post("/v1/decisions", &noul_request(&names("block", 1), "s").to_string()).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Queued behind the blocker for 170 ms > the 100 ms queue timeout: 503, never run.
+    let late = srv.post("/v1/decisions", &noul_request(&names("late", 1), "s").to_string()).await;
+    assert_err(&late, 503, "ServiceUnavailableError", "");
+    assert_parity_answers(&blocker.await.unwrap(), &names("block", 1));
+    srv.wait_idle().await;
+    assert!(srv.reads().iter().all(|r| r.question != "late000"), "a timed-out request ran");
+    assert_eq!(srv.state.scheduler.stats().totals.queue_timeouts, 1);
+
+    // Two requests in one batch (queued behind a blocker); one client leaves during the batch.
+    let mut mock = batching_mock(200);
+    mock.layers = 20;
+    let Some(srv) = TestServer::start(batch_cfg(8, 8192), mock).await else { return };
+    let srv = Arc::new(srv);
+    let s = srv.clone();
+    let blocker = tokio::spawn(async move { s.post("/v1/decisions", &noul_request(&names("block", 1), "s").to_string()).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let s = srv.clone();
+    let keep = tokio::spawn(async move { s.post("/v1/decisions", &noul_request(&names("keep", 3), "s").to_string()).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let gone = send_only(&srv.addr, &noul_request(&names("gone", 6), "s").to_string());
+    tokio::time::sleep(Duration::from_millis(250)).await; // inside the keep + gone batch (starts at ~200 ms)
+    drop(gone);
+    assert_parity_answers(&blocker.await.unwrap(), &names("block", 1));
+    assert_parity_answers(&keep.await.unwrap(), &names("keep", 3));
+    srv.wait_idle().await;
+    let reads = srv.reads();
+    let batch: Vec<_> = reads.iter().filter(|r| r.question.starts_with("keep")).collect();
+    assert_eq!(batch[0].batch, 8, "keep 3 + gone 5 in one batch: {:?}", reads.iter().map(|r| (&r.question, r.batch)).collect::<Vec<_>>());
+    assert!(reads.iter().filter(|r| r.batch == 8).all(|r| r.outcome == MockOutcome::Done), "the batch ran to the end");
+    // gone005 (not in the batch) never runs after the disconnect.
+    assert!(reads.iter().all(|r| r.question != "gone005"));
+    let st = srv.state.scheduler.stats();
+    assert_eq!(st.totals.cancelled, 1, "{st:?}");
+    assert_eq!(st.totals.completed, 2, "{st:?}");
+
+    // A queued request cancelled before the batch forms is not pulled into it.
+    let s = srv.clone();
+    let blocker = tokio::spawn(async move { s.post("/v1/decisions", &noul_request(&names("block2_", 1), "s").to_string()).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let s = srv.clone();
+    let head = tokio::spawn(async move { s.post("/v1/decisions", &noul_request(&names("head", 1), "s").to_string()).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let left = send_only(&srv.addr, &noul_request(&names("left", 2), "s").to_string());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(left);
+    assert_parity_answers(&blocker.await.unwrap(), &names("block2_", 1));
+    assert_parity_answers(&head.await.unwrap(), &names("head", 1));
+    srv.wait_idle().await;
+    assert!(srv.reads().iter().all(|r| !r.question.starts_with("left")), "a cancelled request joined a batch");
+    assert_eq!(srv.state.scheduler.stats().totals.cancelled, 2);
+}
+
+/// All batching limits and the round-robin under a concurrent mix of request sizes, errors and disconnects: every
+/// slot and pending token comes back (as `concurrent_mix_releases_memory`, batching on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn batching_concurrent_mix_releases_memory() {
+    let mut c = batch_cfg(8, 1024);
+    c.sched.max_active_requests = 16;
+    c.limits.request_timeout = Duration::from_millis(400);
+    let mut mock = batching_mock(5);
+    mock.fail_on = Some("r7_001".into());
+    let Some(srv) = TestServer::start(c, mock).await else { return };
+    let srv = Arc::new(srv);
+    let mut hs = Vec::new();
+    for i in 0..40 {
+        let s = srv.clone();
+        hs.push(tokio::spawn(async move {
+            let body = match i % 4 {
+                0 => noul_request(&names(&format!("r{i}_"), 3), "state").to_string(),
+                1 => "{broken".to_string(),
+                2 => noul_request(&names(&format!("r{i}_"), 1), "s").to_string(),
+                _ => noul_request(&names(&format!("r{i}_"), 30), "long").to_string(),
+            };
+            if i % 10 == 9 {
+                let st = send_only(&s.addr, &body);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(st);
+                return 0;
+            }
+            s.post("/v1/decisions", &body).await.status
+        }));
+    }
+    let mut statuses = Vec::new();
+    for h in hs {
+        statuses.push(h.await.unwrap());
+    }
+    assert!(statuses.iter().all(|s| [0, 200, 400, 429, 500, 504].contains(s)), "{statuses:?}");
+    assert!(statuses.contains(&200));
+    srv.wait_idle().await;
+    let st = srv.state.scheduler.stats();
+    assert!(st.worker_alive);
+    assert!(st.totals.batches > 0, "{st:?}");
+    let reads = srv.reads();
+    // Token budget: no forward over 1024 tokens.
+    let mut by_start: std::collections::BTreeMap<Instant, usize> = Default::default();
+    for r in &reads {
+        *by_start.entry(r.start).or_default() += r.tokens;
+    }
+    assert!(by_start.values().all(|&t| t <= 1024 || reads.iter().any(|r| r.tokens > 1024)), "{by_start:?}");
+    eprintln!("{st:?}");
+}

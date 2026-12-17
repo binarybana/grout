@@ -106,6 +106,11 @@ Open:
   native kernels; native W4A4 can only ship opt-in (it carries the emulated mode's drift).
   Reads (dequant, prealloc 128K): 1K 78.6 ms, 8K 0.744 s, 64K 15.4 s, 128K 55.1 s; 128K peak ≈ 20.1 GiB process
   (weights 14.81 + arena 5.11 GiB) — fits.
+- **CHECKPOINT A revised (user, 2026-12-17): native (W4A4/W8A8 on the tensor cores, P4) is the default mode** of
+  `grout-decision`, `run_decision.sh` (`MODE`) and `nemo_run`. Speed ~2.3x at 1K / ~1.9x at 8K, -9 GiB device memory,
+  KL vs BF16 0.0135 (dequant 0.0116), top-1 100% on the 59 accuracy questions. dequant-f16 remains available as
+  `--mode dequant-f16` for the closest-to-BF16 accuracy; oracle tests and tools (`nemo_kld`, `nemo_reference`,
+  `nemo_server_e2e` golden / packed / disconnect, `LoadOptions::default`) stay pinned to dequant-f16.
 
 ## Server (agent S, P3)
 - Done: `grout-decision` (`src/decision_main.rs`, `src/nemotron_decision/server/`, `run_decision.sh`), API frozen in
@@ -268,6 +273,7 @@ Open items:
   ~0.3-0.5 s JIT. A JIT seed for grout-decision (like qwen4_jit_seed.sh) would cover all.
 - Attention-cost request limit counts T² for packed reads (overestimates).
 - Multi-read batching (`PackedBatch`) exists in the engine but is not wired into the scheduler (only 1.05-1.28x at ≥128 tokens).
+  (Done in the follow-up round, native mode: see "Follow-up: native default + multi-read batching".)
 - Native beta=1 epilogue loads and stores the same f32 tensor in one cuTile kernel (known same-tensor hazard, see
   memory cutile-perf-pitfalls); tests pass, watch for drift.
 - No PyTorch reference above 32K tokens: q-scale steps ≥2 (positions ≥32768) are only checked vs formula/rope_reference.json.
@@ -339,3 +345,72 @@ REVIEW_NEMOTRON_DECISION.md items 1.2, 1.3, 1.4, 1.8, 3.1, 3.2, 3.4 (http/engine
   both CTA orders, NVFP4 and FP8: 6 single accumulations exact to one rounding per element vs prev + stored product,
   plus a chain of 5). Removing the pattern needs a second f32 residual (2 GiB at 131K) or a separate add pass.
 - 4.4.3: `is_zero3` now broadcasts `is_zero` (quantizer tests bit-exact).
+
+## Follow-up: native default + multi-read batching in the server (agent N, 2026-12-17)
+
+Native mode is the default (CHECKPOINT A revised above). Multi-read batching is wired into the scheduler.
+
+- Batching measured first (native, `nemo_packed_bench` LENS / MIX, 64 distinct synthetic reads per length, random
+  filler tokens, one 2-option question, best of 2 passes; reads/s one at a time via `run_prepared` vs
+  `Engine::run_batch`):
+
+  | read tokens | one at a time | batch 4 | 8 | 16 | 32 |
+  |---|---|---|---|---|---|
+  | 128 | 105.8 (9.5 ms) | 2.31x | 2.50x | 2.71x | 2.92x |
+  | 256 | 85.9 (11.6 ms) | 1.52x | 1.65x | 1.76x | 1.75x |
+  | 512 | 58.4 (17.1 ms) | 1.18x | 1.26x | 1.25x | 1.25x |
+  | 1024 | 30.3 (33.0 ms) | 1.14x | 1.13x | 1.13x | 1.13x |
+  | 2048 | 14.8 (67.6 ms) | 1.05x | 1.04x | 1.04x | 1.04x |
+
+  Mixed lengths 128..2048 (log-uniform, mean 650, 128 reads, greedy batches in arrival order): 42.8 reads/s ->
+  50.6 (8 reads / 4096 tokens, 1.18x), 50.3 (16 / 8192). Native single reads below ~512 tokens are launch / tail
+  bound (128 tokens: 13.5K tok/s vs 31K at 1K), which batching fills; dequant mode was GEMM-bound already
+  (1.05-1.28x, P5), so batching pays mainly in native mode.
+- **Bit-identity.** Packed back to back, mixed-length batches differ from single reads by up to 0.5 in a logit
+  (max |dp| 0.11, top-1 flips on near ties): a read starting mid-tile meets its keys in different attention tiles
+  (another online-softmax order), and native's activation quantization amplifies the ulp-level differences (the
+  chaotic W4A4 behaviour of REFERENCE_QUANT.md). Same-length batches whose reads start on 64-token boundaries
+  were bit-identical, and the native GEMMs / quantizers / norms are row-independent, so `PackedBatch::aligned`
+  starts every read at a multiple of 64 (the attention tile; padding tokens in groups of their own): **batched
+  logits are bit-identical to single reads in native mode**, in any batch order, for accuracy and shared-state
+  reads mixed (`nemo_packed multi_read_batch_matches_single_reads`: 18 reads / 43 questions / 20.9K tokens, 0 of
+  36 differ; `nemo_server_e2e native_default_vs_bf16_and_batching`: 50 golden requests from 16 concurrent clients,
+  40 reads batched, answers equal to the sequential pass). Cost of the alignment: mixed 1.23x -> 1.18x; 200-token
+  reads 2.02x -> 1.65x (padded to 256). dequant-f16 batches still differ by <= 2.5e-3 in a logit (cuBLAS picks
+  shape-dependent kernels; `--batch-max-reads 1` for strict reproducibility there).
+- Scheduler (`server/scheduler.rs` `run_batched`): a head read <= `batch_max_tokens` (aligned length) is joined by
+  the next read of further queued requests in queue order (a request whose read does not fit keeps its place),
+  then by further reads of the batched requests one per request per pass; all go back to the tail in batch order.
+  Admission per request (queue timeout / start CAS / cancellation, so a cancelled request is never pulled in);
+  in-batch cancel only when all members are cancelled; `service` = batch time shared by tokens; a failed or
+  panicking batch is re-run read by read (`batch_fallbacks`). Defaults `--batch-max-reads 32`,
+  `--batch-max-tokens 4096` (load test: 2048 / 4096 / 8192 gave 116 / 120 / 117 req/s at 256 tokens and 32.3 /
+  34.6 / 34.2 at 1K; 4096 keeps a batch at ~130 ms). `/health` totals `batches`, `batched_reads`,
+  `batch_fallbacks`, and `executor` (`engine native`). Mock tests (`nemo_server`, 5 new): coalescing within limits,
+  fairness + token budget (a lone 16-read request runs batches of its own reads; a short request arriving
+  meanwhile runs in the next batch), failure / panic fallback, per-request cancellation and queue timeout inside /
+  before a batch (mutation-checked: skipping the candidate admission fails it), concurrent mix releases everything.
+- Server under load (`scripts/decision_bench.py --concurrency 32 --repeat 8`, one noul question, `--max-seq
+  32768`; ABBA A = untouched base build, B = this change; req/s over the timed phase, wall p50 / p90 ms):
+
+  | server | 256 tokens (263) | 1K tokens (1022) |
+  |---|---|---|
+  | base, default dequant-f16 | 39.5 req/s, 807 / 814 | 12.6 req/s, 2544 / 2547 |
+  | base `--mode native` (A1 / A2) | 80.0 / 79.4, 399 / 400 | 30.4 / 30.2, 1051 / 1052 |
+  | new `--batch-max-reads 1` | 79.5, 402 / 403 | 30.2, 1058 / 1059 |
+  | new default (native + batching, B1 / B2 / B3) | 113.8 / 113.7 / 120.0, 262-296 / 299-391 | 34.0 / 34.0 / 34.6, 923-942 / 925-942 |
+
+  (B1 / B2 counted raw read lengths against the token budget, B3 the 64-aligned lengths now in the code.)
+  Sequential latency unchanged (server wall p50 1K / 8K: base native 34.6 / 383.8 and 34.4 / 390.6 ms, new 34.9 /
+  388.6, 34.6 / 390.0, 35.0 / 385.7 ms); `nemo_run --prealloc --max-seq 131072` ABBA native 1K 33.0 / 32.9 / 33.0 /
+  33.0 ms, 8K 0.3857 / 0.3854 / 0.3856 / 0.3848 s.
+- Native memory fit (`GROUT_MEMLOG=1`, server): `--max-seq 32768`: weights 5.60 GiB, arena 1.68 GiB, process
+  ~7.6 GiB; a 25K-token read 2.3 s. `--max-seq 131072`: arena 5.06 GiB, process ~11.1 GiB, no growth during a
+  125,126-token read (45.0 s). Startup native 10.3-11.1 s vs dequant 6.9-7.3 s (warm JIT disk cache): the prewarm
+  takes 8.5-9.1 s vs 5.1 s because the native quantizer / GEMM kernels add ~1.2-1.4 s per length divisibility class
+  (127 / 130 / 132 / 136 / 144); load 1.6 s either way.
+- Quality of the default through the server (`native_default_vs_bf16_and_batching`, 50 golden cases / 56
+  questions <= 32K vs the BF16 sidecars' answers): KL mean 0.0140, top-1 55/56.
+- Open: the native prewarm could shrink if the dense_fp4 kernels took their row count as a plain f32 (no
+  divisibility variants; not tried).
+

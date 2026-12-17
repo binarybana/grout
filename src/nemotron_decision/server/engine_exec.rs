@@ -1,5 +1,7 @@
 //! [`ReadExecutor`] over the GPU engine (`engine.rs`, agent P1 B): loads the checkpoint on the worker thread, runs
-//! one read per call (accuracy layout, or a shared-state packed read through the P5 block-masked path), reads out option logits on the host (`readout.rs`, BF16 `lm_head` rows).
+//! one read per call (accuracy layout, or a shared-state packed read through the P5 block-masked path) or a
+//! multi-read batch (`Engine::run_batch`: block-diagonal, reads aligned to the attention tile), reads out option
+//! logits on the host (`readout.rs`, BF16 `lm_head` rows). Default mode: native (user decision 2026-12-17).
 
 use super::scheduler::{CancelToken, ReadExecutor};
 use crate::nemotron_decision::engine::Engine;
@@ -34,12 +36,15 @@ const PREWARM_ACCURACY: [usize; 10] = [127, 130, 132, 136, 144, 160, 192, 256, 1
 const PREWARM_PACKED: [usize; 5] = [127, 130, 132, 136, 144];
 
 impl EngineExecConfig {
+    /// `--mode` values; the first is the default.
+    pub const MODES: &'static str = "native | dequant-f16 | emulated";
+
     pub fn parse_mode(s: &str) -> Result<ArithMode> {
         match s {
             "dequant-f16" | "dequant_f16" | "dequant" => Ok(ArithMode::DequantF16),
             "emulated" => Ok(ArithMode::Emulated),
             "native" => Ok(ArithMode::Native),
-            o => Err(anyhow!("--mode {o}: dequant-f16 | emulated | native")),
+            o => Err(anyhow!("--mode {o}: {}", Self::MODES)),
         }
     }
 
@@ -105,12 +110,22 @@ pub fn synthetic_read(preparer: &Preparer, n: usize, layout: Option<Layout>, max
     Ok(None)
 }
 
+/// The `--mode` spelling of a mode.
+pub fn mode_name(m: ArithMode) -> &'static str {
+    match m {
+        ArithMode::Native => "native",
+        ArithMode::DequantF16 => "dequant-f16",
+        ArithMode::Emulated => "emulated",
+    }
+}
+
 pub struct EngineExecutor {
     // Field order = drop order: the engine (borrowing the weights' device memory) before the weights.
     engine: Engine,
     weights: Arc<DecisionWeights>,
     final_norm: Vec<f32>,
     prewarm_reads: Vec<PreparedRead>,
+    mode: ArithMode,
     // Keeps the CUDA context alive for the stream and allocations above.
     _ctx: Arc<cutile::cuda_core::Context>,
 }
@@ -136,7 +151,7 @@ impl EngineExecutor {
             cfg.mode,
             engine.arena_bytes() as f64 / (1u64 << 30) as f64
         );
-        Ok(Self { engine, weights: w, final_norm, prewarm_reads: cfg.prewarm_reads.clone(), _ctx: ctx })
+        Ok(Self { engine, weights: w, final_norm, prewarm_reads: cfg.prewarm_reads.clone(), mode: cfg.mode, _ctx: ctx })
     }
 
     fn run(&mut self, read: &PreparedRead, cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>> {
@@ -170,5 +185,23 @@ impl ReadExecutor for EngineExecutor {
 
     fn run_read(&mut self, read: &PreparedRead, cancel: &CancelToken) -> Result<Vec<Vec<f32>>> {
         self.run(read, &|| cancel.is_cancelled())
+    }
+
+    fn supports_batching(&self) -> bool {
+        true
+    }
+
+    fn run_batch(&mut self, reads: &[&PreparedRead], cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<Vec<f32>>>> {
+        let w = self.weights.clone();
+        let head = move |id: u32| -> Result<Vec<f32>> { Ok(w.lm_head.row_f32(id as usize)) };
+        self.engine.run_batch(reads, &self.final_norm, &head, cancel)
+    }
+
+    fn batch_tokens(&self, len: usize) -> usize {
+        len.next_multiple_of(crate::nemotron_decision::packed::BATCH_ALIGN)
+    }
+
+    fn describe(&self) -> String {
+        format!("engine {}", mode_name(self.mode))
     }
 }

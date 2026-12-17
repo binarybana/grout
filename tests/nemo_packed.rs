@@ -473,3 +473,61 @@ fn gate5_packed_vs_oracle() -> Result<()> {
     assert!(kl_mean <= 1.5 * okl_mean && top >= otop - 0.02, "packed quality vs BF16: KL mean {kl_mean:.3e} top-1 {top:.3}");
     Ok(())
 }
+
+/// Multi-read batching as the server runs it (`Engine::run_batch`: reads of different requests, accuracy and
+/// shared-state layouts mixed, unaligned lengths, aligned to the attention tile in the batch): every read's
+/// logits equal the same read run alone, bit for bit, in native mode (the server default), in any batch order.
+/// `GROUT_NEMO_BATCH_MODE=dequant-f16|emulated` reports the difference in that mode instead (cuBLAS picks
+/// shape-dependent kernels, so f16 modes are not expected to be bit-identical).
+#[test]
+#[ignore = "needs the checkpoint and the GPU"]
+fn multi_read_batch_matches_single_reads() -> Result<()> {
+    let mode_s = std::env::var("GROUT_NEMO_BATCH_MODE").unwrap_or_else(|_| "native".into());
+    let mode = grout::nemotron_decision::server::engine_exec::EngineExecConfig::parse_mode(&mode_s)?;
+    let mut reads: Vec<(String, PreparedRead)> = Vec::new();
+    for name in [
+        "card_pipeline", "multi_question", "len_00127", "len_00193", "raw_len_00065", "floats_json", "syn_choice_1k",
+        "choice_256_options", "tp_all_questions_multi", "card_pipeline_all_questions", "tp_20_questions", "len_08193",
+    ] {
+        let p = eval::prepared_path(&td("prepared"), name).ok_or_else(|| anyhow::anyhow!("{name}: no prepared file"))?;
+        let v = eval::read_json(&p)?;
+        for (i, r) in v["reads"].as_array().unwrap().iter().enumerate() {
+            reads.push((format!("{name}#{i}"), serde_json::from_value(r.clone())?));
+        }
+    }
+    let total: usize = reads.iter().map(|r| r.1.ids.len().next_multiple_of(TILE)).sum();
+    let m = load_model(mode)?;
+    let mut eng = Engine::for_weights(&m.s, &m.w, total.max(8192), Chunks::default(), false)?;
+    let head = |id: u32| -> Result<Vec<f32>> { Ok(m.w.lm_head.row_f32(id as usize)) };
+    let never = || false;
+    let single: Vec<Vec<Vec<f32>>> =
+        reads.iter().map(|(_, r)| eng.run_prepared(r, &m.final_w, &head, &never)).collect::<Result<_>>()?;
+    let fwd: Vec<&PreparedRead> = reads.iter().map(|r| &r.1).collect();
+    let rev: Vec<&PreparedRead> = fwd.iter().rev().copied().collect();
+    let got_fwd = eng.run_batch(&fwd, &m.final_w, &head, &never)?;
+    let mut got_rev = eng.run_batch(&rev, &m.final_w, &head, &never)?;
+    got_rev.reverse();
+    let mut worst = 0f32;
+    let mut differ = Vec::new();
+    for (i, (name, _)) in reads.iter().enumerate() {
+        for got in [&got_fwd[i], &got_rev[i]] {
+            let d = got.iter().flatten().zip(single[i].iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert_eq!(got.len(), single[i].len(), "{name}: question count");
+            worst = worst.max(d);
+            if got != &single[i] {
+                differ.push(name.clone());
+            }
+        }
+    }
+    eprintln!(
+        "{mode_s}: {} reads ({} questions, {total} aligned tokens) batched vs alone: max |dlogit| {worst:.2e}, {} of {} differ",
+        reads.len(),
+        single.iter().map(|q| q.len()).sum::<usize>(),
+        differ.len(),
+        2 * reads.len()
+    );
+    if mode == ArithMode::Native {
+        assert!(differ.is_empty(), "batched logits differ from single reads: {differ:?}");
+    }
+    Ok(())
+}

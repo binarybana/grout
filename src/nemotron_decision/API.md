@@ -25,7 +25,18 @@ Sources the shapes come from:
 | `POST /api/v1/decisions` | alias of `/v1/decisions` (same handler, same schema) |
 | `POST /v1/systemone` | vLLM native structured-decision schema (explicit adapter, below) |
 | `GET /v1/models`, `GET /api/v1/models` | `{"object": "list", "data": [{"id", "object": "model", "created": 0, "owned_by": "grout", "max_model_len"}]}`, one entry per served name; `max_model_len` = the per-read token limit |
-| `GET /health` | 200 `{"status": "ok", "scheduler": {counters, totals, worker_alive, worker_error}}`; 503 with `"status": "unavailable"` when the worker thread is gone |
+| `GET /health` | 200 `{"status": "ok", "scheduler": {counters, totals, worker_alive, worker_error, executor}}` (`executor`: `"engine native"` / `"engine dequant-f16"` / `"engine emulated"` / `"mock"`; `totals` include `batches`, `batched_reads`, `batch_fallbacks`); 503 with `"status": "unavailable"` when the worker thread is gone |
+
+## Engine mode (`--mode` / `GROUT_DECISION_MODE`, `MODE` in `run_decision.sh`)
+
+| mode | what | vs BF16 (59 accuracy questions, `TODO.md`) | speed (1K / 8K / 64K read) | device memory (128K arena) |
+|---|---|---|---|---|
+| `native` (**default**, user decision 2026-12-17) | the checkpoint's NVFP4 / FP8 weights and activations on the block-scaled tensor cores (W4A4 / W8A8), as NVIDIA's own serving | KL mean 0.0135, top-1 100% | 33 ms / 0.39 s / 12.9 s | ~11 GiB process |
+| `dequant-f16` | weights dequantized to f16 at load, f16 activations, cuBLAS f32 accumulation: closest to BF16 | KL mean 0.0116, top-1 100% | 79 ms / 0.75 s / 15.8 s | ~20 GiB process |
+| `emulated` | dequant-f16 weights + fake-quantized activations (the native mode's reference) | KL mean 0.0146, top-1 98.3% | 84 ms / 0.79 s / 16.1 s | ~20 GiB process |
+
+Answers differ between modes within the drift above; within one mode they are deterministic (same request, same
+bits), and in `native` mode also independent of the other requests a read is batched with (see "Scheduling").
 
 Not supported: streaming, the OpenAI Decisions schema (`{model, input, questions: [...]}`, which vLLM and SGLang
 serve at *their* `/v1/decisions`; we answer it with a 400 that says so), images / audio / video, LoRA, `joint`
@@ -171,6 +182,8 @@ A client that disconnects gets nothing; its request is cancelled (counted in `/h
 | pending reads (all queued requests) | `--max-pending-reads` / `GROUT_DECISION_MAX_PENDING_READS` | 4096 | 429 |
 | pending prepared tokens (all queued requests) | `--max-pending-tokens` / `GROUT_DECISION_MAX_PENDING_TOKENS` | 4194304 (~32 MiB of ids + positions) | 429 |
 | concurrent preparations | `--prepare-threads` / `GROUT_DECISION_PREPARE_THREADS` | 2 | waits (bounded by active requests) |
+| reads per batched forward | `--batch-max-reads` / `GROUT_DECISION_BATCH_MAX_READS` | 32 (1 = no multi-read batching) | scheduler |
+| tokens per batched forward (each read rounded up to 64) | `--batch-max-tokens` / `GROUT_DECISION_BATCH_MAX_TOKENS` | 4096 (clamped to `--max-seq`; longer reads run alone) | scheduler |
 
 Bounded preprocessing memory: at most `max_active_requests` bodies (<= `max_body_bytes` each) and at most
 `prepare_threads` preparations at once. Preparation tokenizes the state and each question once, then checks the
@@ -180,12 +193,28 @@ pending-token budget and each read's buffers are freed as soon as it has run.
 
 ## Scheduling
 
-- One GPU worker thread runs one read at a time (`ReadExecutor::run_read`; a shared-state request is one read).
-  Multi-read batching exists in the engine (`packed::PackedBatch`, block-diagonal) but is not used by the
-  scheduler: it gains only 1.05-1.28x at 128-1K tokens (reads are already GEMM-bound, TODO.md P5).
-- Runnable FIFO at read granularity: the worker pops the head request, runs its next read, and requeues it at the
-  tail if reads remain (round-robin). A request with many questions alternates with every other queued request
-  read by read; a 1-question request waits at most one read per request ahead of it. Answers keep request order.
+- One GPU worker thread runs one forward at a time (`ReadExecutor::run_read`; a shared-state request is one read).
+- Multi-read batching: when the read at the head of the queue is short (<= `batch_max_tokens`), the worker adds
+  the next read of further queued requests, in queue order, while the forward stays within `batch_max_reads` reads
+  and `batch_max_tokens` tokens (a request whose next read does not fit keeps its place); if room is left, the
+  batched requests add their following reads, one per request per pass (so a lone request with many short
+  questions also batches). The reads run as one block-diagonal forward (`Engine::run_batch`, `packed::PackedBatch`):
+  each read is attended only by itself, and each starts at a multiple of 64 tokens (the attention tile, padding in
+  between), so in `native` mode every read's logits are bit-identical to running it alone, whatever it is batched
+  with (`tests/nemo_packed.rs` `multi_read_batch_matches_single_reads`, `tests/nemo_server_e2e.rs`
+  `native_default_vs_bf16_and_batching`). In `dequant-f16` / `emulated` mode cuBLAS picks shape-dependent kernels:
+  batched logits differ from single reads by <= 2.5e-3 (set `--batch-max-reads 1` for strict reproducibility
+  there). Gains (native, reads/s vs one at a time): 128 tokens 2.3-2.9x, 256 1.5-1.75x, 512 1.2-1.25x, 1K 1.13x,
+  2K 1.04x; 32 concurrent clients: 256-token requests 79 -> 116-120 req/s, 1K 30 -> 34 req/s (`TODO.md`). Each
+  batched request keeps its own deadline / cancellation / accounting: requests are admitted to a batch one by one
+  (a cancelled or timed-out request is not pulled in), the batch's cancel check fires only when all of its
+  requests are cancelled (batches are short; reads >= 16384 tokens never batch), `service` time is the batch time
+  shared by tokens, and a batch that fails is re-run read by read so only the request with the bad read fails
+  (`batch_fallbacks`).
+- Runnable FIFO at read granularity: the worker pops the head request, runs its next read (or a batch, above), and
+  requeues it at the tail if reads remain (round-robin; batched requests go back in batch order). A request with
+  many questions alternates with every other queued request read by read; a 1-question request waits at most one
+  forward per request ahead of it. Answers keep request order.
 - Deadlines: the handler answers 503 (queue timeout, only while no read of the request has started) or 504
   (request timeout) at the deadline itself, even while the worker is busy with someone else's long read, and marks
   the request's `CancelToken`. The worker checks the token when the request reaches the head (before each read),

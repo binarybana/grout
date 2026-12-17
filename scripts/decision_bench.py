@@ -8,6 +8,10 @@ prepare (parse + tokenize), queue (runnable but not running), service (GPU read 
     ./run_decision.sh &                                   # or MAX_SEQ=65536 ./run_decision.sh
     python3 scripts/decision_bench.py --lengths 1024,8192,65536 --repeat 5
     python3 scripts/decision_bench.py --lengths 8192 --concurrency 4 --repeat 4   # queue time under load
+    python3 scripts/decision_bench.py --lengths 256,1024 --concurrency 32 --repeat 8  # throughput (req/s) under load
+
+Under concurrency the table also gives the throughput of the timed phase (requests/s, read tokens/s) and, from the
+server's /health totals, how many reads ran in multi-read batches.
 
 Stdlib only. Read lengths are hit within ~1% by calibrating the filler text against the server's
 `usage.input_tokens` (one extra request per length).
@@ -74,6 +78,18 @@ def calibrate(url, model, target):
     return words, got
 
 
+def health_totals(url):
+    u = urllib.parse.urlparse(url)
+    try:
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=10)
+        conn.request("GET", "/health")
+        out = json.loads(conn.getresponse().read())
+        conn.close()
+        return out.get("scheduler", {}).get("totals", {})
+    except Exception:  # noqa: BLE001 (another server without /health totals)
+        return {}
+
+
 def pct(xs, q):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))]
@@ -94,20 +110,30 @@ def main():
         post(a.url, request_body(a.model, words, "warmup"))
         samples = []
         n = a.repeat * a.concurrency
+        bodies = [request_body(a.model, words, f"r{i}") for i in range(n)]
+        h0 = health_totals(a.url)
+        t0 = time.perf_counter()
         with cf.ThreadPoolExecutor(a.concurrency) as ex:
             # A distinct tag per request so nothing could be served from a cache.
-            futs = [ex.submit(post, a.url, request_body(a.model, words, f"r{i}")) for i in range(n)]
+            futs = [ex.submit(post, a.url, b) for b in bodies]
             samples = [f.result() for f in futs]
+        phase = time.perf_counter() - t0
+        h1 = health_totals(a.url)
         raw[target] = samples
         med = lambda k: statistics.median(s[k] for s in samples)
+        tokens = sum(s["tokens"] for s in samples)
+        batched = h1.get("batched_reads", 0) - h0.get("batched_reads", 0)
+        reads = h1.get("reads", 0) - h0.get("reads", 0)
         rows.append((target, samples[0]["tokens"], len(samples), med("wall_ms"), pct([s["wall_ms"] for s in samples], 0.9),
-                     med("prepare_ms"), med("queue_ms"), med("first_wait_ms"), med("service_ms")))
+                     med("prepare_ms"), med("queue_ms"), med("first_wait_ms"), med("service_ms"), len(samples) / phase,
+                     tokens / phase, f"{batched}/{reads}" if reads else "-"))
         print(f"{target}: done ({len(samples)} requests)", file=sys.stderr)
     print(f"concurrency {a.concurrency}, {a.repeat} requests per client, one noul question per request")
-    print("| target | tokens | n | wall p50 ms | wall p90 ms | prepare ms | queue ms | first wait ms | service ms |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print("| target | tokens | n | wall p50 ms | wall p90 ms | prepare ms | queue ms | first wait ms | service ms "
+          "| req/s | read tok/s | batched reads |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print("| {} | {} | {} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.1f} |".format(*r))
+        print("| {} | {} | {} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.0f} | {} |".format(*r))
     if a.json:
         with open(a.json, "w") as f:
             json.dump(raw, f, indent=1)

@@ -6,11 +6,11 @@
 //! ```text
 //! cargo build --release --example nemo_run
 //! gpu-run -m "nemo run" -M 12 -- target/release/examples/nemo_run \
-//!     [--model DIR] [--mode dequant|emulated|native] [--max-seq N] [--chunk-qkv N] [--chunk-mlp N] \
+//!     [--model DIR] [--mode native|dequant|emulated] [--max-seq N] [--chunk-qkv N] [--chunk-mlp N] \
 //!     [--host-embed] [--prealloc] \
 //!     (--prepared FILE.json[.gz] [--read I] | --bench 1024,8192,65536,131072 [--repeat N])
 //! ```
-//! `GROUT_MEMLOG=1` prints device memory at each stage. Bench reads are
+//! `--mode` defaults to native, like `grout-decision`. `GROUT_MEMLOG=1` prints device memory at each stage. Bench reads are
 //! random ids (fixed seed) ending in the readout token; timing is the
 //! forward + readout wall time after a warm-up read of the same length.
 
@@ -41,7 +41,7 @@ struct Args {
 fn parse() -> Result<Args> {
     let mut a = Args {
         model: eval::model_dir(),
-        mode: ArithMode::DequantF16,
+        mode: ArithMode::Native,
         max_seq: 131072,
         chunks: Chunks::from_env(),
         host_embed: false,
@@ -58,10 +58,10 @@ fn parse() -> Result<Args> {
             "--model" => a.model = PathBuf::from(val()?),
             "--mode" => {
                 a.mode = match val()?.as_str() {
-                    "dequant" | "dequant_f16" => ArithMode::DequantF16,
+                    "dequant" | "dequant_f16" | "dequant-f16" => ArithMode::DequantF16,
                     "emulated" => ArithMode::Emulated,
                     "native" => ArithMode::Native,
-                    o => bail!("--mode {o}: dequant | emulated | native"),
+                    o => bail!("--mode {o}: native | dequant | emulated"),
                 }
             }
             "--max-seq" => a.max_seq = val()?.parse()?,

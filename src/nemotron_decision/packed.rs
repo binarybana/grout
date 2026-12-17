@@ -93,8 +93,26 @@ pub struct PackedBatch {
     pub plan: MaskPlan,
 }
 
+/// Read alignment of [`PackedBatch::aligned`]: the attention tile (`fmha_masked::TILE`, = the dense kernel's
+/// BM = BN).
+pub const BATCH_ALIGN: usize = super::fmha_masked::TILE;
+
 impl PackedBatch {
     pub fn new(reads: &[&PreparedRead]) -> Result<Self> {
+        Self::build(reads, 1)
+    }
+
+    /// As [`PackedBatch::new`], but every read starts at a multiple of `align` tokens: a gap after a read is
+    /// filled with padding tokens that form groups of their own (no real token attends to them, they see only
+    /// each other; their outputs are unused). With `align` = the attention tile ([`BATCH_ALIGN`]) each read meets
+    /// the same key tiles, in the same order, as when it runs alone, so a multi-read batch gives the same logits
+    /// as running its reads one at a time (bit-identical in native mode; see `TODO.md`), at the cost of < `align`
+    /// padding tokens per read.
+    pub fn aligned(reads: &[&PreparedRead], align: usize) -> Result<Self> {
+        Self::build(reads, align.max(1))
+    }
+
+    fn build(reads: &[&PreparedRead], align: usize) -> Result<Self> {
         ensure!(!reads.is_empty(), "empty batch");
         let mut ids = Vec::new();
         let mut positions = Vec::new();
@@ -103,6 +121,13 @@ impl PackedBatch {
         let mut readout = Vec::new();
         let mut lay = Vec::new();
         for (ri, r) in reads.iter().enumerate() {
+            let gap = ids.len().next_multiple_of(align) - ids.len();
+            if gap > 0 {
+                // Padding: its own block (accuracy layout, positions 0..gap), id 0, never read out.
+                ids.extend(std::iter::repeat_n(0u32, gap));
+                positions.extend(0..gap as i32);
+                lay.push((gap, None));
+            }
             let n = r.ids.len();
             ensure!(n > 0 && r.positions.len() == n, "read {ri}: ids/positions length");
             ensure!(r.readout_rows.len() == r.questions.len(), "read {ri}: readout rows vs questions");
@@ -208,5 +233,41 @@ impl Engine {
         self.forward_packed(b, None, cancel)?;
         let s = super::readout::readout(self, &b.ids, &b.readout, final_norm_w, head)?;
         Ok(s.into_iter().map(|q| q.logits).collect())
+    }
+
+    /// Several independent reads (accuracy or shared-state, e.g. from different requests) in one block-diagonal
+    /// forward: untempered option logits per read, per question (the shape [`Engine::run_prepared`] returns for
+    /// each read). A single read goes through [`Engine::run_prepared`] unchanged (dense attention for an accuracy
+    /// read), so a batch of one is bit-identical to an unbatched read.
+    pub fn run_batch(
+        &mut self,
+        reads: &[&PreparedRead],
+        final_norm_w: &[f32],
+        head: &dyn LmHead,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        self.run_batch_aligned(reads, BATCH_ALIGN, final_norm_w, head, cancel)
+    }
+
+    /// [`Engine::run_batch`] with reads aligned to `align` tokens (1 = packed back to back; benchmarks).
+    pub fn run_batch_aligned(
+        &mut self,
+        reads: &[&PreparedRead],
+        align: usize,
+        final_norm_w: &[f32],
+        head: &dyn LmHead,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        if let [r] = reads {
+            return Ok(vec![self.run_prepared(r, final_norm_w, head, cancel)?]);
+        }
+        let b = PackedBatch::aligned(reads, align)?;
+        let flat = self.run_packed(&b, final_norm_w, head, cancel)?;
+        let mut out: Vec<Vec<Vec<f32>>> = reads.iter().map(|r| Vec::with_capacity(r.questions.len())).collect();
+        for (q, l) in b.questions.iter().zip(flat) {
+            debug_assert_eq!(out[q.read].len(), q.question);
+            out[q.read].push(l);
+        }
+        Ok(out)
     }
 }

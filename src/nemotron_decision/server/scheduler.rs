@@ -1,4 +1,5 @@
-//! One GPU worker thread, one read at a time, read-granularity round-robin over admitted requests.
+//! One GPU worker thread, one forward at a time (one read, or a multi-read batch of short reads), read-granularity
+//! round-robin over admitted requests.
 //!
 //! Lifecycle of a request (see `API.md` "Scheduling"):
 //! 1. [`Scheduler::reserve`] takes an *active request* slot before any parsing or preparation work, or fails with
@@ -8,7 +9,10 @@
 //!    when full) and appends the request to the tail of the runnable FIFO.
 //! 3. The worker pops the head, checks cancellation and the queue / request deadlines, runs *one* read through the
 //!    [`ReadExecutor`], frees that read's buffers, and requeues the request at the tail if reads remain. So a request
-//!    with many questions cannot starve a short one: they alternate read by read.
+//!    with many questions cannot starve a short one: they alternate read by read. With an executor that batches
+//!    ([`ReadExecutor::supports_batching`], `batch_max_reads` > 1), a short head read is joined by the next reads of
+//!    further queued requests (then of the same requests) up to `batch_max_reads` / `batch_max_tokens`, run as one
+//!    forward, and every batched request goes back to the tail as after a single read (`run_batched`).
 //! 4. On completion, cancellation, deadline or error the entry (slot + remaining charge) is dropped outside the
 //!    queue lock and the result is sent on a oneshot channel. The handler's [`CancelOnDrop`] guard cancels the
 //!    request when the HTTP future is dropped (client disconnect).
@@ -40,6 +44,31 @@ pub trait ReadExecutor: 'static {
     /// sync; see `engine::SYNC_LAYERS_FROM`) and return an error once it is true; the scheduler classifies the error
     /// from the token's state, so any error type works.
     fn run_read(&mut self, read: &PreparedRead, cancel: &CancelToken) -> Result<Vec<Vec<f32>>>;
+
+    /// Whether [`ReadExecutor::run_batch`] is implemented (the scheduler only batches then).
+    fn supports_batching(&self) -> bool {
+        false
+    }
+
+    /// Several independent reads (from one or more requests) in one forward. Returns per read what
+    /// [`ReadExecutor::run_read`] returns for it, in `reads` order. `cancel` turns true only when *every* read of the
+    /// batch is cancelled (the scheduler then drops the result). Only called with reads that are each at most
+    /// [`SchedulerConfig::batch_max_tokens`] long and together no longer than that.
+    fn run_batch(&mut self, reads: &[&PreparedRead], cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<Vec<f32>>>> {
+        let _ = (reads, cancel);
+        anyhow::bail!("this executor does not batch reads")
+    }
+
+    /// Tokens a read of `len` tokens occupies in a batch (the engine aligns reads to its attention tile); counted
+    /// against [`SchedulerConfig::batch_max_tokens`].
+    fn batch_tokens(&self, len: usize) -> usize {
+        len
+    }
+
+    /// Short description for `/health` (e.g. the engine's arithmetic mode).
+    fn describe(&self) -> String {
+        String::new()
+    }
 }
 
 /// Why a [`CancelToken`] fired.
@@ -181,6 +210,10 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Default multi-read batch limits (see `API.md` "Scheduling" and `TODO.md` for the measurements).
+pub const DEFAULT_BATCH_MAX_READS: usize = 32;
+pub const DEFAULT_BATCH_MAX_TOKENS: usize = 4096;
+
 /// Queue limits (frozen defaults in `API.md`).
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
@@ -192,6 +225,11 @@ pub struct SchedulerConfig {
     pub max_pending_tokens: usize,
     /// Longest wait from submission to the start of the request's first read.
     pub queue_timeout: Duration,
+    /// Multi-read batching: at most this many reads per forward (1 = off). Only with an executor that
+    /// [`ReadExecutor::supports_batching`].
+    pub batch_max_reads: usize,
+    /// Multi-read batching: at most this many tokens per batched forward; longer reads always run alone.
+    pub batch_max_tokens: usize,
 }
 
 impl Default for SchedulerConfig {
@@ -201,6 +239,8 @@ impl Default for SchedulerConfig {
             max_pending_reads: 4096,
             max_pending_tokens: 4 << 20,
             queue_timeout: Duration::from_secs(60),
+            batch_max_reads: DEFAULT_BATCH_MAX_READS,
+            batch_max_tokens: DEFAULT_BATCH_MAX_TOKENS,
         }
     }
 }
@@ -253,6 +293,11 @@ pub struct Totals {
     pub engine_errors: u64,
     pub reads: u64,
     pub read_tokens: u64,
+    /// Forwards that ran more than one read (multi-read batching), and the reads they ran.
+    pub batches: u64,
+    pub batched_reads: u64,
+    /// Batches that failed and were re-run read by read.
+    pub batch_fallbacks: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -261,6 +306,8 @@ pub struct Stats {
     pub totals: Totals,
     pub worker_alive: bool,
     pub worker_error: Option<String>,
+    /// The executor's [`ReadExecutor::describe`] (e.g. `engine native`).
+    pub executor: String,
 }
 
 struct Entry {
@@ -294,6 +341,7 @@ struct Shared {
     worker_error: Mutex<Option<String>>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     next_id: AtomicU64,
+    executor: Mutex<String>,
 }
 
 impl Shared {
@@ -435,6 +483,7 @@ impl Scheduler {
             worker_error: Mutex::new(None),
             worker: Mutex::new(None),
             next_id: AtomicU64::new(1),
+            executor: Mutex::new(String::new()),
         });
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<usize>>();
         let sh = shared.clone();
@@ -450,6 +499,7 @@ impl Scheduler {
                 };
                 // From here on the guard marks the worker dead however the thread ends (return or unwind), so
                 // `/health` turns 503 and new / queued requests fail fast instead of waiting for their deadline.
+                *sh.executor.lock().unwrap_or_else(|e| e.into_inner()) = exec.describe();
                 let _alive = AliveGuard::new(sh.clone());
                 let _ = ready_tx.send(Ok(exec.max_seq()));
                 if let Err(panic) = catch_unwind(AssertUnwindSafe(|| worker_loop(&sh, &mut exec))) {
@@ -490,6 +540,7 @@ impl Scheduler {
             totals: *self.shared.totals(),
             worker_alive: self.shared.alive.load(Ordering::Acquire),
             worker_error: self.shared.worker_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            executor: self.shared.executor.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
 
@@ -613,8 +664,11 @@ fn check_logits(read: &PreparedRead, logits: &[Vec<f32>]) -> Result<(), String> 
 }
 
 fn worker_loop<E: ReadExecutor>(shared: &Arc<Shared>, exec: &mut E) {
+    let batching = exec.supports_batching() && shared.cfg.batch_max_reads > 1;
+    // A batch is one forward: never longer than the engine's arena.
+    let budget = shared.cfg.batch_max_tokens.min(exec.max_seq());
     loop {
-        let mut e = {
+        let e = {
             let mut q = shared.queue();
             loop {
                 if q.shutdown {
@@ -626,69 +680,219 @@ fn worker_loop<E: ReadExecutor>(shared: &Arc<Shared>, exec: &mut E) {
                 q = shared.cv.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let start = Instant::now();
-        if e.first_start.is_none() {
-            if start > e.queue_deadline {
-                e.cancel.cancel_queued();
-            }
-            // One CAS against the handler's queue timeout / deadline / disconnect: either the read starts and the
-            // handler can no longer answer 503 queue_timeout, or the outcome is settled and the read never runs.
-            if let Err(r) = e.cancel.try_start() {
-                finish(shared, e, Err(cancel_error(r)));
-                continue;
-            }
-            e.first_start = Some(start);
+        let Some(e) = admit(shared, e, Instant::now()) else { continue };
+        if batching && exec.batch_tokens(next_len(&e)) <= budget {
+            run_batched(shared, exec, e, budget);
+        } else {
+            run_single(shared, exec, e);
         }
-        if let Some(r) = e.cancel.reason() {
+    }
+}
+
+fn next_len(e: &Entry) -> usize {
+    e.reads[e.next].as_ref().map_or(usize::MAX, |r| r.ids.len())
+}
+
+/// Before a read of `e` runs (at `now`): the queue timeout and the start CAS for its first read, then its
+/// cancellation / deadline. Returns the entry if the read may run; otherwise the request is finished here.
+fn admit(shared: &Shared, mut e: Entry, now: Instant) -> Option<Entry> {
+    if e.first_start.is_none() {
+        if now > e.queue_deadline {
+            e.cancel.cancel_queued();
+        }
+        // One CAS against the handler's queue timeout / deadline / disconnect: either the read starts and the
+        // handler can no longer answer 503 queue_timeout, or the outcome is settled and the read never runs.
+        if let Err(r) = e.cancel.try_start() {
             finish(shared, e, Err(cancel_error(r)));
-            continue;
+            return None;
         }
-        let read = e.reads[e.next].take().expect("read already run");
-        let result = catch_unwind(AssertUnwindSafe(|| exec.run_read(&read, &e.cancel)));
-        e.service += start.elapsed();
-        let tokens = read.ids.len();
-        let checked = match result {
-            Ok(Ok(logits)) => check_logits(&read, &logits).map(|()| logits),
-            Ok(Err(err)) => Err(format!("{err:#}")),
-            Err(panic) => Err(format!("executor panicked: {}", panic_message(panic.as_ref()))),
+        e.first_start = Some(now);
+    }
+    if let Some(r) = e.cancel.reason() {
+        finish(shared, e, Err(cancel_error(r)));
+        return None;
+    }
+    Some(e)
+}
+
+/// Runs the next read of `e` alone.
+fn run_single<E: ReadExecutor>(shared: &Shared, exec: &mut E, mut e: Entry) {
+    let start = Instant::now();
+    let read = e.reads[e.next].take().expect("read already run");
+    let result = catch_unwind(AssertUnwindSafe(|| exec.run_read(&read, &e.cancel)));
+    e.service += start.elapsed();
+    let checked = match result {
+        Ok(Ok(logits)) => check_logits(&read, &logits).map(|()| logits),
+        Ok(Err(err)) => Err(format!("{err:#}")),
+        Err(panic) => Err(format!("executor panicked: {}", panic_message(panic.as_ref()))),
+    };
+    let tokens = read.ids.len();
+    drop(read);
+    account_read(shared, &mut e, tokens);
+    match checked {
+        Ok(logits) => after_reads(shared, e, vec![logits]),
+        Err(msg) => fail(shared, e, msg),
+    }
+}
+
+/// Frees one run read's pending charge and counts it.
+fn account_read(shared: &Shared, e: &mut Entry, tokens: usize) {
+    e.charge.release_read(tokens);
+    let mut t = shared.totals();
+    t.reads += 1;
+    t.read_tokens += tokens as u64;
+}
+
+/// The read(s) of `e` that just ran succeeded: store their logits, then complete the request or send it back to
+/// the tail of the runnable queue (round-robin).
+fn after_reads(shared: &Shared, mut e: Entry, logits: Vec<Vec<Vec<f32>>>) {
+    e.next += logits.len();
+    e.logits.extend(logits);
+    if e.next == e.reads.len() {
+        // Settle "done" atomically: if the handler answered a timeout / the client left meanwhile, the totals
+        // count that instead of a completion nobody received.
+        let result = e.cancel.complete().map_err(cancel_error);
+        finish(shared, e, result);
+    } else {
+        let mut q = shared.queue();
+        if q.shutdown {
+            drop(q);
+            finish(shared, e, Err(SchedError::Unavailable("the server is shutting down".into())));
+        } else {
+            q.runnable.push_back(e);
+        }
+    }
+}
+
+fn fail(shared: &Shared, e: Entry, msg: String) {
+    let err = match e.cancel.reason() {
+        Some(r) => cancel_error(r),
+        None => {
+            eprintln!("grout-decision: request {} read {} failed: {msg}", e.id, e.next);
+            SchedError::Engine(msg)
+        }
+    };
+    finish(shared, e, Err(err));
+}
+
+/// Multi-read batching. `head` (admitted, next read <= `batch_max_tokens`) is joined by the next read of further
+/// runnable requests, in queue order, while the batch stays within `batch_max_reads` reads and
+/// `batch_max_tokens` tokens (a request whose next read does not fit keeps its place). If room is left, the
+/// batched requests add their following reads, one per request per pass, so a lone request with many short reads
+/// also fills a batch. All of them then go back to the tail in batch order, exactly as after a single read; each
+/// request's cancellation, deadlines and accounting stay per request (`service` is the batch time shared by
+/// tokens). A batch that fails is re-run read by read, so one bad read only fails its own request.
+fn run_batched<E: ReadExecutor>(shared: &Shared, exec: &mut E, head: Entry, max_tokens: usize) {
+    let max_reads = shared.cfg.batch_max_reads;
+    let cost = |len: usize| exec.batch_tokens(len);
+    let mut tokens = cost(next_len(&head));
+    let mut entries = vec![head];
+    // Next read of further queued requests.
+    while entries.len() < max_reads && tokens < max_tokens {
+        let cand = {
+            let mut q = shared.queue();
+            let room = max_tokens - tokens;
+            match q.runnable.iter().position(|c| cost(next_len(c)) <= room) {
+                Some(i) => q.runnable.remove(i),
+                None => None,
+            }
         };
-        drop(read);
-        e.charge.release_read(tokens);
-        {
-            let mut t = shared.totals();
-            t.reads += 1;
-            t.read_tokens += tokens as u64;
+        let Some(c) = cand else { break };
+        let n = cost(next_len(&c));
+        if let Some(c) = admit(shared, c, Instant::now()) {
+            tokens += n;
+            entries.push(c);
         }
-        match checked {
-            Ok(logits) => {
-                e.logits.push(logits);
-                e.next += 1;
-                if e.next == e.reads.len() {
-                    // Settle "done" atomically: if the handler answered a timeout / the client left meanwhile, the
-                    // totals count that instead of a completion nobody received.
-                    let result = e.cancel.complete().map_err(cancel_error);
-                    finish(shared, e, result);
-                } else {
-                    // Round-robin: back to the tail behind every other runnable request.
-                    let mut q = shared.queue();
-                    if q.shutdown {
-                        drop(q);
-                        finish(shared, e, Err(SchedError::Unavailable("the server is shutting down".into())));
-                    } else {
-                        q.runnable.push_back(e);
-                    }
+    }
+    // Further reads of the batched requests, round-robin. `take[i]` = reads of entry i in this batch.
+    let mut take = vec![1usize; entries.len()];
+    let mut count = entries.len();
+    let mut grew = true;
+    while grew && count < max_reads {
+        grew = false;
+        for (i, e) in entries.iter().enumerate() {
+            if count == max_reads {
+                break;
+            }
+            let k = e.next + take[i];
+            if k < e.reads.len() {
+                let n = e.reads[k].as_ref().map_or(usize::MAX, |r| cost(r.ids.len()));
+                if n <= max_tokens - tokens {
+                    tokens += n;
+                    take[i] += 1;
+                    count += 1;
+                    grew = true;
                 }
             }
-            Err(msg) => {
-                let err = match e.cancel.reason() {
-                    Some(r) => cancel_error(r),
-                    None => {
-                        eprintln!("grout-decision: request {} read {} failed: {msg}", e.id, e.next);
-                        SchedError::Engine(msg)
-                    }
-                };
-                finish(shared, e, Err(err));
+        }
+    }
+    if count == 1 {
+        let e = entries.pop().unwrap();
+        return run_single(shared, exec, e);
+    }
+
+    let reads: Vec<Vec<PreparedRead>> = entries
+        .iter_mut()
+        .zip(&take)
+        .map(|(e, &k)| (e.next..e.next + k).map(|j| e.reads[j].take().expect("read already run")).collect())
+        .collect();
+    let flat: Vec<&PreparedRead> = reads.iter().flatten().collect();
+    let tokens_of: Vec<usize> = reads.iter().map(|rs| rs.iter().map(|r| r.ids.len()).sum()).collect();
+    let start = Instant::now();
+    let all_cancelled = || entries.iter().all(|e| e.cancel.is_cancelled());
+    let result = catch_unwind(AssertUnwindSafe(|| exec.run_batch(&flat, &all_cancelled)));
+    let elapsed = start.elapsed();
+    let outs = match result {
+        Ok(Ok(outs)) if outs.len() == flat.len() => Ok(outs),
+        Ok(Ok(outs)) => Err(format!("executor returned {} results for a batch of {} reads", outs.len(), flat.len())),
+        Ok(Err(err)) => Err(format!("{err:#}")),
+        Err(panic) => Err(format!("executor panicked: {}", panic_message(panic.as_ref()))),
+    };
+    drop(flat);
+    let outs = match outs {
+        Ok(o) => o,
+        Err(msg) => {
+            // Re-run read by read (cancelled requests stop at `admit`): only the failing read's request fails.
+            let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+            if !all_cancelled() {
+                eprintln!("grout-decision: batch of {count} reads (requests {ids:?}) failed: {msg}; re-running one by one");
             }
+            shared.totals().batch_fallbacks += 1;
+            for (mut e, rs) in entries.into_iter().zip(reads) {
+                for (j, r) in rs.into_iter().enumerate() {
+                    e.reads[e.next + j] = Some(r);
+                }
+                if let Some(e) = admit(shared, e, Instant::now()) {
+                    run_single(shared, exec, e);
+                }
+            }
+            return;
+        }
+    };
+    {
+        let mut t = shared.totals();
+        t.batches += 1;
+        t.batched_reads += count as u64;
+    }
+    let total_tokens: usize = tokens_of.iter().sum();
+    let mut outs = outs.into_iter();
+    for ((mut e, rs), tk) in entries.into_iter().zip(reads).zip(tokens_of) {
+        e.service += elapsed.mul_f64(tk as f64 / total_tokens.max(1) as f64);
+        let mut logits = Vec::with_capacity(rs.len());
+        let mut err = None;
+        for r in &rs {
+            let l = outs.next().expect("one result per read");
+            match check_logits(r, &l) {
+                Ok(()) => logits.push(l),
+                Err(m) => err = err.or(Some(m)),
+            }
+        }
+        for r in rs {
+            account_read(shared, &mut e, r.ids.len());
+        }
+        match err {
+            None => after_reads(shared, e, logits),
+            Some(msg) => fail(shared, e, msg),
         }
     }
 }

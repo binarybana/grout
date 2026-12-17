@@ -28,8 +28,10 @@ struct Args {
     /// Longest read in tokens (engine arena size; clamped to the checkpoint's maximum, 131072).
     #[arg(long, env = "GROUT_DECISION_MAX_SEQ", default_value_t = 32768)]
     max_seq: usize,
-    /// Arithmetic mode of the engine: dequant-f16 (default), emulated, or native (W4A4/W8A8 tensor cores, opt-in).
-    #[arg(long, env = "GROUT_DECISION_MODE", default_value = "dequant-f16")]
+    /// Arithmetic mode of the engine: native (default: NVFP4/FP8 activations and weights on tensor cores, as the
+    /// checkpoint was quantized), dequant-f16 (weights dequantized to f16, f16 activations: closest to BF16, ~2x
+    /// slower and +9 GiB), or emulated (dequantized weights, fake-quantized activations; reference for native).
+    #[arg(long, env = "GROUT_DECISION_MODE", default_value = "native")]
     mode: String,
     /// Serve with the CPU mock executor (no GPU, scripted logits): for API / load testing only.
     #[arg(long, env = "GROUT_DECISION_MOCK")]
@@ -39,6 +41,9 @@ struct Args {
     mock_read_ms: u64,
     #[arg(long, env = "GROUT_DECISION_MOCK_TOKEN_US", default_value_t = 0)]
     mock_token_us: u64,
+    /// Mock: run multi-read batches (one simulated read time per batch) like the engine.
+    #[arg(long, env = "GROUT_DECISION_MOCK_BATCHING")]
+    mock_batching: bool,
 
     #[arg(long, env = "GROUT_DECISION_MAX_BODY_BYTES", default_value_t = Limits::default().max_body_bytes)]
     max_body_bytes: usize,
@@ -62,6 +67,13 @@ struct Args {
     max_pending_reads: usize,
     #[arg(long, env = "GROUT_DECISION_MAX_PENDING_TOKENS", default_value_t = SchedulerConfig::default().max_pending_tokens)]
     max_pending_tokens: usize,
+    /// Multi-read batching: most reads per forward (1 = off). Short reads of several requests (or of one
+    /// request) run as one block-diagonal forward.
+    #[arg(long, env = "GROUT_DECISION_BATCH_MAX_READS", default_value_t = SchedulerConfig::default().batch_max_reads)]
+    batch_max_reads: usize,
+    /// Multi-read batching: most tokens per batched forward; longer reads run alone.
+    #[arg(long, env = "GROUT_DECISION_BATCH_MAX_TOKENS", default_value_t = SchedulerConfig::default().batch_max_tokens)]
+    batch_max_tokens: usize,
     /// Concurrent request preparations (tokenization).
     #[arg(long, env = "GROUT_DECISION_PREPARE_THREADS", default_value_t = ServerConfig::default().prepare_threads)]
     prepare_threads: usize,
@@ -135,6 +147,8 @@ async fn run(args: Args) -> Result<()> {
             max_pending_reads: args.max_pending_reads,
             max_pending_tokens: args.max_pending_tokens,
             queue_timeout,
+            batch_max_reads: args.batch_max_reads.max(1),
+            batch_max_tokens: args.batch_max_tokens,
         },
         models,
         prepare_threads: args.prepare_threads,
@@ -145,6 +159,7 @@ async fn run(args: Args) -> Result<()> {
         let mut m = MockExecutor::new(max_seq);
         m.read_delay = Duration::from_millis(args.mock_read_ms);
         m.per_token = Duration::from_micros(args.mock_token_us);
+        m.batching = args.mock_batching;
         eprintln!("grout-decision: MOCK executor (no model; scripted logits)");
         server::start(preparer, cfg, move || Ok(m))?
     } else {

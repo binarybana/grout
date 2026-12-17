@@ -7,6 +7,11 @@
 //! cargo test --release --test nemo_server_e2e --no-run     # also builds target/release/grout-decision
 //! gpu-run -m "nemo server e2e" -M 18 -- target/release/deps/nemo_server_e2e-<hash> --ignored --nocapture --test-threads 1
 //! ```
+//! The golden / packed / disconnect tests pin `--mode dequant-f16` (or `GROUT_NEMO_REF_MODE`): they compare
+//! against the dequant-f16 oracle. `native_default_vs_bf16_and_batching` runs the server's default mode (native)
+//! against the BF16 reference at set level and checks that concurrent (multi-read batched) answers equal
+//! sequential ones bit for bit.
+//!
 //! Env: `GROUT_NEMO_MODEL` (checkpoint dir), `GROUT_NEMO_REF` (default
 //! `../hf_models/nemotron_decision_ref`), `GROUT_NEMO_REF_MODE` (`dequant_f16` default, or
 //! `emulated`; the server runs the matching `--mode`), `GROUT_NEMO_E2E_TOL` (max |Δp|, default from
@@ -94,12 +99,14 @@ fn get(addr: &str, path: &str) -> Option<(u16, Value)> {
     Some((head.split(' ').nth(1)?.parse().ok()?, serde_json::from_str(rest).unwrap_or(Value::Null)))
 }
 
+/// Starts the real server; `mode` `""` = the binary's default mode (no `--mode` flag).
 fn start_server(model: &Path, max_seq: usize, mode: &str) -> (Server, String) {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
+    let mode_args: Vec<String> = if mode.is_empty() { vec![] } else { vec!["--mode".into(), mode.replace('_', "-")] };
     let child = Command::new(env!("CARGO_BIN_EXE_grout-decision"))
         .args(["--model", model.to_str().unwrap(), "--port", &port.to_string(), "--max-seq", &max_seq.to_string()])
-        .args(["--mode", &mode.replace('_', "-")])
+        .args(&mode_args)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
@@ -335,4 +342,115 @@ fn packed_requests_match_reference() {
     eprintln!("{n} packed requests, worst max |dp| {worst:.2e} (tol {tol:.1e}, mode {mode})");
     assert!(n >= 10, "only {n} packed reference cases");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Golden accuracy requests (request body, reference answers) up to `max_seq` tokens from `<ref>/<mode>/`.
+fn golden_requests(mode: &str, max_seq: usize) -> Vec<(String, Value, Vec<Value>)> {
+    let refdir = grout::nemotron_decision::eval::ref_dir().join(mode);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(td().join("cases")).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        let case: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let name = case["name"].as_str().unwrap();
+        if case["layout"] != "accuracy" || case.get("raw").is_some_and(|r| !r.is_null()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(refdir.join(format!("{name}.json"))) else { continue };
+        let reference: Value = serde_json::from_str(&text).unwrap();
+        let Some(answers) = reference["answers"].as_array() else { continue };
+        if reference["reads"].as_array().is_some_and(|r| r.iter().any(|r| r["tokens"].as_u64().unwrap_or(0) as usize > max_seq)) {
+            continue;
+        }
+        let mut request = case["request"].clone();
+        if let Some(g) = case.get("generator").filter(|g| !g.is_null()) {
+            let t = fill_text(g["seed"].as_u64().unwrap(), g["words"].as_u64().unwrap() as usize, g["tail"].as_u64().unwrap() as usize);
+            request = substitute(&request, &t);
+        }
+        request["model"] = json!("nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4");
+        out.push((name.to_string(), request, answers.clone()));
+    }
+    out
+}
+
+/// An answer as a distribution over its options (label order for choice / score, `[no, yes]` for noul).
+fn answer_dist(a: &Value) -> Vec<f64> {
+    match a["type"].as_str().unwrap() {
+        "noul" => {
+            let p = a["noul"].as_f64().unwrap();
+            vec![1.0 - p, p]
+        }
+        _ => {
+            let mut kv: Vec<(&String, f64)> =
+                a["probabilities"].as_object().unwrap().iter().map(|(k, v)| (k, v.as_f64().unwrap())).collect();
+            kv.sort_by(|x, y| x.0.cmp(y.0));
+            kv.into_iter().map(|(_, v)| v).collect()
+        }
+    }
+}
+
+/// The default mode (native since 2026-12-17) through the real binary: set-level drift vs BF16 within the native
+/// gate (KL mean <= 0.03, top-1 >= 93%, as Gate 4), `/health` names the native engine, and the same requests sent
+/// by 16 concurrent clients (so the scheduler batches reads of different requests into one forward) give
+/// bit-identical answers to the sequential pass.
+#[test]
+#[ignore = "needs the checkpoint, BF16 reference sidecars and the GPU"]
+fn native_default_vs_bf16_and_batching() {
+    let model = model_dir();
+    let max_seq: usize = env_or("GROUT_NEMO_E2E_MAX_SEQ", "32768").parse().unwrap();
+    let reqs = golden_requests("bf16", max_seq);
+    assert!(reqs.len() >= 10, "only {} BF16 reference cases", reqs.len());
+    let (_server, addr) = start_server(&model, max_seq, "");
+    let (_, h) = get(&addr, "/health").unwrap();
+    assert_eq!(h["scheduler"]["executor"], "engine native", "default mode: {h}");
+
+    // Sequential pass: every read runs alone.
+    let mut seq: Vec<Value> = Vec::new();
+    let (mut kls, mut agree, mut n) = (Vec::new(), 0usize, 0usize);
+    for (name, request, ref_answers) in &reqs {
+        let (status, body) = post(&addr, "/v1/decisions", &request.to_string());
+        assert_eq!(status, 200, "{name}: {body}");
+        for ra in ref_answers {
+            let qn = ra["name"].as_str().unwrap();
+            let (want, got) = (answer_dist(&ra["answer"]), answer_dist(&body["answers"][qn]));
+            assert_eq!(want.len(), got.len(), "{name}/{qn}");
+            let kl: f64 = want.iter().zip(&got).filter(|(p, _)| **p > 0.0).map(|(p, q)| p * (p / q.max(1e-30)).ln()).sum();
+            let am = |v: &[f64]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+            kls.push(kl);
+            agree += (am(&want) == am(&got)) as usize;
+            n += 1;
+        }
+        seq.push(body["answers"].clone());
+    }
+    let kl_mean = kls.iter().sum::<f64>() / n as f64;
+    let top1 = agree as f64 / n as f64;
+    eprintln!("native default vs BF16: {} cases, {n} questions, KL mean {kl_mean:.4}, top-1 {agree}/{n}", reqs.len());
+    assert!(kl_mean <= 0.03, "KL mean {kl_mean}");
+    assert!(top1 >= 0.93, "top-1 {top1}");
+
+    // Concurrent pass: the same requests from 16 clients; reads of different requests share forwards.
+    let (_, h0) = get(&addr, "/health").unwrap();
+    let batched0 = h0["scheduler"]["totals"]["batched_reads"].as_u64().unwrap();
+    let jobs: Vec<(usize, String)> = reqs.iter().enumerate().map(|(i, r)| (i, r.1.to_string())).collect();
+    let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs));
+    let results = std::sync::Arc::new(std::sync::Mutex::new(vec![Value::Null; reqs.len()]));
+    std::thread::scope(|sc| {
+        for _ in 0..16 {
+            let (jobs, results, addr) = (jobs.clone(), results.clone(), addr.clone());
+            sc.spawn(move || loop {
+                let Some((i, body)) = jobs.lock().unwrap().pop() else { break };
+                let (status, got) = post(&addr, "/v1/decisions", &body);
+                assert_eq!(status, 200, "{got}");
+                results.lock().unwrap()[i] = got["answers"].clone();
+            });
+        }
+    });
+    let (_, h1) = get(&addr, "/health").unwrap();
+    let batched = h1["scheduler"]["totals"]["batched_reads"].as_u64().unwrap() - batched0;
+    eprintln!("concurrent pass: {batched} reads ran in multi-read batches");
+    assert!(batched > 0, "no batching under concurrency: {h1}");
+    let results = results.lock().unwrap();
+    for ((name, _, _), (a, b)) in reqs.iter().zip(seq.iter().zip(results.iter())) {
+        assert_eq!(a, b, "{name}: batched answers differ from the sequential ones");
+    }
 }
