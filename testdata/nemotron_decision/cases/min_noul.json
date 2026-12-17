@@ -1,0 +1,17 @@
+{
+ "name": "min_noul",
+ "layout": "accuracy",
+ "request": {
+  "state": "",
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": ""
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "minimal"
+ ]
+}

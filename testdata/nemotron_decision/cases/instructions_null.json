@@ -1,0 +1,22 @@
+{
+ "name": "instructions_null",
+ "layout": "accuracy",
+ "request": {
+  "state": "Order #1 shipped late.",
+  "questions": {
+   "q": {
+    "type": "score",
+    "instructions": null,
+    "criteria": [
+     null,
+     "mid",
+     null
+    ]
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "instructions_type"
+ ]
+}

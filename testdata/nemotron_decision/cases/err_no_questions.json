@@ -1,0 +1,11 @@
+{
+ "name": "err_no_questions",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": {}
+ },
+ "tags": [
+  "error"
+ ]
+}

@@ -1,0 +1,33 @@
+{
+ "name": "syn_choice_256",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "log": "{{FILL}}"
+  },
+  "questions": {
+   "q": {
+    "type": "choice",
+    "instructions": "Which department should own the follow-up described in the log?",
+    "criteria": {
+     "billing": "Payments, refunds and invoices",
+     "operations": "Outages, servers and network",
+     "sales": "Orders and customer accounts",
+     "other": null
+    }
+   }
+  }
+ },
+ "generator": {
+  "type": "filler",
+  "seed": 1,
+  "target_len": 256,
+  "words": 69,
+  "tail": 7
+ },
+ "tags": [
+  "synthetic",
+  "choice",
+  "len_256"
+ ]
+}

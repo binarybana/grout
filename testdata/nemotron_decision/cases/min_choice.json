@@ -1,0 +1,21 @@
+{
+ "name": "min_choice",
+ "layout": "accuracy",
+ "request": {
+  "state": "",
+  "questions": {
+   "q": {
+    "type": "choice",
+    "instructions": "",
+    "criteria": {
+     "a": null,
+     "b": null
+    }
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "minimal"
+ ]
+}

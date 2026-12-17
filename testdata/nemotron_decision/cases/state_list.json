@@ -1,0 +1,25 @@
+{
+ "name": "state_list",
+ "layout": "accuracy",
+ "request": {
+  "state": [
+   "a",
+   1,
+   2.5,
+   null,
+   [
+    "b"
+   ]
+  ],
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "Is it a list?"
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "state_type"
+ ]
+}

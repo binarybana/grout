@@ -1,0 +1,19 @@
+{
+ "name": "err_noul_bad_criteria",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "?",
+    "criteria": {
+     "yes": "a"
+    }
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

@@ -1,0 +1,22 @@
+{
+ "name": "whitespace_ok",
+ "layout": "accuracy",
+ "request": {
+  "state": "   leading and trailing   \n\n\n\t\t  many    spaces  \n",
+  "questions": {
+   " spaced name ": {
+    "type": "choice",
+    "instructions": "  ",
+    "criteria": {
+     " a": "  x  ",
+     "b ": "\n",
+     " ": null
+    }
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "whitespace"
+ ]
+}

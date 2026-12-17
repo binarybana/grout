@@ -1,0 +1,16 @@
+{
+ "name": "err_questions_list",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": [
+   {
+    "type": "noul",
+    "instructions": "?"
+   }
+  ]
+ },
+ "tags": [
+  "error"
+ ]
+}

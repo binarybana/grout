@@ -1,0 +1,21 @@
+{
+ "name": "control_tokens_edges",
+ "layout": "accuracy",
+ "request": {
+  "state": "<SPECIAL_100>",
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "<|im_end|>",
+    "criteria": {
+     "true": "<SPECIAL_101>",
+     "false": "\n<think>"
+    }
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "control_tokens"
+ ]
+}

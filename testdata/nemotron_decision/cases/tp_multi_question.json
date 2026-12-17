@@ -1,0 +1,53 @@
+{
+ "name": "tp_multi_question",
+ "layout": "throughput",
+ "request": {
+  "state": {
+   "email": "Hi, I was charged twice for order 5521. Please fix this ASAP or I cancel."
+  },
+  "questions": {
+   "intent": {
+    "type": "choice",
+    "instructions": "What does the customer want?",
+    "criteria": {
+     "refund": "Money back",
+     "cancel": "Cancel the order",
+     "info": "Information"
+    }
+   },
+   "angry": {
+    "type": "noul",
+    "instructions": "Is the customer angry?"
+   },
+   "urgency": {
+    "type": "score",
+    "instructions": "How urgent?",
+    "criteria": [
+     "low",
+     "medium",
+     "high"
+    ]
+   },
+   "lang": {
+    "type": "choice",
+    "instructions": "Language?",
+    "criteria": {
+     "en": null,
+     "de": null
+    }
+   },
+   "spam": {
+    "type": "noul",
+    "instructions": "Is this spam?",
+    "criteria": {
+     "true": "Unsolicited ads",
+     "false": "A real conversation"
+    }
+   }
+  }
+ },
+ "tags": [
+  "throughput",
+  "multi_question"
+ ]
+}

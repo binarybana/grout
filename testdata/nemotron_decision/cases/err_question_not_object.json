@@ -1,0 +1,13 @@
+{
+ "name": "err_question_not_object",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": {
+   "q": "noul"
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

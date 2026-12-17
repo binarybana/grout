@@ -1,0 +1,17 @@
+{
+ "name": "state_number",
+ "layout": "accuracy",
+ "request": {
+  "state": 42,
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "Is it even?"
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "state_type"
+ ]
+}

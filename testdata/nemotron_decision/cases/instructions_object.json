@@ -1,0 +1,32 @@
+{
+ "name": "instructions_object",
+ "layout": "accuracy",
+ "request": {
+  "state": "Order #1 shipped late.",
+  "questions": {
+   "q": {
+    "type": "choice",
+    "instructions": {
+     "task": "classify",
+     "fields": [
+      "delay",
+      "ok"
+     ]
+    },
+    "criteria": {
+     "delay": {
+      "why": "late"
+     },
+     "ok": [
+      "fine",
+      1
+     ]
+    }
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "instructions_type"
+ ]
+}

@@ -1,0 +1,1 @@
+{"name":"err_assets_nonempty","layout":"accuracy","decision_attention_layout":"state_sees_own_question","error":"assets must be an empty object; this checkpoint accepts text decisions"}

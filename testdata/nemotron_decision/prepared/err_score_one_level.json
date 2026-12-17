@@ -1,0 +1,1 @@
+{"name":"err_score_one_level","layout":"accuracy","decision_attention_layout":"state_sees_own_question","error":"q: criteria must contain at least two ordered levels"}

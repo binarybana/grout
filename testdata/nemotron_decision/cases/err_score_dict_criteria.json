@@ -1,0 +1,20 @@
+{
+ "name": "err_score_dict_criteria",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "score",
+    "instructions": "?",
+    "criteria": {
+     "a": 1,
+     "b": 2
+    }
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

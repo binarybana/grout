@@ -1,0 +1,17 @@
+{
+ "name": "card_sglang_noul",
+ "layout": "accuracy",
+ "request": {
+  "state": "The service is down and all users are affected.",
+  "questions": {
+   "urgent": {
+    "type": "noul",
+    "instructions": "Does the ticket need urgent attention?"
+   }
+  }
+ },
+ "tags": [
+  "model_card",
+  "string_state"
+ ]
+}

@@ -1,0 +1,19 @@
+{
+ "name": "err_choice_one_option",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "choice",
+    "instructions": "?",
+    "criteria": {
+     "a": null
+    }
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

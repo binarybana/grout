@@ -1,0 +1,17 @@
+{
+ "name": "state_bool",
+ "layout": "accuracy",
+ "request": {
+  "state": false,
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "Is it true?"
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "state_type"
+ ]
+}

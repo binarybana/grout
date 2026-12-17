@@ -1,0 +1,1 @@
+{"name":"err_bad_type","layout":"accuracy","decision_attention_layout":"state_sees_own_question","error":"q: type must be choice, noul, or score, and instructions is required"}

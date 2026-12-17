@@ -1,0 +1,25 @@
+{
+ "name": "json_escapes",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "quote": "say \"hi\"",
+   "backslash": "C:\\path\\to",
+   "slash": "a/b</c>",
+   "ctrl": "\u0000\u0001\u0007\b\t\n\u000b\f\r\u001b\u001f",
+   "nl": "line1\nline2\r\nline3",
+   "tab": "\tindented",
+   "uni": " "
+  },
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "Does the state contain a tab?\n(yes/no)"
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "escapes"
+ ]
+}

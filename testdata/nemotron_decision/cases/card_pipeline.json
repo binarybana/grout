@@ -1,0 +1,36 @@
+{
+ "name": "card_pipeline",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "ticket": "The service is down."
+  },
+  "questions": {
+   "team": {
+    "type": "choice",
+    "instructions": "Which team should handle this ticket?",
+    "criteria": {
+     "billing": "Payments and invoices",
+     "operations": "Service outages"
+    }
+   },
+   "urgent": {
+    "type": "noul",
+    "instructions": "Does the ticket need urgent attention?"
+   },
+   "severity": {
+    "type": "score",
+    "instructions": "How severe is the service impact?",
+    "criteria": [
+     "Low impact",
+     "Degraded service",
+     "Service unavailable"
+    ]
+   }
+  }
+ },
+ "tags": [
+  "model_card",
+  "multi_question"
+ ]
+}

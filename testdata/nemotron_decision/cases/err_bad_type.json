@@ -1,0 +1,16 @@
+{
+ "name": "err_bad_type",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "boolean",
+    "instructions": "?"
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

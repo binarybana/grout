@@ -1,0 +1,17 @@
+{
+ "name": "err_extra_question_field",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "?",
+    "weight": 2
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

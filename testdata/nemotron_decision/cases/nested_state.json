@@ -1,0 +1,44 @@
+{
+ "name": "nested_state",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "user": {
+    "name": "Ana",
+    "tags": [
+     "vip",
+     "beta"
+    ],
+    "meta": {
+     "visits": 12,
+     "score": 0.5,
+     "flags": {},
+     "list": []
+    }
+   },
+   "events": [
+    {
+     "t": 1,
+     "e": "login"
+    },
+    {
+     "t": 2,
+     "e": "purchase",
+     "amount": 19.99
+    },
+    null,
+    true
+   ]
+  },
+  "questions": {
+   "vip": {
+    "type": "noul",
+    "instructions": "Is the user a VIP?"
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "nested"
+ ]
+}

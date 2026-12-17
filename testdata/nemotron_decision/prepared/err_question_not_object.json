@@ -1,0 +1,1 @@
+{"name":"err_question_not_object","layout":"accuracy","decision_attention_layout":"state_sees_own_question","error":"Each question needs a nonempty string name and an object value"}

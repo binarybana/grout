@@ -1,0 +1,17 @@
+{
+ "name": "state_null",
+ "layout": "accuracy",
+ "request": {
+  "state": null,
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "Is there a state?"
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "state_type"
+ ]
+}

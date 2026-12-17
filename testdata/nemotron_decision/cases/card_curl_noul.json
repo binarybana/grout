@@ -1,0 +1,17 @@
+{
+ "name": "card_curl_noul",
+ "layout": "accuracy",
+ "request": {
+  "state": "The service is down.",
+  "questions": {
+   "urgent": {
+    "type": "noul",
+    "instructions": "Does this need urgent attention?"
+   }
+  }
+ },
+ "tags": [
+  "model_card",
+  "string_state"
+ ]
+}

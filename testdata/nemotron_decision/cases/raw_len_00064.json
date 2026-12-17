@@ -1,0 +1,13 @@
+{
+ "name": "raw_len_00064",
+ "layout": "accuracy",
+ "request": null,
+ "tags": [
+  "raw_ids",
+  "pad64"
+ ],
+ "raw": {
+  "source": "min_choice",
+  "len": 64
+ }
+}

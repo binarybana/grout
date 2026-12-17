@@ -1,0 +1,32 @@
+{
+ "name": "len_00193",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "log": "{{FILL}}"
+  },
+  "questions": {
+   "q": {
+    "type": "choice",
+    "instructions": "Which department should own the follow-up described in the log?",
+    "criteria": {
+     "billing": "Payments, refunds and invoices",
+     "operations": "Outages, servers and network",
+     "sales": "Orders and customer accounts",
+     "other": null
+    }
+   }
+  }
+ },
+ "generator": {
+  "type": "filler",
+  "seed": 1193,
+  "target_len": 193,
+  "words": 8,
+  "tail": 9
+ },
+ "tags": [
+  "boundary",
+  "pad64"
+ ]
+}

@@ -1,0 +1,17 @@
+{
+ "name": "err_model_field",
+ "layout": "accuracy",
+ "request": {
+  "model": "nvidia/x",
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "?"
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

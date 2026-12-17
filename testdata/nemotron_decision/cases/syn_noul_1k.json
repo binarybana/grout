@@ -1,0 +1,31 @@
+{
+ "name": "syn_noul_1k",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "log": "{{FILL}}"
+  },
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "Does the log mention a failed payment?",
+    "criteria": {
+     "true": "A payment failed or was declined.",
+     "false": "No payment failure is mentioned."
+    }
+   }
+  }
+ },
+ "generator": {
+  "type": "filler",
+  "seed": 6,
+  "target_len": 1024,
+  "words": 837,
+  "tail": 3
+ },
+ "tags": [
+  "synthetic",
+  "noul",
+  "len_1k"
+ ]
+}

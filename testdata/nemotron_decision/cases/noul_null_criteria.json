@@ -1,0 +1,18 @@
+{
+ "name": "noul_null_criteria",
+ "layout": "accuracy",
+ "request": {
+  "state": "It rained all day.",
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "Did it rain?",
+    "criteria": null
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "noul"
+ ]
+}

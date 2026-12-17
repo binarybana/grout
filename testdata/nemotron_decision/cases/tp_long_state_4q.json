@@ -1,0 +1,54 @@
+{
+ "name": "tp_long_state_4q",
+ "layout": "throughput",
+ "request": {
+  "state": {
+   "log": "{{FILL}}"
+  },
+  "questions": {
+   "a": {
+    "type": "choice",
+    "instructions": "Which department should own the follow-up described in the log?",
+    "criteria": {
+     "billing": "Payments, refunds and invoices",
+     "operations": "Outages, servers and network",
+     "sales": "Orders and customer accounts",
+     "other": null
+    }
+   },
+   "b": {
+    "type": "score",
+    "instructions": "How urgent is the situation described in the log?",
+    "criteria": [
+     "Not urgent",
+     "Can wait a week",
+     "Needs attention today",
+     "Critical, act now"
+    ]
+   },
+   "c": {
+    "type": "noul",
+    "instructions": "Does the log mention a failed payment?",
+    "criteria": {
+     "true": "A payment failed or was declined.",
+     "false": "No payment failure is mentioned."
+    }
+   },
+   "d": {
+    "type": "noul",
+    "instructions": "Is a server mentioned?"
+   }
+  }
+ },
+ "generator": {
+  "type": "filler",
+  "seed": 4242,
+  "target_len": 2048,
+  "words": 1516,
+  "tail": 5
+ },
+ "tags": [
+  "throughput",
+  "synthetic"
+ ]
+}

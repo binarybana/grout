@@ -1,0 +1,30 @@
+{
+ "name": "len_00128",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "log": "{{FILL}}"
+  },
+  "questions": {
+   "q": {
+    "type": "choice",
+    "instructions": "Pick.",
+    "criteria": {
+     "a": null,
+     "b": null
+    }
+   }
+  }
+ },
+ "generator": {
+  "type": "filler",
+  "seed": 1128,
+  "target_len": 128,
+  "words": 6,
+  "tail": 9
+ },
+ "tags": [
+  "boundary",
+  "pad64"
+ ]
+}

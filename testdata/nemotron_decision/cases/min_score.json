@@ -1,0 +1,21 @@
+{
+ "name": "min_score",
+ "layout": "accuracy",
+ "request": {
+  "state": "",
+  "questions": {
+   "q": {
+    "type": "score",
+    "instructions": "",
+    "criteria": [
+     null,
+     null
+    ]
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "minimal"
+ ]
+}

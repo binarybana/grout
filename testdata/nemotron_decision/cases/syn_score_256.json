@@ -1,0 +1,33 @@
+{
+ "name": "syn_score_256",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "log": "{{FILL}}"
+  },
+  "questions": {
+   "q": {
+    "type": "score",
+    "instructions": "How urgent is the situation described in the log?",
+    "criteria": [
+     "Not urgent",
+     "Can wait a week",
+     "Needs attention today",
+     "Critical, act now"
+    ]
+   }
+  }
+ },
+ "generator": {
+  "type": "filler",
+  "seed": 2,
+  "target_len": 256,
+  "words": 76,
+  "tail": 6
+ },
+ "tags": [
+  "synthetic",
+  "score",
+  "len_256"
+ ]
+}

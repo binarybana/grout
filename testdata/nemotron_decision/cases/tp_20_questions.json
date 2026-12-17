@@ -1,0 +1,159 @@
+{
+ "name": "tp_20_questions",
+ "layout": "throughput",
+ "request": {
+  "state": {
+   "note": "Server east-1 failed at 02:00; payments were delayed for 40 minutes."
+  },
+  "questions": {
+   "q00": {
+    "type": "noul",
+    "instructions": "Is fact 0 stated?"
+   },
+   "q01": {
+    "type": "choice",
+    "instructions": "Pick for item 1",
+    "criteria": {
+     "x": null,
+     "y": "why",
+     "z": 1
+    }
+   },
+   "q02": {
+    "type": "score",
+    "instructions": "Rate 2",
+    "criteria": [
+     "lo",
+     "mid",
+     "hi"
+    ]
+   },
+   "q03": {
+    "type": "noul",
+    "instructions": "Is fact 3 stated?"
+   },
+   "q04": {
+    "type": "choice",
+    "instructions": "Pick for item 4",
+    "criteria": {
+     "x": null,
+     "y": "why",
+     "z": 4
+    }
+   },
+   "q05": {
+    "type": "score",
+    "instructions": "Rate 5",
+    "criteria": [
+     "lo",
+     "mid",
+     "hi"
+    ]
+   },
+   "q06": {
+    "type": "noul",
+    "instructions": "Is fact 6 stated?"
+   },
+   "q07": {
+    "type": "choice",
+    "instructions": "Pick for item 7",
+    "criteria": {
+     "x": null,
+     "y": "why",
+     "z": 7
+    }
+   },
+   "q08": {
+    "type": "score",
+    "instructions": "Rate 8",
+    "criteria": [
+     "lo",
+     "mid",
+     "hi"
+    ]
+   },
+   "q09": {
+    "type": "noul",
+    "instructions": "Is fact 9 stated?"
+   },
+   "q10": {
+    "type": "choice",
+    "instructions": "Pick for item 10",
+    "criteria": {
+     "x": null,
+     "y": "why",
+     "z": 10
+    }
+   },
+   "q11": {
+    "type": "score",
+    "instructions": "Rate 11",
+    "criteria": [
+     "lo",
+     "mid",
+     "hi"
+    ]
+   },
+   "q12": {
+    "type": "noul",
+    "instructions": "Is fact 12 stated?"
+   },
+   "q13": {
+    "type": "choice",
+    "instructions": "Pick for item 13",
+    "criteria": {
+     "x": null,
+     "y": "why",
+     "z": 13
+    }
+   },
+   "q14": {
+    "type": "score",
+    "instructions": "Rate 14",
+    "criteria": [
+     "lo",
+     "mid",
+     "hi"
+    ]
+   },
+   "q15": {
+    "type": "noul",
+    "instructions": "Is fact 15 stated?"
+   },
+   "q16": {
+    "type": "choice",
+    "instructions": "Pick for item 16",
+    "criteria": {
+     "x": null,
+     "y": "why",
+     "z": 16
+    }
+   },
+   "q17": {
+    "type": "score",
+    "instructions": "Rate 17",
+    "criteria": [
+     "lo",
+     "mid",
+     "hi"
+    ]
+   },
+   "q18": {
+    "type": "noul",
+    "instructions": "Is fact 18 stated?"
+   },
+   "q19": {
+    "type": "choice",
+    "instructions": "Pick for item 19",
+    "criteria": {
+     "x": null,
+     "y": "why",
+     "z": 19
+    }
+   }
+  }
+ },
+ "tags": [
+  "throughput"
+ ]
+}

@@ -1,0 +1,16 @@
+{
+ "generator": "scripts/decision_prompt_reference.py",
+ "checkpoint": "nemotron_decision_8b_bf16",
+ "checkpoint_revision": "23d5cfcfa6df559b92b1d4be81c7d980055f829e",
+ "transformers": "5.26.0",
+ "tokenizers": "0.23.3",
+ "torch": "2.15.0+cu132",
+ "python": "3.13.11",
+ "sha256": {
+  "tokenizer.json": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7",
+  "tokenizer_config.json": "6acf5cc3be4935b5128dea755b2770a548614cafd00e0ef6f372cf30f7fa65eb",
+  "decision.json": "8d28caeb579e0f123a3ee482ed15ef0988d78de777a3c285e4cbdaf5166c7f2b",
+  "decision_template.jinja": "46c2631b0e2ea5b3e96263222099f018c63c66c44acae75c646b3c3adc415bf8",
+  "decision_utils.py": "80d4b449df758e87c5afe056c636fa9b31b4fbac153db13b9b94dd02edeb39cc"
+ }
+}

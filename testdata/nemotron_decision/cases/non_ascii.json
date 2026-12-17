@@ -1,0 +1,34 @@
+{
+ "name": "non_ascii",
+ "layout": "accuracy",
+ "request": {
+  "state": {
+   "zh": "服务中断了，所有用户都受到影响。",
+   "ja": "サービスが停止しています",
+   "emoji": "🔥🚒 👩‍👩‍👧‍👦 🇺🇸",
+   "ar": "الخدمة معطلة",
+   "accents": "café naïve Zürich ﬁ",
+   "combining": "é ä",
+   "zw": "a​b‍c﻿d",
+   "ls": "line sep para",
+   "math": "∑ x² ≤ ∞",
+   "ελληνικά": "κλειδί"
+  },
+  "questions": {
+   "sprache": {
+    "type": "choice",
+    "instructions": "Welche Sprache überwiegt?",
+    "criteria": {
+     "中文": "Chinesisch",
+     "日本語": null,
+     "العربية": "Arabisch",
+     "Ελληνικά": "Griechisch"
+    }
+   }
+  }
+ },
+ "tags": [
+  "edge",
+  "non_ascii"
+ ]
+}

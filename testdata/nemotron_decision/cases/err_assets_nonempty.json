@@ -1,0 +1,19 @@
+{
+ "name": "err_assets_nonempty",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "assets": {
+   "img": "data"
+  },
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "?"
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

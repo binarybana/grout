@@ -1,0 +1,15 @@
+{
+ "name": "err_missing_state",
+ "layout": "accuracy",
+ "request": {
+  "questions": {
+   "q": {
+    "type": "noul",
+    "instructions": "?"
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}

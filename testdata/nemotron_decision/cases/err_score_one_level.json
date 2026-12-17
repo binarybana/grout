@@ -1,0 +1,19 @@
+{
+ "name": "err_score_one_level",
+ "layout": "accuracy",
+ "request": {
+  "state": "x",
+  "questions": {
+   "q": {
+    "type": "score",
+    "instructions": "?",
+    "criteria": [
+     "a"
+    ]
+   }
+  }
+ },
+ "tags": [
+  "error"
+ ]
+}
