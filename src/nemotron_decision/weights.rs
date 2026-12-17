@@ -3,13 +3,13 @@
 //!
 //! # Layout contract (what the engine can rely on)
 //! - Every projection is dequantized at load to one f16 row-major `[n, k]`
-//!   device tensor (`Linear::w`, cuBLAS-ready like grout's other f16 linears:
+//!   device tensor (`LinearWeights::F16`, cuBLAS-ready like grout's other f16 linears:
 //!   `y[t, r] = sum_j x[t, j] * w[r, j]`). Both arithmetic modes use the same
 //!   f16 weights; `ArithMode::Emulated` only adds activation fake-quant at the
 //!   projection inputs (`quant_emu::fake_quant`).
-//! - `ArithMode::Native` (P4, `crate::dense_fp4`): no f16 copy (`Linear::w`
-//!   is `None`); each format-uniform Linear keeps the checkpoint bytes
-//!   fused by rows in `Linear::native` (NVFP4 codes `[n, k/2]` + e4m3
+//! - `ArithMode::Native` (P4, `crate::dense_fp4`): no f16 copy; each
+//!   format-uniform Linear keeps the checkpoint bytes fused by rows in
+//!   `LinearWeights::Native` (NVFP4 codes `[n, k/2]` + e4m3
 //!   scales `[n, k/16]`, or FP8 codes `[n, k]`), copied raw from the file
 //!   (no repack, no staging). 4.60 GiB of linears instead of 13.81 GiB.
 //! - Fused rows: `qkv` = q `0..4096` | k `4096..5120` | v `5120..6144`;
@@ -47,11 +47,13 @@
 //! # Refinements of the brief's interface
 //! - `load(dir, stream, mode)` takes the CUDA stream (as `qwen4::weights`);
 //!   [`load_with`] takes [`LoadOptions`] (layer subset, host embedding).
-//! - `Linear` has `w: D<f16>` plus `input_groups()`; `QuantFormat::act()` maps
-//!   a part to its `quant_emu::ActQuant`.
+//! - `Linear::weights` is a [`LinearWeights`] (f16 or packed, never both)
+//!   plus `input_groups()`; `QuantFormat::act()` maps a part to its
+//!   `quant_emu::ActQuant`.
 //! - `LayerWeights::index` is the checkpoint layer number (a subset load keeps
 //!   the real numbers).
 
+pub use super::config::ArithMode;
 use super::config::{DecisionConfig, QuantAlgo};
 use super::dequant::{fp8_to_f16, nvfp4_to_f16};
 use super::quant_emu::ActQuant;
@@ -76,20 +78,6 @@ use std::time::Instant;
 /// A device tensor shared between owners.
 pub type D<T> = Arc<Tensor<T>>;
 
-/// Arithmetic mode (PLAN §2b).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArithMode {
-    /// W4A16 / W8A16: f16 weights, f16 activations, f32 accumulation.
-    DequantF16,
-    /// W4A4 / W8A8 emulated: as DequantF16 plus activation fake-quant at
-    /// every projection input (per `Linear::input_groups`).
-    Emulated,
-    /// W4A4 / W8A8 on the block-scaled tensor cores (`crate::dense_fp4`,
-    /// P4): the checkpoint's packed weights stay resident
-    /// ([`Linear::native`]); no f16 copy ([`Linear::w`] is `None`).
-    Native,
-}
-
 /// The checkpoint format of one original projection, with its scales.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum QuantFormat {
@@ -101,12 +89,22 @@ pub enum QuantFormat {
 }
 
 impl QuantFormat {
-    /// The activation quantization of this projection's input (Emulated
-    /// mode); `None` for BF16.
-    pub fn act(&self) -> Option<ActQuant> {
+    /// The activation quantization of this projection's input
+    /// ([`ActQuant::None`] for BF16).
+    pub fn act(&self) -> ActQuant {
         match *self {
-            QuantFormat::Nvfp4 { input_scale, .. } => Some(ActQuant::Nvfp4 { input_scale }),
-            QuantFormat::Fp8 { input_scale, .. } => Some(ActQuant::Fp8 { input_scale }),
+            QuantFormat::Nvfp4 { input_scale, .. } => ActQuant::Nvfp4 { input_scale },
+            QuantFormat::Fp8 { input_scale, .. } => ActQuant::Fp8 { input_scale },
+            QuantFormat::Bf16 => ActQuant::None,
+        }
+    }
+
+    /// The per-tensor weight scale (`weight_scale_2` / FP8 `weight_scale`;
+    /// `None` for BF16).
+    pub fn weight_scale(&self) -> Option<f32> {
+        match *self {
+            QuantFormat::Nvfp4 { weight_scale_2, .. } => Some(weight_scale_2),
+            QuantFormat::Fp8 { weight_scale, .. } => Some(weight_scale),
             QuantFormat::Bf16 => None,
         }
     }
@@ -143,8 +141,8 @@ pub struct ProjPart {
 #[derive(Clone, Debug, PartialEq)]
 pub struct InputGroup {
     pub rows: Range<usize>,
-    /// `None` = BF16 part(s): no activation emulation.
-    pub act: Option<ActQuant>,
+    /// [`ActQuant::None`] = BF16 part(s): no activation emulation.
+    pub act: ActQuant,
 }
 
 /// A projection: f16 `[n, k]` row-major on the device (dequant-f16 /
@@ -152,12 +150,18 @@ pub struct InputGroup {
 pub struct Linear {
     pub n: usize,
     pub k: usize,
-    /// The dequantized f16 weight; `None` in [`ArithMode::Native`].
-    pub w: Option<D<f16>>,
+    pub weights: LinearWeights,
     /// In row order, covering `0..n` exactly.
     pub parts: Vec<ProjPart>,
-    /// The packed checkpoint weights ([`ArithMode::Native`] only).
-    pub native: Option<NativeLinear>,
+}
+
+/// The device weights of a [`Linear`]: exactly one representation.
+pub enum LinearWeights {
+    /// The dequantized f16 weight `[n, k]` ([`ArithMode::DequantF16`],
+    /// [`ArithMode::Emulated`]).
+    F16(D<f16>),
+    /// The packed checkpoint weights ([`ArithMode::Native`]).
+    Native(NativeLinear),
 }
 
 /// Packed weights of a format-uniform Linear, fused by rows like the f16
@@ -183,9 +187,20 @@ impl NativeLinear {
 }
 
 impl Linear {
-    /// Device address of f16 weight row `r` (panics in native mode).
-    pub fn row_ptr(&self, r: usize) -> u64 {
-        self.w.as_ref().expect("no f16 weight in native mode").device_pointer().cu_deviceptr() + (r * self.k * 2) as u64
+    /// The f16 weight (`None` in native mode).
+    pub fn f16(&self) -> Option<&D<f16>> {
+        match &self.weights {
+            LinearWeights::F16(w) => Some(w),
+            LinearWeights::Native(_) => None,
+        }
+    }
+
+    /// The packed weights (`None` in the f16 modes).
+    pub fn native(&self) -> Option<&NativeLinear> {
+        match &self.weights {
+            LinearWeights::Native(n) => Some(n),
+            LinearWeights::F16(_) => None,
+        }
     }
 
     /// See [`input_groups`].
@@ -367,8 +382,8 @@ impl DecisionWeights {
             let is = |lin: &Linear| {
                 lin.input_groups()
                     .iter()
-                    .map(|g| match g.act {
-                        Some(ActQuant::Nvfp4 { input_scale }) | Some(ActQuant::Fp8 { input_scale }) => format!("{input_scale:.5}"),
+                    .map(|g| match g.act.input_scale() {
+                        Some(input_scale) => format!("{input_scale:.5}"),
                         None => "-".into(),
                     })
                     .collect::<Vec<_>>()
@@ -499,12 +514,23 @@ impl Checkpoint {
 
     /// The format (and scales) of projection `module` (e.g.
     /// `model.layers.4.mlp.gate_proj`), checking every tensor's dtype/shape.
+    /// Scalar scales must be finite and positive (an `input_scale` of 0
+    /// would divide by zero in the activation quantizers).
     pub fn proj_format(&self, module: &str, algo: QuantAlgo, n: usize, k: usize) -> Result<QuantFormat> {
         let w = format!("{module}.weight");
+        let f = self.proj_format_unchecked(&w, module, algo, n, k)?;
+        if let Some(ws) = f.weight_scale() {
+            ensure!(ws.is_finite() && ws > 0.0, "`{module}`: weight scale {ws} must be finite and positive");
+        }
+        f.act().validate().with_context(|| format!("`{module}`"))?;
+        Ok(f)
+    }
+
+    fn proj_format_unchecked(&self, w: &str, module: &str, algo: QuantAlgo, n: usize, k: usize) -> Result<QuantFormat> {
         Ok(match algo {
             QuantAlgo::Nvfp4 => {
                 ensure!(k % 16 == 0, "`{module}`: K = {k} not a multiple of 16");
-                self.expect(&w, Dtype::U8, &[n, k / 2])?;
+                self.expect(w, Dtype::U8, &[n, k / 2])?;
                 self.expect(&format!("{module}.weight_scale"), Dtype::F8_E4M3, &[n, k / 16])?;
                 QuantFormat::Nvfp4 {
                     weight_scale_2: self.scalar_f32(&format!("{module}.weight_scale_2"))?,
@@ -512,14 +538,14 @@ impl Checkpoint {
                 }
             }
             QuantAlgo::Fp8 => {
-                self.expect(&w, Dtype::F8_E4M3, &[n, k])?;
+                self.expect(w, Dtype::F8_E4M3, &[n, k])?;
                 QuantFormat::Fp8 {
                     weight_scale: self.scalar_f32(&format!("{module}.weight_scale"))?,
                     input_scale: self.scalar_f32(&format!("{module}.input_scale"))?,
                 }
             }
             QuantAlgo::Bf16 => {
-                self.expect(&w, Dtype::BF16, &[n, k])?;
+                self.expect(w, Dtype::BF16, &[n, k])?;
                 QuantFormat::Bf16
             }
         })
@@ -632,7 +658,7 @@ impl Planner<'_> {
             parts.push(ProjPart { name, rows: r0..r0 + rows, format });
             r0 += rows;
         }
-        Ok(Linear { n, k, w: Some(w), parts, native: None })
+        Ok(Linear { n, k, weights: LinearWeights::F16(w), parts })
     }
 
     /// Native mode: one packed buffer (+ block scales) per Linear; every
@@ -665,7 +691,7 @@ impl Planner<'_> {
             None => NativeLinear::Fp8 { codes },
         };
         self.linear_bytes += native.bytes();
-        Ok(Linear { n, k, w: None, parts, native: Some(native) })
+        Ok(Linear { n, k, weights: LinearWeights::Native(native), parts })
     }
 }
 
@@ -865,7 +891,7 @@ mod tests {
         let nv = |is| QuantFormat::Nvfp4 { weight_scale_2: 1e-4, input_scale: is };
         // Equal input scales (different weight scales) share one group.
         let same = [part("q", 0..4, nv(0.5)), part("k", 4..6, QuantFormat::Nvfp4 { weight_scale_2: 2e-4, input_scale: 0.5 }), part("v", 6..8, nv(0.5))];
-        assert_eq!(input_groups(&same), vec![InputGroup { rows: 0..8, act: Some(ActQuant::Nvfp4 { input_scale: 0.5 }) }]);
+        assert_eq!(input_groups(&same), vec![InputGroup { rows: 0..8, act: ActQuant::Nvfp4 { input_scale: 0.5 } }]);
         // Unequal scales, and mixed formats, split.
         let diff = [part("q", 0..4, nv(0.5)), part("k", 4..6, nv(0.25)), part("v", 6..8, nv(0.25))];
         assert_eq!(input_groups(&diff).iter().map(|g| g.rows.clone()).collect::<Vec<_>>(), vec![0..4, 4..8]);
@@ -875,7 +901,12 @@ mod tests {
         ];
         let g = input_groups(&mixed);
         assert_eq!(g.len(), 2);
-        assert_eq!(g[0].act, Some(ActQuant::Fp8 { input_scale: 0.5 }));
-        assert_eq!(input_groups(&[part("o", 0..4, QuantFormat::Bf16)])[0].act, None);
+        assert_eq!(g[0].act, ActQuant::Fp8 { input_scale: 0.5 });
+        assert_eq!(input_groups(&[part("o", 0..4, QuantFormat::Bf16)])[0].act, ActQuant::None);
+        // Bitwise scale equality: -0.0 and 0.0 are different groups.
+        assert_ne!(ActQuant::Fp8 { input_scale: 0.0 }, ActQuant::Fp8 { input_scale: -0.0 });
+        assert!(ActQuant::Nvfp4 { input_scale: 0.0 }.validate().is_err());
+        assert!(ActQuant::Fp8 { input_scale: f32::INFINITY }.validate().is_err());
+        assert!(ActQuant::Fp8 { input_scale: 0.25 }.validate().is_ok() && ActQuant::None.validate().is_ok());
     }
 }

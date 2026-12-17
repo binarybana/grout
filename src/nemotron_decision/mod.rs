@@ -3,7 +3,7 @@
 //!
 //! File ownership during the parallel phases (one agent per file group):
 //! - `config.rs`, `weights.rs`, `dequant.rs`, `quant_emu.rs`: loader agent (P1 A)
-//! - `engine.rs`, `rope.rs`, `readout.rs`, `memplan.rs`: engine agent (P1 B)
+//! - `engine.rs`, `rope.rs`, `readout.rs`, `memplan.rs`, `eval.rs`: engine agent (P1 B)
 //! - `prompt.rs`, `answer.rs`, `pyjson.rs`: prompt agent (P2)
 //! - `server/`: server agent (P3)
 //! - `packed.rs`, `fmha_masked.rs`: packed-mode agent (P5 T)
@@ -12,6 +12,7 @@ pub mod answer;
 pub mod config;
 pub mod dequant;
 pub mod engine;
+pub mod eval;
 pub mod fmha_masked;
 pub mod memplan;
 pub mod packed;

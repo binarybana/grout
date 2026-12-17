@@ -32,7 +32,7 @@
 
 use super::memplan::{self, Arena, Chunks, Dims};
 use super::rope::{self, RopeParams};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::api;
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext, value};
@@ -64,55 +64,18 @@ const FMHA_BM: usize = 64;
 const FMHA_BN: usize = 64;
 const FMHA_LAT: usize = 2;
 /// Column tile of the embedding gather and SiLU-mul kernels.
-const EW_BC: usize = 1024;
+const EW_BC: usize = super::config::SHAPE_ALIGN;
 
-/// Arithmetic mode (PLAN §2b): `DequantF16` = W4A16 / W8A16 (f16 weights,
-/// f16 activations); `Emulated` = W4A4 / W8A8 activation fake-quant at every
-/// projection input before the same f16 GEMMs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Arith {
-    DequantF16,
-    Emulated,
-    /// W4A4 / W8A8 on the block-scaled tensor cores (`crate::dense_fp4`,
-    /// P4): packed checkpoint weights ([`LinearRef::native`]), activations
-    /// quantized per the same contract as `Emulated`, f32 accumulation.
-    Native,
-}
-
-impl std::str::FromStr for Arith {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "dequant" | "dequant_f16" | "dequant-f16" => Ok(Arith::DequantF16),
-            "emulated" | "emu" => Ok(Arith::Emulated),
-            "native" => Ok(Arith::Native),
-            o => bail!("unknown arithmetic mode `{o}` (dequant | emulated | native)"),
-        }
-    }
-}
-
-/// Input (activation) quantization of one projection part.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum ActQuant {
-    /// BF16 module: no activation quantization.
-    None,
-    /// NVFP4 W4A4: block-16 e4m3 scales under the static global `input_scale`.
-    Nvfp4 { input_scale: f32 },
-    /// FP8 W8A8 per-tensor e4m3 with the static `input_scale`.
-    Fp8 { input_scale: f32 },
-}
-
-impl ActQuant {
-    /// Whether two parts can share one fake-quantized input.
-    pub fn same_group(&self, o: &ActQuant) -> bool {
-        match (self, o) {
-            (ActQuant::None, ActQuant::None) => true,
-            (ActQuant::Nvfp4 { input_scale: a }, ActQuant::Nvfp4 { input_scale: b }) => a.to_bits() == b.to_bits(),
-            (ActQuant::Fp8 { input_scale: a }, ActQuant::Fp8 { input_scale: b }) => a.to_bits() == b.to_bits(),
-            _ => false,
-        }
-    }
-}
+/// Arithmetic mode (PLAN §2b; defined in `config.rs`, shared with the
+/// loader and the server): `DequantF16` = W4A16 / W8A16 (f16 weights, f16
+/// activations); `Emulated` = W4A4 / W8A8 activation fake-quant at every
+/// projection input before the same f16 GEMMs; `Native` = the block-scaled
+/// tensor-core GEMMs on the packed weights.
+pub use super::config::ArithMode;
+/// Input (activation) quantization of one projection part (defined in
+/// `quant_emu.rs`; equality is bitwise on the scale, so equal parts can share
+/// one quantized input).
+pub use super::quant_emu::ActQuant;
 
 /// Fake-quantizes projection inputs (emulated mode): `out = dequant(quant(x))`
 /// for `x`, `out` `[rows, k]` f16 (distinct buffers), per the P0 contract.
@@ -129,15 +92,39 @@ pub struct PartRef {
     pub act: ActQuant,
 }
 
-/// A device f16 weight `[n, k]` row-major (cuBLAS `A`), with its parts.
-/// In native mode `ptr` is unused (0) and `native` holds the packed weights.
+/// A linear `[n, k]` (output rows x input features) with its parts.
 #[derive(Clone, Debug)]
 pub struct LinearRef {
-    pub ptr: u64,
+    pub data: LinearData,
     pub n: usize,
     pub k: usize,
     pub parts: Vec<PartRef>,
-    pub native: Option<NativeRef>,
+}
+
+/// The device weights of a [`LinearRef`].
+#[derive(Clone, Debug)]
+pub enum LinearData {
+    /// f16 `[n, k]` row-major (cuBLAS `A`) at this device address
+    /// (dequant-f16 and emulated modes).
+    F16(u64),
+    /// Packed checkpoint weights (native mode).
+    Native(NativeRef),
+}
+
+impl LinearRef {
+    fn f16_ptr(&self) -> Result<u64> {
+        match &self.data {
+            LinearData::F16(p) => Ok(*p),
+            LinearData::Native(_) => bail!("linear has packed weights, not f16 (native mode)"),
+        }
+    }
+
+    fn native(&self) -> Result<&NativeRef> {
+        match &self.data {
+            LinearData::Native(n) => Ok(n),
+            LinearData::F16(_) => bail!("native mode: linear without packed weights"),
+        }
+    }
 }
 
 /// Packed checkpoint weights of a format-uniform linear (native mode), rows
@@ -219,7 +206,7 @@ impl WeightsRef {
 pub struct EngineConfig {
     pub max_seq: usize,
     pub chunks: Chunks,
-    pub mode: Arith,
+    pub mode: ArithMode,
     /// Allocate the arena for `max_seq` up front (server); otherwise grow it
     /// lazily per read.
     pub prealloc: bool,
@@ -230,7 +217,7 @@ pub struct EngineConfig {
 }
 
 impl EngineConfig {
-    pub fn new(max_seq: usize, mode: Arith) -> Self {
+    pub fn new(max_seq: usize, mode: ArithMode) -> Self {
         Self { max_seq, chunks: Chunks::from_env(), mode, prealloc: false, native_fuse: native_fuse_from_env() }
     }
 }
@@ -390,6 +377,8 @@ pub struct Engine {
     pub(crate) qs: Arc<Tensor<f32>>,
     /// Length of the last forward (rows of `resid` that are valid).
     last_t: usize,
+    /// See [`Engine::fused_swiglu`].
+    fused_swiglu: bool,
 }
 
 impl Engine {
@@ -408,18 +397,28 @@ impl Engine {
         ensure!(d.hidden % EW_BC == 0 && d.inter % EW_BC == 0, "hidden / inter must be multiples of {EW_BC}");
         ensure!(d.nq % d.nkv == 0, "GQA: {} q heads over {} kv heads", d.nq, d.nkv);
         ensure!(cfg.max_seq > 0, "max_seq must be positive");
-        ensure!(cfg.mode != Arith::Emulated || quant.is_some(), "emulated mode needs an activation quantizer");
-        if cfg.mode == Arith::Native {
-            for (l, lw) in w.layers.iter().enumerate() {
-                for lin in [&lw.qkv, &lw.o, &lw.gate_up, &lw.down] {
-                    let nr = lin.native.as_ref().ok_or_else(|| anyhow!("native mode: layer {l} has no packed weights"))?;
-                    ensure!(nr.wscale.len() == lin.parts.len(), "native mode: layer {l}: scales per part");
+        ensure!(cfg.mode != ArithMode::Emulated || quant.is_some(), "emulated mode needs an activation quantizer");
+        for (l, lw) in w.layers.iter().enumerate() {
+            for lin in [&lw.qkv, &lw.o, &lw.gate_up, &lw.down] {
+                if cfg.mode != ArithMode::DequantF16 {
                     for p in &lin.parts {
-                        let ok = matches!((nr.fp4, p.act), (true, ActQuant::Nvfp4 { .. }) | (false, ActQuant::Fp8 { .. }));
-                        ensure!(ok, "native mode: layer {l} part {}: format {:?} vs packed fp4={}", p.name, p.act, nr.fp4);
+                        p.act.validate().with_context(|| format!("layer {l} part {}", p.name))?;
                     }
-                    ensure!(lin.k % crate::dense_fp4::QBK == 0, "native mode: K = {} not a multiple of {}", lin.k, crate::dense_fp4::QBK);
                 }
+                if cfg.mode != ArithMode::Native {
+                    lin.f16_ptr().with_context(|| format!("layer {l}"))?;
+                    continue;
+                }
+                let nr = lin.native().with_context(|| format!("layer {l}"))?;
+                ensure!(nr.wscale.len() == lin.parts.len(), "native mode: layer {l}: scales per part");
+                for (p, ws) in lin.parts.iter().zip(&nr.wscale) {
+                    let ok = matches!((nr.fp4, p.act), (true, ActQuant::Nvfp4 { .. }) | (false, ActQuant::Fp8 { .. }));
+                    ensure!(ok, "native mode: layer {l} part {}: format {:?} vs packed fp4={}", p.name, p.act, nr.fp4);
+                    ensure!(ws.is_finite() && *ws > 0.0, "native mode: layer {l} part {}: weight scale {ws}", p.name);
+                }
+                // The quantizers' tile (QBK = 256) is the strictest K
+                // requirement (the GEMMs need K % 128, dequant K % 16).
+                ensure!(lin.k % crate::dense_fp4::QBK == 0, "native mode: K = {} not a multiple of {}", lin.k, crate::dense_fp4::QBK);
             }
         }
         let (cos, sin, qs) = rope.tables(cfg.max_seq);
@@ -429,11 +428,19 @@ impl Engine {
         };
         let (cos, sin, qs) = (up(cos)?, up(sin)?, up(qs)?);
         memplan::memlog("rope tables");
-        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0 };
+        let fused_swiglu = cfg.mode == ArithMode::Native && cfg.native_fuse && w.layers.iter().all(|l| l.down.parts.len() == 1);
+        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, fused_swiglu };
         if cfg.prealloc {
             e.ensure_arena(cfg.max_seq)?;
         }
         Ok(e)
+    }
+
+    /// Native mode with the SwiGLU fused into the down input's quantization
+    /// (`EngineConfig::native_fuse` and single-part down projections): the
+    /// arena then has no f16 SwiGLU buffer.
+    pub fn fused_swiglu(&self) -> bool {
+        self.fused_swiglu
     }
 
     /// RMSNorm epsilon of the weights (`rms_norm_eps`).
@@ -459,9 +466,9 @@ impl Engine {
         // Free the old buffers before allocating the new ones.
         self.arena = None;
         self.stream.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
-        // Native mode reuses the f16 `xq` scratch as bytes for the packed
-        // activations (<= 1 byte per element, so half its size suffices).
-        let a = Arena::new(&self.stream, &self.dims, cap, self.cfg.chunks, self.cfg.mode != Arith::DequantF16)?;
+        // Native mode uses the `xq` scratch as bytes for the packed
+        // activations (sized for that, see `memplan::Sizes`).
+        let a = Arena::new(&self.stream, &self.dims, cap, self.cfg.chunks, self.cfg.mode, self.fused_swiglu())?;
         self.arena = Some(a);
         memplan::memlog("arena");
         Ok(())
@@ -654,10 +661,11 @@ impl Engine {
         xq: &Tensor<f16>,
     ) -> Result<()> {
         let k = lin.k;
-        if self.cfg.mode == Arith::Native {
+        if self.cfg.mode == ArithMode::Native {
             return self.linear_native(ctx, lin, Some(x), rows, out, ldc, accumulate, xq);
         }
-        let emulate = self.cfg.mode == Arith::Emulated && lin.parts.iter().any(|p| p.act != ActQuant::None);
+        let wptr = lin.f16_ptr()?;
+        let emulate = self.cfg.mode == ArithMode::Emulated && lin.parts.iter().any(|p| p.act != ActQuant::None);
         // Source per part: None = x, Some(g) = quantized group g.
         let mut groups: Vec<ActQuant> = Vec::new();
         let mut src: Vec<Option<usize>> = Vec::with_capacity(lin.parts.len());
@@ -666,7 +674,7 @@ impl Engine {
                 src.push(None);
                 continue;
             }
-            let g = match groups.iter().position(|g| g.same_group(&p.act)) {
+            let g = match groups.iter().position(|g| *g == p.act) {
                 Some(g) => g,
                 None => {
                     groups.push(p.act);
@@ -696,7 +704,7 @@ impl Engine {
             unsafe {
                 crate::cublas::gemm_f16_f32out_beta_raw(
                     ctx,
-                    lin.ptr + (r0 * k * 2) as u64,
+                    wptr + (r0 * k * 2) as u64,
                     b,
                     out + (r0 * 4) as u64,
                     r1 - r0,
@@ -733,7 +741,7 @@ impl Engine {
     ) -> Result<()> {
         use crate::dense_fp4 as df;
         let k = lin.k;
-        let nr = lin.native.as_ref().ok_or_else(|| anyhow!("native mode: linear without packed weights"))?;
+        let nr = lin.native()?;
         let xq_bytes = 2 * xq.shape().iter().map(|&d| d as usize).product::<usize>();
         ensure!(native_act_bytes(rows, k, nr.fp4) <= xq_bytes, "native activation scratch too small ({rows}x{k})");
         let base = dptr(xq);
@@ -777,14 +785,13 @@ impl Engine {
                 let w = df::Nvfp4Weight {
                     codes: unsafe { raw_as(xq, wc, &[n, k / 2]) },
                     scales: unsafe { raw_as(xq, nr.scales + (r0 * k / 16) as u64, &[n, k / 16]) },
-                    weight_scale_2: nr.wscale[i],
                     n,
                     k,
                 };
                 let sc = unsafe { raw_as::<u8>(xq, base + sc_off as u64, &[rows, k / 16]) };
                 df::gemm_nvfp4(ctx, &o, &reint(&a_codes(k / 2)), &reint(&sc), &w, alpha, accumulate)?;
             } else {
-                let w = df::Fp8Weight { codes: unsafe { raw_as(xq, wc, &[n, k]) }, weight_scale: nr.wscale[i], n, k };
+                let w = df::Fp8Weight { codes: unsafe { raw_as(xq, wc, &[n, k]) }, n, k };
                 df::gemm_fp8(ctx, &o, &reint(&a_codes(k)), &w, alpha, accumulate)?;
             }
             i = j;
@@ -832,18 +839,16 @@ impl Engine {
         let rows = x16.len() / k;
         let n = p.rows.len();
         let pi = lin.parts.iter().position(|q| q.name == p.name).unwrap();
-        let sub = LinearRef {
-            ptr: if lin.native.is_some() { 0 } else { lin.ptr + (p.rows.start * k * 2) as u64 },
-            n,
-            k,
-            parts: vec![PartRef { name: p.name, rows: 0..n, act: p.act }],
-            native: lin.native.as_ref().map(|nr| NativeRef {
+        let data = match &lin.data {
+            LinearData::F16(ptr) => LinearData::F16(ptr + (p.rows.start * k * 2) as u64),
+            LinearData::Native(nr) => LinearData::Native(NativeRef {
                 fp4: nr.fp4,
                 codes: nr.codes + (p.rows.start * nr.row_bytes(k)) as u64,
                 scales: if nr.fp4 { nr.scales + (p.rows.start * k / 16) as u64 } else { 0 },
                 wscale: vec![nr.wscale[pi]],
             }),
         };
+        let sub = LinearRef { data, n, k, parts: vec![PartRef { name: p.name, rows: 0..n, act: p.act }] };
         let s = self.stream.clone();
         let x = Arc::new(api::copy_host_vec_to_device(&Arc::new(x16.to_vec())).sync_on(&s).map_err(|e| anyhow!("{e:?}"))?);
         let xq: Arc<Tensor<f16>> = Arc::new(api::zeros::<f16>(&[rows * k]).sync_on(&s).map_err(|e| anyhow!("{e:?}"))?);
@@ -855,7 +860,7 @@ impl Engine {
             s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
         }
         let yh = api::copy_device_to_host_vec(&y).sync_on(&s).map_err(|e| anyhow!("{e:?}"))?;
-        let quantized = self.cfg.mode == Arith::Emulated && p.act != ActQuant::None;
+        let quantized = self.cfg.mode == ArithMode::Emulated && p.act != ActQuant::None;
         let xqh = if quantized { Some(api::copy_device_to_host_vec(&xq).sync_on(&s).map_err(|e| anyhow!("{e:?}"))?) } else { None };
         Ok((yh, xqh))
     }
@@ -964,7 +969,7 @@ impl Engine {
             self.rms(ctx, &xn, &xr, w.mlp_norm, rows)?;
             let gu = unsafe { view(&a.f32s, 0, &[rows, 2 * inter]) };
             self.linear(ctx, &w.gate_up, &xn, rows, dptr(&gu), 2 * inter, false, &a.xq)?;
-            if self.cfg.mode == Arith::Native && w.down.parts.len() == 1 && self.cfg.native_fuse {
+            if self.fused_swiglu() {
                 // SwiGLU fused with the down input's quantization (the same
                 // f16 values `nemo_silu_mul` would produce).
                 self.silu_quant_native(ctx, &w.down, &gu, rows, &a.xq)?;
@@ -991,7 +996,7 @@ impl Engine {
     fn silu_quant_native(&self, ctx: &ExecutionContext, down: &LinearRef, gu: &Tensor<f32>, rows: usize, xq: &Tensor<f16>) -> Result<()> {
         use crate::dense_fp4 as df;
         let k = down.k;
-        let nr = down.native.as_ref().ok_or_else(|| anyhow!("native mode: down without packed weights"))?;
+        let nr = down.native()?;
         let is = match down.parts[0].act {
             ActQuant::Nvfp4 { input_scale } | ActQuant::Fp8 { input_scale } => input_scale,
             ActQuant::None => bail!("native mode: BF16 down"),
@@ -1043,26 +1048,7 @@ fn reint<T: cutile::DType>(t: &Tensor<u8>) -> Tensor<T> {
 
 use super::config::DecisionConfig;
 use super::quant_emu;
-use super::weights::{ArithMode, DecisionWeights, Embed, Linear, QuantFormat};
-
-impl From<ArithMode> for Arith {
-    fn from(m: ArithMode) -> Self {
-        match m {
-            ArithMode::DequantF16 => Arith::DequantF16,
-            ArithMode::Emulated => Arith::Emulated,
-            ArithMode::Native => Arith::Native,
-        }
-    }
-}
-
-/// The activation quantization of a checkpoint format.
-pub fn act_of(f: &QuantFormat) -> ActQuant {
-    match *f {
-        QuantFormat::Nvfp4 { input_scale, .. } => ActQuant::Nvfp4 { input_scale },
-        QuantFormat::Fp8 { input_scale, .. } => ActQuant::Fp8 { input_scale },
-        QuantFormat::Bf16 => ActQuant::None,
-    }
-}
+use super::weights::{DecisionWeights, Embed, Linear, LinearWeights};
 
 /// Engine dimensions of a checkpoint config.
 pub fn dims_of(cfg: &DecisionConfig) -> Result<Dims> {
@@ -1097,27 +1083,22 @@ pub fn rope_of(cfg: &DecisionConfig) -> Result<RopeParams> {
 
 fn linear_ref(l: &Linear) -> LinearRef {
     use super::weights::NativeLinear;
-    let native = l.native.as_ref().map(|nl| {
-        let wscale = l
-            .parts
-            .iter()
-            .map(|p| match p.format {
-                QuantFormat::Nvfp4 { weight_scale_2, .. } => weight_scale_2,
-                QuantFormat::Fp8 { weight_scale, .. } => weight_scale,
-                QuantFormat::Bf16 => f32::NAN,
+    let data = match &l.weights {
+        LinearWeights::F16(w) => LinearData::F16(dptr(w)),
+        LinearWeights::Native(nl) => {
+            // BF16 parts never reach native mode (the loader rejects them).
+            let wscale = l.parts.iter().map(|p| p.format.weight_scale().unwrap_or(f32::NAN)).collect();
+            LinearData::Native(match nl {
+                NativeLinear::Nvfp4 { codes, scales } => NativeRef { fp4: true, codes: dptr(codes), scales: dptr(scales), wscale },
+                NativeLinear::Fp8 { codes } => NativeRef { fp4: false, codes: dptr(codes), scales: 0, wscale },
             })
-            .collect();
-        match nl {
-            NativeLinear::Nvfp4 { codes, scales } => NativeRef { fp4: true, codes: dptr(codes), scales: dptr(scales), wscale },
-            NativeLinear::Fp8 { codes } => NativeRef { fp4: false, codes: dptr(codes), scales: 0, wscale },
         }
-    });
+    };
     LinearRef {
-        ptr: l.w.as_ref().map_or(0, |w| dptr(w)),
+        data,
         n: l.n,
         k: l.k,
-        parts: l.parts.iter().map(|p| PartRef { name: p.name, rows: p.rows.clone(), act: act_of(&p.format) }).collect(),
-        native,
+        parts: l.parts.iter().map(|p| PartRef { name: p.name, rows: p.rows.clone(), act: p.format.act() }).collect(),
     }
 }
 
@@ -1153,22 +1134,17 @@ pub struct EmuQuant;
 
 impl ActQuantizer for EmuQuant {
     fn fake_quant(&self, ctx: &ExecutionContext, out: &Tensor<f16>, x: &Tensor<f16>, act: ActQuant) -> Result<()> {
-        let q = match act {
-            ActQuant::None => bail!("fake_quant called for a BF16 part"),
-            ActQuant::Nvfp4 { input_scale } => quant_emu::ActQuant::Nvfp4 { input_scale },
-            ActQuant::Fp8 { input_scale } => quant_emu::ActQuant::Fp8 { input_scale },
-        };
         let rows = x.shape()[0] as usize;
-        quant_emu::fake_quant(ctx, q, x, out, rows)
+        quant_emu::fake_quant(ctx, act, x, out, rows)
     }
 }
 
 impl Engine {
     /// The engine over loaded weights, in the weights' arithmetic mode.
     pub fn for_weights(stream: &Arc<Stream>, w: &Arc<DecisionWeights>, max_seq: usize, chunks: Chunks, prealloc: bool) -> Result<Self> {
-        let mode: Arith = w.mode.into();
+        let mode = w.mode;
         let cfg = EngineConfig { max_seq, chunks, mode, prealloc, native_fuse: native_fuse_from_env() };
-        let quant: Option<Box<dyn ActQuantizer>> = if mode == Arith::Emulated { Some(Box::new(EmuQuant)) } else { None };
+        let quant: Option<Box<dyn ActQuantizer>> = if mode == ArithMode::Emulated { Some(Box::new(EmuQuant)) } else { None };
         Self::new(stream, weights_ref(w)?, &rope_of(&w.cfg)?, quant, cfg)
     }
 }

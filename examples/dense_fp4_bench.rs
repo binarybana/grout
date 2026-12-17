@@ -128,10 +128,10 @@ fn main() -> Result<()> {
         let wsc: Vec<u8> = (0..n * k / 16).map(|_| 0x28 + (r.next() % 40) as u8).collect();
         let wpb = up(&s, wp, &[n * k / 2])?;
         let wsb = up(&s, wsc, &[n * k / 16])?;
-        let w4 = Nvfp4Weight { codes: as_t::<f4e2m1fnx2>(&s, &wpb, n, k / 2), scales: as_t::<f8e4m3fn>(&s, &wsb, n, k / 16), weight_scale_2: 0.01, n, k };
+        let w4 = Nvfp4Weight { codes: as_t::<f4e2m1fnx2>(&s, &wpb, n, k / 2), scales: as_t::<f8e4m3fn>(&s, &wsb, n, k / 16), n, k };
         let w8c: Vec<u8> = (0..n * k).map(|_| (r.next() as u8) & 0x77).collect();
         let w8b = up(&s, w8c, &[n * k])?;
-        let w8 = Fp8Weight { codes: as_t::<f8e4m3fn>(&s, &w8b, n, k), weight_scale: 0.01, n, k };
+        let w8 = Fp8Weight { codes: as_t::<f8e4m3fn>(&s, &w8b, n, k), n, k };
         let w16 = up(&s, (0..n * k).map(|i| f16::from_f32(((i * 7919) % 255) as f32 / 255.0 - 0.5)).collect::<Vec<_>>(), &[n * k])?;
         let c = chunk.min(*rows_list.iter().max().unwrap());
         let x16 = up(&s, (0..c * k).map(|i| f16::from_f32(((i * 104729) % 1023) as f32 / 512.0 - 1.0)).collect::<Vec<_>>(), &[c, k])?;

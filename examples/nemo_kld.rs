@@ -17,15 +17,13 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use grout::nemotron_decision::engine::Engine;
 use grout::nemotron_decision::memplan::Chunks;
-use grout::nemotron_decision::readout::{self, RefDump, compare_read};
+use grout::nemotron_decision::eval::{self, RefDump, compare_read};
 use grout::nemotron_decision::weights::{self, ArithMode, LoadOptions};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const REF_ROOT: &str = "/home/jason/src/hf_models/nemotron_decision_ref";
-
 fn main() -> Result<()> {
-    let mut model = PathBuf::from("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4");
+    let mut model = eval::model_dir();
     let mut mode = ArithMode::DequantF16;
     let mut refdir: Option<PathBuf> = None;
     let mut prepared = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/nemotron_decision/prepared"));
@@ -50,7 +48,7 @@ fn main() -> Result<()> {
             }
             "--ref" => {
                 let v = val()?;
-                refdir = Some(if v.contains('/') { PathBuf::from(v) } else { PathBuf::from(REF_ROOT).join(v) });
+                refdir = Some(if v.contains('/') { PathBuf::from(v) } else { eval::ref_dir().join(v) });
             }
             "--prepared-dir" => prepared = PathBuf::from(val()?),
             "--cases" => cases = Some(val()?.split(',').map(String::from).collect()),
@@ -67,7 +65,7 @@ fn main() -> Result<()> {
             o => bail!("unknown argument {o}"),
         }
     }
-    let refdir = refdir.unwrap_or_else(|| PathBuf::from(REF_ROOT).join("bf16"));
+    let refdir = refdir.unwrap_or_else(|| eval::ref_dir().join("bf16"));
     // Cases: those with a prepared file and a dump.
     let mut names: Vec<String> = match cases {
         Some(c) => c,
@@ -82,7 +80,7 @@ fn main() -> Result<()> {
             v
         }
     };
-    names.retain(|n| readout::prepared_path(&prepared, n).is_some());
+    names.retain(|n| eval::prepared_path(&prepared, n).is_some());
     eprintln!("{} cases, ref {}, mode {mode:?}, chunks {chunks:?}", names.len(), refdir.display());
 
     grout::model::enable_jit_disk_cache();
@@ -100,7 +98,7 @@ fn main() -> Result<()> {
     let (mut kls, mut max_dp, mut agree, mut nq) = (Vec::new(), 0f64, 0usize, 0usize);
     let mut rows_json = Vec::new();
     for name in &names {
-        let case = readout::load_prepared(&readout::prepared_path(&prepared, name).unwrap())?;
+        let case = eval::load_prepared(&eval::prepared_path(&prepared, name).unwrap())?;
         for (ri, r) in case.reads.iter().enumerate() {
             if r.ids.len() > max_len || r.ids.len() > max_seq {
                 continue;

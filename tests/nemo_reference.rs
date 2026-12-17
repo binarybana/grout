@@ -1,5 +1,6 @@
 //! Gates 1a / 1b of the Nemotron-Decision engine against the P0 reference
-//! dumps (needs the NVFP4 checkpoint and `/home/jason/src/hf_models/nemotron_decision_ref`;
+//! dumps (needs the NVFP4 checkpoint and the dumps, `GROUT_NEMO_MODEL` / `GROUT_NEMO_REF`, default
+//! `../hf_models/nemotron_decision_{8b_nvfp4,ref}`;
 //! tolerances from `testdata/nemotron_decision/quant_tolerances.json`, REFERENCE_QUANT.md §5/§6).
 //!
 //! - `gate1a_projections`: every projection of layers 0 (FP8) and 20 (NVFP4) on the oracle's
@@ -23,17 +24,17 @@ use cutile::cuda_async::device_operation::DeviceOp;
 use cutile::cuda_core::{Context, Stream};
 use grout::nemotron_decision::engine::Engine;
 use grout::nemotron_decision::memplan::Chunks;
-use grout::nemotron_decision::readout::{self, ReadCompare, RefDump, compare_read, err_rows};
+use grout::nemotron_decision::eval::{self, ReadCompare, RefDump, compare_read, err_rows};
 use grout::nemotron_decision::weights::{self, ArithMode, DecisionWeights, LoadOptions};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 fn model_dir() -> PathBuf {
-    PathBuf::from(std::env::var("GROUT_NEMO_MODEL").unwrap_or("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4".into()))
+    eval::model_dir()
 }
 
 fn ref_root() -> PathBuf {
-    PathBuf::from(std::env::var("GROUT_NEMO_REF").unwrap_or("/home/jason/src/hf_models/nemotron_decision_ref".into()))
+    eval::ref_dir()
 }
 
 fn prepared_dir() -> PathBuf {
@@ -80,8 +81,8 @@ fn run_set(m: &Model, sub: &str, chunks: Chunks, layers: bool) -> Result<Vec<(St
     let head = |id: u32| -> Result<Vec<f32>> { Ok(m.w.lm_head.row_f32(id as usize)) };
     let mut out = Vec::new();
     for name in names {
-        let Some(pp) = readout::prepared_path(&prepared_dir(), &name) else { continue };
-        let case = readout::load_prepared(&pp)?;
+        let Some(pp) = eval::prepared_path(&prepared_dir(), &name) else { continue };
+        let case = eval::load_prepared(&pp)?;
         for (ri, r) in case.reads.iter().enumerate() {
             if r.ids.len() > max_len() || r.has_mask || !r.positions_are_iota() {
                 continue;
@@ -304,7 +305,7 @@ fn gate1b_bf16() -> Result<()> {
             let mut kls = Vec::new();
             for (a, b) in rs.iter().zip(&rs2) {
                 for (p, q) in a.2.probs.iter().zip(&b.2.probs) {
-                    kls.push(readout::kl(&p.got, &q.got).max(0.0));
+                    kls.push(eval::kl(&p.got, &q.got).max(0.0));
                 }
             }
             let mean = kls.iter().sum::<f64>() / kls.len().max(1) as f64;

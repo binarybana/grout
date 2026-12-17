@@ -26,6 +26,8 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order", "float_roundtrip"] }
 tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
 tokenizers = "0.20.4"
+# Gzip'd fixtures (nemotron_decision::eval); already in the tree via image -> png.
+flate2 = "1"
 
 cudarc = { version = "0.19.2", default-features = false, features = ["std", "cublas", "dynamic-loading", "cuda-13010"] }
 
@@ -39,10 +41,6 @@ tokio-stream = "0.1.19"
 ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
 sha2 = { version = "0.10", optional = true }
 indicatif = { version = "0.17", optional = true }
-
-[dev-dependencies]
-# tests/nemo_prompt.rs reads gzip'd golden prepared reads (already in Cargo.lock via png).
-flate2 = "1"
 
 [features]
 default = ["download", "oxide-kernels"]

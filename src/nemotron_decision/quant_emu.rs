@@ -124,12 +124,53 @@ pub mod nemo_quant_emu_kernels {
 
 pub use nemo_quant_emu_kernels::{nemo_fake_quant_fp8, nemo_fake_quant_nvfp4};
 
-/// One projection input's activation quantization (static scales from the
-/// checkpoint). `None` at the call site = BF16 module, no emulation.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// One projection input's activation quantization (static scale from the
+/// checkpoint), shared by the loader, the engine (emulated and native modes)
+/// and the fake-quant kernels.
+///
+/// Equality compares `input_scale` bit for bit (`to_bits`): two inputs
+/// share one quantized copy only if their scales are bit-identical (no
+/// `0.0 == -0.0` / NaN surprises).
+#[derive(Clone, Copy, Debug)]
 pub enum ActQuant {
+    /// BF16 module: no activation quantization.
+    None,
+    /// NVFP4 W4A4: block-16 e4m3 scales under the static global `input_scale`.
     Nvfp4 { input_scale: f32 },
+    /// FP8 W8A8 per-tensor e4m3 with the static `input_scale`.
     Fp8 { input_scale: f32 },
+}
+
+impl PartialEq for ActQuant {
+    fn eq(&self, o: &Self) -> bool {
+        match (self, o) {
+            (ActQuant::None, ActQuant::None) => true,
+            (ActQuant::Nvfp4 { input_scale: a }, ActQuant::Nvfp4 { input_scale: b }) => a.to_bits() == b.to_bits(),
+            (ActQuant::Fp8 { input_scale: a }, ActQuant::Fp8 { input_scale: b }) => a.to_bits() == b.to_bits(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ActQuant {}
+
+impl ActQuant {
+    /// The static input scale (`None` for BF16).
+    pub fn input_scale(&self) -> Option<f32> {
+        match *self {
+            ActQuant::None => None,
+            ActQuant::Nvfp4 { input_scale } | ActQuant::Fp8 { input_scale } => Some(input_scale),
+        }
+    }
+
+    /// Checks that a quantized input has a usable scale (finite and > 0;
+    /// a zero scale divides by zero in the quantizers).
+    pub fn validate(&self) -> Result<()> {
+        if let Some(s) = self.input_scale() {
+            ensure!(s.is_finite() && s > 0.0, "input_scale {s} must be finite and positive ({self:?})");
+        }
+        Ok(())
+    }
 }
 
 /// Row tile of the fake-quant kernels: rows are processed in multiples of
@@ -155,11 +196,13 @@ pub fn fake_quant(ctx: &ExecutionContext, q: ActQuant, x: &Tensor<f16>, out: &Te
         x.device_pointer().cu_deviceptr() != out.device_pointer().cu_deviceptr(),
         "fake_quant: in-place is not supported (out must differ from x)"
     );
+    q.validate()?;
     if rows == 0 {
         return Ok(());
     }
     let grid = (rows.div_ceil(EMU_BR) as u32, (k / EMU_BK) as u32, 1);
     match q {
+        ActQuant::None => anyhow::bail!("fake_quant: called for a BF16 (unquantized) input"),
         ActQuant::Nvfp4 { input_scale } => unsafe {
             nemo_fake_quant_nvfp4(out, x, input_scale, 6.0f32 * input_scale)
                 .generics(vec![EMU_BR.to_string(), EMU_BK.to_string(), (EMU_BK / 16).to_string()])

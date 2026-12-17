@@ -387,22 +387,22 @@ fn dims2<T: cutile::DType>(t: &Tensor<T>) -> Result<(usize, usize)> {
     Ok((s[0] as usize, s[1] as usize))
 }
 
-/// An NVFP4 weight in the checkpoint layout with its global scale.
+/// An NVFP4 weight in the checkpoint layout. The per-tensor scale
+/// (`weight_scale_2`) is not stored here: the caller folds it into the GEMM's
+/// `alpha` (`input_scale * weight_scale_2`).
 pub struct Nvfp4Weight {
     /// `[N, K/2]` packed E2M1 codes.
     pub codes: Tensor<f4e2m1fnx2>,
     /// `[N, K/16]` e4m3 block scales.
     pub scales: Tensor<f8e4m3fn>,
-    /// The second-level (per-tensor) weight scale.
-    pub weight_scale_2: f32,
     pub n: usize,
     pub k: usize,
 }
 
-/// An FP8 per-tensor weight `[N, K]` e4m3 with its scale.
+/// An FP8 per-tensor weight `[N, K]` e4m3. Its `weight_scale` goes into the
+/// GEMM's `alpha` (`input_scale * weight_scale`).
 pub struct Fp8Weight {
     pub codes: Tensor<f8e4m3fn>,
-    pub weight_scale: f32,
     pub n: usize,
     pub k: usize,
 }

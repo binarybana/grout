@@ -22,7 +22,7 @@ use cutile::cuda_core::{Context, Stream};
 use cutile::tensor::Tensor;
 use cutile::tile_kernel::TileKernel;
 use grout::nemotron_decision::engine::{
-    ActQuant, ActQuantizer, Arith, EmbedRef, Engine, EngineConfig, LayerRef, LinearRef, PartRef, WeightsRef,
+    ActQuant, ActQuantizer, ArithMode, EmbedRef, Engine, EngineConfig, LayerRef, LinearData, LinearRef, PartRef, WeightsRef,
 };
 use grout::nemotron_decision::memplan::{Chunks, Dims};
 use grout::nemotron_decision::readout::{ReadoutQuestion, readout};
@@ -192,7 +192,7 @@ fn upload(s: &Arc<Stream>, m: &Synth) -> Result<WeightsRef> {
         let t = up(s, h.w.iter().map(|&v| f16::from_f64(v)).collect::<Vec<f16>>())?;
         let p = t.device_pointer().cu_deviceptr();
         keep.push(t);
-        Ok(LinearRef { ptr: p, n: h.n, k: h.k, parts: h.parts.clone(), native: None })
+        Ok(LinearRef { data: LinearData::F16(p), n: h.n, k: h.k, parts: h.parts.clone() })
     };
     let mut layers = Vec::new();
     for l in &m.layers {
@@ -340,10 +340,10 @@ fn ids_for(t: usize) -> Vec<u32> {
     ids
 }
 
-fn engine(s: &Arc<Stream>, m: &Synth, mode: Arith, chunks: Chunks) -> Result<Engine> {
+fn engine(s: &Arc<Stream>, m: &Synth, mode: ArithMode, chunks: Chunks) -> Result<Engine> {
     let w = upload(s, m)?;
     let cfg = EngineConfig { max_seq: 256, chunks, mode, prealloc: false, native_fuse: true };
-    let q: Option<Box<dyn ActQuantizer>> = if mode == Arith::Emulated { Some(Box::new(ScaleQuant)) } else { None };
+    let q: Option<Box<dyn ActQuantizer>> = if mode == ArithMode::Emulated { Some(Box::new(ScaleQuant)) } else { None };
     Engine::new(s, w, &RopeParams::default(), q, cfg)
 }
 
@@ -351,8 +351,8 @@ fn engine(s: &Arc<Stream>, m: &Synth, mode: Arith, chunks: Chunks) -> Result<Eng
 fn engine_matches_host_dequant() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let m = synth(false);
-    let mut e = engine(&s, &m, Arith::DequantF16, Chunks { qkv: 48, mlp: 32 })?;
-    let mut e_whole = engine(&s, &m, Arith::DequantF16, Chunks { qkv: 8192, mlp: 4096 })?;
+    let mut e = engine(&s, &m, ArithMode::DequantF16, Chunks { qkv: 48, mlp: 32 })?;
+    let mut e_whole = engine(&s, &m, ArithMode::DequantF16, Chunks { qkv: 8192, mlp: 4096 })?;
     for t in [1usize, 63, 64, 65, 200] {
         let ids = ids_for(t);
         let all: Vec<usize> = (0..t).collect();
@@ -375,7 +375,7 @@ fn engine_matches_host_dequant() -> Result<()> {
 fn engine_emulated_unequal_scales() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let m = synth(true);
-    let mut e = engine(&s, &m, Arith::Emulated, Chunks { qkv: 48, mlp: 32 })?;
+    let mut e = engine(&s, &m, ArithMode::Emulated, Chunks { qkv: 48, mlp: 32 })?;
     for t in [65usize, 130] {
         let ids = ids_for(t);
         let all: Vec<usize> = (0..t).collect();
@@ -399,7 +399,7 @@ fn engine_emulated_unequal_scales() -> Result<()> {
 fn readout_matches_host() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let m = synth(false);
-    let mut e = engine(&s, &m, Arith::DequantF16, Chunks { qkv: 64, mlp: 64 })?;
+    let mut e = engine(&s, &m, ArithMode::DequantF16, Chunks { qkv: 64, mlp: 64 })?;
     let t = 77;
     let mut ids = ids_for(t);
     ids[40] = 100;
@@ -439,7 +439,7 @@ fn readout_matches_host() -> Result<()> {
 fn cancel_between_layers() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let m = synth(false);
-    let mut e = engine(&s, &m, Arith::DequantF16, Chunks { qkv: 64, mlp: 64 })?;
+    let mut e = engine(&s, &m, ArithMode::DequantF16, Chunks { qkv: 64, mlp: 64 })?;
     let ids = ids_for(100);
     // Cancelled before the first layer.
     let r = e.forward_cancellable(&ids, None, &|| true);

@@ -254,12 +254,13 @@ use grout::nemotron_decision::engine::Engine;
 use grout::nemotron_decision::memplan::Chunks;
 use grout::nemotron_decision::packed::PackedBatch;
 use grout::nemotron_decision::prompt::PreparedRead;
-use grout::nemotron_decision::readout::{self, RefDump, err_rows};
+use grout::nemotron_decision::eval::{self, RefDump, err_rows};
+use grout::nemotron_decision::readout;
 use grout::nemotron_decision::weights::{self, ArithMode, DecisionWeights, LoadOptions};
 use std::path::PathBuf;
 
 fn ref_root() -> PathBuf {
-    PathBuf::from(std::env::var("GROUT_NEMO_REF").unwrap_or("/home/jason/src/hf_models/nemotron_decision_ref".into()))
+    eval::ref_dir()
 }
 
 fn td(sub: &str) -> PathBuf {
@@ -283,8 +284,8 @@ const PACKED_CASES: &[(&str, &str)] = &[
 ];
 
 fn load_read(dir: &str, name: &str) -> Result<PreparedRead> {
-    let p = readout::prepared_path(&td(dir), name).ok_or_else(|| anyhow::anyhow!("{name}: no prepared file"))?;
-    let v = readout::read_json(&p)?;
+    let p = eval::prepared_path(&td(dir), name).ok_or_else(|| anyhow::anyhow!("{name}: no prepared file"))?;
+    let v = eval::read_json(&p)?;
     let reads = v["reads"].as_array().unwrap();
     assert_eq!(reads.len(), 1, "{name}: one shared read expected");
     Ok(serde_json::from_value(reads[0].clone())?)
@@ -299,7 +300,7 @@ struct Model {
 fn load_model(mode: ArithMode) -> Result<Model> {
     grout::model::enable_jit_disk_cache();
     let s = Context::new(0)?.new_stream()?;
-    let dir = PathBuf::from(std::env::var("GROUT_NEMO_MODEL").unwrap_or("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4".into()));
+    let dir = eval::model_dir();
     let w = Arc::new(weights::load_with(&dir, &s, &LoadOptions { mode, ..Default::default() })?);
     let final_w = api::copy_device_to_host_vec(&w.final_norm).sync_on(&s).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     Ok(Model { s, w, final_w })
@@ -362,8 +363,8 @@ fn run_packed_set(m: &Model, sub: &str, layers: bool) -> Result<(Vec<QRes>, Vec<
 }
 
 fn summarize(label: &str, qs: &[QRes]) -> (f64, f64, f64) {
-    let mut kls: Vec<f64> = qs.iter().map(|q| readout::kl(&q.want, &q.got).max(0.0)).collect();
-    let top = qs.iter().filter(|q| readout::argmax(&q.want) == readout::argmax(&q.got)).count() as f64 / qs.len().max(1) as f64;
+    let mut kls: Vec<f64> = qs.iter().map(|q| eval::kl(&q.want, &q.got).max(0.0)).collect();
+    let top = qs.iter().filter(|q| eval::argmax(&q.want) == eval::argmax(&q.got)).count() as f64 / qs.len().max(1) as f64;
     let mdp = qs.iter().flat_map(|q| q.got.iter().zip(&q.want).map(|(a, b)| (a - b).abs() as f64)).fold(0.0, f64::max);
     kls.sort_by(f64::total_cmp);
     let mean = kls.iter().sum::<f64>() / kls.len().max(1) as f64;
@@ -409,12 +410,12 @@ fn gate5_packed_vs_oracle() -> Result<()> {
     for q in &qs {
         let dl = q.got_logits.iter().zip(&q.want_logits).map(|(a, b)| (a - b).abs() as f64).fold(0.0, f64::max);
         let dp = q.got.iter().zip(&q.want).map(|(a, b)| (a - b).abs() as f64).fold(0.0, f64::max);
-        let kl = readout::kl(&q.want, &q.got);
+        let kl = eval::kl(&q.want, &q.got);
         wlg = wlg.max(dl);
         let mut w = q.want.clone();
         w.sort_by(|a, b| b.total_cmp(a));
         let margin = (w[0] - w[1]) as f64;
-        let top_ok = readout::argmax(&q.want) == readout::argmax(&q.got) || margin <= 0.02;
+        let top_ok = eval::argmax(&q.want) == eval::argmax(&q.got) || margin <= 0.02;
         if dl > lg_tol || dp > p_tol || kl > kl_tol || !top_ok {
             fails.push(format!("{}: dlogit {dl:.3e} dp {dp:.3e} KL {kl:.3e} top1_ok {top_ok}", q.name));
         }
@@ -430,9 +431,9 @@ fn gate5_packed_vs_oracle() -> Result<()> {
     // Quality bar relative to the oracle's own drift on the same packed set (as gate 1b):
     // KL mean within 1.5x of the dequant oracle vs BF16, top-1 at most 2 points lower.
     assert_eq!(qs.len(), qb.len());
-    let okl: Vec<f64> = qs.iter().zip(&qb).map(|(o, b)| readout::kl(&b.want, &o.want).max(0.0)).collect();
+    let okl: Vec<f64> = qs.iter().zip(&qb).map(|(o, b)| eval::kl(&b.want, &o.want).max(0.0)).collect();
     let okl_mean = okl.iter().sum::<f64>() / okl.len().max(1) as f64;
-    let otop = qs.iter().zip(&qb).filter(|(o, b)| readout::argmax(&o.want) == readout::argmax(&b.want)).count() as f64 / qs.len() as f64;
+    let otop = qs.iter().zip(&qb).filter(|(o, b)| eval::argmax(&o.want) == eval::argmax(&b.want)).count() as f64 / qs.len() as f64;
     println!("oracle drift (dequant_f16_packed vs bf16_packed): KL mean {okl_mean:.3e} top-1 {:.2}%", otop * 100.0);
     assert!(kl_mean <= 1.5 * okl_mean && top >= otop - 0.02, "packed quality vs BF16: KL mean {kl_mean:.3e} top-1 {top:.3}");
     Ok(())

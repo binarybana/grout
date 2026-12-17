@@ -18,6 +18,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use grout::nemotron_decision::engine::Engine;
 use grout::nemotron_decision::memplan::{self, Chunks, GIB};
 use grout::nemotron_decision::prompt::PreparedRead;
+use grout::nemotron_decision::eval;
 use grout::nemotron_decision::readout::{self, ReadoutQuestion, readout};
 use grout::nemotron_decision::weights::{self, ArithMode, LoadOptions};
 use std::path::PathBuf;
@@ -39,7 +40,7 @@ struct Args {
 
 fn parse() -> Result<Args> {
     let mut a = Args {
-        model: PathBuf::from("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4"),
+        model: eval::model_dir(),
         mode: ArithMode::DequantF16,
         max_seq: 131072,
         chunks: Chunks::from_env(),
@@ -110,14 +111,14 @@ fn main() -> Result<()> {
     let mut peak_used = used_gib();
 
     if let Some(p) = &a.prepared {
-        let case = readout::load_prepared(p)?;
+        let case = eval::load_prepared(p)?;
         for (ri, r) in case.reads.iter().enumerate() {
             if a.read.is_some_and(|x| x != ri) {
                 continue;
             }
             if r.has_mask || !r.positions_are_iota() {
                 // Packed layout (P5): one block-masked forward with explicit positions.
-                let v = readout::read_json(p)?;
+                let v = eval::read_json(p)?;
                 let pr: PreparedRead = serde_json::from_value(v["reads"][ri].clone())?;
                 let t1 = Instant::now();
                 let logits = eng.run_prepared(&pr, &final_w, &head, &|| false)?;
@@ -203,7 +204,7 @@ fn main() -> Result<()> {
             used_gib()
         );
         if memplan::memlog_enabled() {
-            print!("{}", memplan::plan_table(&eng.dims, len, a.chunks, a.mode != ArithMode::DequantF16, a.max_seq));
+            print!("{}", memplan::plan_table(&eng.dims, len, a.chunks, a.mode, eng.fused_swiglu(), a.max_seq));
         }
     }
     println!("peak device used (sampled after reads) {peak_used:.2} GiB; load peak {:.2} GiB", (w.stats.device_total - w.stats.free_peak) as f64 / GIB);
