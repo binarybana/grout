@@ -148,8 +148,8 @@ Every error is `{"error": {"message": str, "type": str, "param": str|null, "code
 | 404 | `NotFoundError` | unknown `model` |
 | 413 | `PayloadTooLargeError` | body > `max_body_bytes` |
 | 429 | `TooManyRequestsError` | admission refused: `max_active_requests`, `max_pending_reads` or `max_pending_tokens` full; `Retry-After: 1` |
-| 503 | `ServiceUnavailableError` | queue timeout (first read did not start within `queue_timeout`), worker down / shutting down; `Retry-After: 1` |
-| 504 | `GatewayTimeoutError` | `request_timeout` passed (checked between reads and, for reads >= 16K tokens, between layers) |
+| 503 | `ServiceUnavailableError` | queue timeout (first read did not start within `queue_timeout`), worker down (message = `/health` `worker_error`) / shutting down; `Retry-After: 1` |
+| 504 | `GatewayTimeoutError` | `request_timeout` passed (from arrival: covers reading the body, waiting for a preparation thread, preparation, the queue, and the reads: checked between reads and, for reads >= 16K tokens, between layers) |
 | 500 | `InternalServerError` | the engine failed (or panicked) on a read; the request fails, the worker continues |
 
 A client that disconnects gets nothing; its request is cancelled (counted in `/health` totals `cancelled`).
@@ -162,7 +162,7 @@ A client that disconnects gets nothing; its request is cancelled (counted in `/h
 | questions per request | `--max-questions` / `GROUT_DECISION_MAX_QUESTIONS` | 512 (checkpoint max; a lower value is enforced before preparation with upstream's text) | 400 |
 | options per question | checkpoint `labels` | 256 | upstream (400) |
 | single-token labels | checkpoint tokenizer | all labels are single tokens | upstream (400) |
-| tokens per read | `--max-seq` / `GROUT_DECISION_MAX_SEQ` | 32768 (clamped to the executor's max_seq and the checkpoint's 131072) | 400 `"<question>: <T> tokens exceed max_input_tokens=<N> of this server; input is not truncated"` |
+| tokens per read | `--max-seq` / `GROUT_DECISION_MAX_SEQ` | 32768 (clamped to the checkpoint's 131072 before the engine arena is sized) | 400 `"<question>: <T> tokens exceed max_input_tokens=<N> of this server; input is not truncated"` |
 | prepared tokens per request (Σ read lengths) | `--max-request-tokens` / `GROUT_DECISION_MAX_REQUEST_TOKENS` | 1048576 | 400 |
 | attention cost per request (Σ read length², tokens²) | `--max-request-attention` / `GROUT_DECISION_MAX_REQUEST_ATTENTION` | 34359738368 (= 2 · 131072², about two full-length reads, ~110 s MVP) | 400 |
 | request deadline (from arrival) | `--request-timeout-s` / `GROUT_DECISION_REQUEST_TIMEOUT_S` | 600 s | 504 |

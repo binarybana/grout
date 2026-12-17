@@ -274,3 +274,21 @@ Open items:
 - Python scripts hard-code /home/jason paths: strip before pushing to the public fork.
 - Later (plan): FP8/FP4 attention for long reads (128K = 55 s, ~83% attention); fuse quantizers into RMSNorm/attn-out;
   FP8 gate_up tile tuning; offer dense_fp4 to Qwen4/Inkling prefill; move fmha_noncausal_bench into benchmarks/.
+
+## Review round: server operations (agent S, 2026-12-17)
+
+REVIEW_NEMOTRON_DECISION.md items 1.2, 1.3, 1.4, 1.8, 3.1, 3.2, 3.4 (http/engine_exec parts):
+- `CancelToken` is one `AtomicU8` (started bit + outcome none/done/cancelled/queue/deadline); start, queue timeout,
+  deadline, completion and disconnect are each one CAS, so the handler's answer and the worker's totals always
+  agree (also for the request deadline vs the last read's completion, not only the queue timeout).
+- `request_timeout` covers the body read, the prepare-permit wait and the preparation (504); the body reader
+  counts bytes itself (413 for declared and chunked bodies, no error-string sniffing).
+- Worker death: a guard marks the worker dead on any exit, `worker_error` holds the panic, queued requests fail
+  503 at once; `/health` 503.
+- Shutdown: SIGINT or SIGTERM; after axum drains, `Scheduler::shutdown_and_join` waits for the worker so the
+  engine (CUDA context) drops on its thread before exit. CLI timeouts validated; `--max-seq` clamped to the
+  checkpoint maximum before the arena is sized.
+- Prewarm reads are built by the checkpoint's Preparer (real template / labels / readout token); packed
+  (`state_sees_no_questions`) prewarm for the odd/2/4/8/16 classes: first packed request per class 390-470 ms ->
+  25 ms; worker ready 5.0-5.7 s -> 6.8-6.9 s (A/B with interleaved runs, warm JIT disk cache, loaded host).
+  `GROUT_DECISION_PREWARM_PACKED=` (empty) turns it off.

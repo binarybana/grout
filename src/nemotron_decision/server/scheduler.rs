@@ -53,46 +53,96 @@ pub enum CancelReason {
     QueueTimeout,
 }
 
-const R_NONE: u8 = 0;
-const R_CANCELLED: u8 = 1;
-const R_QUEUE: u8 = 2;
+// The token's whole state is one `AtomicU8`: a "first read started" bit plus the request's outcome. Every
+// transition is a single compare-and-swap, so the handler (queue timeout, request deadline, disconnect) and the
+// worker (start, completion) can never both win: whoever settles the outcome first decides what the client sees
+// and what the totals count.
+const STARTED: u8 = 0x80;
+const OUTCOME: u8 = 0x7f;
+const O_NONE: u8 = 0;
+const O_DONE: u8 = 1;
+const O_CANCELLED: u8 = 2;
+const O_QUEUE: u8 = 3;
+const O_DEADLINE: u8 = 4;
 
-/// Shared cancellation state plus the request deadline. Cheap to check (one atomic load + one clock read). Also
-/// carries the "first read started" flag the handler needs to tell a queue timeout from a running request.
+/// Shared cancellation state plus the request deadline. Cheap to check (one atomic load + one clock read).
+///
+/// State machine (one atomic byte): `pending -> started` ([`CancelToken::try_start`], worker, first read only);
+/// outcome `none -> done` ([`CancelToken::complete`], worker, after the last read), `none -> cancelled`
+/// ([`CancelToken::cancel`], disconnect / shutdown), `none -> queue timeout` ([`CancelToken::cancel_queued`],
+/// only while not started), `none -> deadline` ([`CancelToken::expire`], handler at the request deadline). Outcomes
+/// are final.
 #[derive(Clone, Debug)]
 pub struct CancelToken {
-    reason: Arc<AtomicU8>,
-    started: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
     deadline: Option<Instant>,
 }
 
 impl CancelToken {
     pub fn new(deadline: Option<Instant>) -> Self {
-        Self { reason: Arc::new(AtomicU8::new(R_NONE)), started: Arc::new(AtomicBool::new(false)), deadline }
+        Self { state: Arc::new(AtomicU8::new(O_NONE)), deadline }
     }
 
-    /// Client gone / shutdown.
+    /// Applies `f` to the state atomically; returns `Ok(new)` or `Err(current)` when `f` refuses.
+    fn update(&self, f: impl Fn(u8) -> Option<u8>) -> Result<u8, u8> {
+        self.state.try_update(Ordering::AcqRel, Ordering::Acquire, &f).map(|old| f(old).unwrap_or(old))
+    }
+
+    fn settle(&self, outcome: u8) -> Result<u8, u8> {
+        self.update(|s| (s & OUTCOME == O_NONE).then_some(s | outcome))
+    }
+
+    /// Client gone / shutdown. No effect once the outcome is settled.
     pub fn cancel(&self) {
-        let _ = self.reason.compare_exchange(R_NONE, R_CANCELLED, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.settle(O_CANCELLED);
     }
 
-    /// Queue timeout from the handler: cancels the request if its first read has not started. Returns whether it
-    /// did. (A worker that starts the read at the same instant sees the reason at its next check and ends the
-    /// request as a queue timeout too, so both sides agree.)
+    /// Queue timeout from the handler: settles the request as a queue timeout if its first read has not started.
+    /// Returns whether the request is (now or already) a queue timeout; `false` means the worker started it first
+    /// and the handler keeps waiting for the reply.
     pub fn cancel_queued(&self) -> bool {
-        if self.started.load(Ordering::SeqCst) {
-            return false;
+        match self.update(|s| (s == O_NONE).then_some(O_QUEUE)) {
+            Ok(_) => true,
+            Err(s) => s & OUTCOME == O_QUEUE,
         }
-        self.reason.compare_exchange(R_NONE, R_QUEUE, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-            || self.reason.load(Ordering::SeqCst) == R_QUEUE
     }
 
+    /// Request deadline from the handler: settles the request as timed out unless the worker already completed
+    /// it. Returns `false` only when the request completed first (its reply is on the way).
+    pub fn expire(&self) -> bool {
+        match self.settle(O_DEADLINE) {
+            Ok(_) => true,
+            Err(s) => s & OUTCOME != O_DONE,
+        }
+    }
+
+    /// Worker, before the first read: marks the request started unless an outcome is already settled (then the
+    /// reason is returned and the read must not run).
+    pub fn try_start(&self) -> Result<(), CancelReason> {
+        match self.update(|s| (s & OUTCOME == O_NONE).then_some(s | STARTED)) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(self.reason().unwrap_or(CancelReason::Cancelled)),
+        }
+    }
+
+    /// Worker, after the last read succeeded: settles the request as done, or returns the reason it was settled
+    /// otherwise meanwhile (the handler has answered / will answer with that reason).
+    pub fn complete(&self) -> Result<(), CancelReason> {
+        match self.settle(O_DONE) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(self.reason().unwrap_or(CancelReason::Cancelled)),
+        }
+    }
+
+    /// Why the request should stop, if it should: its settled outcome, else a passed deadline (checked on the
+    /// clock, so long reads stop at the deadline even before the handler's timer fires).
     pub fn reason(&self) -> Option<CancelReason> {
-        // A passed deadline wins over a disconnect (the handler drops its guard when it answers 504).
-        match self.reason.load(Ordering::Acquire) {
-            R_QUEUE => Some(CancelReason::QueueTimeout),
+        match self.state.load(Ordering::Acquire) & OUTCOME {
+            O_QUEUE => Some(CancelReason::QueueTimeout),
+            O_DEADLINE => Some(CancelReason::Deadline),
+            O_CANCELLED => Some(CancelReason::Cancelled),
+            O_DONE => None,
             _ if self.deadline.is_some_and(|d| Instant::now() >= d) => Some(CancelReason::Deadline),
-            R_CANCELLED => Some(CancelReason::Cancelled),
             _ => None,
         }
     }
@@ -106,7 +156,7 @@ impl CancelToken {
     }
 
     pub fn started(&self) -> bool {
-        self.started.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) & STARTED != 0
     }
 }
 
@@ -240,7 +290,9 @@ struct Shared {
     queue: Mutex<Queue>,
     cv: Condvar,
     alive: AtomicBool,
+    /// Set when the worker thread died from a panic (shown in `/health` and 503 bodies).
     worker_error: Mutex<Option<String>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     next_id: AtomicU64,
 }
 
@@ -381,11 +433,12 @@ impl Scheduler {
             cv: Condvar::new(),
             alive: AtomicBool::new(false),
             worker_error: Mutex::new(None),
+            worker: Mutex::new(None),
             next_id: AtomicU64::new(1),
         });
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<usize>>();
         let sh = shared.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("decision-worker".into())
             .spawn(move || {
                 let mut exec = match make().and_then(|mut e| e.prewarm().map(|_| e)) {
@@ -395,11 +448,20 @@ impl Scheduler {
                         return;
                     }
                 };
-                sh.alive.store(true, Ordering::Release);
+                // From here on the guard marks the worker dead however the thread ends (return or unwind), so
+                // `/health` turns 503 and new / queued requests fail fast instead of waiting for their deadline.
+                let _alive = AliveGuard::new(sh.clone());
                 let _ = ready_tx.send(Ok(exec.max_seq()));
-                worker_loop(&sh, &mut exec);
-                sh.alive.store(false, Ordering::Release);
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| worker_loop(&sh, &mut exec))) {
+                    let msg = format!("the decision worker panicked: {}", panic_message(panic.as_ref()));
+                    eprintln!("grout-decision: {msg}");
+                    *sh.worker_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    // Dropping the payload may itself panic; leak it instead (the thread is ending anyway).
+                    std::mem::forget(panic);
+                }
+                // `exec` (CUDA context, device memory) drops here, on its own thread, before `join` returns.
             })?;
+        *shared.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         let max_seq = ready_rx.recv().map_err(|_| anyhow::anyhow!("decision worker exited during startup"))??;
         Ok((Self { shared }, max_seq))
     }
@@ -435,18 +497,66 @@ impl Scheduler {
         &self.shared.cfg
     }
 
-    /// Stops the worker after the read in flight; queued requests fail with `Unavailable`.
+    /// Stops the worker after the read in flight; queued requests fail with `Unavailable`. Does not wait; see
+    /// [`Scheduler::shutdown_and_join`].
     pub fn shutdown(&self) {
-        let drained: Vec<Entry> = {
-            let mut q = self.shared.queue();
-            q.shutdown = true;
-            q.runnable.drain(..).collect()
-        };
-        self.shared.cv.notify_all();
-        for e in drained {
-            finish(&self.shared, e, Err(SchedError::Unavailable("the server is shutting down".into())));
+        drain_queue(&self.shared, "the server is shutting down");
+    }
+
+    /// [`Scheduler::shutdown`], then waits for the worker thread to end: the read in flight finishes (or stops at
+    /// its next cancel check) and the executor (CUDA context, device memory) is dropped on the worker thread. Call
+    /// before the process exits so no kernel is still running during CUDA teardown. Blocking; idempotent.
+    pub fn shutdown_and_join(&self) {
+        self.shutdown();
+        let handle = self.shared.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
         }
     }
+}
+
+/// Marks the queue shut down and fails every queued request with `Unavailable(msg)`.
+fn drain_queue(shared: &Shared, msg: &str) {
+    let drained: Vec<Entry> = {
+        let mut q = shared.queue();
+        q.shutdown = true;
+        q.runnable.drain(..).collect()
+    };
+    shared.cv.notify_all();
+    for e in drained {
+        finish(shared, e, Err(SchedError::Unavailable(msg.into())));
+    }
+}
+
+/// Owned by the worker thread while it serves: on drop (normal exit or unwind) marks the worker dead, records a
+/// panic in `worker_error`, and fails whatever is still queued.
+struct AliveGuard(Arc<Shared>);
+
+impl AliveGuard {
+    fn new(shared: Arc<Shared>) -> Self {
+        shared.alive.store(true, Ordering::Release);
+        Self(shared)
+    }
+}
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.alive.store(false, Ordering::Release);
+        if std::thread::panicking() {
+            let mut err = self.0.worker_error.lock().unwrap_or_else(|e| e.into_inner());
+            err.get_or_insert_with(|| "the decision worker panicked".into());
+        }
+        let msg = self.0.worker_error.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        drain_queue(&self.0, msg.as_deref().unwrap_or("the decision worker stopped"));
+    }
+}
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_else(|| "panic".into())
 }
 
 fn finish(shared: &Shared, mut e: Entry, result: Result<(), SchedError>) {
@@ -519,17 +629,19 @@ fn worker_loop<E: ReadExecutor>(shared: &Arc<Shared>, exec: &mut E) {
         let start = Instant::now();
         if e.first_start.is_none() {
             if start > e.queue_deadline {
-                e.cancel.reason.compare_exchange(R_NONE, R_QUEUE, Ordering::SeqCst, Ordering::SeqCst).ok();
+                e.cancel.cancel_queued();
             }
-            // Claim the start before re-reading the reason (pairs with `CancelToken::cancel_queued`).
-            e.cancel.started.store(true, Ordering::SeqCst);
+            // One CAS against the handler's queue timeout / deadline / disconnect: either the read starts and the
+            // handler can no longer answer 503 queue_timeout, or the outcome is settled and the read never runs.
+            if let Err(r) = e.cancel.try_start() {
+                finish(shared, e, Err(cancel_error(r)));
+                continue;
+            }
+            e.first_start = Some(start);
         }
         if let Some(r) = e.cancel.reason() {
             finish(shared, e, Err(cancel_error(r)));
             continue;
-        }
-        if e.first_start.is_none() {
-            e.first_start = Some(start);
         }
         let read = e.reads[e.next].take().expect("read already run");
         let result = catch_unwind(AssertUnwindSafe(|| exec.run_read(&read, &e.cancel)));
@@ -538,14 +650,7 @@ fn worker_loop<E: ReadExecutor>(shared: &Arc<Shared>, exec: &mut E) {
         let checked = match result {
             Ok(Ok(logits)) => check_logits(&read, &logits).map(|()| logits),
             Ok(Err(err)) => Err(format!("{err:#}")),
-            Err(panic) => {
-                let msg = panic
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
-                    .unwrap_or_else(|| "panic".into());
-                Err(format!("executor panicked: {msg}"))
-            }
+            Err(panic) => Err(format!("executor panicked: {}", panic_message(panic.as_ref()))),
         };
         drop(read);
         e.charge.release_read(tokens);
@@ -559,7 +664,10 @@ fn worker_loop<E: ReadExecutor>(shared: &Arc<Shared>, exec: &mut E) {
                 e.logits.push(logits);
                 e.next += 1;
                 if e.next == e.reads.len() {
-                    finish(shared, e, Ok(()));
+                    // Settle "done" atomically: if the handler answered a timeout / the client left meanwhile, the
+                    // totals count that instead of a completion nobody received.
+                    let result = e.cancel.complete().map_err(cancel_error);
+                    finish(shared, e, result);
                 } else {
                     // Round-robin: back to the tail behind every other runnable request.
                     let mut q = shared.queue();

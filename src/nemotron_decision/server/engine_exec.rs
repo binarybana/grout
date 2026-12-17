@@ -4,11 +4,11 @@
 use super::scheduler::{CancelToken, ReadExecutor};
 use crate::nemotron_decision::engine::Engine;
 use crate::nemotron_decision::memplan::Chunks;
-use crate::nemotron_decision::prompt::PreparedRead;
-use crate::nemotron_decision::readout::{READOUT_TOKEN, ReadoutQuestion};
+use crate::nemotron_decision::prompt::{Layout, PreparedRead, Preparer};
 use crate::nemotron_decision::weights::{self, ArithMode, DecisionWeights, LoadOptions};
 use anyhow::{Result, anyhow, ensure};
 use cutile::cuda_async::device_operation::DeviceOp;
+use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -19,11 +19,19 @@ pub struct EngineExecConfig {
     pub model: PathBuf,
     pub max_seq: usize,
     pub mode: ArithMode,
-    /// Read lengths run once at prewarm (JIT variants + arena); `GROUT_DECISION_PREWARM=127,130,...`. The cuTile
-    /// kernels get a variant per divisibility class of the length (scalar DivHints: odd, 2, 4, 8, 16, 32, 64+);
-    /// each costs ~0.2-0.5 s on first use even with the JIT disk cache, so the default covers every class once.
-    pub prewarm_lengths: Vec<usize>,
+    /// Reads run once at prewarm (JIT variants + arena), built by [`EngineExecConfig::prewarm_reads`] from the
+    /// checkpoint's own template and label ids. Reads longer than `max_seq` are skipped.
+    pub prewarm_reads: Vec<PreparedRead>,
 }
+
+/// Default prewarm read lengths. The cuTile kernels get a variant per divisibility class of the read length
+/// (scalar DivHints: odd, 2, 4, 8, 16, 32, 64+); each costs ~0.2-0.5 s on first use even with the JIT disk cache,
+/// so the defaults cover every class once. Accuracy reads also cover the longer chunked paths (1024, 4096). Packed
+/// reads add the masked attention and row gathers; measured 2026-12-17 (RTX 5090, warm disk cache), only the odd,
+/// 2, 4, 8 and 16 classes compile new variants (~0.4-0.5 s each, first packed request 390-470 ms -> 25 ms; the 32 /
+/// 64+ classes and longer lengths cost nothing extra), so those five are prewarmed (+~2 s startup).
+const PREWARM_ACCURACY: [usize; 10] = [127, 130, 132, 136, 144, 160, 192, 256, 1024, 4096];
+const PREWARM_PACKED: [usize; 5] = [127, 130, 132, 136, 144];
 
 impl EngineExecConfig {
     pub fn parse_mode(s: &str) -> Result<ArithMode> {
@@ -35,12 +43,66 @@ impl EngineExecConfig {
         }
     }
 
-    pub fn default_prewarm(max_seq: usize) -> Vec<usize> {
-        let from_env = std::env::var("GROUT_DECISION_PREWARM").ok().map(|s| {
+    /// Prewarm lengths from `var` (comma-separated; empty = none) or `default`, limited to `2..=max_seq`.
+    fn lengths(var: &str, default: &[usize], max_seq: usize) -> Vec<usize> {
+        let from_env = std::env::var(var).ok().map(|s| {
             s.split(',').filter(|x| !x.trim().is_empty()).filter_map(|x| x.trim().parse().ok()).collect::<Vec<usize>>()
         });
-        from_env.unwrap_or_else(|| vec![127, 130, 132, 136, 144, 160, 192, 256, 1024, 4096]).into_iter().filter(|&n| n >= 2 && n <= max_seq).collect()
+        from_env.unwrap_or_else(|| default.to_vec()).into_iter().filter(|&n| n >= 2 && n <= max_seq).collect()
     }
+
+    /// The prewarm reads: accuracy reads of the lengths in `GROUT_DECISION_PREWARM` (default
+    /// [`PREWARM_ACCURACY`]) and shared-state (`state_sees_no_questions`, two questions) packed reads of the
+    /// lengths in `GROUT_DECISION_PREWARM_PACKED` (default [`PREWARM_PACKED`]). Built by the checkpoint's
+    /// [`Preparer`] (real template, readout token and label ids) with " ok" filler in the state to hit each length
+    /// exactly; a length shorter than the minimal prompt is raised by multiples of 128, which keeps its
+    /// divisibility class.
+    pub fn prewarm_reads(preparer: &Preparer, max_seq: usize) -> Result<Vec<PreparedRead>> {
+        let mut out = Vec::new();
+        for n in Self::lengths("GROUT_DECISION_PREWARM", &PREWARM_ACCURACY, max_seq) {
+            out.extend(synthetic_read(preparer, n, None, max_seq)?);
+        }
+        for n in Self::lengths("GROUT_DECISION_PREWARM_PACKED", &PREWARM_PACKED, max_seq) {
+            out.extend(synthetic_read(preparer, n, Some(Layout::StateSeesNoQuestions), max_seq)?);
+        }
+        Ok(out)
+    }
+}
+
+/// A prepared read of exactly `n` tokens (or `n + 128 j` when `n` is below the minimal prompt), or `None` when
+/// that exceeds `max_seq` or the filler cannot hit the length.
+pub fn synthetic_read(preparer: &Preparer, n: usize, layout: Option<Layout>, max_seq: usize) -> Result<Option<PreparedRead>> {
+    let mut questions = serde_json::Map::new();
+    questions.insert("pick".into(), json!({"type": "choice", "instructions": "Pick.", "criteria": {"a": null, "b": null}}));
+    if layout.is_some() {
+        questions.insert("ok".into(), json!({"type": "noul", "instructions": "Is it ok?"}));
+    }
+    let prepare = |k: usize| -> Result<PreparedRead> {
+        let req = json!({"state": {"log": format!("ok{}", " ok".repeat(k))}, "questions": questions});
+        let mut reads = preparer.prepare(&req, layout)?;
+        ensure!(reads.len() == 1, "prewarm request prepared into {} reads", reads.len());
+        Ok(reads.pop().unwrap())
+    };
+    let base = prepare(0)?.ids.len();
+    let mut target = n;
+    while target < base {
+        target += 128;
+    }
+    if target > max_seq {
+        return Ok(None);
+    }
+    // One " ok" is one token in practice; correct by the difference a few times in case of merges.
+    let mut k = target - base;
+    for _ in 0..6 {
+        let r = prepare(k)?;
+        let len = r.ids.len();
+        if len == target {
+            return Ok(Some(r));
+        }
+        k = (k as i64 + target as i64 - len as i64).max(0) as usize;
+    }
+    eprintln!("grout-decision: no prewarm read of exactly {target} tokens; skipped");
+    Ok(None)
 }
 
 pub struct EngineExecutor {
@@ -48,7 +110,7 @@ pub struct EngineExecutor {
     engine: Engine,
     weights: Arc<DecisionWeights>,
     final_norm: Vec<f32>,
-    prewarm_lengths: Vec<usize>,
+    prewarm_reads: Vec<PreparedRead>,
     // Keeps the CUDA context alive for the stream and allocations above.
     _ctx: Arc<cutile::cuda_core::Context>,
 }
@@ -74,13 +136,14 @@ impl EngineExecutor {
             cfg.mode,
             engine.arena_bytes() as f64 / (1u64 << 30) as f64
         );
-        Ok(Self { engine, weights: w, final_norm, prewarm_lengths: cfg.prewarm_lengths.clone(), _ctx: ctx })
+        Ok(Self { engine, weights: w, final_norm, prewarm_reads: cfg.prewarm_reads.clone(), _ctx: ctx })
     }
 
-    fn run(&mut self, ids: &[u32], qs: &[ReadoutQuestion], cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>> {
+    fn run(&mut self, read: &PreparedRead, cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>> {
         let w = self.weights.clone();
         let head = move |id: u32| -> Result<Vec<f32>> { Ok(w.lm_head.row_f32(id as usize)) };
-        self.engine.run_read(ids, qs, &self.final_norm, &head, cancel)
+        // Accuracy reads (positions 0..T, checked there) and shared-state packed reads (P5 block-masked forward).
+        self.engine.run_prepared(read, &self.final_norm, &head, cancel)
     }
 }
 
@@ -90,35 +153,22 @@ impl ReadExecutor for EngineExecutor {
     }
 
     fn prewarm(&mut self) -> Result<()> {
-        for &n in &self.prewarm_lengths.clone() {
+        let reads = std::mem::take(&mut self.prewarm_reads);
+        let t0 = Instant::now();
+        for r in &reads {
+            if r.ids.len() > self.engine.cfg.max_seq {
+                continue;
+            }
             let t = Instant::now();
-            // Any valid ids: newlines, then the readout token; options A/B.
-            let mut ids = vec![1010u32; n - 1];
-            ids.push(READOUT_TOKEN);
-            let q = ReadoutQuestion { row: n - 1, label_ids: vec![1065, 1066], temperature: 1.0 };
-            self.run(&ids, &[q], &|| false)?;
-            eprintln!("grout-decision: prewarm read of {n} tokens: {:.2} s", t.elapsed().as_secs_f64());
+            self.run(r, &|| false)?;
+            let kind = if r.mask.is_some() { "packed" } else { "accuracy" };
+            eprintln!("grout-decision: prewarm {kind} read of {} tokens: {:.2} s", r.ids.len(), t.elapsed().as_secs_f64());
         }
+        eprintln!("grout-decision: prewarm of {} reads: {:.2} s", reads.len(), t0.elapsed().as_secs_f64());
         Ok(())
     }
 
     fn run_read(&mut self, read: &PreparedRead, cancel: &CancelToken) -> Result<Vec<Vec<f32>>> {
-        if read.mask.is_some() {
-            // Shared-state layout (P5): one block-masked forward with the read's restarted positions.
-            let w = self.weights.clone();
-            let head = move |id: u32| -> Result<Vec<f32>> { Ok(w.lm_head.row_f32(id as usize)) };
-            return self.engine.run_prepared(read, &self.final_norm, &head, &|| cancel.is_cancelled());
-        }
-        ensure!(
-            read.positions.iter().enumerate().all(|(i, &p)| p as usize == i),
-            "accuracy reads have positions 0..T"
-        );
-        let qs: Vec<ReadoutQuestion> = read
-            .readout_rows
-            .iter()
-            .zip(&read.questions)
-            .map(|(row, q)| ReadoutQuestion { row: row.0, label_ids: q.label_ids.clone(), temperature: q.temperature })
-            .collect();
-        self.run(&read.ids, &qs, &|| cancel.is_cancelled())
+        self.run(read, &|| cancel.is_cancelled())
     }
 }
