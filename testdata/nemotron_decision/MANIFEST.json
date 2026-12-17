@@ -1,0 +1,242 @@
+{
+ "created": "2026-12-16T22:29:34-0800",
+ "checkpoints": {
+  "bf16": {
+   "path": "/home/jason/src/hf_models/nemotron_decision_8b_bf16",
+   "revisions": [
+    "23d5cfcfa6df559b92b1d4be81c7d980055f829e"
+   ],
+   "files": {
+    ".gitattributes": {
+     "bytes": 1570,
+     "hub_etag": "52373fe24473b1aa44333d318f578ae6bf04b49b",
+     "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930"
+    },
+    "LICENSE": {
+     "bytes": 2619,
+     "hub_etag": "ec297ac5456384786644013ec196da33b916be97",
+     "sha256": "2ab44b68365473c112f5092211a38f231cb23e50de68b75a13369adbd76a74df"
+    },
+    "NOTICE": {
+     "bytes": 687,
+     "hub_etag": "b60ef6c89efd5d2e0baf352853c563b5711d61cd",
+     "sha256": "bcef15b57e78bb12d2a85e4f4d6b9db544bbf2a5355e6400ab3f93d72f9f1e2a"
+    },
+    "README.md": {
+     "bytes": 35755,
+     "hub_etag": "653492cb4310976f30747acee288a139ab5f7772",
+     "sha256": "9bf32b4b45927e3d111fa40fbebdd48df5788e03a60cc76357984749b414a6a3"
+    },
+    "bias.md": {
+     "bytes": 350,
+     "hub_etag": "eece0713712007f4060c18a8c5abaf3a4d9f8700",
+     "sha256": "e2adc8271faacb5544967152f2454fa56463b8187d9ea39d085a741ad19b7493"
+    },
+    "chat_template.jinja": {
+     "bytes": 10498,
+     "hub_etag": "a79f5c1cff8be56fa416c5fb55940cfcc8c5fbfe",
+     "sha256": "24901e3846b530e3ed20436b26ea1cd7b3768ab2b2645e31c47df1413ab289dc"
+    },
+    "config.json": {
+     "bytes": 1210,
+     "hub_etag": "03f15eb00628fcac4c9bb674bfd520aea823c628",
+     "sha256": "5a1132b6eaa1476b613a368d2a5e2f90c0026c287b5234d119434ecc36c8404c"
+    },
+    "decision.json": {
+     "bytes": 6455,
+     "hub_etag": "018abd7d7130c1535afb63c403b0a9ed04068a5c",
+     "sha256": "8d28caeb579e0f123a3ee482ed15ef0988d78de777a3c285e4cbdaf5166c7f2b"
+    },
+    "decision_attention.py": {
+     "bytes": 7323,
+     "hub_etag": "aa9d3298187a21017aaff5dfd636a82907d18ff8",
+     "sha256": "29cd9c6ea3e268e20061adb806f280feab79010e0c35d6e70d9197652cc1f9b0"
+    },
+    "decision_template.jinja": {
+     "bytes": 474,
+     "hub_etag": "3d492d23a639821d11cab3ee6f1f1ccddcf53744",
+     "sha256": "46c2631b0e2ea5b3e96263222099f018c63c66c44acae75c646b3c3adc415bf8"
+    },
+    "decision_utils.py": {
+     "bytes": 19556,
+     "hub_etag": "30f7c7dad3b7f3e8eb6e85c25b3da1b380b1f14c",
+     "sha256": "80d4b449df758e87c5afe056c636fa9b31b4fbac153db13b9b94dd02edeb39cc"
+    },
+    "explainability.md": {
+     "bytes": 4604,
+     "hub_etag": "fdca2d3b28fc72616c7a36071a8c2f9e885e485b",
+     "sha256": "bcc5beb1a66c0e8615ce45cfb38b1d2b37a65700d4d588f403fbbb10dd396b4c"
+    },
+    "model-00001-of-00004.safetensors": {
+     "bytes": 4999723728,
+     "hub_etag": "ac1ec6b8189f867d27614747c03dbcc537b47fe6b0c0d7377e0e37b0e96d1cb7",
+     "sha256": "ac1ec6b8189f867d27614747c03dbcc537b47fe6b0c0d7377e0e37b0e96d1cb7"
+    },
+    "model-00002-of-00004.safetensors": {
+     "bytes": 4999819336,
+     "hub_etag": "165a2e1be3da6ce8e32feb0e30506bbb605f59eabb3d003e1910d5d94ac9137b",
+     "sha256": "165a2e1be3da6ce8e32feb0e30506bbb605f59eabb3d003e1910d5d94ac9137b"
+    },
+    "model-00003-of-00004.safetensors": {
+     "bytes": 4915916168,
+     "hub_etag": "d79962cd5fb59efe2e18ff2b024877c270950877785af9edf55463a6506b9248",
+     "sha256": "d79962cd5fb59efe2e18ff2b024877c270950877785af9edf55463a6506b9248"
+    },
+    "model-00004-of-00004.safetensors": {
+     "bytes": 2063684560,
+     "hub_etag": "48624310c2c413eff054fda2bd1cdb0dc27ce65b820d31c1c554879332499c55",
+     "sha256": "48624310c2c413eff054fda2bd1cdb0dc27ce65b820d31c1c554879332499c55"
+    },
+    "model.safetensors.index.json": {
+     "bytes": 25436,
+     "hub_etag": "f1bda24a26a909fd07062cc9c697ece19b596d61",
+     "sha256": "e56b1de8393a8e0da1109c92730d58c25642ec54350dd1af124a8fd24e987d21"
+    },
+    "modeling_nemotron_decision.py": {
+     "bytes": 26932,
+     "hub_etag": "423d6a9a7a96000a1a1b9d344839063dad446104",
+     "sha256": "e6b78d37b500ee3568fb3aa10e4ff9ba8ab0f742845bc4aa6a21a26bb37da6ac"
+    },
+    "privacy.md": {
+     "bytes": 257,
+     "hub_etag": "0b2f6794f45fddd1dc5844d28142838f6365d342",
+     "sha256": "9d1b085ad3ded8abca15e9dfb324f5d8f9b03f307651969a123ea9f437ad4cdb"
+    },
+    "requirements.txt": {
+     "bytes": 28,
+     "hub_etag": "947ffb0ca4e357b419973c3a0825b5209f52ac16",
+     "sha256": "cdf28a9aabc16a7cc6b5c429514d9e36ca3d842fd060d8a6effbe4c6c6a316d7"
+    },
+    "safety.md": {
+     "bytes": 1499,
+     "hub_etag": "a00fb9d7c8247b4751953c227cb2a5c36641e2b2",
+     "sha256": "6fd40dfaeb753da88b458f82ad9cc15c82b44e0eb58d83e1a747bb9c6c666d87"
+    },
+    "special_tokens_map.json": {
+     "bytes": 420,
+     "hub_etag": "0d5c2c9dba131d5da20e58336dd09b022142ea50",
+     "sha256": "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53"
+    },
+    "tokenizer.json": {
+     "bytes": 17077484,
+     "hub_etag": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7",
+     "sha256": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7"
+    },
+    "tokenizer_config.json": {
+     "bytes": 177328,
+     "hub_etag": "74934ec0bfe54c04e708ac74ec9333828895d79e",
+     "sha256": "6acf5cc3be4935b5128dea755b2770a548614cafd00e0ef6f372cf30f7fa65eb"
+    }
+   }
+  },
+  "nvfp4": {
+   "path": "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4",
+   "revisions": [
+    "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535"
+   ],
+   "files": {
+    ".gitattributes": {
+     "bytes": 101,
+     "hub_etag": "0fd17d2f7c330afce8bc2b472393143fa66f68a1",
+     "sha256": "a0e948ca693c63e0b5139f66bd709003cbcf8bc764acb1ee687a552885c8fe2c"
+    },
+    "LICENSE": {
+     "bytes": 2619,
+     "hub_etag": "ec297ac5456384786644013ec196da33b916be97",
+     "sha256": "2ab44b68365473c112f5092211a38f231cb23e50de68b75a13369adbd76a74df"
+    },
+    "NOTICE": {
+     "bytes": 794,
+     "hub_etag": "2148732f8da84e619cbbf16cb8e8ceb8a56d9b2c",
+     "sha256": "26947ba8f9a8b3c1195d8e29b90f5d62e19634c6b7441e9d0fe094257469842d"
+    },
+    "README.md": {
+     "bytes": 29955,
+     "hub_etag": "b964cd10d884c7b1bd5ea8af52c28874c3c36ed4",
+     "sha256": "c79a6ab5aa87c1511f6ef707589c5df93000c90993fbfec3627e7fe9cc763fe5"
+    },
+    "bias.md": {
+     "bytes": 350,
+     "hub_etag": "eece0713712007f4060c18a8c5abaf3a4d9f8700",
+     "sha256": "e2adc8271faacb5544967152f2454fa56463b8187d9ea39d085a741ad19b7493"
+    },
+    "chat_template.jinja": {
+     "bytes": 10498,
+     "hub_etag": "a79f5c1cff8be56fa416c5fb55940cfcc8c5fbfe",
+     "sha256": "24901e3846b530e3ed20436b26ea1cd7b3768ab2b2645e31c47df1413ab289dc"
+    },
+    "config.json": {
+     "bytes": 35249,
+     "hub_etag": "cdca349a1b12bedc79c4288fdbc824f734621428",
+     "sha256": "3ee129cde6d52b14ac8c2f6b24604cefa72b5d2d3932ffdf1bc59797e214d194"
+    },
+    "decision.json": {
+     "bytes": 6455,
+     "hub_etag": "08133f0f3d52673ae0fc6d6a1dbde36495e69974",
+     "sha256": "8bc641b0cb55b7417fe3837bb5ac9d66b017bd8b58241c5bbcd7e8b0165a9bdc"
+    },
+    "decision_template.jinja": {
+     "bytes": 474,
+     "hub_etag": "3d492d23a639821d11cab3ee6f1f1ccddcf53744",
+     "sha256": "46c2631b0e2ea5b3e96263222099f018c63c66c44acae75c646b3c3adc415bf8"
+    },
+    "explainability.md": {
+     "bytes": 4731,
+     "hub_etag": "a536fe3c1e2f426c1175bac574e23b3b50b2290c",
+     "sha256": "d028301f3932bd89bdb88954afb64f4a87ff027b23d979e5dbbb61a239c30138"
+    },
+    "model.safetensors": {
+     "bytes": 7090089840,
+     "hub_etag": "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443",
+     "sha256": "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443"
+    },
+    "privacy.md": {
+     "bytes": 257,
+     "hub_etag": "0b2f6794f45fddd1dc5844d28142838f6365d342",
+     "sha256": "9d1b085ad3ded8abca15e9dfb324f5d8f9b03f307651969a123ea9f437ad4cdb"
+    },
+    "safety.md": {
+     "bytes": 1499,
+     "hub_etag": "a00fb9d7c8247b4751953c227cb2a5c36641e2b2",
+     "sha256": "6fd40dfaeb753da88b458f82ad9cc15c82b44e0eb58d83e1a747bb9c6c666d87"
+    },
+    "special_tokens_map.json": {
+     "bytes": 420,
+     "hub_etag": "0d5c2c9dba131d5da20e58336dd09b022142ea50",
+     "sha256": "e3a4f63da745f02317a45e00e6476c17fc66ac41faf14bb1b0be1f3211b0ca53"
+    },
+    "tokenizer.json": {
+     "bytes": 17077484,
+     "hub_etag": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7",
+     "sha256": "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7"
+    },
+    "tokenizer_config.json": {
+     "bytes": 177328,
+     "hub_etag": "74934ec0bfe54c04e708ac74ec9333828895d79e",
+     "sha256": "6acf5cc3be4935b5128dea755b2770a548614cafd00e0ef6f372cf30f7fa65eb"
+    }
+   }
+  }
+ },
+ "bf16_repo": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
+ "nvfp4_repo": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+ "remote_code": {
+  "files": [
+   "modeling_nemotron_decision.py",
+   "decision_utils.py",
+   "decision_attention.py"
+  ],
+  "note": "remote code revision = bf16 checkpoint revision (sha256 per file above)"
+ },
+ "python": "3.13.11",
+ "torch": "2.15.0+cu132",
+ "transformers": "5.26.0",
+ "safetensors": "0.8.0",
+ "cuda_runtime": "13.2",
+ "cudnn": 92600,
+ "attention_backend": "sdpa (flash/efficient/cudnn; math disabled)",
+ "gpu": "NVIDIA GeForce RTX 5090, 620.73.04, 32607 MiB",
+ "platform": "Linux-7.3.7-200.fc44.x86_64-x86_64-with-glibc2.43",
+ "container": "none (host uv environment qwen4-kld-reference-a54030ffb7bca06c)",
+ "script": "scripts/nemotron_decision_reference.py"
+}
