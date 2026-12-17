@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use grout::nemotron_decision::prompt::Preparer;
+use grout::nemotron_decision::server::engine_exec::{EngineExecConfig, EngineExecutor};
 use grout::nemotron_decision::server::{self, Limits, SchedulerConfig, ServerConfig, mock::MockExecutor};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,11 +107,14 @@ async fn run(args: Args) -> Result<()> {
         eprintln!("grout-decision: MOCK executor (no model; scripted logits)");
         server::start(preparer, cfg, move || Ok(m))?
     } else {
-        // ENGINE ADAPTER: the GPU executor is wired in here once the engine lands (engine_exec.rs).
-        anyhow::bail!(
-            "the GPU engine is not wired into grout-decision in this build (mode {}); run with --mock",
-            args.mode
-        );
+        // ENGINE ADAPTER: the GPU engine, built and prewarmed on the worker thread.
+        let ecfg = EngineExecConfig {
+            model: args.model.clone(),
+            max_seq: args.max_seq,
+            mode: EngineExecConfig::parse_mode(&args.mode)?,
+            prewarm_lengths: EngineExecConfig::default_prewarm(args.max_seq),
+        };
+        server::start(preparer, cfg, move || EngineExecutor::load(&ecfg))?
     };
     eprintln!("grout-decision: worker ready in {:.1}s; limits {:?}", t0.elapsed().as_secs_f64(), state.limits);
     let addr = format!("{}:{}", args.host, args.port);

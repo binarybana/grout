@@ -113,15 +113,34 @@ Open:
   schema adapter, vLLM answer shapes; fixture `testdata/nemotron_decision/server/systemone_vllm.json` generated in
   the vLLM image by `scripts/decision_systemone_fixtures.py`), `/v1/models`, `/health`. Bounded admission (429),
   queue / request deadlines (503 / 504), read-granularity round-robin, disconnect cancellation, per-request
-  token / attention caps, RAII release. Gate 3 CPU part: `cargo test --release --test nemo_server` (12 tests,
+  token / attention caps, RAII release. Gate 3 CPU part: `cargo test --release --test nemo_server` (13 tests,
   ~1.3 s; mutation-checked: removing round-robin or the disconnect guard fails them).
 - Prepare cost (CPU, measured through the mock server, single request, no contention): 1K tokens 12.7 ms, 8K
   106 ms, 64K 847 ms, 128K 1.75 s (~13 us/token). 90% of it is `Preparer::mark_control_tokens`, which tries all
   1000 control tokens at every byte (32K-token state: mark 351 ms vs tokenizer encode 24 ms;
   `cargo test --release --test nemo_server prepare_cost -- --ignored --nocapture`). Fix (prompt.rs, owner P): only
   try tokens at positions whose byte is a first byte of some control token (index tokens by first byte, keeping
-  longest-first order); every control token starts with `<`, so ordinary text is skipped in O(1) per byte.
+  longest-first order); all 1000 added tokens start with `<` or `[`, so ordinary text is skipped in O(1) per byte.
   Preparation overlaps earlier requests' GPU reads (blocking pool, `--prepare-threads 2`) but adds to the latency of
   a lone request (~14% of an 8K MVP read).
-- Open: wire the GPU executor (`ENGINE ADAPTER` in `decision_main.rs`; draft adapter in agent S's report), then run
-  `tests/nemo_server_e2e.rs` (ignored) and `scripts/decision_bench.py` for the 1K / 8K / 64K latency table.
+- GPU executor wired (`server/engine_exec.rs`; dequant-f16 default, `--mode emulated` opt-in). Gate 3 e2e passes
+  (`tests/nemo_server_e2e.rs`, under gpu-run): 50 golden cases / 56 questions up to 32K tokens through the real
+  binary vs `nemotron_decision_ref/dequant_f16`, worst max |dp| 1.39e-3 (tol 5e-3), no choice flips; GPU
+  disconnect test: worker free 507 ms after the client drops a 20K-token, 3-question request (per-layer cancel),
+  later reads never run. Startup ~5.6 s (load 1.6 s from page cache, arena 1.73 GiB at 32K / 2.86 GiB at 64K,
+  prewarm 3.8 s). Device use after load 18.5 GiB of 31.4 at 32K.
+- JIT first use: the cuTile kernels compile one variant per divisibility class of the read length (odd, 2, 4, 8,
+  16, 32, 64+), ~0.2-0.6 s each even from the disk cache. The prewarm runs one synthetic read per class (127, 130,
+  132, 136, 144, 160, 192, 256, 1024, 4096; `GROUT_DECISION_PREWARM`); afterwards no request length in 139..5139
+  paid a compile (before: 140 -> 474 ms, 144 -> 194 ms on first use).
+- Latency (2026-12-17, RTX 5090, dequant-f16 MVP, `--max-seq 65536`, `scripts/decision_bench.py`, one noul
+  question, sequential client, 3 samples; service = GPU read, prepare = CPU tokenization):
+
+  | read tokens | wall p50 | prepare | queue | service |
+  |---|---|---|---|---|
+  | 1022 | 92 ms | 12 ms | 0.1 ms | 79 ms |
+  | 8187 | 849 ms | 106 ms | 0.1 ms | 743 ms |
+  | 65531 | 16.6 s | 858 ms | 0.1 ms | 15.8 s |
+
+  4 concurrent clients at 1K: wall p50 319 ms = queue 216 ms + service 80 ms + prepare 23 ms (one read at a time).
+  Hosted (2026-12-16): Jev 1K ~135 ms / 8K ~160 ms / 64K ~540 ms; Gemini 163 / 265 / 850 ms.

@@ -5,7 +5,7 @@
 //! Ignored by default (needs the checkpoint, the reference dumps and the GPU):
 //! ```text
 //! cargo test --release --test nemo_server_e2e --no-run     # also builds target/release/grout-decision
-//! gpu-run -m "nemo server e2e" -M 24 -- cargo test --release --test nemo_server_e2e -- --ignored --nocapture
+//! gpu-run -m "nemo server e2e" -M 18 -- target/release/deps/nemo_server_e2e-<hash> --ignored --nocapture --test-threads 1
 //! ```
 //! Env: `GROUT_NEMO_MODEL` (checkpoint dir), `GROUT_NEMO_REF` (default
 //! `/home/jason/src/hf_models/nemotron_decision_ref`), `GROUT_NEMO_REF_MODE` (`dequant_f16` default, or
@@ -85,10 +85,83 @@ impl Drop for Server {
     }
 }
 
+fn get(addr: &str, path: &str) -> Option<(u16, Value)> {
+    let mut s = TcpStream::connect(addr).ok()?;
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n").as_bytes()).ok()?;
+    let mut b = String::new();
+    s.read_to_string(&mut b).ok()?;
+    let (head, rest) = b.split_once("\r\n\r\n")?;
+    Some((head.split(' ').nth(1)?.parse().ok()?, serde_json::from_str(rest).unwrap_or(Value::Null)))
+}
+
+fn start_server(model: &Path, max_seq: usize, mode: &str) -> (Server, String) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let addr = format!("127.0.0.1:{port}");
+    let child = Command::new(env!("CARGO_BIN_EXE_grout-decision"))
+        .args(["--model", model.to_str().unwrap(), "--port", &port.to_string(), "--max-seq", &max_seq.to_string()])
+        .args(["--mode", &mode.replace('_', "-")])
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn grout-decision");
+    let server = Server(child);
+    let t0 = Instant::now();
+    while get(&addr, "/health").map(|r| r.0) != Some(200) {
+        assert!(t0.elapsed() < Duration::from_secs(900), "server did not become ready");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    eprintln!("server ready after {:.1} s", t0.elapsed().as_secs_f64());
+    (server, addr)
+}
+
+fn model_dir() -> PathBuf {
+    PathBuf::from(env_or("GROUT_NEMO_MODEL", "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4"))
+}
+
+/// GPU cancellation: a client that disconnects during a long read (>= 16384 tokens, per-layer sync) frees the
+/// worker within about one layer, and the remaining reads of that request never run.
+#[test]
+#[ignore = "needs the checkpoint and the GPU"]
+fn disconnect_stops_long_read_on_gpu() {
+    let model = model_dir();
+    let (_server, addr) = start_server(&model, 32768, "dequant_f16");
+    let state = fill_text(7, 14000, 0); // ~20K tokens: ~2.6 s per read on the MVP engine
+    let q: serde_json::Map<String, Value> = (0..3)
+        .map(|i| (format!("q{i}"), json!({"type": "noul", "instructions": format!("Is claim {i} supported?")})))
+        .collect();
+    let body = json!({"state": state, "questions": q}).to_string();
+    let mut s = TcpStream::connect(&addr).unwrap();
+    let req = format!(
+        "POST /v1/decisions HTTP/1.1\r\nHost: e2e\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(1500)); // prepare (~0.25 s) + into the first read
+    drop(s);
+    let t = Instant::now();
+    loop {
+        let (_, h) = get(&addr, "/health").unwrap();
+        let c = &h["scheduler"]["counters"];
+        if c["active_requests"] == 0 && c["pending_reads"] == 0 {
+            assert_eq!(h["scheduler"]["totals"]["cancelled"], 1, "{h}");
+            assert!(h["scheduler"]["totals"]["reads"].as_u64().unwrap() <= 1, "later reads ran: {h}");
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "worker still busy: {h}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let freed = t.elapsed();
+    eprintln!("worker free {:.0} ms after the disconnect", freed.as_secs_f64() * 1e3);
+    // Without per-layer cancellation the worker would finish the read (~2.6 s total) and skip the rest.
+    assert!(freed < Duration::from_millis(1500), "{freed:?}");
+    let (status, body) = post(&addr, "/v1/decisions", &json!({"state": "ok", "questions": {"q": {"type": "noul", "instructions": "?"}}}).to_string());
+    assert_eq!(status, 200, "{body}");
+}
+
 #[test]
 #[ignore = "needs the checkpoint, reference dumps and the GPU"]
 fn golden_requests_match_reference() {
-    let model = PathBuf::from(env_or("GROUT_NEMO_MODEL", "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4"));
+    let model = model_dir();
     let refdir = PathBuf::from(env_or("GROUT_NEMO_REF", "/home/jason/src/hf_models/nemotron_decision_ref"));
     let mode = env_or("GROUT_NEMO_REF_MODE", "dequant_f16");
     let max_seq: usize = env_or("GROUT_NEMO_E2E_MAX_SEQ", "32768").parse().unwrap();
@@ -102,31 +175,7 @@ fn golden_requests_match_reference() {
     assert!(model.join("model.safetensors").exists(), "no checkpoint in {}", model.display());
     assert!(refdir.join(&mode).is_dir(), "no reference dumps in {}", refdir.join(&mode).display());
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let addr = format!("127.0.0.1:{port}");
-    let child = Command::new(env!("CARGO_BIN_EXE_grout-decision"))
-        .args(["--model", model.to_str().unwrap(), "--port", &port.to_string(), "--max-seq", &max_seq.to_string()])
-        .args(["--mode", &mode.replace('_', "-")])
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn grout-decision");
-    let _server = Server(child);
-    let t0 = Instant::now();
-    loop {
-        if let Ok(mut s) = TcpStream::connect(&addr) {
-            let _ = s.write_all(b"GET /health HTTP/1.1\r\nHost: e2e\r\nConnection: close\r\n\r\n");
-            let mut b = String::new();
-            let _ = s.read_to_string(&mut b);
-            if b.starts_with("HTTP/1.1 200") {
-                break;
-            }
-        }
-        assert!(t0.elapsed() < Duration::from_secs(900), "server did not become ready");
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    eprintln!("server ready after {:.1} s", t0.elapsed().as_secs_f64());
-
+    let (_server, addr) = start_server(&model, max_seq, &mode);
     let (mut cases, mut questions, mut worst) = (0, 0, 0f64);
     let mut failures = Vec::new();
     let mut files: Vec<PathBuf> = std::fs::read_dir(td().join("cases")).unwrap().map(|e| e.unwrap().path()).collect();

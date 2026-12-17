@@ -6,9 +6,10 @@
 //!   [`scheduler::ReadExecutor`], deadlines, cancellation.
 //! - [`http`]: axum routes.
 //! - [`mock`]: a CPU executor for tests and `--mock`.
-//! - The GPU engine adapter is wired in `src/decision_main.rs` (marked `ENGINE ADAPTER`).
+//! - [`engine_exec`]: the GPU engine as a [`scheduler::ReadExecutor`].
 
 pub mod api;
+pub mod engine_exec;
 pub mod http;
 pub mod mock;
 pub mod scheduler;
