@@ -63,6 +63,7 @@ def post(url, body):
         "queue_ms": ms("x-grout-queue-ms"),
         "first_wait_ms": ms("x-grout-first-wait-ms"),
         "service_ms": ms("x-grout-service-ms"),
+        "total_ms": ms("x-grout-total-ms"),
         "tokens": out["usage"]["input_tokens"],
     }
 
@@ -125,15 +126,18 @@ def main():
         batched = h1.get("batched_reads", 0) - h0.get("batched_reads", 0)
         reads = h1.get("reads", 0) - h0.get("reads", 0)
         rows.append((target, samples[0]["tokens"], len(samples), med("wall_ms"), pct([s["wall_ms"] for s in samples], 0.9),
-                     med("prepare_ms"), med("queue_ms"), med("first_wait_ms"), med("service_ms"), len(samples) / phase,
+                     med("prepare_ms"), med("queue_ms"), med("first_wait_ms"), med("service_ms"), med("total_ms"),
+                     statistics.median(s["total_ms"] - s["service_ms"] for s in samples),
+                     pct([s["total_ms"] - s["service_ms"] for s in samples], 0.9),
+                     statistics.median(s["wall_ms"] - s["total_ms"] for s in samples), len(samples) / phase,
                      tokens / phase, f"{batched}/{reads}" if reads else "-"))
         print(f"{target}: done ({len(samples)} requests)", file=sys.stderr)
     print(f"concurrency {a.concurrency}, {a.repeat} requests per client, one noul question per request")
     print("| target | tokens | n | wall p50 ms | wall p90 ms | prepare ms | queue ms | first wait ms | service ms "
-          "| req/s | read tok/s | batched reads |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+          "| total ms | total-service p50 | total-service p90 | wall-total p50 | req/s | read tok/s | batched reads |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
-        print("| {} | {} | {} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.1f} | {:.0f} | {} |".format(*r))
+        print("| {} | {} | {} | {:.1f} | {:.1f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.1f} | {:.0f} | {} |".format(*r))
     if a.json:
         with open(a.json, "w") as f:
             json.dump(raw, f, indent=1)

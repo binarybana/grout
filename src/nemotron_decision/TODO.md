@@ -488,3 +488,36 @@ stays on f16 and bit-identical to single reads) is >= the threshold; dequant-f16
 (`AttnPrecision::for_mode`). `--attn f16|fp8` force one. The server prewarms FP8 reads at threshold + 1/2/4/8/16/0
 tokens (`GROUT_DECISION_PREWARM_FP8`): first read per length class at 8K otherwise costs 0.7-2.6 s with a warm JIT
 disk cache (of which f16 native costs 0.4-2.4 s too: the long-read chunk shapes were never prewarmed before).
+
+## Short-read latency (S: server path), 2026-12-17
+
+Gate (PLAN_SHORT_READ_LATENCY.md Track S): implement only if `total - service` > 1.0 ms or tail spikes at
+T = 128..512. **Not met; nothing implemented** (agrees with Stage 0). Base pzxxnklm, `grout-decision` native
+defaults on a private port, `scripts/decision_bench.py --concurrency 1 --repeat 10` (now also reports
+`x-grout-total-ms`, `total - service` p50/p90 and `wall - total`). Medians in ms:
+
+| T | wall p50 / p90 | service | total | total - service p50 / p90 | of which prepare | queue | wall - total |
+|---|---|---|---|---|---|---|---|
+| 128 | 11.3 / 11.7 | 10.61 | 11.04 | 0.33 / 0.39 | 0.26 | 0.01 | 0.33 |
+| 256 | 13.5 / 13.8 | 12.59 | 13.20 | 0.60 / 0.69 | 0.40 | 0.09 | 0.29 |
+| 512 | 20.2 / 21.8 | 19.07 | 19.74 | 0.66 / 0.72 | 0.50 | 0.09 | 0.41 |
+| 1024 | 36.1 / 38.1 | 34.50 | 35.58 | 1.07 / 1.10 | 0.81 | 0.10 | 0.47 |
+
+- `total - service` is mostly prepare (tokenization, grows with T). Body read + parse + spawn_blocking handoff +
+  response building is the residual 0.05-0.16 ms, so skipping `spawn_blocking` for small bodies could save
+  < 0.1 ms (< 1% at T = 128). Rejected.
+- `wall - total` (0.25-0.6 ms) is client-side Python http.client + JSON + loopback.
+- Tail: no spikes in `total - service`. The wall p90 outliers at 512 / 1024 (+1.6 / +3 ms) are all in `service`
+  (runs of consecutive slower GPU reads), i.e. Track C/G territory.
+- Cold first request after startup (T = 246): prepare 0.6, queue 0.1, service 11.6, total 12.4 ms, no spike: prewarm
+  reads use the real label ids, so the lm_head rows readout needs are already faulted in. `madvise(WILLNEED)` on the
+  1 GiB lm_head mmap would only add page-cache pressure. Rejected.
+- Prepare cost (perf of `grout-decision --mock`, 1000 requests at T = 1024, prepare 0.69 ms): HF `tokenizers`
+  internals (NormalizedString alignment vectors, ByteLevel pre-tokenizer, BPE) and malloc/free/memmove (~30% of
+  samples) dominate; JSON parse/`check_raw_numbers` ~3%. No cheap bit-identical cut: overlap with the GPU does not
+  apply at concurrency 1 (nothing runs while one request prepares; under load preparation already overlaps the
+  worker on the blocking pool), caching needs repeated states (benchmarks and most traffic send distinct ones), and
+  a faster allocator would save ~0.05-0.15 ms (< 0.5% of wall) at the cost of a new dependency. Not done.
+- Concurrency 32 (base reference): T = 256 116.5 req/s, 30.8K read tok/s, 255/256 batched; T = 1024 33.8 req/s,
+  34.6K read tok/s, 255/256 batched.
+- Logs / raw samples: `~/.cache/grout-nemo/sr/S/runs/{base1,mock}/`; runner `~/.cache/grout-nemo/sr/S/srv_bench.sh`.
