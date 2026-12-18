@@ -1416,3 +1416,33 @@ JIT key; f32 scalars do not (`fmha_masked::hint_free`).
   (+0.2%), 16384 0.7852 -> 0.7864 s (+0.15%). The arms drifted +3.5% monotonically over that session (0.295 -> 0.305 s
   at 8192), so the first run's +1.6% at 8192 was mostly drift. The code at an aligned T is the base code except for the
   f32 length scalars.
+
+## Zero-warmup / autotune: integration (orchestrator, 2026-12-18)
+
+Stack on wuuvymsm (plan): B cond pzowvynk + T2 tuneattn oqryxxvo (merge kpnzvwnr) -> Z core ormumyxl (merge yrsppspq;
+Z's kernels read T2's `tuned::rope_br` / `embed_bc`; tuner example updated for the d_t signatures) -> T1 tunegemm
+srmkzrpl (rebased by T1) -> rnprwnwx (prewarm: one read per distinct (site, tile) pair, not per tile-choice run: T1's
+GEMM rule has ~23 runs up to 2048 rows over few tiles, 24 -> 7 reads) -> F attn4 qqskuxpm (rebased by F) -> qwrpzyro
+(glue_rope / glue_embed records re-stamped after Z's kernel edits, built-in configs). Logs `~/.cache/grout-nemo/zw/integ/`.
+
+Gates on the final tip (binaries in `integ/bin`):
+- Tests: nemo_rope, nemo_fp4_gemm, nemo_engine, nemo_packed, nemo_fmha_fp8, nemo_dequant, nemo_quant_emu,
+  cuda_graph_cond (all `--include-ignored`), nemo_prompt, nemo_server, nemo_server_e2e (`--ignored`), lib: all pass.
+- Bit identity: 14 fixtures identical to wuuvymsm with graphs default / `GROUT_NEMO_GRAPH=0` / `=always`.
+- `nemo_zw_check`: prewarm 7 reads [107, 129, 193, 257, 321, 641, 1345] in 2.95 s, 128 regimes captured; 125 probe
+  lengths: 0 JIT, 0 captures, 113 replays, eager = graph; stress 100 iterations / 6450 captures: 0 failures.
+- Engine ABBA (8 runs ABBA BAAB, `nemo_run --prealloc --max-seq 131072 --repeat 7`, `GROUT_NEMO_CTX_REAPER=0` on
+  both arms because the base has the reaper/capture race; median of run medians, ms): T=128 5.57 -> 4.98 (-10.6%),
+  140 7.13 -> 6.25 (-12.3%), 193 8.20 -> 7.92 (-3.4%), 256 8.44 -> 8.13 (-3.6%), 512 15.46 -> 15.21 (-1.6%),
+  768 24.76 -> 22.84 (-7.7%), 1024 31.12 -> 31.37 (+0.8%, consistent in all 4 pairs: watch), 2048 66.25 -> 65.57
+  (-1.0%), 8192 311.6 -> 311.3, 65536 7979 -> 7993 (+0.2%), 131072 28877 -> 28862.
+- Server warm startup (time to /health, 5 alternating runs): base 13.01-13.21 s -> 3.08-3.25 s (first run 5.25 s).
+
+Open after this pass:
+- T=1024 +0.8% (within the 1% gate; T1 measured -0.1..-8.5% around it, so likely the GEMM rule's tile at 1024 rows).
+- Per-bucket dense_fp4 records (opt-in `GROUT_NEMO_TUNED_DIR`) are stale after Z's kernel edits; regenerate with
+  `nemo_autotune_gemm sweep --site all --m-max 8192` (~70 min GPU) + `emit`, and sweep odd M too.
+- `nemo_attn_f16` record now tunes the mapped kernel the engine no longer calls (Z's `fmha_f16.rs` replaced it on all
+  non-packed paths); retarget the tuner's `attn_f16` site at `fmha_f16` if that kernel's tiles ever change.
+- Option B (ConditionalGraph) not wired: +8 us GPU per launch vs host-dispatched regime graphs.
+- Inkling / Qwen4 / Qwen3 cuTile kernels were not part of this tuning pass.
