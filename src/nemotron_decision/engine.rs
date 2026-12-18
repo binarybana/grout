@@ -11,6 +11,7 @@
 //!                         qkv[c] = xn · Wqkvᵀ  (cuBLAS f16 → f32, COMPUTE_32F; split per scale group)
 //!                         qkv_rope_pack: Q[c] (YaRN rope · q-scale), K/V[:, c] (rope on K), f16
 //! att = fmha(Q, K, V)     non-causal, GQA 4, BM = BN = 64, EVEN_K = (T % 64 == 0)
+//!                         [--attn fp8: K/V → e4m3 + e8m0 scales, `fmha_fp8` kernels]
 //! for each QKV chunk c:   resid[c] += att[c] · Woᵀ   (beta = 1)  [emulated: fake_quant(att[c])]
 //! for each MLP chunk c:   xn = f16(rms(resid[c]) · w_mlp)  [emulated: per gate/up scale]
 //!                         gu = xn · Wgate|upᵀ (f32);  h = f16(silu(gate) · up)  [emulated: fake_quant(h)]
@@ -30,6 +31,7 @@
 //! SwiGLU is fused with the down input's quantization
 //! (`GROUT_NEMO_NATIVE_FUSE=0` runs `nemo_silu_mul` + quantize instead).
 
+use super::fmha_fp8::{self, AttnPrecision, Qkv8};
 use super::memplan::{self, Arena, Chunks, Dims};
 use super::rope::{self, RopeParams};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -214,11 +216,23 @@ pub struct EngineConfig {
     /// (default; `GROUT_NEMO_NATIVE_FUSE=0` turns it off, see
     /// [`native_fuse_from_env`]).
     pub native_fuse: bool,
+    /// Attention arithmetic (review 2.7.3): f16 (default) or FP8
+    /// (`--attn fp8` / `GROUT_NEMO_ATTN=fp8`, see [`super::fmha_fp8`]).
+    pub attn: AttnPrecision,
 }
 
 impl EngineConfig {
     pub fn new(max_seq: usize, mode: ArithMode) -> Self {
-        Self { max_seq, chunks: Chunks::from_env(), mode, prealloc: false, native_fuse: native_fuse_from_env() }
+        Self { max_seq, chunks: Chunks::from_env(), mode, prealloc: false, native_fuse: native_fuse_from_env(), attn: AttnPrecision::F16 }
+    }
+}
+
+/// `1/sqrt(HEAD_DIM)`, moved by `GROUT_NEMO_QK_SCALE_ULP` f32 ulps (test hook).
+fn qk_scale_from_env() -> f32 {
+    let s = 1.0f32 / (HEAD_DIM as f32).sqrt();
+    match std::env::var("GROUT_NEMO_QK_SCALE_ULP").ok().and_then(|v| v.parse::<i32>().ok()) {
+        Some(n) => f32::from_bits((s.to_bits() as i64 + n as i64) as u32),
+        None => s,
     }
 }
 
@@ -379,6 +393,14 @@ pub struct Engine {
     last_t: usize,
     /// See [`Engine::fused_swiglu`].
     fused_swiglu: bool,
+    /// FP8 attention: the Hadamard matrix and whether Q/K are rotated by it
+    /// (`GROUT_NEMO_ATTN_ROT`, default on).
+    hadamard: Arc<Tensor<f16>>,
+    attn_rotate: bool,
+    /// Attention scale `1/sqrt(128)`; `GROUT_NEMO_QK_SCALE_ULP=n` moves it by
+    /// n f32 ulps (a 1e-7 perturbation: the noise control for comparing
+    /// native-mode variants, whose W4A4 activation rounding is chaotic).
+    qk_scale: f32,
 }
 
 impl Engine {
@@ -427,9 +449,14 @@ impl Engine {
             Ok(Arc::new(t))
         };
         let (cos, sin, qs) = (up(cos)?, up(sin)?, up(qs)?);
+        let hadamard = {
+            use cutile::tensor::Reshape;
+            let h = api::copy_host_vec_to_device(&Arc::new(fmha_fp8::hadamard())).sync_on(stream).map_err(|e| anyhow!("H2D failed: {e:?}"))?;
+            Arc::new(h.reshape(&[HEAD_DIM, HEAD_DIM]).map_err(|e| anyhow!("{e:?}"))?)
+        };
         memplan::memlog("rope tables");
         let fused_swiglu = cfg.mode == ArithMode::Native && cfg.native_fuse && w.layers.iter().all(|l| l.down.parts.len() == 1);
-        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, fused_swiglu };
+        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, fused_swiglu, hadamard, attn_rotate: fmha_fp8::rotate_from_env(), qk_scale: qk_scale_from_env() };
         if cfg.prealloc {
             e.ensure_arena(cfg.max_seq)?;
         }
@@ -468,7 +495,7 @@ impl Engine {
         self.stream.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
         // Native mode uses the `xq` scratch as bytes for the packed
         // activations (sized for that, see `memplan::Sizes`).
-        let a = Arena::new(&self.stream, &self.dims, cap, self.cfg.chunks, self.cfg.mode, self.fused_swiglu())?;
+        let a = Arena::new(&self.stream, &self.dims, cap, self.cfg.chunks, self.cfg.mode, self.fused_swiglu(), self.cfg.attn)?;
         self.arena = Some(a);
         memplan::memlog("arena");
         Ok(())
@@ -914,12 +941,32 @@ impl Engine {
         }
 
         // ---- Attention (non-causal; block-masked for packed forwards, P5).
-        if let Some(p) = packed {
+        if self.cfg.attn.is_fp8() {
+            // FP8 attention (review 2.7.3): Q/K/V to e4m3 once per layer
+            // (block-masked kernel for packed forwards).
+            let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
+            let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
+            let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };
+            let sz = fmha_fp8::qkv8_bytes(t, d.nq, d.nkv);
+            let off = |i: usize| dptr(&a.kv8) + sz[..i].iter().sum::<usize>() as u64;
+            let ds = fmha_fp8::DS;
+            let (q8, qs) = unsafe { (raw_as(&a.xq, off(0), &[t, d.nq, HEAD_DIM]), raw_as(&a.xq, off(1), &[t, d.nq, ds])) };
+            let (k8, ks) = unsafe { (raw_as(&a.xq, off(2), &[d.nkv, t, HEAD_DIM]), raw_as(&a.xq, off(3), &[d.nkv, t, ds])) };
+            let (v8, vs) = unsafe { (raw_as(&a.xq, off(4), &[d.nkv, t, HEAD_DIM]), raw_as(&a.xq, off(5), &[d.nkv, t.div_ceil(32), HEAD_DIM])) };
+            let ops = Qkv8 { q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: &self.hadamard, rotate: self.attn_rotate };
+            fmha_fp8::launch_quant(ctx, &ops, &q, &k, &v, d.nq, d.nkv)?;
+            let att = unsafe { view(&a.att, 0, &[tp, d.nq, HEAD_DIM]) };
+            match packed {
+                Some(p) => fmha_fp8::launch_fmha_fp8_masked(ctx, &att, &ops, &p.mask, d.nq, d.nkv, self.qk_scale),
+                None => fmha_fp8::launch_fmha_fp8(ctx, &att, &ops, d.nq, d.nkv, self.qk_scale),
+            }
+            .with_context(|| format!("layer {l}"))?;
+        } else if let Some(p) = packed {
             let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
             let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
             let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };
             let att = unsafe { view(&a.att, 0, &[tp, d.nq, HEAD_DIM]) };
-            super::fmha_masked::launch_fmha_block_masked(ctx, &att, &q, &k, &v, &p.mask, d.nq, d.nkv, 1.0f32 / (HEAD_DIM as f32).sqrt())?;
+            super::fmha_masked::launch_fmha_block_masked(ctx, &att, &q, &k, &v, &p.mask, d.nq, d.nkv, self.qk_scale)?;
         } else {
             let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
             let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
@@ -928,7 +975,7 @@ impl Engine {
             let ntb = (tp / FMHA_BM * d.nq) as u32;
             let part = att.partition([FMHA_BM, 1, HEAD_DIM]).map([1, 1, 1], ntb);
             let even_k = (t % FMHA_BN == 0) as i32;
-            let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
+            let scale = self.qk_scale;
             let _ = unsafe {
                 crate::kernels::fmha_prefill_causal_mapped(
                     value(part),
@@ -1182,9 +1229,22 @@ impl ActQuantizer for EmuQuant {
 
 impl Engine {
     /// The engine over loaded weights, in the weights' arithmetic mode.
+    /// Attention precision from `GROUT_NEMO_ATTN` (see [`Engine::for_weights_attn`]).
     pub fn for_weights(stream: &Arc<Stream>, w: &Arc<DecisionWeights>, max_seq: usize, chunks: Chunks, prealloc: bool) -> Result<Self> {
+        Self::for_weights_attn(stream, w, max_seq, chunks, prealloc, AttnPrecision::from_env()?)
+    }
+
+    /// [`Engine::for_weights`] with an explicit attention precision.
+    pub fn for_weights_attn(
+        stream: &Arc<Stream>,
+        w: &Arc<DecisionWeights>,
+        max_seq: usize,
+        chunks: Chunks,
+        prealloc: bool,
+        attn: AttnPrecision,
+    ) -> Result<Self> {
         let mode = w.mode;
-        let cfg = EngineConfig { max_seq, chunks, mode, prealloc, native_fuse: native_fuse_from_env() };
+        let cfg = EngineConfig { max_seq, chunks, mode, prealloc, native_fuse: native_fuse_from_env(), attn };
         let quant: Option<Box<dyn ActQuantizer>> = if mode == ArithMode::Emulated { Some(Box::new(EmuQuant)) } else { None };
         Self::new(stream, weights_ref(w)?, &rope_of(&w.cfg)?, quant, cfg)
     }

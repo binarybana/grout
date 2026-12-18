@@ -33,6 +33,10 @@ struct Args {
     /// slower and +9 GiB), or emulated (dequantized weights, fake-quantized activations; reference for native).
     #[arg(long, env = "GROUT_DECISION_MODE", default_value = "native")]
     mode: String,
+    /// Attention arithmetic: f16 (default) or fp8 (e4m3 QK^T and PV on the block-scaled MMA; ~1.85x faster attention,
+    /// for long reads; opt-in).
+    #[arg(long, env = "GROUT_NEMO_ATTN", default_value = "f16")]
+    attn: String,
     /// Serve with the CPU mock executor (no GPU, scripted logits): for API / load testing only.
     #[arg(long, env = "GROUT_DECISION_MOCK")]
     mock: bool,
@@ -168,6 +172,7 @@ async fn run(args: Args) -> Result<()> {
             model: args.model.clone(),
             max_seq,
             mode: EngineExecConfig::parse_mode(&args.mode)?,
+            attn: grout::nemotron_decision::fmha_fp8::AttnPrecision::parse(&args.attn)?,
             prewarm_reads: EngineExecConfig::prewarm_reads(&preparer, max_seq)?,
         };
         server::start(preparer, cfg, move || EngineExecutor::load(&ecfg))?

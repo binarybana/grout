@@ -7,7 +7,7 @@
 //! cargo build --release --example nemo_run
 //! gpu-run -m "nemo run" -M 12 -- target/release/examples/nemo_run \
 //!     [--model DIR] [--mode native|dequant|emulated] [--max-seq N] [--chunk-qkv N] [--chunk-mlp N] \
-//!     [--host-embed] [--prealloc] \
+//!     [--host-embed] [--prealloc] [--attn f16|fp8] \
 //!     (--prepared FILE.json[.gz] [--read I] | --bench 1024,8192,65536,131072 [--repeat N])
 //! ```
 //! `--mode` defaults to native, like `grout-decision`. `GROUT_MEMLOG=1` prints device memory at each stage. Bench reads are
@@ -16,6 +16,7 @@
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use grout::nemotron_decision::engine::Engine;
+use grout::nemotron_decision::fmha_fp8::AttnPrecision;
 use grout::nemotron_decision::memplan::{self, Chunks, GIB};
 use grout::nemotron_decision::prompt::PreparedRead;
 use grout::nemotron_decision::eval;
@@ -36,6 +37,7 @@ struct Args {
     read: Option<usize>,
     bench: Vec<usize>,
     repeat: usize,
+    attn: AttnPrecision,
 }
 
 fn parse() -> Result<Args> {
@@ -50,6 +52,7 @@ fn parse() -> Result<Args> {
         read: None,
         bench: vec![],
         repeat: 3,
+        attn: AttnPrecision::from_env()?,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -77,6 +80,7 @@ fn parse() -> Result<Args> {
             "--read" => a.read = Some(val()?.parse()?),
             "--bench" => a.bench = val()?.split(',').map(|s| s.parse()).collect::<Result<_, _>>()?,
             "--repeat" => a.repeat = val()?.parse()?,
+            "--attn" => a.attn = AttnPrecision::parse(&val()?)?,
             o => bail!("unknown argument {o}"),
         }
     }
@@ -101,7 +105,7 @@ fn main() -> Result<()> {
     eprintln!("{}", w.stats.summary());
     eprintln!("load {:.1} s; device used {:.2} GiB", t0.elapsed().as_secs_f64(), used_gib());
     memplan::memlog("weights");
-    let mut eng = Engine::for_weights(&stream, &w, a.max_seq, a.chunks, a.prealloc)?;
+    let mut eng = Engine::for_weights_attn(&stream, &w, a.max_seq, a.chunks, a.prealloc, a.attn)?;
     memplan::memlog("engine");
     let final_w: Vec<f32> = {
         use cutile::cuda_async::device_operation::DeviceOp;
@@ -204,7 +208,7 @@ fn main() -> Result<()> {
             used_gib()
         );
         if memplan::memlog_enabled() {
-            print!("{}", memplan::plan_table(&eng.dims, len, a.chunks, a.mode, eng.fused_swiglu(), a.max_seq));
+            print!("{}", memplan::plan_table(&eng.dims, len, a.chunks, a.mode, eng.fused_swiglu(), a.max_seq, eng.cfg.attn));
         }
     }
     println!("peak device used (sampled after reads) {peak_used:.2} GiB; load peak {:.2} GiB", (w.stats.device_total - w.stats.free_peak) as f64 / GIB);

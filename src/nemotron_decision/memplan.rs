@@ -18,6 +18,7 @@
 //! | `h` | f16 `[C_m, I]` (none in native mode with the fused SwiGLU quantizer) | per chunk: SiLU-mul output → down GEMM |
 //! | `xq` (emulated) | f16 `max(3·C_q·H, C_q·Hq·128, 2·C_m·H, C_m·I)` | per chunk: fake-quantized projection inputs (QKV groups, O chunk, gate/up groups, down) |
 //! | `xq` (native) | bytes `max(C_q·H, C_q·Hq·128, C_m·H, C_m·I) + 256` | per chunk: one packed activation (FP8 codes, or NVFP4 codes + 256-aligned scales) |
+//! | `kv8` (`--attn fp8`) | bytes: e4m3 Q `[T, Hq, 128]`, K, V `[Hkv, T, 128]` + e8m0 scales (Q/K per 32 dims, V per 32 tokens) | per layer: quant → FP8 fmha |
 //! | `ids` | u32 `[T]` | embedding gather |
 //! | rope tables | f32 `cos`/`sin` `[max_seq, 64]`, `qs` `[max_seq]` | persistent (built once for `max_seq`) |
 //!
@@ -27,6 +28,7 @@
 //! previous use (stream order), never across streams.
 
 use super::config::ArithMode;
+use super::fmha_fp8::AttnPrecision;
 use anyhow::{Result, anyhow};
 use cutile::core::f16;
 use cutile::cuda_core::Stream;
@@ -109,6 +111,9 @@ pub struct Sizes {
     pub f32s: usize,
     pub h: usize,
     pub xq: usize,
+    /// Bytes of the FP8 attention Q/K/V (codes + scales, `fmha_fp8::qkv8_bytes`);
+    /// 0 with f16 attention.
+    pub kv8: usize,
 }
 
 impl Sizes {
@@ -139,11 +144,18 @@ impl Sizes {
                 // counted in f16 elements.
                 ArithMode::Native => (max_in + 256).div_ceil(2),
             },
+            kv8: 0,
         }
     }
 
+    /// The same sizes with the FP8 attention K/V buffers for `attn`.
+    pub fn with_attn(mut self, d: &Dims, t: usize, attn: AttnPrecision) -> Self {
+        self.kv8 = if attn.is_fp8() { super::fmha_fp8::qkv8_bytes(t, d.nq, d.nkv).iter().sum() } else { 0 };
+        self
+    }
+
     pub fn bytes(&self) -> usize {
-        4 * (self.resid + self.f32s + self.ids) + 2 * (self.q + 2 * self.kv + self.att + self.xn + self.h + self.xq)
+        4 * (self.resid + self.f32s + self.ids) + 2 * (self.q + 2 * self.kv + self.att + self.xn + self.h + self.xq) + self.kv8
     }
 }
 
@@ -153,13 +165,14 @@ pub fn table_bytes(max_seq: usize) -> usize {
 }
 
 /// The peak-live activation table for a read of `t` tokens.
-pub fn plan(d: &Dims, t: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool, max_seq: usize) -> Vec<PlanRow> {
-    let s = Sizes::new(d, t, c, mode, fused_swiglu);
+pub fn plan(d: &Dims, t: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool, max_seq: usize, attn: AttnPrecision) -> Vec<PlanRow> {
+    let s = Sizes::new(d, t, c, mode, fused_swiglu).with_attn(d, t, attn);
     vec![
         PlanRow { name: "f32 residual [T, H]", bytes: 4 * s.resid, lifetime: "whole read" },
         PlanRow { name: "f16 Q [T_pad, Hq, 128]", bytes: 2 * s.q, lifetime: "per layer (pack -> fmha)" },
         PlanRow { name: "f16 K + V [Hkv, T, 128] x2", bytes: 4 * s.kv, lifetime: "per layer (pack -> fmha)" },
         PlanRow { name: "f16 attention out [T_pad, Hq*128]", bytes: 2 * s.att, lifetime: "per layer (fmha -> O GEMM)" },
+        PlanRow { name: "FP8 Q + K + V codes / scales (--attn fp8)", bytes: s.kv8, lifetime: "per layer (quant -> fmha)" },
         PlanRow { name: "f16 norm chunk [C, H]", bytes: 2 * s.xn, lifetime: "per chunk" },
         PlanRow { name: "f32 QKV chunk / gate|up chunk (alias)", bytes: 4 * s.f32s, lifetime: "per chunk" },
         PlanRow { name: "f16 SiLU-mul chunk [C_m, I]", bytes: 2 * s.h, lifetime: "per chunk" },
@@ -175,8 +188,8 @@ pub fn plan(d: &Dims, t: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool, 
 }
 
 /// Renders [`plan`] as a markdown table (bytes and GiB).
-pub fn plan_table(d: &Dims, t: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool, max_seq: usize) -> String {
-    let rows = plan(d, t, c, mode, fused_swiglu, max_seq);
+pub fn plan_table(d: &Dims, t: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool, max_seq: usize, attn: AttnPrecision) -> String {
+    let rows = plan(d, t, c, mode, fused_swiglu, max_seq, attn);
     let mut s = format!(
         "| buffer at {t} tokens (C_q {}, C_m {}, {mode:?}{}) | bytes | GiB | lifetime |\n|---|---|---|---|\n",
         c.for_len(t).qkv,
@@ -259,11 +272,13 @@ pub struct Arena {
     pub f32s: D<f32>,
     pub h: D<f16>,
     pub xq: D<f16>,
+    /// FP8 attention K/V bytes (`[1]` with f16 attention).
+    pub kv8: D<u8>,
 }
 
 impl Arena {
-    pub fn new(stream: &Arc<Stream>, d: &Dims, cap: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool) -> Result<Self> {
-        let s = Sizes::new(d, cap, c, mode, fused_swiglu);
+    pub fn new(stream: &Arc<Stream>, d: &Dims, cap: usize, c: Chunks, mode: ArithMode, fused_swiglu: bool, attn: AttnPrecision) -> Result<Self> {
+        let s = Sizes::new(d, cap, c, mode, fused_swiglu).with_attn(d, cap, attn);
         let p = poison_enabled();
         let a = Self {
             cap,
@@ -278,6 +293,7 @@ impl Arena {
             f32s: alloc(stream, s.f32s, p)?,
             h: alloc(stream, s.h, p)?,
             xq: alloc(stream, s.xq, p)?,
+            kv8: alloc(stream, s.kv8, p)?,
         };
         stream.synchronize().map_err(|e| anyhow!("nemo arena: sync: {e:?}"))?;
         Ok(a)
