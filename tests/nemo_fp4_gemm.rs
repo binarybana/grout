@@ -750,6 +750,11 @@ fn small_m_tiles_bit_identical() -> Result<()> {
                         cands.push(Some(dense_fp4::Tiles { bm, bn, bk, lat, gm: 0 }));
                     }
                 }
+                // The built-in rule's small tiles (BK 256 NVFP4 / BK 128 FP8) and other tuned shapes.
+                let small = if fp4 { dense_fp4::NVFP4_SMALL } else { dense_fp4::FP8_SMALL };
+                cands.extend(small.iter().map(|&(t, _)| Some(t)));
+                cands.push(Some(dense_fp4::Tiles { bm: 64, bn: 128, bk: 2 * bk, lat: if fp4 { 2 } else { 5 }, gm: 8 }));
+                cands.push(Some(dense_fp4::Tiles { bm: 128, bn: 64, bk: 2 * bk, lat: 3, gm: 16 }));
                 for acc in [false, true] {
                     let run = |t: Option<dense_fp4::Tiles>| -> Result<Vec<f32>> {
                         let init = if acc { prev[..m * n].to_vec() } else { vec![f32::NAN; m * n] };
@@ -798,7 +803,8 @@ fn quant_tiles_bit_identical() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let ctx = ExecutionContext::new(s.clone());
     let (qb, qk) = (dense_fp4::QBR, dense_fp4::QBK);
-    let tiles: [(usize, usize); 7] = [(0, 0), (qb, qk), (32, 256), (16, 256), (8, 256), (16, 128), (16, 512)];
+    let tiles: [(usize, usize); 12] =
+        [(0, 0), (qb, qk), (32, 256), (16, 256), (8, 256), (16, 128), (16, 512), (8, 128), (32, 512), (16, 1024), (32, 128), (128, 256)];
     let ms = [1usize, 37, 128, 140, 200, 256, 512, 1024];
     let mmax = *ms.iter().max().unwrap();
     let (k, inter) = (4096usize, 14336usize);

@@ -586,6 +586,9 @@ pub enum TileSite {
     Quant { fp4: bool },
     /// `dense_fp4::silu_quant_tile` (fused SwiGLU quantizer).
     SiluQuant { fp4: bool },
+    /// `dense_fp4::rms_occ` (fused RMSNorm quantizer occupancy, width `h`;
+    /// constant unless opt-in `nemo_rms_quant_*` records are loaded).
+    RmsQuant { fp4: bool, h: usize },
 }
 
 impl TileSite {
@@ -615,6 +618,7 @@ impl TileSite {
                 let (r, c) = df::silu_quant_tile(q(fp4), m);
                 [r, c, 2, 0, 0]
             }
+            TileSite::RmsQuant { fp4, h } => [df::rms_occ(q(fp4), m, h) as usize, h, 3, 0, 0],
         }
     }
 }
@@ -684,6 +688,7 @@ pub fn all_tile_sites(d: &Dims) -> Vec<TileSite> {
         }
         v.push(TileSite::Quant { fp4 });
         v.push(TileSite::SiluQuant { fp4 });
+        v.push(TileSite::RmsQuant { fp4, h });
     }
     v.sort();
     v.dedup();
@@ -810,6 +815,10 @@ impl Engine {
                 ensure!(lin.k % crate::dense_fp4::QBK == 0, "native mode: K = {} not a multiple of {}", lin.k, crate::dense_fp4::QBK);
             }
         }
+        if cfg.mode == ArithMode::Native {
+            // Load the dense_fp4 tile records now, not inside a forward / capture.
+            let _ = crate::dense_fp4::tuned::table();
+        }
         // Tables for the fixed-capacity views too (rows up to the aligned max_seq).
         let (cos, sin, qs) = rope.tables(cfg.max_seq.next_multiple_of(ROWS_ALIGN));
         let up = |v: Vec<f32>| -> Result<Arc<Tensor<f32>>> {
@@ -891,7 +900,13 @@ impl Engine {
                     1 => true,
                     _ => !self.fused_swiglu,
                 };
-                v.push(if standalone { TileSite::Quant { fp4: nr.fp4 } } else if i == 3 { TileSite::SiluQuant { fp4: nr.fp4 } } else { continue });
+                v.push(if standalone {
+                    TileSite::Quant { fp4: nr.fp4 }
+                } else if i == 3 {
+                    TileSite::SiluQuant { fp4: nr.fp4 }
+                } else {
+                    TileSite::RmsQuant { fp4: nr.fp4, h: lin.k }
+                });
             }
         }
         v.sort();

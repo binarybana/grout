@@ -1152,3 +1152,189 @@ fallback covers any other capture error.
 - The Phase 0 GEMM `--gemm` mode of `nemo_zw_bench` now measures padded
   grids without early exit (the GEMM guard is gone); its fmha mode compares
   the `(QEXIT, ZTAIL)` variants.
+
+## Zero-warmup / autotune (tunegemm) (agent T1, 2026-12-17)
+
+Autotuned the dense_fp4 cuTile kernels (src/dense_fp4.rs) for native mode with
+`cutile::tune`: the NVFP4 / FP8 GEMMs (BM/BN/BK/LAT/GM), the quantizers, the
+fused SwiGLU quantizers (BR/BC) and the fused RMS-quant occupancy. **The
+shipped default is a new built-in rule; the per-bucket records are opt-in.**
+
+### Tuner
+
+`examples/nemo_autotune_gemm.rs` has four commands:
+
+- `sweep`: GPU microbench.
+  - Cold L2 (weights rotated across 256 MiB of copies), 20-50 queued
+    launches behind a 1 GiB memset, timed with CUDA events.
+  - Each trial must be bytes-equal to the 128x128 / (64,256) / occ-2
+    reference, otherwise it is recorded Invalid.
+  - Resumable JSONL trials under `~/.cache/grout-nemo/zw/tunegemm/trials`,
+    keyed by the kernel source hash.
+  - Buckets are 64 rows to 2048, then 512 rows to 8192, each measured at
+    its upper end (a multiple of 64).
+  - Shapes: qkv 6144x4096, o 4096x4096, gate_up 28672x4096, down
+    4096x14336.
+  - The full sweep is 568 buckets, about 70 min of GPU time.
+- `emit`: picks configs by greedy cover within `--tol` (default 2%), then
+  writes the records.
+- `show`: prints the choices without writing records.
+- `regimes`: lists, for the current dispatch:
+  - the tile kinds;
+  - the CUDA-graph regimes (T ranges where every dispatch choice stays the
+    same);
+  - which JIT variants (kind × divisibility class) the server's default
+    prewarm lengths leave uncompiled.
+
+  `NEMO_PREWARM_NO_CLASS=1` counts kinds only, as for kernels that take
+  the row count on device.
+
+### Built-in rules (the default)
+
+- **GEMM (`builtin_gemm_tiles`):** a wave-cost rule.
+  - Cost = ceil(CTAs / SMs) × relative tile cost; the cheapest of three
+    tiles wins:
+    - NVFP4: 64x64x256 l4 (0.35), 64x128x256 l3 (0.55), 128x128x128 (1).
+    - FP8: 64x64x128 l5 (0.4), 64x128x64 l5 (0.6), 128x128x64 (1).
+  - It replaces G1's "first tile that fits in one wave". BK 256 for small
+    NVFP4 tiles was 8-26% faster than BK 128.
+  - It also takes 64-row tiles past one wave when a 128x128 wave would be
+    mostly empty (o / down at 640-768, 1280-1344 ...).
+  - Microbench, summed over the 64-row buckets to 2048: NVFP4 -4.7%, FP8
+    -0.9% vs G1.
+  - Above 2048 rows (`SMALL_MAX_M`) it keeps 128x128, as before. Without
+    the cap, small tiles still won odd wave-quantization cases up to 8192
+    (<= ~1% end to end), but each switch adds a server prewarm read: 41
+    instead of 24, 17.5 s instead of 4.3 s.
+- **Fused RMS-quant occupancy:** 3 instead of 2. It was better at every M
+  from 64 to 8192: NVFP4 -8%, FP8 -3% summed.
+- **SwiGLU quant FP8:** (8, 256) instead of (16, 128) / (64, 256). It ties
+  or wins at every M tried, odd M included.
+- **Kept as base:**
+  - quant NVFP4 / FP8.
+  - SwiGLU quant NVFP4 (32, 256). The sweep's (16, 1024) for 65..896 rows
+    was 1.4x slower at odd row counts (dense_fp4_bench, M = 193 / 197) and
+    lost 2-4% end to end at T = 193..449. The sweep only measures
+    multiples of 64.
+
+### Records (opt-in, not shipped)
+
+- Files: not shipped. The tol-0.02 set from the pre-d_t sweep is kept
+  outside the repo (`~/.cache/grout-nemo/zw/tunegemm/nemo_candidates_pre_dt`)
+  and is stale after Z's kernel change. Regenerate with `sweep` +
+  `emit --out-dir <dir>` (default `benchmarks/tuning/nemo_candidates`) and
+  turn on with `GROUT_NEMO_TUNED_DIR=<dir>`.
+- They are `cutile::tune::Record`s checked against the kernel source hash,
+  tileiras, the space hash and the cutile version. Bucket labels carry the
+  SM count.
+- `dense_fp4::tuned` loads them once (OnceLock, also at `Engine::new` in
+  native mode). `GROUT_NEMO_TUNED=0` turns them off;
+  `GROUT_DENSE_FP4_SMALL=0` still forces 128x128.
+- `TunedDefaults` (src/model.rs) skips `nemo_*` files.
+- **Why they are not the default:**
+  - Microbench they beat the rule by only ~1.5% (NVFP4 31273 vs 31802 µs
+    summed to 8192; FP8 42682 vs 43160).
+  - They use 6-7 GEMM kinds per format plus gm variants. With one JIT
+    variant per kind × divisibility class, the server prewarm missed about
+    190 variants.
+  - Result in c32 serving: first-use stalls of 25-360 ms (service up to
+    361 ms vs 8 ms), and -5% req/s at 256 tokens even on a second warm
+    pass. That was before Z's computed prewarm (one read per tile-choice
+    run), which would now cover them at the cost of more prewarm reads.
+  - Z's d_t change altered the kernel source, so these records are stale
+    (refused, built-ins apply). Re-run `sweep --site all --m-max 8192` +
+    `emit` before trying them, ideally also measuring odd row counts.
+
+### Engine ABBA vs base wuuvymsm
+
+`nemo_run --bench`, median ms. Rows marked * have one base arm only: the
+base d1 pass died from the capture race below.
+
+| T | Base | Tunegemm | Change |
+|---|---|---|---|
+| 128 | 5.61 | 4.96 | -11.5% |
+| 140 | 7.14 | 6.28 | -12.1% |
+| 193 | 8.21 | 8.04 | -2.1% |
+| 197 | 8.24 | 8.05 | -2.3% |
+| 256 | 8.20 | 7.96 | -3.0% |
+| 321* | 11.80 | 11.79 | -0.1% |
+| 384* | 11.99 | 11.88 | -1.0% |
+| 449* | 15.18 | 14.92 | -1.7% |
+| 512* | 15.37 | 15.14 | -1.5% |
+| 768* | 24.75 | 22.68 | -8.4% |
+| 1024* | 31.24 | 31.06 | -0.6% |
+| 1344* | 42.65 | 40.69 | -4.6% |
+| 2048* | 65.96 | 65.10 | -1.3% |
+| 4096* | 149.9 | 149.7 | -0.1% |
+| 8192* | 309.6 | 309.3 | -0.1% |
+| 65536* | 7898 | 7927 | +0.4% |
+
+The previous ABBA (same rule, both base arms) had 4096 / 8192 / 65536 at
+-0.0 / +0.1 / +0.1%.
+
+### After the rebase onto yrsppspq (Z + T2 + B)
+
+Engine ABBA vs a yrsppspq build (median ms, A B B A, all arms complete):
+
+| T | yrsppspq | Tunegemm | Change |
+|---|---|---|---|
+| 128 | 5.58 | 4.98 | -10.8% |
+| 140 | 7.08 | 6.21 | -12.3% |
+| 193 | 8.12 | 7.88 | -3.0% |
+| 256 | 8.36 | 8.02 | -4.1% |
+| 384 | 11.96 | 11.84 | -1.0% |
+| 768 | 24.62 | 22.54 | -8.5% |
+| 1344 | 42.45 | 40.04 | -5.7% |
+| 2048 | 65.75 | 64.51 | -1.9% |
+| 4096 | 148.7 | 148.6 | -0.1% |
+| 8192 | 304.6 | 304.2 | -0.1% |
+
+- bitid (14 fixtures) is identical to the wuuvymsm base.
+- `nemo_fp4_gemm`, `nemo_engine` and `nemo_packed` pass.
+
+### Server and graph regimes
+
+- **Server c32** (srv_bench, A B B A, req/s; first pass includes JIT):
+
+  | Tokens | Base | Tunegemm |
+  |---|---|---|
+  | 256, first pass | 119.2 / 119.7 | 119.3 / 120.4 |
+  | 256, second pass | 118.1 / 118.7 | 118.7 / 119.4 |
+  | 1024, first pass | 34.4 / 34.5 | 34.5 / 34.7 |
+  | 1024, second pass | 34.2 / 34.3 | 34.3 / 34.5 |
+
+  That is about +0.5%, with no stalls. This was measured with the
+  intermediate build that still had SwiGLU NVFP4 (16, 1024) for 65..896
+  rows; c32 batches are mostly larger.
+- **Graph regimes / prewarm after the rebase onto Z (yrsppspq),** from
+  `nemo_zw_check`:
+  - Regimes stay at 128 for 1..2048, because the 16-row cut dominates.
+  - Accuracy prewarm reads: 24 (107, 129, 193, ..., 1985, 2049) instead of
+    Z's 8. The wave rule has 23 tile-choice runs up to 2048 vs about 7 with
+    G1. Prewarm 4.3 s vs 2.6 s.
+  - Probes: 0 JIT compiles, 0 captures, graph vs eager bit-identical.
+  - A `TileSite::RmsQuant` site was added to Z's regime probe, so opt-in
+    RMS-occupancy records also split regimes. Its choice is constant with
+    the built-ins.
+  - If prewarm time matters more than the 768 / 1344 gains, the prewarm
+    could take one read per distinct tile set rather than per run (most runs
+    alternate between the same 3 tiles), or the rule could drop the 64-row
+    tiles past one wave (G1 behaviour).
+
+### Not done / rejected, and a bug found
+
+- **Not done / rejected:**
+  - BM/BN 256 tiles and stream-K / split-K were not in the search space.
+  - The sweep has no odd-M points (see the SwiGLU result above).
+  - (8, 128) FP8 quant (-4% of a few µs) was dropped to keep prewarm
+    coverage.
+- **Found (fixed by Z in yrsppspq, capture drain):** the context-reaper thread
+  drops the previous read's `ExecutionContext` while the next read is
+  capturing.
+  - cuda-async `Submission::drop` then calls cuStreamQuery or enqueues a
+    callback on the capturing stream, which invalidates the capture:
+    `nemo graph capture (T = ...)`, `DriverError 901`, and the read fails.
+  - Seen 3 times in about 10 `nemo_run --bench` passes, including the base
+    binary.
+  - Fix: drain the reaper before `RawGraph::capture`, or fall back to
+    eager on a capture error. `GROUT_NEMO_CTX_REAPER=0` avoids it.

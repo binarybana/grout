@@ -71,6 +71,10 @@ use cutile::cuda_core::{f4e2m1fnx2, f8e4m3fn};
 use cutile::tensor::Tensor;
 use cutile::tile_kernel::TileKernel;
 
+/// Autotuned tile tables (records), consulted by the dispatch functions.
+#[path = "dense_fp4_tuned.rs"]
+pub mod tuned;
+
 #[cutile::module]
 pub mod dense_fp4_kernels {
     use cutile::core::*;
@@ -521,16 +525,24 @@ pub const WIDE_GM: usize = 16;
 /// See [`WIDE_GM`].
 pub const WIDE_N_TILES: usize = 128;
 
-/// Small-`M` NVFP4 GEMM tiles, most preferred first (PLAN_SHORT_READ_LATENCY
-/// G1; see [`gemm_tiles`]).
-pub const NVFP4_SMALL: [Tiles; 2] =
-    [Tiles { bm: 64, bn: 64, bk: 128, lat: 2, gm: 0 }, Tiles { bm: 64, bn: 128, bk: 128, lat: 3, gm: 0 }];
-/// Small-`M` FP8 GEMM tiles (lat 4 throughout: lat 2 is 1.5-1.7x slower on FP8).
-pub const FP8_SMALL: [Tiles; 2] =
-    [Tiles { bm: 64, bn: 64, bk: 64, lat: 4, gm: 0 }, Tiles { bm: 64, bn: 128, bk: 64, lat: 4, gm: 0 }];
+/// Small NVFP4 GEMM tiles of the built-in wave rule ([`gemm_tiles`]) with
+/// their per-CTA cost relative to [`NVFP4_TILES`] (zw tunegemm sweep,
+/// `examples/nemo_autotune_gemm.rs`, 2026-12-17). BK 256 halves the K
+/// loop's trip count: 64x64 / 64x128 at BK 256 ran 8-26% faster than at
+/// BK 128 at every row count <= 2048.
+pub const NVFP4_SMALL: [(Tiles, f32); 2] = [
+    (Tiles { bm: 64, bn: 64, bk: 256, lat: 4, gm: 0 }, 0.35),
+    (Tiles { bm: 64, bn: 128, bk: 256, lat: 3, gm: 0 }, 0.55),
+];
+/// Small FP8 GEMM tiles of the wave rule (lat 5; lat 2 is 1.5-1.7x slower
+/// on FP8).
+pub const FP8_SMALL: [(Tiles, f32); 2] = [
+    (Tiles { bm: 64, bn: 64, bk: 128, lat: 5, gm: 0 }, 0.4),
+    (Tiles { bm: 64, bn: 128, bk: 64, lat: 5, gm: 0 }, 0.6),
+];
 
 /// Streaming multiprocessors of device 0 (170 on the RTX 5090).
-fn sm_count() -> usize {
+pub fn sm_count() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         cutile::cuda_core::Context::new(0).ok().and_then(|c| c.multiprocessor_count().ok()).map_or(170, |n| n as usize)
@@ -544,30 +556,61 @@ fn small_enabled() -> bool {
 }
 
 /// Tiles [`gemm_nvfp4`] (`fp4`) / [`gemm_fp8`] use for an `[m, n]` output
-/// with `k` reduction.
+/// with `k` reduction: the tuning record's entry for this shape and row
+/// bucket ([`tuned`]), else [`builtin_gemm_tiles`].
 ///
-/// When the default 128x128 tile launches at most one wave of CTAs (one per
-/// SM), each CTA's K loop is the whole latency and most SMs idle: o / down
-/// (N = 4096) launch 32 CTAs at M = 128 and 64 at M = 256 on 170 SMs. Then
-/// the first small tile that still fits in one wave is used: 64x64 (o / down
-/// to M = 128 rows, 128 CTAs), else 64x128 (o / down to M = 320, qkv
-/// N = 6144 to M = 192). Engine (nsys, per forward, 2026-12-17): NVFP4 down
-/// 2648 -> 1039 us at T = 128, 2513 -> 1516 at 256; o FP8 722 -> 339 at
-/// 128. Past one wave the 64-row tiles lost (two waves of small tiles vs
-/// one of 128x128: o / down at T = 384 / 512 +13-30%, qkv at T = 256 +25%),
-/// and so did 64x64 vs 64x128 when 64x64 needs two waves.
-///
-/// A small tile only re-tiles the output: each element is the same K-tile
+/// Every choice only re-tiles the output: each element is the same K-tile
 /// chain of MMAs, so the result is bit-identical to 128x128
 /// (`tests/nemo_fp4_gemm.rs::small_m_tiles_bit_identical`).
 pub fn gemm_tiles(fp4: bool, m: usize, n: usize, k: usize) -> Tiles {
+    if !small_enabled() {
+        return if fp4 { NVFP4_TILES } else { FP8_TILES };
+    }
+    if let Some(t) = tuned::table().gemm(fp4, m, n, k) {
+        return t;
+    }
+    builtin_gemm_tiles(fp4, m, n, k)
+}
+
+/// Above this many rows the built-in rule keeps 128x128: small tiles still
+/// win the odd wave-quantization case there, but by <= ~1% end to end, and
+/// every switch is one more tile-choice run (server prewarm read; 41 instead
+/// of 8 accuracy prewarm reads, 17.5 s instead of 2.6 s, without this cap).
+pub const SMALL_MAX_M: usize = 2048;
+
+/// The built-in tile rule (no records): the default 128x128 tile or one of
+/// the small tiles ([`NVFP4_SMALL`] / [`FP8_SMALL`]), whichever has the
+/// lowest wave-quantized cost `ceil(CTAs / SMs) * w` (ties: the larger tile).
+///
+/// The CTAs of a wave run concurrently, so a GEMM costs about its number of
+/// waves times one CTA's K loop; a small tile's CTA costs `w` of a 128x128
+/// one. So 64x64 wins only while it fits one wave (o / down to 128 rows on
+/// 170 SMs), 64x128 while one wave of it beats one wave of 128x128 (o /
+/// down to 320 rows, qkv to 192) and again wherever 128x128's last wave is
+/// mostly empty (o / down at 641..1024 and 1281..1344 rows, qkv at
+/// 385..640, ...: 3 waves of 64x128 cost 1.65 vs 2 of 128x128). Weights
+/// fitted to the zw tunegemm sweep (cold-L2 back-to-back GPU time, all
+/// four projections, 64-row buckets to 2048): summed over the buckets NVFP4
+/// -4.7% vs the G1 rule (one-wave small tiles at BK 128; per-bucket best
+/// -6.1%), FP8 -0.9% (best -2.0%). Before 2026-12-17 (G1) small tiles were
+/// only used within one wave; at T = 384 / 512 they lost there (two waves of
+/// 64-row tiles vs one of 128x128), which this cost model reproduces.
+/// `GROUT_DENSE_FP4_SMALL=0` keeps 128x128 everywhere, records included
+/// (A/B switch).
+pub fn builtin_gemm_tiles(fp4: bool, m: usize, n: usize, k: usize) -> Tiles {
     let (def, small) = if fp4 { (NVFP4_TILES, &NVFP4_SMALL) } else { (FP8_TILES, &FP8_SMALL) };
-    let ctas = |t: &Tiles| (n / t.bn) * m.div_ceil(t.bm);
-    let sms = sm_count();
-    if !small_enabled() || n % def.bn != 0 || ctas(&def) > sms {
+    if !small_enabled() || n % def.bn != 0 || k % def.bk != 0 || m > SMALL_MAX_M {
         return def;
     }
-    small.iter().find(|t| n % t.bn == 0 && k % t.bk == 0 && ctas(t) <= sms).copied().unwrap_or(def)
+    let sms = sm_count().max(1);
+    let cost = |t: &Tiles, w: f32| ((n / t.bn) * m.div_ceil(t.bm)).div_ceil(sms) as f32 * w;
+    let mut best = (cost(&def, 1.0), def);
+    for &(t, w) in small.iter().rev() {
+        if n % t.bn == 0 && k % t.bk == 0 && cost(&t, w) < best.0 {
+            best = (cost(&t, w), t);
+        }
+    }
+    best.1
 }
 
 /// The CTA order group for an `n`-wide GEMM with tiles `t`.
@@ -600,9 +643,22 @@ pub enum QuantKind {
 /// 6.2, 8192 rows 50 vs 86); FP8 64x256 -> 16x128: 9.1 -> 2.4 (M = 128),
 /// 9.7 -> 4.5 (1024), 40 -> 23 (8192).
 pub fn quant_tile(kind: QuantKind, m: usize) -> (usize, usize) {
+    quant_tile_k(kind, m, 4096)
+}
+
+/// [`quant_tile`] for a `k`-wide input (the tuning records are per width;
+/// Nemotron-Decision's standalone quantizer input, the O input, is 4096 wide).
+pub fn quant_tile_k(kind: QuantKind, m: usize, k: usize) -> (usize, usize) {
+    tuned::table().quant(kind == QuantKind::Nvfp4, m, k).unwrap_or_else(|| builtin_quant_tile(kind, m))
+}
+
+/// [`quant_tile`] without the tuning records.
+pub fn builtin_quant_tile(kind: QuantKind, m: usize) -> (usize, usize) {
     match kind {
         QuantKind::Nvfp4 if m <= 256 => (16, QBK),
         QuantKind::Nvfp4 => (QBR, QBK),
+        // (8, 128) was -4% summed to 2048 rows in the zw tunegemm sweep (a
+        // few us); kept at (16, 128) so the server prewarm stays complete.
         QuantKind::Fp8 => (16, 128),
     }
 }
@@ -616,10 +672,25 @@ pub fn quant_tile(kind: QuantKind, m: usize) -> (usize, usize) {
 /// FP8 16x128 lost at T = 1024 (355 -> 530 us per forward), so it stops at
 /// 512 rows.
 pub fn silu_quant_tile(kind: QuantKind, m: usize) -> (usize, usize) {
+    silu_quant_tile_i(kind, m, 14336)
+}
+
+/// [`silu_quant_tile`] for output width `i` (Nemotron-Decision: 14336).
+pub fn silu_quant_tile_i(kind: QuantKind, m: usize, i: usize) -> (usize, usize) {
+    tuned::table().silu(kind == QuantKind::Nvfp4, m, i).unwrap_or_else(|| builtin_silu_quant_tile(kind, m))
+}
+
+/// [`silu_quant_tile`] without the tuning records.
+pub fn builtin_silu_quant_tile(kind: QuantKind, _m: usize) -> (usize, usize) {
     match kind {
+        // zw tunegemm sweep (cold-L2, row counts that are multiples of 64):
+        // NVFP4 (16, 1024) looked 5-10% faster for 65..896 rows, but at odd
+        // row counts it was 1.4x slower than (32, 256) (dense_fp4_bench, M =
+        // 193 / 197), so NVFP4 keeps (32, 256). FP8 (8, 256) ties or beats
+        // (16, 128) / (64, 256) at every row count tried, odd ones included
+        // (-2.0% summed in the sweep).
         QuantKind::Nvfp4 => (32, QBK),
-        QuantKind::Fp8 if m <= 512 => (16, 128),
-        QuantKind::Fp8 => (QBR, QBK),
+        QuantKind::Fp8 => (8, QBK),
     }
 }
 
@@ -754,7 +825,7 @@ pub fn quantize_nvfp4_lim(
     lim: Option<RowLimit>,
 ) -> Result<()> {
     let m = lim.map_or_else(|| x.shape().first().map_or(0, |&d| d as usize), |l| l.m);
-    let (br, bk) = quant_tile(QuantKind::Nvfp4, m);
+    let (br, bk) = quant_tile_k(QuantKind::Nvfp4, m, x.shape().get(1).map_or(0, |&d| d as usize));
     quantize_nvfp4_tiles_lim(ctx, x, input_scale, codes, scales, br, bk, lim)
 }
 
@@ -824,7 +895,7 @@ pub fn quantize_fp8(ctx: &ExecutionContext, x: &Tensor<f16>, input_scale: f32, c
 /// [`quantize_fp8`] with a [`RowLimit`].
 pub fn quantize_fp8_lim(ctx: &ExecutionContext, x: &Tensor<f16>, input_scale: f32, codes: &Tensor<f8e4m3fn>, lim: Option<RowLimit>) -> Result<()> {
     let m = lim.map_or_else(|| x.shape().first().map_or(0, |&d| d as usize), |l| l.m);
-    let (br, bk) = quant_tile(QuantKind::Fp8, m);
+    let (br, bk) = quant_tile_k(QuantKind::Fp8, m, x.shape().get(1).map_or(0, |&d| d as usize));
     quantize_fp8_tiles_lim(ctx, x, input_scale, codes, br, bk, lim)
 }
 
@@ -857,11 +928,14 @@ pub fn quantize_fp8_tiles_lim(
     Ok(())
 }
 
-/// Occupancy hint of the one-row-per-CTA fused RMSNorm quantizers: the
-/// default (1 CTA/SM, 255 registers) ran at 145 us for 8192 x 4096 NVFP4,
-/// occupancy 2 at 99 us (4: 96-103 us); unfused RMSNorm + quantizer 182 us.
-fn rms_occ() -> i32 {
-    2
+/// Occupancy hint of the one-row-per-CTA fused RMSNorm quantizers for `m`
+/// rows of width `h` (record, else 3): the default (1 CTA/SM, 255
+/// registers) ran at 145 us for 8192 x 4096 NVFP4, occupancy 2 at 99 us
+/// (4: 96-103 us); unfused RMSNorm + quantizer 182 us.
+pub fn rms_occ(kind: QuantKind, m: usize, h: usize) -> i32 {
+    // Occupancy 3 beat 2 at every row count of the zw tunegemm sweep
+    // (64..8192 rows, H = 4096): NVFP4 -8% / FP8 -3% summed, -3..-18% per bucket.
+    tuned::table().rms(kind == QuantKind::Nvfp4, m, h).unwrap_or(3)
 }
 
 /// Fused RMSNorm + NVFP4 quantization: f32 `x [M, H]`, weight `w [H]` ->
@@ -892,6 +966,38 @@ pub fn rms_quantize_nvfp4_lim(
     lim: Option<RowLimit>,
 ) -> Result<()> {
     let (m, h) = dims2(x)?;
+    let occ = rms_occ(QuantKind::Nvfp4, lim.as_ref().map_or(m, |l| l.m), h);
+    rms_quantize_nvfp4_occ_lim(ctx, x, w, eps, input_scale, codes, scales, occ, lim)
+}
+
+/// [`rms_quantize_nvfp4`] with an explicit occupancy hint (benchmarks / tuner).
+#[allow(clippy::too_many_arguments)]
+pub fn rms_quantize_nvfp4_occ(
+    ctx: &ExecutionContext,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    eps: f32,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+    occ: i32,
+) -> Result<()> {
+    rms_quantize_nvfp4_occ_lim(ctx, x, w, eps, input_scale, codes, scales, occ, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rms_quantize_nvfp4_occ_lim(
+    ctx: &ExecutionContext,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    eps: f32,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+    occ: i32,
+    lim: Option<RowLimit>,
+) -> Result<()> {
+    let (m, h) = dims2(x)?;
     check_act_nvfp4(m, h, codes, scales)?;
     ensure!(w.shape() == [h as i32], "RMSNorm weight {:?}, want [{h}]", w.shape());
     let (dt, gm, _) = resolve(ctx, x, lim, m)?;
@@ -903,7 +1009,7 @@ pub fn rms_quantize_nvfp4_lim(
         dense_rms_quant_nvfp4(codes, scales, x, w, 1.0f32 / h as f32, eps, input_scale, 6.0f32 * input_scale, &dt)
             .generics(gens)
             .grid((gm as u32, 1, 1))
-            .compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(rms_occ()))
+            .compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(occ))
             .execute(ctx)
     }
     .map_err(kerr("dense_rms_quant_nvfp4"))?;
@@ -926,6 +1032,27 @@ pub fn rms_quantize_fp8_lim(
     lim: Option<RowLimit>,
 ) -> Result<()> {
     let (m, h) = dims2(x)?;
+    let occ = rms_occ(QuantKind::Fp8, lim.as_ref().map_or(m, |l| l.m), h);
+    rms_quantize_fp8_occ_lim(ctx, x, w, eps, input_scale, codes, occ, lim)
+}
+
+/// [`rms_quantize_fp8`] with an explicit occupancy hint (benchmarks / tuner).
+pub fn rms_quantize_fp8_occ(ctx: &ExecutionContext, x: &Tensor<f32>, w: &Tensor<f32>, eps: f32, input_scale: f32, codes: &Tensor<f8e4m3fn>, occ: i32) -> Result<()> {
+    rms_quantize_fp8_occ_lim(ctx, x, w, eps, input_scale, codes, occ, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rms_quantize_fp8_occ_lim(
+    ctx: &ExecutionContext,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    eps: f32,
+    input_scale: f32,
+    codes: &Tensor<f8e4m3fn>,
+    occ: i32,
+    lim: Option<RowLimit>,
+) -> Result<()> {
+    let (m, h) = dims2(x)?;
     ensure!(h % QBK == 0, "FP8 RMSNorm quantize: H = {h} not a multiple of {QBK}");
     ensure!(dims2(codes)? == (m, h), "FP8 codes {:?}, want {m}x{h}", codes.shape());
     ensure!(w.shape() == [h as i32], "RMSNorm weight {:?}, want [{h}]", w.shape());
@@ -937,7 +1064,7 @@ pub fn rms_quantize_fp8_lim(
         dense_rms_quant_fp8(codes, x, w, 1.0f32 / h as f32, eps, input_scale, &dt)
             .generics(vec![h.to_string()])
             .grid((gm as u32, 1, 1))
-            .compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(rms_occ()))
+            .compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(occ))
             .execute(ctx)
     }
     .map_err(kerr("dense_rms_quant_fp8"))?;
@@ -967,7 +1094,7 @@ pub fn silu_mul_quantize_nvfp4_lim(
     lim: Option<RowLimit>,
 ) -> Result<()> {
     let m = lim.map_or_else(|| gu.shape().first().map_or(0, |&d| d as usize), |l| l.m);
-    let (br, bk) = silu_quant_tile(QuantKind::Nvfp4, m);
+    let (br, bk) = silu_quant_tile_i(QuantKind::Nvfp4, m, gu.shape().get(1).map_or(0, |&d| d as usize) / 2);
     silu_mul_quantize_nvfp4_tiles_lim(ctx, gu, input_scale, codes, scales, br, bk, lim)
 }
 
@@ -1026,7 +1153,7 @@ pub fn silu_mul_quantize_fp8(ctx: &ExecutionContext, gu: &Tensor<f32>, input_sca
 /// [`silu_mul_quantize_fp8`] with a [`RowLimit`].
 pub fn silu_mul_quantize_fp8_lim(ctx: &ExecutionContext, gu: &Tensor<f32>, input_scale: f32, codes: &Tensor<f8e4m3fn>, lim: Option<RowLimit>) -> Result<()> {
     let m = lim.map_or_else(|| gu.shape().first().map_or(0, |&d| d as usize), |l| l.m);
-    let (br, bk) = silu_quant_tile(QuantKind::Fp8, m);
+    let (br, bk) = silu_quant_tile_i(QuantKind::Fp8, m, gu.shape().get(1).map_or(0, |&d| d as usize) / 2);
     silu_mul_quantize_fp8_tiles_lim(ctx, gu, input_scale, codes, br, bk, lim)
 }
 
