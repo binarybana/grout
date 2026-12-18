@@ -10,7 +10,7 @@
 //!                         [emulated: xq_g = fake_quant(xn, scale_g) per distinct input scale]
 //!                         qkv[c] = xn · Wqkvᵀ  (cuBLAS f16 → f32, COMPUTE_32F; split per scale group)
 //!                         qkv_rope_pack: Q[c] (YaRN rope · q-scale), K/V[:, c] (rope on K), f16
-//! att = fmha(Q, K, V)     non-causal, GQA 4, BM = BN = 64, EVEN_K = (T % 64 == 0)
+//! att = fmha(Q, K, V)     non-causal, GQA 4, BM = BN = 64 (`fmha_f16`, key count from the device)
 //!                         [--attn fp8: K/V → e4m3 + e8m0 scales, `fmha_fp8` kernels]
 //! for each QKV chunk c:   resid[c] += att[c] · Woᵀ   (beta = 1)  [emulated: fake_quant(att[c])]
 //! for each MLP chunk c:   xn = f16(rms(resid[c]) · w_mlp)  [emulated: per gate/up scale]
@@ -37,10 +37,10 @@ use super::rope::{self, RopeParams};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::api;
 use cutile::core::f16;
-use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext, value};
+use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cutile::cuda_core::{PinnedHostBuffer, Stream};
-use cutile::tensor::{IntoPartition, Tensor};
-use cutile::tile_kernel::{CompileOptions, TileKernel};
+use cutile::tensor::Tensor;
+use cutile::tile_kernel::TileKernel;
 use std::any::Any;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -62,9 +62,8 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-const FMHA_BM: usize = 64;
-const FMHA_BN: usize = 64;
-const FMHA_LAT: usize = 2;
+/// Query tile of the attention kernels (output rows are padded to it).
+const FMHA_BM: usize = super::fmha_f16::FMHA_F16_BM;
 /// Column tile of the embedding gather and SiLU-mul kernels.
 const EW_BC: usize = super::config::SHAPE_ALIGN;
 
@@ -245,28 +244,38 @@ pub fn native_fuse_from_env() -> bool {
 pub mod nemo_engine_kernels {
     use cutile::core::*;
 
+    /// The device row bound `d_t[0]` (see `dense_fp4::RowLimit`).
+    fn row_limit(d_t: &Tensor<i32, { [-1] }>) -> i32 {
+        let tt: Tile<i32, { [1] }> = d_t.partition(const_shape![1]).load([0i32]);
+        let t: i32 = tile_to_scalar(tt.reshape(const_shape![]));
+        t
+    }
+
     /// `out[t, c·BC..] = f32(table[ids[t], c·BC..])` (bf16 embedding gather).
-    /// Grid: (T, H / BC, 1).
+    /// Rows at or past `d_t[0]` exit. Grid: (T, H / BC, 1).
     #[cutile::entry(print_ir = false)]
     unsafe fn nemo_embed_bf16<const BC: i32>(
         out: &Tensor<f32, { [-1, -1] }>,
         ids: &Tensor<u32, { [-1] }>,
         table: &Tensor<bf16, { [-1, -1] }>,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let t: i32 = pid.0;
-        let c: i32 = pid.1;
-        let id_tile: Tile<u32, { [1] }> = ids.partition(const_shape![1]).load([t]);
-        let id_i: Tile<i32, { [1] }> = bitcast(id_tile);
-        let id: i32 = tile_to_scalar(id_i.reshape(const_shape![]));
-        let x: Tile<bf16, { [1, BC] }> = table.partition(const_shape![1, BC]).load([id, c]);
-        let xf: Tile<f32, { [1, BC] }> = convert_tile(x);
-        let mut op = unsafe { out.partition_full_mut(const_shape![1, BC]) };
-        op.store(xf, [t, c]);
+        if t < row_limit(d_t) {
+            let c: i32 = pid.1;
+            let id_tile: Tile<u32, { [1] }> = ids.partition(const_shape![1]).load([t]);
+            let id_i: Tile<i32, { [1] }> = bitcast(id_tile);
+            let id: i32 = tile_to_scalar(id_i.reshape(const_shape![]));
+            let x: Tile<bf16, { [1, BC] }> = table.partition(const_shape![1, BC]).load([id, c]);
+            let xf: Tile<f32, { [1, BC] }> = convert_tile(x);
+            let mut op = unsafe { out.partition_full_mut(const_shape![1, BC]) };
+            op.store(xf, [t, c]);
+        }
     }
 
     /// `out[r] = f16(w · (x[r] · rsqrt(mean(x[r]²) + eps)))` over H f32
-    /// columns (one row per CTA). Grid: (rows, 1, 1).
+    /// columns (one row per CTA; rows at or past `d_t[0]` exit). Grid: (rows, 1, 1).
     #[cutile::entry(print_ir = false)]
     unsafe fn nemo_rms_f16<const H: i32>(
         out: &Tensor<f16, { [-1, -1] }>,
@@ -274,21 +283,24 @@ pub mod nemo_engine_kernels {
         w: &Tensor<f32, { [-1] }>,
         inv_n: f32,
         eps: f32,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let r: i32 = pid.0;
-        let xv: Tile<f32, { [1, H] }> = x.partition(const_shape![1, H]).load([r, 0i32]);
-        let ss: Tile<f32, { [1] }> = reduce_sum(xv * xv, 1i32);
-        let ss_s: f32 = tile_to_scalar(ss.reshape(const_shape![]));
-        let ms: f32 = ss_s * inv_n + eps;
-        let inv_t: Tile<f32, { [] }> = rsqrt(scalar_to_tile(ms), ftz::Disabled);
-        let inv: f32 = tile_to_scalar(inv_t);
-        let wv: Tile<f32, { [H] }> = w.partition(const_shape![H]).load([0i32]);
-        let xh: Tile<f32, { [1, H] }> = xv * inv.broadcast(const_shape![1, H]);
-        let y: Tile<f32, { [1, H] }> = xh * wv.reshape(const_shape![1, H]);
-        let y16: Tile<f16, { [1, H] }> = convert_tile(y);
-        let mut op = unsafe { out.partition_full_mut(const_shape![1, H]) };
-        op.store(y16, [r, 0i32]);
+        if r < row_limit(d_t) {
+            let xv: Tile<f32, { [1, H] }> = x.partition(const_shape![1, H]).load([r, 0i32]);
+            let ss: Tile<f32, { [1] }> = reduce_sum(xv * xv, 1i32);
+            let ss_s: f32 = tile_to_scalar(ss.reshape(const_shape![]));
+            let ms: f32 = ss_s * inv_n + eps;
+            let inv_t: Tile<f32, { [] }> = rsqrt(scalar_to_tile(ms), ftz::Disabled);
+            let inv: f32 = tile_to_scalar(inv_t);
+            let wv: Tile<f32, { [H] }> = w.partition(const_shape![H]).load([0i32]);
+            let xh: Tile<f32, { [1, H] }> = xv * inv.broadcast(const_shape![1, H]);
+            let y: Tile<f32, { [1, H] }> = xh * wv.reshape(const_shape![1, H]);
+            let y16: Tile<f16, { [1, H] }> = convert_tile(y);
+            let mut op = unsafe { out.partition_full_mut(const_shape![1, H]) };
+            op.store(y16, [r, 0i32]);
+        }
     }
 
     /// `out[r, j] = f16(silu(gu[r, j]) · gu[r, I + j])` with `I = UPT · BC`
@@ -297,21 +309,24 @@ pub mod nemo_engine_kernels {
     unsafe fn nemo_silu_mul<const BC: i32, const UPT: i32>(
         out: &Tensor<f16, { [-1, -1] }>,
         gu: &Tensor<f32, { [-1, -1] }>,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let r: i32 = pid.0;
-        let c: i32 = pid.1;
-        let gp = gu.partition(const_shape![1, BC]);
-        let g: Tile<f32, { [1, BC] }> = gp.load([r, c]);
-        let u: Tile<f32, { [1, BC] }> = gp.load([r, c + UPT]);
-        let one: Tile<f32, { [1, BC] }> = constant(1.0f32, const_shape![1, BC]);
-        let zero: Tile<f32, { [1, BC] }> = constant(0.0f32, const_shape![1, BC]);
-        let e: Tile<f32, { [1, BC] }> = exp(zero - g);
-        let s: Tile<f32, { [1, BC] }> = true_div(g, one + e);
-        let y: Tile<f32, { [1, BC] }> = s * u;
-        let y16: Tile<f16, { [1, BC] }> = convert_tile(y);
-        let mut op = unsafe { out.partition_full_mut(const_shape![1, BC]) };
-        op.store(y16, [r, c]);
+        if r < row_limit(d_t) {
+            let c: i32 = pid.1;
+            let gp = gu.partition(const_shape![1, BC]);
+            let g: Tile<f32, { [1, BC] }> = gp.load([r, c]);
+            let u: Tile<f32, { [1, BC] }> = gp.load([r, c + UPT]);
+            let one: Tile<f32, { [1, BC] }> = constant(1.0f32, const_shape![1, BC]);
+            let zero: Tile<f32, { [1, BC] }> = constant(0.0f32, const_shape![1, BC]);
+            let e: Tile<f32, { [1, BC] }> = exp(zero - g);
+            let s: Tile<f32, { [1, BC] }> = true_div(g, one + e);
+            let y: Tile<f32, { [1, BC] }> = s * u;
+            let y16: Tile<f16, { [1, BC] }> = convert_tile(y);
+            let mut op = unsafe { out.partition_full_mut(const_shape![1, BC]) };
+            op.store(y16, [r, c]);
+        }
     }
 }
 
@@ -387,6 +402,8 @@ pub struct ForwardDump {
 struct Staging {
     ids: Option<PinnedHostBuffer<u32>>,
     rows: Option<PinnedHostBuffer<f32>>,
+    /// The device length word's staging (`[1]`, see [`Engine::queue_d_t`]).
+    dt: Option<PinnedHostBuffer<i32>>,
     /// An enqueued copy may still read / write the buffers (set when one is
     /// enqueued, cleared once the stream is synchronized after it).
     inflight: bool,
@@ -419,9 +436,21 @@ fn pinned_at_least<T: cutile::cuda_core::DeviceCopy>(
 /// stream work completed (the drop then never synchronizes), so this is pure
 /// host bookkeeping; every forward still gets a fresh context (no lease
 /// build-up). The engine's drop joins the thread, so no context outlives it.
+///
+/// A context's drop still touches its stream (cuda-async's
+/// `Submission::drop` probes it: a `cuStreamQuery`, and on a busy stream an
+/// enqueued host callback), and any query or enqueue on a stream that is
+/// being captured invalidates the capture (`CUDA_ERROR_STREAM_CAPTURE_
+/// INVALIDATED`, 901). So every graph capture first [`CtxReaper::drain`]s.
 struct CtxReaper {
-    tx: Option<std::sync::mpsc::Sender<ExecutionContext>>,
+    tx: Option<std::sync::mpsc::Sender<ReapMsg>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+enum ReapMsg {
+    Ctx(ExecutionContext),
+    /// Acknowledged once every context queued before it is dropped.
+    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 impl CtxReaper {
@@ -430,10 +459,15 @@ impl CtxReaper {
         if std::env::var("GROUT_NEMO_CTX_REAPER").as_deref() == Ok("0") {
             return Self { tx: None, thread: None };
         }
-        let (tx, rx) = std::sync::mpsc::channel::<ExecutionContext>();
+        let (tx, rx) = std::sync::mpsc::channel::<ReapMsg>();
         let thread = std::thread::Builder::new().name("nemo-ctx-reaper".into()).spawn(move || {
-            for ctx in rx {
-                drop(ctx);
+            for m in rx {
+                match m {
+                    ReapMsg::Ctx(ctx) => drop(ctx),
+                    ReapMsg::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                }
             }
         });
         match thread {
@@ -445,9 +479,20 @@ impl CtxReaper {
     /// Drops `ctx` (whose stream work has completed) off the caller's thread.
     fn reap(&self, ctx: ExecutionContext) {
         if let Some(tx) = &self.tx
-            && let Err(e) = tx.send(ctx)
+            && let Err(e) = tx.send(ReapMsg::Ctx(ctx))
         {
             drop(e.0);
+        }
+    }
+
+    /// Returns once every context handed over so far has been dropped (no
+    /// reaper work can touch a stream after this until the next `reap`).
+    fn drain(&self) {
+        if let Some(tx) = &self.tx {
+            let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(ReapMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
         }
     }
 }
@@ -478,43 +523,212 @@ impl Drop for Engine {
 /// Short reads up to this many tokens can replay a CUDA graph (C2).
 pub const GRAPH_MAX_T: usize = 2048;
 
-/// Exact-length CUDA graphs of short single reads (short-read latency C2):
-/// embedding + all layers for one read length `T`, captured once and replayed
-/// through the driver (`RawGraph`, no per-replay lease tracking). Exact
-/// lengths keep the same kernels and arguments as the eager forward, so a
-/// replay is bit-identical; there is no padding (a padded row block costs a
-/// whole extra GEMM m-tile). A length is captured on its second read (the
-/// first runs eagerly, which also JIT-compiles its kernel variants), so
-/// one-off lengths never pay the capture. At most `cap` graphs are kept
-/// (least recently used dropped). Graphs reference the arena's buffers: the
-/// cache is cleared whenever the arena is reallocated or released.
-/// `GROUT_NEMO_GRAPH=0` turns graphs off (`=always` captures on a length's
-/// first read: tests); `GROUT_NEMO_GRAPH_CACHE` (default 32) sets `cap`;
-/// `GROUT_NEMO_GRAPH_LOG=1` logs captures.
+/// Row alignment of the fixed-capacity views (PLAN_ZERO_WARMUP_GRAPHS §2.1):
+/// a multiple of 16 gives every length the same cuTile divisibility key
+/// (shape hints are capped at 16). Also the width of the graph regimes
+/// ([`regimes_for`]): views (and the GEMM epilogues, which store every row
+/// of their view) cover at most 15 rows past the read. A 64-row alignment
+/// cost +1..2% end to end at T = 140 / 450 / 700 (the NVFP4 GEMM epilogue
+/// writing up to 68 padding rows), Phase 0 record in TODO.md.
+pub const CAP_ALIGN: usize = 16;
+
+/// Row alignment of the arena (and the rope tables): the attention output
+/// view spans the capacity rounded up to the query tile (64).
+const ROWS_ALIGN: usize = 64;
+
+
+/// Row geometry of one forward or graph body (PLAN_ZERO_WARMUP_GRAPHS §2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Geo {
+    /// Rows the host-side dispatch (tiles, chunks) is for: the read length,
+    /// or a graph regime's longest read (same tiles for the whole regime).
+    pub t: usize,
+    /// Rows of the views of the row-independent kernels (a multiple of
+    /// [`CAP_ALIGN`] >= `t`; `t` itself on the exact-shape path).
+    pub cap: usize,
+    /// Grids cover `cap` rows, tiles past the device length exit (graph
+    /// bodies); otherwise grids cover the read's rows.
+    pub grid_cap: bool,
+    /// f16 attention and the rope pack run over `cap`-row views (K / V
+    /// head stride `cap`) with the device key count; otherwise exact
+    /// `t`-row views (FP8 / packed attention, non-native modes).
+    pub attn_cap: bool,
+}
+
+impl Geo {
+    fn exact(t: usize) -> Self {
+        Self { t, cap: t, grid_cap: false, attn_cap: false }
+    }
+
+    /// Rows of K / V per head (the head stride, in rows).
+    fn kv_rows(&self) -> usize {
+        if self.attn_cap { self.cap } else { self.t }
+    }
+}
+
+/// A CUDA-graph regime (PLAN_ZERO_WARMUP_GRAPHS §2.3): every read length in
+/// `lo..=hi` gets the same tile choices from `dense_fp4`'s dispatch, so one
+/// graph captured over `cap`-row views serves all of them (the device length
+/// `d_t` bounds the work).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Regime {
+    pub lo: usize,
+    pub hi: usize,
+    pub cap: usize,
+}
+
+/// A launch whose tile choice depends on the row count (the regime key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TileSite {
+    /// `dense_fp4::gemm_tiles(fp4, m, n, k)`.
+    Gemm { fp4: bool, n: usize, k: usize },
+    /// `dense_fp4::quant_tile` (standalone activation quantizer).
+    Quant { fp4: bool },
+    /// `dense_fp4::silu_quant_tile` (fused SwiGLU quantizer).
+    SiluQuant { fp4: bool },
+}
+
+impl TileSite {
+    /// Row tiles of a GEMM site's grid for `m` rows (0 for quantizers).
+    fn m_tiles(&self, m: usize) -> usize {
+        match *self {
+            TileSite::Gemm { fp4, n, k } => m.div_ceil(crate::dense_fp4::gemm_tiles(fp4, m, n, k).bm),
+            _ => 0,
+        }
+    }
+
+    /// The tile `dense_fp4` dispatches for `m` rows (whatever its tables say
+    /// at run time: derived, never hardcoded here).
+    fn choice(&self, m: usize) -> [usize; 5] {
+        use crate::dense_fp4 as df;
+        let q = |fp4: bool| if fp4 { df::QuantKind::Nvfp4 } else { df::QuantKind::Fp8 };
+        match *self {
+            TileSite::Gemm { fp4, n, k } => {
+                let t = df::gemm_tiles(fp4, m, n, k);
+                [t.bm, t.bn, t.bk, t.lat, t.gm]
+            }
+            TileSite::Quant { fp4 } => {
+                let (r, c) = df::quant_tile(q(fp4), m);
+                [r, c, 0, 0, 0]
+            }
+            TileSite::SiluQuant { fp4 } => {
+                let (r, c) = df::silu_quant_tile(q(fp4), m);
+                [r, c, 2, 0, 0]
+            }
+        }
+    }
+}
+
+/// Maximal runs `lo..=hi` of row counts in `1..=max_m` over which every
+/// site's tile choice is the same.
+pub fn tile_runs(sites: &[TileSite], max_m: usize) -> Vec<(usize, usize)> {
+    let sig = |m: usize| sites.iter().map(|s| s.choice(m)).collect::<Vec<_>>();
+    let mut runs = Vec::new();
+    if max_m == 0 {
+        return runs;
+    }
+    let (mut lo, mut cur) = (1, sig(1));
+    for m in 2..=max_m {
+        let s = sig(m);
+        if s != cur {
+            runs.push((lo, m - 1));
+            lo = m;
+            cur = s;
+        }
+    }
+    runs.push((lo, max_m));
+    runs
+}
+
+/// Graph regimes of read lengths `1..=max_t` for `sites`: runs over which
+/// every site's tile choice and every GEMM's number of row tiles are the
+/// same, also cut every [`CAP_ALIGN`] rows (bounds the padding rows a
+/// replay computes and stores). So a regime graph launches exactly the GEMM grids of an eager
+/// forward of any of its lengths (no early-exit GEMM CTAs: Phase 0 measured
+/// up to +10% per GEMM for a padded grid once the real CTAs fill the GPU,
+/// the exiting ones then wait for a free slot); only the cheap row kernels
+/// (quantizers, RMSNorm, embedding, rope, attention query tiles) have CTAs
+/// past the length. Capacity = the longest read rounded up to
+/// [`CAP_ALIGN`], at most `cap_limit`.
+pub fn regimes_for(sites: &[TileSite], max_t: usize, cap_limit: usize) -> Vec<Regime> {
+    let key = |m: usize| sites.iter().map(|s| (s.choice(m), s.m_tiles(m))).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    if max_t == 0 {
+        return out;
+    }
+    let mut push = |lo: usize, hi: usize| out.push(Regime { lo, hi, cap: hi.next_multiple_of(CAP_ALIGN).min(cap_limit).max(hi) });
+    let (mut lo, mut cur) = (1, key(1));
+    for m in 2..=max_t {
+        let k = key(m);
+        if k != cur || (m - 1).is_multiple_of(CAP_ALIGN) {
+            push(lo, m - 1);
+            lo = m;
+            cur = k;
+        }
+    }
+    push(lo, max_t);
+    out
+}
+
+/// Tile sites of a native Nemotron-Decision forward when the per-layer
+/// formats are not known (server prewarm, before the weights load): every
+/// projection shape (and part shape) in both formats. Its regimes refine
+/// any checkpoint's.
+pub fn all_tile_sites(d: &Dims) -> Vec<TileSite> {
+    let (h, qw, i) = (d.hidden, d.q_width(), d.inter);
+    let kvw = d.nkv * HEAD_DIM;
+    let mut v = Vec::new();
+    for fp4 in [true, false] {
+        for (n, k) in [(d.qkv_rows(), h), (qw, h), (kvw, h), (h, qw), (2 * i, h), (i, h), (h, i)] {
+            v.push(TileSite::Gemm { fp4, n, k });
+        }
+        v.push(TileSite::Quant { fp4 });
+        v.push(TileSite::SiluQuant { fp4 });
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Regime-indexed CUDA graphs of short native single reads
+/// (PLAN_ZERO_WARMUP_GRAPHS Phase 2, replacing C2's exact-length LRU):
+/// embedding + all layers over a regime's fixed-capacity views, the read
+/// length in the device word `d_t` (copied in before each replay with the
+/// ids). One graph per regime ([`Regime`], ~20 up to 2048 tokens), captured
+/// right after the first (eager) read in the regime, or all at once by
+/// [`Engine::capture_graphs`] (server prewarm), so the next read of any
+/// length in it replays; replays are bit-identical to the eager forward (same kernels,
+/// same tiles, every valid row the same arithmetic). Graphs reference the
+/// arena's buffers: they are dropped whenever the arena is reallocated or
+/// released. `GROUT_NEMO_GRAPH=0` turns graphs off (`=always` captures before
+/// a regime's first read: tests); `GROUT_NEMO_GRAPH_LOG=1` logs captures.
 struct GraphCache {
     on: bool,
     always: bool,
-    cap: usize,
     log: bool,
-    /// (T, graph, last use).
-    graphs: Vec<(usize, crate::inkling::engine::RawGraph, u64)>,
-    /// Lengths read eagerly at least once since the last clear.
-    seen: std::collections::HashSet<usize>,
-    tick: u64,
+    /// One slot per engine regime.
+    graphs: Vec<Option<crate::inkling::engine::RawGraph>>,
+    /// Graphs captured / replayed since the engine was built.
+    captures: usize,
+    replays: usize,
+    /// Failed captures (each read then ran eagerly); graphs turn off after
+    /// [`GRAPH_MAX_CAPTURE_FAILURES`].
+    failures: usize,
 }
 
+/// Failed graph captures after which an engine stops trying (eager reads).
+const GRAPH_MAX_CAPTURE_FAILURES: usize = 8;
+
 impl GraphCache {
-    fn from_env() -> Self {
+    fn from_env(regimes: usize) -> Self {
         let v = std::env::var("GROUT_NEMO_GRAPH");
         let (on, always) = (v.as_deref() != Ok("0"), v.as_deref() == Ok("always"));
-        let cap = std::env::var("GROUT_NEMO_GRAPH_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
         let log = std::env::var("GROUT_NEMO_GRAPH_LOG").as_deref() == Ok("1");
-        Self { on: on && cap > 0, always, cap, log, graphs: Vec::new(), seen: Default::default(), tick: 0 }
+        Self { on, always, log, graphs: (0..regimes).map(|_| None).collect(), captures: 0, replays: 0, failures: 0 }
     }
 
     fn clear(&mut self) {
-        self.graphs.clear();
-        self.seen.clear();
+        self.graphs.iter_mut().for_each(|g| *g = None);
     }
 }
 
@@ -550,6 +764,9 @@ pub struct Engine {
     reaper: CtxReaper,
     /// See [`GraphCache`].
     graphs: Mutex<GraphCache>,
+    /// CUDA-graph regimes of short native reads (empty outside native mode
+    /// or when the chunks are shorter than [`GRAPH_MAX_T`]).
+    regimes: Vec<Regime>,
 }
 
 impl Engine {
@@ -593,7 +810,8 @@ impl Engine {
                 ensure!(lin.k % crate::dense_fp4::QBK == 0, "native mode: K = {} not a multiple of {}", lin.k, crate::dense_fp4::QBK);
             }
         }
-        let (cos, sin, qs) = rope.tables(cfg.max_seq);
+        // Tables for the fixed-capacity views too (rows up to the aligned max_seq).
+        let (cos, sin, qs) = rope.tables(cfg.max_seq.next_multiple_of(ROWS_ALIGN));
         let up = |v: Vec<f32>| -> Result<Arc<Tensor<f32>>> {
             let t = api::copy_host_vec_to_device(&Arc::new(v)).sync_on(stream).map_err(|e| anyhow!("H2D failed: {e:?}"))?;
             Ok(Arc::new(t))
@@ -606,11 +824,79 @@ impl Engine {
         };
         memplan::memlog("rope tables");
         let fused_swiglu = cfg.mode == ArithMode::Native && cfg.native_fuse && w.layers.iter().all(|l| l.down.parts.len() == 1);
-        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, fused_swiglu, hadamard, attn_rotate: fmha_fp8::rotate_from_env(), qk_scale: qk_scale_from_env(), staging: Mutex::default(), host_timing: std::env::var("GROUT_NEMO_HOST_TIMING").as_deref() == Ok("1"), reaper: CtxReaper::new(), graphs: Mutex::new(GraphCache::from_env()) };
+        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, fused_swiglu, hadamard, attn_rotate: fmha_fp8::rotate_from_env(), qk_scale: qk_scale_from_env(), staging: Mutex::default(), host_timing: std::env::var("GROUT_NEMO_HOST_TIMING").as_deref() == Ok("1"), reaper: CtxReaper::new(), graphs: Mutex::new(GraphCache::from_env(0)), regimes: Vec::new() };
+        if cfg.mode == ArithMode::Native {
+            // Regimes from the dispatch functions (initializes `sm_count`
+            // before any capture). Graph bodies run one chunk, so regimes
+            // stop at the chunk length.
+            let max_t = GRAPH_MAX_T.min(cfg.chunks.qkv).min(cfg.chunks.mlp).min(cfg.max_seq);
+            e.regimes = regimes_for(&e.tile_sites(), max_t, e.max_rows());
+            e.graphs = Mutex::new(GraphCache::from_env(e.regimes.len()));
+        }
         if cfg.prealloc {
             e.ensure_arena(cfg.max_seq)?;
         }
         Ok(e)
+    }
+
+    /// `max_seq` rounded up to the attention query tile (64): the most rows
+    /// a view covers.
+    fn max_rows(&self) -> usize {
+        self.cfg.max_seq.next_multiple_of(ROWS_ALIGN)
+    }
+
+    /// The CUDA-graph regimes of short native reads (see [`Regime`]).
+    pub fn regimes(&self) -> &[Regime] {
+        &self.regimes
+    }
+
+    /// Failed graph captures since the engine was built (each fell back to
+    /// an eager read).
+    pub fn graph_capture_failures(&self) -> usize {
+        self.graphs.lock().unwrap_or_else(|e| e.into_inner()).failures
+    }
+
+    /// Drops every captured regime graph (tests / stress: the next read of
+    /// each regime captures again).
+    pub fn clear_graphs(&self) {
+        self.graphs.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// CUDA graphs captured and replayed so far.
+    pub fn graph_stats(&self) -> (usize, usize) {
+        let g = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+        (g.captures, g.replays)
+    }
+
+    /// The regime of a read of `t` tokens.
+    fn regime_of(&self, t: usize) -> Option<usize> {
+        self.regimes.iter().position(|r| r.lo <= t && t <= r.hi)
+    }
+
+    /// The row-count-dependent launches of this engine's native forward.
+    fn tile_sites(&self) -> Vec<TileSite> {
+        let mut v = Vec::new();
+        let fused = self.cfg.native_fuse;
+        for lw in &self.w.layers {
+            for (i, lin) in [&lw.qkv, &lw.o, &lw.gate_up, &lw.down].into_iter().enumerate() {
+                let Ok(nr) = lin.native() else { continue };
+                for (r0, r1) in native_runs(lin, nr) {
+                    v.push(TileSite::Gemm { fp4: nr.fp4, n: r1 - r0, k: lin.k });
+                }
+                // Inputs: qkv / gate_up fused with the RMSNorm when their parts
+                // share one quantization (else quantized standalone); o always
+                // standalone; down fused with the SwiGLU or standalone.
+                let standalone = match i {
+                    0 | 2 => !(fused && one_input_quant(lin)),
+                    1 => true,
+                    _ => !self.fused_swiglu,
+                };
+                v.push(if standalone { TileSite::Quant { fp4: nr.fp4 } } else if i == 3 { TileSite::SiluQuant { fp4: nr.fp4 } } else { continue });
+            }
+        }
+        v.sort();
+        v.dedup();
+        v
     }
 
     /// Native mode with the SwiGLU fused into the down input's quantization
@@ -637,11 +923,17 @@ impl Engine {
         self.staging.get_mut().unwrap_or_else(|e| e.into_inner()).prefetched = None;
     }
 
-    fn ensure_arena(&mut self, t: usize) -> Result<()> {
-        if self.arena.as_ref().is_some_and(|a| a.cap >= t) {
+    /// Makes the arena hold at least `rows` rows (views of fixed-capacity
+    /// forwards span up to `t` rounded up to [`CAP_ALIGN`]).
+    fn ensure_arena(&mut self, rows: usize) -> Result<()> {
+        // The attention output view of a `rows`-row capacity spans it rounded
+        // up to the query tile.
+        let rows = rows.next_multiple_of(ROWS_ALIGN);
+        if self.arena.as_ref().is_some_and(|a| a.cap >= rows) {
             return Ok(());
         }
-        let cap = if self.cfg.prealloc { self.cfg.max_seq } else { t.next_multiple_of(4096).min(self.cfg.max_seq) }.max(t);
+        let max_rows = self.max_rows();
+        let cap = if self.cfg.prealloc { max_rows } else { rows.next_multiple_of(4096).min(max_rows) }.max(rows);
         // Free the old buffers before allocating the new ones (graphs
         // reference them).
         self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
@@ -652,6 +944,36 @@ impl Engine {
         let a = Arena::new(&self.stream, &self.dims, cap, self.cfg.chunks, self.cfg.mode, self.fused_swiglu(), self.cfg.attn)?;
         self.arena = Some(a);
         memplan::memlog("arena");
+        Ok(())
+    }
+
+    /// The eager geometry of a forward over `t` tokens: native forwards use
+    /// fixed-capacity views (one cuTile variant per tile choice, whatever
+    /// the length) with exact grids; other modes exact shapes.
+    fn eager_geo(&self, t: usize, packed: Option<&super::packed::PackedForward>) -> Geo {
+        if self.cfg.mode != ArithMode::Native {
+            return Geo::exact(t);
+        }
+        let span = packed.map_or(t, |p| p.max_read_len);
+        let attn_cap = packed.is_none() && !self.cfg.attn.fp8_for(span);
+        Geo { t, cap: t.next_multiple_of(CAP_ALIGN), grid_cap: false, attn_cap }
+    }
+
+    /// The geometry of regime `r`'s graph body.
+    fn regime_geo(r: &Regime) -> Geo {
+        Geo { t: r.hi, cap: r.cap, grid_cap: true, attn_cap: true }
+    }
+
+    /// Writes `t` into the device length word `d_t` (from pinned staging,
+    /// stream-ordered; the forward's final synchronization orders the next
+    /// overwrite of the staging slot).
+    fn queue_d_t(&self, st: &mut Staging, t: usize) -> Result<()> {
+        let a = self.arena.as_ref().ok_or_else(|| anyhow!("no arena"))?;
+        pinned_at_least(&mut st.dt, &self.stream, 1, 1)?;
+        let pin = st.dt.as_mut().unwrap();
+        pin[0] = i32::try_from(t).map_err(|_| anyhow!("read of {t} tokens"))?;
+        unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&a.d_t), pin.as_ptr(), 1, &self.stream) }.map_err(|e| anyhow!("d_t H2D: {e:?}"))?;
+        st.inflight = true;
         Ok(())
     }
 
@@ -718,7 +1040,18 @@ impl Engine {
         if let Some(rows) = readout_rows {
             ensure!(rows.iter().all(|&r| r < t), "readout row out of range");
         }
-        self.ensure_arena(t)?;
+        let per_layer = dump_rows.is_some() || t >= SYNC_LAYERS_FROM;
+        // Short single reads replay their regime's CUDA graph (Phase 2).
+        // Native mode only: dequant-f16 / emulated forwards allocate inside
+        // the forward (cuBLAS, fake-quant temporaries), which a graph cannot
+        // replay.
+        let regime = if !per_layer && packed.is_none() && matches!(self.w.embed, EmbedRef::Device(_)) {
+            self.regime_of(t).filter(|&r| !self.cfg.attn.fp8_for(self.regimes[r].lo) && !self.cfg.attn.fp8_for(self.regimes[r].hi))
+        } else {
+            None
+        };
+        let geo = self.eager_geo(t, packed);
+        self.ensure_arena(regime.map_or(geo.cap, |r| self.regimes[r].cap.max(geo.cap)))?;
         self.last_t = 0;
         let a = self.arena.as_ref().unwrap();
         let s = &self.stream;
@@ -730,32 +1063,27 @@ impl Engine {
             s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
             st.inflight = false;
         }
-        // ids → device from pinned staging (asynchronous; the forward's final
-        // synchronization orders the next overwrite).
+        // ids and the device length → device from pinned staging
+        // (asynchronous; the forward's final synchronization orders the next
+        // overwrite).
         pinned_at_least(&mut st.ids, s, t, 4096)?;
         let pin = st.ids.as_mut().unwrap();
         pin[..t].copy_from_slice(ids);
         unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&a.ids), pin.as_ptr(), t, s) }.map_err(|e| anyhow!("ids H2D: {e:?}"))?;
         st.inflight = true;
-        let per_layer = dump_rows.is_some() || t >= SYNC_LAYERS_FROM;
+        self.queue_d_t(&mut st, t)?;
         // Q padding rows feed only attention rows >= T (never read); zero
-        // them anyway so stale data cannot hold NaNs.
-        if tp > t {
+        // them anyway so stale data cannot hold NaNs (exact-shape attention;
+        // the fixed-capacity f16 path masks by the device length).
+        if tp > t && !geo.attn_cap {
             let off = t * d.q_width() * 2;
             unsafe { cutile::cuda_core::memset_d8_async(dptr(&a.q) + off as u64, 0, (tp - t) * d.q_width() * 2, s) }
                 .map_err(|e| anyhow!("memset: {e:?}"))?;
         }
         let mut dump = dump_rows.map(|r| ForwardDump { rows: r.to_vec(), ..Default::default() });
-        // Short single reads replay an exact-length CUDA graph (C2).
-        // Native mode only: dequant-f16 / emulated forwards allocate inside
-        // the forward (cuBLAS, fake-quant temporaries), which a graph cannot
-        // replay.
-        let graphable = !per_layer
-            && packed.is_none()
-            && t <= GRAPH_MAX_T
-            && self.cfg.mode == ArithMode::Native
-            && matches!(self.w.embed, EmbedRef::Device(_));
-        if graphable && self.forward_graph(t, readout_rows, cancel, &mut st, t0)? {
+        if let Some(r) = regime
+            && self.forward_graph(r, t, readout_rows, cancel, &mut st, t0)?
+        {
             self.last_t = t;
             return Ok(None);
         }
@@ -763,7 +1091,7 @@ impl Engine {
         // synchronization between them); per-layer reads get one per layer.
         let mut ctx = Some(ExecutionContext::new(s.clone()));
         match &self.w.embed {
-            EmbedRef::Device(_) => self.embed(ctx.as_ref().unwrap(), t)?,
+            EmbedRef::Device(_) => self.embed(ctx.as_ref().unwrap(), geo)?,
             EmbedRef::Host(fill) => {
                 // Gather in slabs of 4096 rows (bounded host memory).
                 let h = d.hidden;
@@ -798,7 +1126,7 @@ impl Engine {
             for l in 0..d.layers {
                 {
                     let ctx = ExecutionContext::new(s.clone());
-                    self.layer(&ctx, l, t, packed)?;
+                    self.layer(&ctx, l, geo, packed)?;
                     if l + 1 == d.layers
                         && let Some((r, _)) = &rows_out
                     {
@@ -820,7 +1148,7 @@ impl Engine {
             }
         } else {
             for l in 0..d.layers {
-                self.layer(ctx.as_ref().unwrap(), l, t, packed)?;
+                self.layer(ctx.as_ref().unwrap(), l, geo, packed)?;
             }
             if let Some((r, _)) = &rows_out {
                 self.enqueue_rows(&mut st, r)?;
@@ -834,102 +1162,191 @@ impl Engine {
             if self.host_timing {
                 eprintln!("nemo host: T={t} enqueue {:.0} us wall {:.0} us", enq.as_secs_f64() * 1e6, t0.elapsed().as_secs_f64() * 1e6);
             }
-            if graphable {
-                self.graphs.lock().unwrap_or_else(|e| e.into_inner()).seen.insert(t);
-            }
         }
         if let Some((r, mut v)) = rows_out {
             v.copy_from_slice(&st.rows.as_ref().unwrap()[..r.len() * d.hidden]);
             st.prefetched = Some((r, v));
         }
+        drop(st);
+        if let Some(r) = regime {
+            // The first read of a regime ran eagerly (and JIT-compiled its
+            // variants): capture the regime's graph for the next one.
+            self.ensure_graph(r)?;
+        }
         self.last_t = t;
         Ok(dump)
     }
 
-    /// The device embedding gather of `t` tokens (ids already in the arena).
-    fn embed(&self, ctx: &ExecutionContext, t: usize) -> Result<()> {
+    /// The device embedding gather (ids already in the arena) over `geo`'s rows.
+    fn embed(&self, ctx: &ExecutionContext, geo: Geo) -> Result<()> {
         let EmbedRef::Device(table) = &self.w.embed else { bail!("host embedding") };
         let (a, d) = (self.arena.as_ref().unwrap(), self.dims);
-        let out = unsafe { view(&a.resid, 0, &[t, d.hidden]) };
-        let idv = unsafe { view(&a.ids, 0, &[t]) };
+        let out = unsafe { view(&a.resid, 0, &[geo.cap, d.hidden]) };
+        let idv = unsafe { view(&a.ids, 0, &[geo.cap]) };
         let table = unsafe { raw_view::<cutile::core::bf16>(&a.resid, *table, &[d.vocab, d.hidden]) };
+        let dt = crate::dense_fp4::borrow_d_t(&a.d_t);
+        let rows = if geo.grid_cap { geo.cap } else { geo.t };
         unsafe {
-            nemo_embed_bf16(&out, &idv, &table)
+            nemo_embed_bf16(&out, &idv, &table, &dt)
                 .generics(vec![EW_BC.to_string()])
-                .grid((t as u32, (d.hidden / EW_BC) as u32, 1))
+                .grid((rows as u32, (d.hidden / EW_BC) as u32, 1))
                 .execute(ctx)
         }
         .map_err(kerr("nemo_embed_bf16"))?;
         Ok(())
     }
 
-    /// The graph path of [`Engine::forward_full`] (ids already queued H2D):
-    /// replays (capturing first if the length was read before) the graph of
-    /// length `t`, copies the readout rows and synchronizes once. False when
-    /// graphs are off or `t` has no graph yet (the caller runs eagerly).
+    /// Enqueues regime `r`'s graph body (embedding + all layers over its
+    /// fixed-capacity views, bounded by the device length) on `ctx`: what
+    /// [`Engine::capture_regime`] records. Also the body a conditional
+    /// (device-dispatched) graph would hold per regime.
+    pub(crate) fn record_regime(&self, ctx: &ExecutionContext, r: usize) -> Result<()> {
+        let reg = *self.regimes.get(r).ok_or_else(|| anyhow!("no graph regime {r}"))?;
+        ensure!(self.arena.as_ref().is_some_and(|a| a.cap >= reg.cap), "arena smaller than regime {reg:?}");
+        let geo = Self::regime_geo(&reg);
+        self.embed(ctx, geo)?;
+        for l in 0..self.dims.layers {
+            self.layer(ctx, l, geo, None)?;
+        }
+        Ok(())
+    }
+
+    /// Captures regime `r`'s graph (see [`Engine::record_regime`]).
+    /// Drains the context reaper first (a context drop on another thread
+    /// would query / enqueue on the capturing stream and invalidate the
+    /// capture). On an error the stream is left out of capture mode.
+    pub(crate) fn capture_regime(&self, r: usize) -> Result<crate::inkling::engine::RawGraph> {
+        // `GROUT_NEMO_CAPTURE_DRAIN=0`: skip the drain (stress-test control only).
+        if std::env::var("GROUT_NEMO_CAPTURE_DRAIN").as_deref() != Ok("0") {
+            self.reaper.drain();
+        }
+        crate::inkling::engine::RawGraph::capture(&self.stream, |ctx| self.record_regime(ctx, r))
+            .inspect_err(|_| self.end_stale_capture())
+            .with_context(|| format!("nemo graph capture (regime {:?})", self.regimes.get(r)))
+    }
+
+    /// Ends a capture left open on the engine stream (after a failed
+    /// capture; normally a no-op) and discards its graph, so the stream
+    /// accepts eager work again.
+    fn end_stale_capture(&self) {
+        use cutile::cuda_core::sys as cu;
+        let cs = self.stream.cu_stream();
+        let mut status: cu::CUstreamCaptureStatus = cu::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE;
+        // SAFETY: valid stream; the graph out-parameter is destroyed if set.
+        unsafe {
+            if cu::cuStreamIsCapturing(cs, &mut status) == cu::cudaError_enum_CUDA_SUCCESS
+                && status != cu::CUstreamCaptureStatus_enum_CU_STREAM_CAPTURE_STATUS_NONE
+            {
+                let mut g: cu::CUgraph = std::ptr::null_mut();
+                let _ = cu::cuStreamEndCapture(cs, &mut g);
+                if !g.is_null() {
+                    let _ = cu::cuGraphDestroy(g);
+                }
+            }
+        }
+    }
+
+    /// Captures every regime's graph not captured yet (server prewarm, after
+    /// one read per tile choice has JIT-compiled the kernels; a cold capture
+    /// compiles too, just slower). Returns the number captured.
+    pub fn capture_graphs(&mut self) -> Result<usize> {
+        if !self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).on || self.regimes.is_empty() {
+            return Ok(0);
+        }
+        let need = self.regimes.iter().map(|r| r.cap).max().unwrap_or(0);
+        self.ensure_arena(need)?;
+        let before = self.graph_stats().0;
+        for r in 0..self.regimes.len() {
+            self.ensure_graph(r)?;
+        }
+        Ok(self.graph_stats().0 - before)
+    }
+
+    /// Captures regime `r`'s graph unless it exists or graphs are off.
+    fn ensure_graph(&self, r: usize) -> Result<()> {
+        let mut gc = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+        if !gc.on || gc.graphs[r].is_some() {
+            return Ok(());
+        }
+        let tc = std::time::Instant::now();
+        let free0 = if gc.log { memplan::device_free() } else { None };
+        let g = match self.capture_regime(r) {
+            Ok(g) => g,
+            Err(e) => {
+                // Not fatal: the read runs (or ran) eagerly; a later read of
+                // the regime tries again, up to GRAPH_MAX_CAPTURE_FAILURES.
+                gc.failures += 1;
+                let off = gc.failures >= GRAPH_MAX_CAPTURE_FAILURES;
+                eprintln!(
+                    "nemo graph: capture of regime {r} failed ({e:#}); running eagerly{}",
+                    if off { "; CUDA graphs disabled for this engine" } else { "" }
+                );
+                if off {
+                    gc.clear();
+                    gc.on = false;
+                }
+                return Ok(());
+            }
+        };
+        gc.captures += 1;
+        if gc.log {
+            let used = free0.zip(memplan::device_free()).map_or(0.0, |(a, b)| (a as f64 - b as f64) / (1u64 << 20) as f64);
+            let reg = self.regimes[r];
+            eprintln!(
+                "nemo graph: captured regime {r} (T {}..={}, cap {}; {} nodes) in {:.2} ms, device +{used:.1} MiB, {} captures",
+                reg.lo,
+                reg.hi,
+                reg.cap,
+                g.node_count(),
+                tc.elapsed().as_secs_f64() * 1e3,
+                gc.captures
+            );
+        }
+        gc.graphs[r] = Some(g);
+        Ok(())
+    }
+
+    /// The graph path of [`Engine::forward_full`] (ids and the device length
+    /// already queued H2D): replays regime `r`'s graph (capturing it first
+    /// with `GROUT_NEMO_GRAPH=always`), copies the readout rows and
+    /// synchronizes once. False when graphs are off or the regime has no
+    /// graph yet (the caller runs eagerly, then captures).
     fn forward_graph(
         &self,
+        r: usize,
         t: usize,
         readout_rows: Option<&[usize]>,
         cancel: &dyn Fn() -> bool,
         st: &mut Staging,
         t0: std::time::Instant,
     ) -> Result<bool> {
-        use crate::inkling::engine::RawGraph;
-        let mut gc = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
-        if !gc.on {
-            return Ok(false);
-        }
-        gc.tick += 1;
-        let tick = gc.tick;
-        let i = match gc.graphs.iter().position(|g| g.0 == t) {
-            Some(i) => i,
-            None => {
-                if !gc.always && !gc.seen.contains(&t) {
-                    return Ok(false);
-                }
-                let tc = std::time::Instant::now();
-                let free0 = if gc.log { memplan::device_free() } else { None };
-                let g = RawGraph::capture(&self.stream, |ctx| {
-                    self.embed(ctx, t)?;
-                    for l in 0..self.dims.layers {
-                        self.layer(ctx, l, t, None)?;
-                    }
-                    Ok(())
-                })
-                .with_context(|| format!("nemo graph capture (T = {t})"))?;
-                if gc.log {
-                    let used = free0.zip(memplan::device_free()).map_or(0.0, |(a, b)| (a as f64 - b as f64) / (1u64 << 20) as f64);
-                    eprintln!(
-                        "nemo graph: captured T={t} ({} nodes) in {:.2} ms, device +{used:.1} MiB, {} cached",
-                        g.node_count(),
-                        tc.elapsed().as_secs_f64() * 1e3,
-                        gc.graphs.len() + 1
-                    );
-                }
-                if gc.graphs.len() >= gc.cap {
-                    let lru = (0..gc.graphs.len()).min_by_key(|&j| gc.graphs[j].2).unwrap();
-                    gc.graphs.swap_remove(lru);
-                }
-                gc.graphs.push((t, g, tick));
-                gc.graphs.len() - 1
+        {
+            let gc = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+            if !gc.on || (gc.graphs[r].is_none() && !gc.always) {
+                return Ok(false);
             }
-        };
-        gc.graphs[i].2 = tick;
+        }
+        self.ensure_graph(r)?;
         if cancel() {
             return Err(Cancelled.into());
+        }
+        let mut gc = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+        if gc.graphs[r].is_none() {
+            // The capture failed (logged): this read runs eagerly.
+            return Ok(false);
         }
         let s = &self.stream;
         // SAFETY: the graph references the arena (alive; the cache is cleared
         // whenever it is reallocated), the weights and the rope tables (owned).
-        if let Err(e) = unsafe { gc.graphs[i].1.launch(s) } {
+        if let Err(e) = unsafe { gc.graphs[r].as_ref().unwrap().launch(s) } {
             // Not replayable (e.g. a kernel path that allocates): run this and
             // every later read eagerly.
-            eprintln!("nemo graph: replay of T={t} failed ({e:#}); CUDA graphs disabled for this engine");
+            eprintln!("nemo graph: replay of regime {r} (T={t}) failed ({e:#}); CUDA graphs disabled for this engine");
             gc.clear();
             gc.on = false;
             return Ok(false);
         }
+        gc.replays += 1;
         drop(gc);
         let h = self.dims.hidden;
         if let Some(r) = readout_rows {
@@ -1018,10 +1435,11 @@ impl Engine {
         ldc: usize,
         accumulate: bool,
         xq: &Tensor<f16>,
+        lim: Option<crate::dense_fp4::RowLimit>,
     ) -> Result<()> {
         let k = lin.k;
         if self.cfg.mode == ArithMode::Native {
-            return self.linear_native(ctx, lin, Some(x), rows, out, ldc, accumulate, xq);
+            return self.linear_native(ctx, lin, Some(x), rows, out, ldc, accumulate, xq, lim);
         }
         let wptr = lin.f16_ptr()?;
         let emulate = self.cfg.mode == ArithMode::Emulated && lin.parts.iter().any(|p| p.act != ActQuant::None);
@@ -1085,7 +1503,8 @@ impl Engine {
     /// parts sharing input scale and weight scale bits (one run per fused
     /// linear in this checkpoint). The packed activation lives in `xq`'s
     /// bytes: NVFP4 codes `[rows, k/2]` then scales `[rows, k/16]`, or FP8
-    /// codes `[rows, k]`.
+    /// codes `[rows, k]`. `rows` = the views' rows; `lim` bounds the work
+    /// (fixed-capacity views, see `dense_fp4::RowLimit`).
     #[allow(clippy::too_many_arguments)]
     fn linear_native(
         &self,
@@ -1097,6 +1516,7 @@ impl Engine {
         ldc: usize,
         accumulate: bool,
         xq: &Tensor<f16>,
+        lim: Option<crate::dense_fp4::RowLimit>,
     ) -> Result<()> {
         use crate::dense_fp4 as df;
         let k = lin.k;
@@ -1106,34 +1526,21 @@ impl Engine {
         let base = dptr(xq);
         let sc_off = native_scale_off(rows, k);
         let a_codes = |w: usize| unsafe { raw_as::<u8>(xq, base, &[rows, w]) };
-        let bits = |a: &ActQuant| match *a {
-            ActQuant::Nvfp4 { input_scale } | ActQuant::Fp8 { input_scale } => input_scale.to_bits(),
-            ActQuant::None => 0,
-        };
-        let is_of = |a: &ActQuant| f32::from_bits(bits(a));
-        let mut quantized: Option<u32> = if x.is_none() { Some(bits(&lin.parts[0].act)) } else { None };
-        let mut i = 0;
-        while i < lin.parts.len() {
-            let mut j = i + 1;
-            while j < lin.parts.len()
-                && bits(&lin.parts[j].act) == bits(&lin.parts[i].act)
-                && nr.wscale[j].to_bits() == nr.wscale[i].to_bits()
-            {
-                j += 1;
-            }
+        let mut quantized: Option<u32> = if x.is_none() { Some(act_bits(&lin.parts[0].act)) } else { None };
+        for (r0, r1) in native_runs(lin, nr) {
+            let i = lin.parts.iter().position(|p| p.rows.start == r0).expect("run starts at a part");
             let act = lin.parts[i].act;
-            let is = is_of(&act);
-            if quantized != Some(bits(&act)) {
+            let is = f32::from_bits(act_bits(&act));
+            if quantized != Some(act_bits(&act)) {
                 let x = x.ok_or_else(|| anyhow!("native: pre-quantized input does not match part {}", lin.parts[i].name))?;
                 if nr.fp4 {
                     let (c, sc) = (a_codes(k / 2), unsafe { raw_as::<u8>(xq, base + sc_off as u64, &[rows, k / 16]) });
-                    df::quantize_nvfp4(ctx, x, is, &reint(&c), &reint(&sc))?;
+                    df::quantize_nvfp4_lim(ctx, x, is, &reint(&c), &reint(&sc), lim)?;
                 } else {
-                    df::quantize_fp8(ctx, x, is, &reint(&a_codes(k)))?;
+                    df::quantize_fp8_lim(ctx, x, is, &reint(&a_codes(k)), lim)?;
                 }
-                quantized = Some(bits(&act));
+                quantized = Some(act_bits(&act));
             }
-            let (r0, r1) = (lin.parts[i].rows.start, lin.parts[j - 1].rows.end);
             let n = r1 - r0;
             let o: Tensor<f32> = unsafe {
                 Tensor::borrow_raw_parts(out + (r0 * 4) as u64, xq.context().clone(), vec![rows as i32, n as i32], vec![ldc as i32, 1])
@@ -1148,12 +1555,11 @@ impl Engine {
                     k,
                 };
                 let sc = unsafe { raw_as::<u8>(xq, base + sc_off as u64, &[rows, k / 16]) };
-                df::gemm_nvfp4(ctx, &o, &reint(&a_codes(k / 2)), &reint(&sc), &w, alpha, accumulate)?;
+                df::gemm_nvfp4_lim(ctx, &o, &reint(&a_codes(k / 2)), &reint(&sc), &w, alpha, accumulate, lim)?;
             } else {
                 let w = df::Fp8Weight { codes: unsafe { raw_as(xq, wc, &[n, k]) }, n, k };
-                df::gemm_fp8(ctx, &o, &reint(&a_codes(k)), &w, alpha, accumulate)?;
+                df::gemm_fp8_lim(ctx, &o, &reint(&a_codes(k)), &w, alpha, accumulate, lim)?;
             }
-            i = j;
         }
         Ok(())
     }
@@ -1167,16 +1573,22 @@ impl Engine {
         ensure!(l < self.dims.layers, "layer {l} not loaded");
         let t = input.len() / h;
         ensure!(t <= self.cfg.max_seq, "{t} rows > max_seq");
-        self.ensure_arena(t)?;
+        let geo = self.eager_geo(t, None);
+        self.ensure_arena(geo.cap)?;
         self.last_t = 0;
         let s = self.stream.clone();
         {
             let a = self.arena.as_ref().unwrap();
-            unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&a.resid), input.as_ptr(), t * h, &s) }
-                .map_err(|e| anyhow!("H2D: {e:?}"))?;
-            s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
+            {
+                let mut st = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+                self.queue_d_t(&mut st, t)?;
+                unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&a.resid), input.as_ptr(), t * h, &s) }
+                    .map_err(|e| anyhow!("H2D: {e:?}"))?;
+                s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
+                st.inflight = false;
+            }
             let ctx = ExecutionContext::new(s.clone());
-            self.layer(&ctx, l, t, None)?;
+            self.layer(&ctx, l, geo, None)?;
             s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
         }
         self.last_t = t;
@@ -1216,7 +1628,7 @@ impl Engine {
         let xv = unsafe { view(&x, 0, &[rows, k]) };
         {
             let ctx = ExecutionContext::new(s.clone());
-            self.linear(&ctx, &sub, &xv, rows, dptr(&y), n, false, &xq)?;
+            self.linear(&ctx, &sub, &xv, rows, dptr(&y), n, false, &xq, None)?;
             s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
         }
         let yh = api::copy_device_to_host_vec(&y).sync_on(&s).map_err(|e| anyhow!("{e:?}"))?;
@@ -1225,57 +1637,86 @@ impl Engine {
         Ok((yh, xqh))
     }
 
-    fn rms(&self, ctx: &ExecutionContext, out: &Tensor<f16>, x: &Tensor<f32>, w: u64, rows: usize) -> Result<()> {
+    /// RMSNorm of `x` (`[rows, H]` view) to f16 `out`, `grid` rows (one per CTA).
+    fn rms(&self, ctx: &ExecutionContext, out: &Tensor<f16>, x: &Tensor<f32>, w: u64, grid: usize) -> Result<()> {
         let h = self.dims.hidden;
         let wv = unsafe { raw_view::<f32>(x, w, &[h]) };
+        let dt = crate::dense_fp4::borrow_d_t(&self.arena.as_ref().unwrap().d_t);
         unsafe {
-            nemo_rms_f16(out, x, &wv, 1.0f32 / h as f32, self.w.rms_eps)
+            nemo_rms_f16(out, x, &wv, 1.0f32 / h as f32, self.w.rms_eps, &dt)
                 .generics(vec![h.to_string()])
-                .grid((rows as u32, 1, 1))
+                .grid((grid as u32, 1, 1))
                 .execute(ctx)
         }
         .map_err(kerr("nemo_rms_f16"))?;
         Ok(())
     }
 
-    fn layer(&self, ctx: &ExecutionContext, l: usize, t: usize, packed: Option<&super::packed::PackedForward>) -> Result<()> {
+    fn layer(&self, ctx: &ExecutionContext, l: usize, geo: Geo, packed: Option<&super::packed::PackedForward>) -> Result<()> {
         let d = self.dims;
         let a = self.arena.as_ref().unwrap();
         let w = &self.w.layers[l];
-        let c = self.cfg.chunks.for_len(t);
+        let t = geo.t;
+        // Chunk rows from the view capacity (not `t`: a single-chunk read's
+        // views must span the capacity, or their shapes follow the length).
+        let c = self.cfg.chunks.for_len(geo.cap);
         let (h, qw, qkvn) = (d.hidden, d.q_width(), d.qkv_rows());
         let tp = t.next_multiple_of(FMHA_BM);
+        // Rows of chunk `c0` (`rows` of the read; `vr` of the views, fixed
+        // capacity on the native path) and its row bound.
+        let span = |c0: usize, chunk: usize| -> (usize, usize) {
+            let rows = chunk.min(t - c0);
+            (rows, chunk.min(geo.cap - c0).max(rows))
+        };
+        let lim = |rows: usize, vr: usize| crate::dense_fp4::RowLimit { d_t: &a.d_t, m: rows, grid_m: if geo.grid_cap { vr } else { rows } };
+        let kh = geo.kv_rows();
 
         // ---- QKV + rope pack, chunked.
         for c0 in (0..t).step_by(c.qkv) {
-            let rows = c.qkv.min(t - c0);
-            let xr = unsafe { view(&a.resid, c0 * h, &[rows, h]) };
-            let xn = unsafe { view(&a.xn, 0, &[rows, h]) };
-            let qkv = unsafe { view(&a.f32s, 0, &[rows, qkvn]) };
-            if self.rms_quant_native(ctx, &w.qkv, &xr, w.attn_norm, rows, &a.xq)? {
-                self.linear_native(ctx, &w.qkv, None, rows, dptr(&qkv), qkvn, false, &a.xq)?;
+            let (rows, vr) = span(c0, c.qkv);
+            let xr = unsafe { view(&a.resid, c0 * h, &[vr, h]) };
+            let xn = unsafe { view(&a.xn, 0, &[vr, h]) };
+            let qkv = unsafe { view(&a.f32s, 0, &[vr, qkvn]) };
+            let lm = lim(rows, vr);
+            if self.rms_quant_native(ctx, &w.qkv, &xr, w.attn_norm, vr, &a.xq, lm)? {
+                self.linear_native(ctx, &w.qkv, None, vr, dptr(&qkv), qkvn, false, &a.xq, Some(lm))?;
             } else {
-                self.rms(ctx, &xn, &xr, w.attn_norm, rows)?;
-                self.linear(ctx, &w.qkv, &xn, rows, dptr(&qkv), qkvn, false, &a.xq)?;
+                self.rms(ctx, &xn, &xr, w.attn_norm, lm.grid_m)?;
+                self.linear(ctx, &w.qkv, &xn, vr, dptr(&qkv), qkvn, false, &a.xq, Some(lm))?;
             }
-            let qv = unsafe { view(&a.q, c0 * qw, &[rows, d.nq, HEAD_DIM]) };
-            let kst = [t * HEAD_DIM, HEAD_DIM, 1];
-            let kv = unsafe { view_strided(&a.k, c0 * HEAD_DIM, &[d.nkv, rows, HEAD_DIM], &kst) };
-            let vv = unsafe { view_strided(&a.v, c0 * HEAD_DIM, &[d.nkv, rows, HEAD_DIM], &kst) };
+            // Rope views: fixed capacity on the f16 path (K / V head stride
+            // `kh` = cap), exact rows for FP8 / packed attention (whose K / V
+            // are contiguous `[Hkv, T, 128]`).
+            let rr = if geo.attn_cap { vr } else { rows };
+            let qkv = unsafe { view(&a.f32s, 0, &[rr, qkvn]) };
+            let qv = unsafe { view(&a.q, c0 * qw, &[rr, d.nq, HEAD_DIM]) };
+            let kst = [kh * HEAD_DIM, HEAD_DIM, 1];
+            let kv = unsafe { view_strided(&a.k, c0 * HEAD_DIM, &[d.nkv, rr, HEAD_DIM], &kst) };
+            let vv = unsafe { view_strided(&a.v, c0 * HEAD_DIM, &[d.nkv, rr, HEAD_DIM], &kst) };
             // Packed forwards (P5) use per-token tables gathered at their positions.
             let (tc, ts, tq) = match packed {
                 Some(p) => (&p.cos, &p.sin, &p.qs),
                 None => (&*self.cos, &*self.sin, &*self.qs),
             };
-            let cos = unsafe { view(tc, c0 * rope::HALF, &[rows, rope::HALF]) };
-            let sin = unsafe { view(ts, c0 * rope::HALF, &[rows, rope::HALF]) };
-            let qs = unsafe { view(tq, c0, &[rows]) };
-            rope::launch_qkv_rope_pack(ctx, &qv, &kv, &vv, &qkv, &cos, &sin, &qs, rows, d.nq, d.nkv)?;
+            let cos = unsafe { view(tc, c0 * rope::HALF, &[rr, rope::HALF]) };
+            let sin = unsafe { view(ts, c0 * rope::HALF, &[rr, rope::HALF]) };
+            let qs = unsafe { view(tq, c0, &[rr]) };
+            // f16 path: cover the rows up to the next multiple of 64 too, within
+            // the view (K / V tail rows zeroed for the attention's last key
+            // tile; rows past the view load as zeros).
+            let grid = if !geo.attn_cap {
+                rows
+            } else if geo.grid_cap {
+                vr
+            } else {
+                rows.next_multiple_of(FMHA_BM).min(vr)
+            };
+            rope::launch_qkv_rope_pack_lim(ctx, &qv, &kv, &vv, &qkv, &cos, &sin, &qs, grid, d.nq, d.nkv, Some(&a.d_t), c0)?;
         }
 
         // ---- Attention (non-causal; block-masked for packed forwards, P5).
-        let span = packed.map_or(t, |p| p.max_read_len);
-        if self.cfg.attn.fp8_for(span) {
+        let span_len = packed.map_or(t, |p| p.max_read_len);
+        if self.cfg.attn.fp8_for(span_len) {
             // FP8 attention (review 2.7.3): Q/K/V to e4m3 once per layer
             // (block-masked kernel for packed forwards).
             let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
@@ -1302,78 +1743,57 @@ impl Engine {
             let att = unsafe { view(&a.att, 0, &[tp, d.nq, HEAD_DIM]) };
             super::fmha_masked::launch_fmha_block_masked(ctx, &att, &q, &k, &v, &p.mask, d.nq, d.nkv, self.qk_scale)?;
         } else {
-            let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
-            let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
-            let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };
-            let att = unsafe { view(&a.att, 0, &[tp, d.nq, HEAD_DIM]) };
-            let ntb = (tp / FMHA_BM * d.nq) as u32;
-            let part = att.partition([FMHA_BM, 1, HEAD_DIM]).map([1, 1, 1], ntb);
-            let even_k = (t % FMHA_BN == 0) as i32;
-            let scale = self.qk_scale;
-            let _ = unsafe {
-                crate::kernels::fmha_prefill_causal_mapped(
-                    value(part),
-                    value(&q),
-                    value(&k),
-                    value(&v),
-                    value(scale),
-                    value((d.nq / d.nkv) as i32),
-                    value(t as i32),
-                    value(0i32),
-                )
-                .generics(vec![
-                    FMHA_BM.to_string(),
-                    FMHA_BN.to_string(),
-                    HEAD_DIM.to_string(),
-                    "0".to_string(),
-                    even_k.to_string(),
-                    FMHA_LAT.to_string(),
-                    "1".to_string(),
-                    "1".to_string(),
-                    "1".to_string(),
-                ])
-                .compile_options(CompileOptions::default().occupancy(2))
-                .execute(ctx)
-                .map_err(|e| anyhow!("nemo attention (layer {l}) failed: {e:?}"))?
-            };
+            // f16 (`fmha_f16`: device key count, so one variant / graph for
+            // every length): fixed-capacity views on the native path, exact
+            // `t`-row views (output `tp` rows) otherwise.
+            let (qr, orows) = if geo.attn_cap { (geo.cap, geo.cap.next_multiple_of(FMHA_BM)) } else { (t, tp) };
+            let q = unsafe { view(&a.q, 0, &[qr, d.nq, HEAD_DIM]) };
+            let kst = [kh * HEAD_DIM, HEAD_DIM, 1];
+            let k = unsafe { view_strided(&a.k, 0, &[d.nkv, qr, HEAD_DIM], &kst) };
+            let v = unsafe { view_strided(&a.v, 0, &[d.nkv, qr, HEAD_DIM], &kst) };
+            let att = unsafe { view(&a.att, 0, &[orows, d.nq, HEAD_DIM]) };
+            let grid = if geo.grid_cap { geo.cap } else { t };
+            super::fmha_f16::launch(ctx, &att, &q, &k, &v, &a.d_t, grid, d.nq, d.nkv, self.qk_scale).with_context(|| format!("layer {l}"))?;
         }
 
         // ---- O projection, accumulated into the residual.
         for c0 in (0..t).step_by(c.qkv) {
-            let rows = c.qkv.min(t - c0);
-            let att = unsafe { view(&a.att, c0 * qw, &[rows, qw]) };
-            self.linear(ctx, &w.o, &att, rows, dptr(&a.resid) + (c0 * h * 4) as u64, h, true, &a.xq)?;
+            let (rows, vr) = span(c0, c.qkv);
+            let att = unsafe { view(&a.att, c0 * qw, &[vr, qw]) };
+            self.linear(ctx, &w.o, &att, vr, dptr(&a.resid) + (c0 * h * 4) as u64, h, true, &a.xq, Some(lim(rows, vr)))?;
         }
 
         // ---- MLP, chunked.
         let inter = d.inter;
         for c0 in (0..t).step_by(c.mlp) {
-            let rows = c.mlp.min(t - c0);
-            let xr = unsafe { view(&a.resid, c0 * h, &[rows, h]) };
-            let xn = unsafe { view(&a.xn, 0, &[rows, h]) };
-            let gu = unsafe { view(&a.f32s, 0, &[rows, 2 * inter]) };
-            if self.rms_quant_native(ctx, &w.gate_up, &xr, w.mlp_norm, rows, &a.xq)? {
-                self.linear_native(ctx, &w.gate_up, None, rows, dptr(&gu), 2 * inter, false, &a.xq)?;
+            let (rows, vr) = span(c0, c.mlp);
+            let lm = lim(rows, vr);
+            let xr = unsafe { view(&a.resid, c0 * h, &[vr, h]) };
+            let xn = unsafe { view(&a.xn, 0, &[vr, h]) };
+            let gu = unsafe { view(&a.f32s, 0, &[vr, 2 * inter]) };
+            if self.rms_quant_native(ctx, &w.gate_up, &xr, w.mlp_norm, vr, &a.xq, lm)? {
+                self.linear_native(ctx, &w.gate_up, None, vr, dptr(&gu), 2 * inter, false, &a.xq, Some(lm))?;
             } else {
-                self.rms(ctx, &xn, &xr, w.mlp_norm, rows)?;
-                self.linear(ctx, &w.gate_up, &xn, rows, dptr(&gu), 2 * inter, false, &a.xq)?;
+                self.rms(ctx, &xn, &xr, w.mlp_norm, lm.grid_m)?;
+                self.linear(ctx, &w.gate_up, &xn, vr, dptr(&gu), 2 * inter, false, &a.xq, Some(lm))?;
             }
             if self.fused_swiglu() {
                 // SwiGLU fused with the down input's quantization (the same
                 // f16 values `nemo_silu_mul` would produce).
-                self.silu_quant_native(ctx, &w.down, &gu, rows, &a.xq)?;
-                self.linear_native(ctx, &w.down, None, rows, dptr(&a.resid) + (c0 * h * 4) as u64, h, true, &a.xq)?;
+                self.silu_quant_native(ctx, &w.down, &gu, vr, &a.xq, lm)?;
+                self.linear_native(ctx, &w.down, None, vr, dptr(&a.resid) + (c0 * h * 4) as u64, h, true, &a.xq, Some(lm))?;
                 continue;
             }
-            let hh = unsafe { view(&a.h, 0, &[rows, inter]) };
+            let hh = unsafe { view(&a.h, 0, &[vr, inter]) };
+            let dt = crate::dense_fp4::borrow_d_t(&a.d_t);
             unsafe {
-                nemo_silu_mul(&hh, &gu)
+                nemo_silu_mul(&hh, &gu, &dt)
                     .generics(vec![EW_BC.to_string(), (inter / EW_BC).to_string()])
-                    .grid((rows as u32, (inter / EW_BC) as u32, 1))
+                    .grid((lm.grid_m as u32, (inter / EW_BC) as u32, 1))
                     .execute(ctx)
             }
             .map_err(kerr("nemo_silu_mul"))?;
-            self.linear(ctx, &w.down, &hh, rows, dptr(&a.resid) + (c0 * h * 4) as u64, h, true, &a.xq)?;
+            self.linear(ctx, &w.down, &hh, vr, dptr(&a.resid) + (c0 * h * 4) as u64, h, true, &a.xq, Some(lm))?;
         }
         Ok(())
     }
@@ -1385,20 +1805,23 @@ impl Engine {
     /// f16 then quantize). Returns false (nothing launched) outside native
     /// mode, when `lin`'s parts do not share one input quantization, or with
     /// `GROUT_NEMO_NATIVE_FUSE=0`; then the caller runs the unfused path.
-    fn rms_quant_native(&self, ctx: &ExecutionContext, lin: &LinearRef, x: &Tensor<f32>, w: u64, rows: usize, xq: &Tensor<f16>) -> Result<bool> {
+    #[allow(clippy::too_many_arguments)]
+    fn rms_quant_native(
+        &self,
+        ctx: &ExecutionContext,
+        lin: &LinearRef,
+        x: &Tensor<f32>,
+        w: u64,
+        rows: usize,
+        xq: &Tensor<f16>,
+        lim: crate::dense_fp4::RowLimit,
+    ) -> Result<bool> {
         use crate::dense_fp4 as df;
-        let bits = |a: &ActQuant| match *a {
-            ActQuant::Nvfp4 { input_scale } | ActQuant::Fp8 { input_scale } => Some(input_scale.to_bits()),
-            ActQuant::None => None,
-        };
         let LinearData::Native(nr) = &lin.data else { return Ok(false) };
-        let is = match bits(&lin.parts[0].act) {
-            Some(b) if lin.parts.iter().all(|p| bits(&p.act) == Some(b)) => f32::from_bits(b),
-            _ => return Ok(false),
-        };
-        if self.cfg.mode != ArithMode::Native || !self.cfg.native_fuse {
+        if !one_input_quant(lin) || self.cfg.mode != ArithMode::Native || !self.cfg.native_fuse {
             return Ok(false);
         }
+        let is = f32::from_bits(act_bits(&lin.parts[0].act));
         let h = lin.k;
         let xq_bytes = 2 * xq.shape().iter().map(|&d| d as usize).product::<usize>();
         ensure!(native_act_bytes(rows, h, nr.fp4) <= xq_bytes, "native activation scratch too small ({rows}x{h})");
@@ -1406,16 +1829,24 @@ impl Engine {
         let base = dptr(xq);
         let v = |off: usize, n: usize| unsafe { raw_as::<u8>(xq, base + off as u64, &[rows, n]) };
         if nr.fp4 {
-            df::rms_quantize_nvfp4(ctx, x, &wv, self.rms_eps(), is, &reint(&v(0, h / 2)), &reint(&v(native_scale_off(rows, h), h / 16)))?;
+            df::rms_quantize_nvfp4_lim(ctx, x, &wv, self.rms_eps(), is, &reint(&v(0, h / 2)), &reint(&v(native_scale_off(rows, h), h / 16)), Some(lim))?;
         } else {
-            df::rms_quantize_fp8(ctx, x, &wv, self.rms_eps(), is, &reint(&v(0, h)))?;
+            df::rms_quantize_fp8_lim(ctx, x, &wv, self.rms_eps(), is, &reint(&v(0, h)), Some(lim))?;
         }
         Ok(true)
     }
 
     /// Native mode: `f16(silu(gate) · up)` of `gu` quantized straight into
     /// `xq` for `down`'s (single) part.
-    fn silu_quant_native(&self, ctx: &ExecutionContext, down: &LinearRef, gu: &Tensor<f32>, rows: usize, xq: &Tensor<f16>) -> Result<()> {
+    fn silu_quant_native(
+        &self,
+        ctx: &ExecutionContext,
+        down: &LinearRef,
+        gu: &Tensor<f32>,
+        rows: usize,
+        xq: &Tensor<f16>,
+        lim: crate::dense_fp4::RowLimit,
+    ) -> Result<()> {
         use crate::dense_fp4 as df;
         let k = down.k;
         let nr = down.native()?;
@@ -1428,11 +1859,45 @@ impl Engine {
         let base = dptr(xq);
         let v = |off: usize, w: usize| unsafe { raw_as::<u8>(xq, base + off as u64, &[rows, w]) };
         if nr.fp4 {
-            df::silu_mul_quantize_nvfp4(ctx, gu, is, &reint(&v(0, k / 2)), &reint(&v(native_scale_off(rows, k), k / 16)))
+            df::silu_mul_quantize_nvfp4_lim(ctx, gu, is, &reint(&v(0, k / 2)), &reint(&v(native_scale_off(rows, k), k / 16)), Some(lim))
         } else {
-            df::silu_mul_quantize_fp8(ctx, gu, is, &reint(&v(0, k)))
+            df::silu_mul_quantize_fp8_lim(ctx, gu, is, &reint(&v(0, k)), Some(lim))
         }
     }
+}
+
+/// The bits of a part's input scale (0 for BF16 parts).
+fn act_bits(a: &ActQuant) -> u32 {
+    match *a {
+        ActQuant::Nvfp4 { input_scale } | ActQuant::Fp8 { input_scale } => input_scale.to_bits(),
+        ActQuant::None => 0,
+    }
+}
+
+/// Output-row ranges of a native linear's GEMMs: runs of adjacent parts with
+/// the same input scale and weight scale bits (one GEMM each).
+fn native_runs(lin: &LinearRef, nr: &NativeRef) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i < lin.parts.len() {
+        let mut j = i + 1;
+        while j < lin.parts.len()
+            && act_bits(&lin.parts[j].act) == act_bits(&lin.parts[i].act)
+            && nr.wscale[j].to_bits() == nr.wscale[i].to_bits()
+        {
+            j += 1;
+        }
+        v.push((lin.parts[i].rows.start, lin.parts[j - 1].rows.end));
+        i = j;
+    }
+    v
+}
+
+/// Whether all of `lin`'s parts share one (non-BF16) input quantization
+/// (then the RMSNorm can quantize it directly).
+fn one_input_quant(lin: &LinearRef) -> bool {
+    let b = act_bits(&lin.parts[0].act);
+    lin.parts[0].act != ActQuant::None && lin.parts.iter().all(|p| p.act != ActQuant::None && act_bits(&p.act) == b)
 }
 
 /// Byte offset of the NVFP4 activation block scales `[rows, k/16]` in the

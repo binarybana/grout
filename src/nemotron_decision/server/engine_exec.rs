@@ -6,7 +6,7 @@
 use crate::nemotron_decision::fmha_fp8::AttnPrecision;
 use super::scheduler::{CancelToken, ReadExecutor};
 use crate::nemotron_decision::engine::Engine;
-use crate::nemotron_decision::memplan::Chunks;
+use crate::nemotron_decision::memplan::{Chunks, Dims};
 use crate::nemotron_decision::prompt::{Layout, PreparedRead, Preparer};
 use crate::nemotron_decision::weights::{self, ArithMode, DecisionWeights, LoadOptions};
 use anyhow::{Result, anyhow, ensure};
@@ -29,17 +29,16 @@ pub struct EngineExecConfig {
     pub prewarm_reads: Vec<PreparedRead>,
 }
 
-/// Default prewarm read lengths. The cuTile kernels get a variant per divisibility class of the read length
-/// (scalar DivHints: odd, 2, 4, 8, 16, 32, 64+); each costs ~0.2-0.5 s on first use even with the JIT disk cache,
-/// so the defaults cover every class once. Accuracy reads also cover the longer chunked paths (1024, 4096). Packed
-/// reads add the masked attention and row gathers; measured 2026-12-17 (RTX 5090, warm disk cache), only the odd,
+/// Default prewarm read lengths (accuracy reads): computed by [`accuracy_prewarm_lengths`], one read per CUDA-graph
+/// regime of the native short-read path plus one per further tile choice up to the longest f16-attention chunk
+/// (PLAN_ZERO_WARMUP_GRAPHS Phase 2). The native kernels take fixed-capacity views and the read length from the
+/// device, so their cuTile variants depend only on the tile choice (`dense_fp4`'s dispatch, derived at run time, never
+/// hardcoded here), not on the length's divisibility; and a regime's first read captures its graph, so every later
+/// read of any length in it replays. Before (2026-12-17) this was 18 fixed lengths covering every divisibility class:
+/// `[120, 122, 124, 127, 129, 130, 132, 136, 144, 160, 192, 256, 513, 514, 516, 520, 1024, 4096]`.
+/// Packed reads add the masked attention and row gathers; measured 2026-12-17 (RTX 5090, warm disk cache), only the odd,
 /// 2, 4, 8 and 16 classes compile new variants (~0.4-0.5 s each, first packed request 390-470 ms -> 25 ms; the 32 /
 /// 64+ classes and longer lengths cost nothing extra), so those five are prewarmed (+~2 s startup).
-/// `dense_fp4` picks GEMM / quantizer tiles by row count (short-read G1/G2: 64-row GEMM tiles up to 128 / 320 rows,
-/// quantizer tiles switch at 256 / 512 rows), so the odd, 2, 4 and 8 classes are also prewarmed at 120..129 and above
-/// 512 (513..520): without them the first read in each range compiled 1-6 kernels (+~3 s prewarm). Shorter prompts
-/// (107..119 tokens, below this template's minimal prewarm prompt) still compile 1-2 small-tile variants once.
-const PREWARM_ACCURACY: [usize; 18] = [120, 122, 124, 127, 129, 130, 132, 136, 144, 160, 192, 256, 513, 514, 516, 520, 1024, 4096];
 const PREWARM_PACKED: [usize; 5] = [127, 130, 132, 136, 144];
 /// Offsets from the FP8-attention threshold (`--attn auto`, or 0 with `--attn fp8`) of the default FP8 prewarm
 /// reads: the odd, 2, 4, 8, 16 and 64+ classes of the FP8 attention kernels and of the long-read chunk shapes,
@@ -68,7 +67,7 @@ impl EngineExecConfig {
     }
 
     /// The prewarm reads: accuracy reads of the lengths in `GROUT_DECISION_PREWARM` (default
-    /// [`PREWARM_ACCURACY`]) and shared-state (`state_sees_no_questions`, two questions) packed reads of the
+    /// [`accuracy_prewarm_lengths`]) and shared-state (`state_sees_no_questions`, two questions) packed reads of the
     /// lengths in `GROUT_DECISION_PREWARM_PACKED` (default [`PREWARM_PACKED`]). Built by the checkpoint's
     /// [`Preparer`] (real template, readout token and label ids) with " ok" filler in the state to hit each length
     /// exactly; a length shorter than the minimal prompt is raised by multiples of 128, which keeps its
@@ -89,7 +88,9 @@ impl EngineExecConfig {
                 out.extend(synthetic_read(preparer, n, None, max_seq)?);
             }
         }
-        for n in Self::lengths("GROUT_DECISION_PREWARM", &PREWARM_ACCURACY, max_seq) {
+        let base = prompt_base(preparer, None)?;
+        let acc = accuracy_prewarm_lengths(&Dims::NEMOTRON, Chunks::from_env(), max_seq, attn, base);
+        for n in Self::lengths("GROUT_DECISION_PREWARM", &acc, max_seq) {
             out.extend(synthetic_read(preparer, n, None, max_seq)?);
         }
         for n in Self::lengths("GROUT_DECISION_PREWARM_PACKED", &PREWARM_PACKED, max_seq) {
@@ -99,20 +100,52 @@ impl EngineExecConfig {
     }
 }
 
-/// A prepared read of exactly `n` tokens (or `n + 128 j` when `n` is below the minimal prompt), or `None` when
-/// that exceeds `max_seq` or the filler cannot hit the length.
-pub fn synthetic_read(preparer: &Preparer, n: usize, layout: Option<Layout>, max_seq: usize) -> Result<Option<PreparedRead>> {
+/// Default accuracy prewarm lengths for a native engine of dims `d` (see the note above `PREWARM_PACKED`): for each
+/// run of identical tile choices ([`crate::nemotron_decision::engine::tile_runs`] over every projection shape in both
+/// formats, a refinement of any checkpoint's) up to the longest chunk of an f16-attention read, its first length
+/// `>= base` (the minimal prompt; runs entirely below it are unreachable as reads). The CUDA graphs of every regime are
+/// captured after these reads ([`crate::nemotron_decision::engine::Engine::capture_graphs`]).
+pub fn accuracy_prewarm_lengths(d: &Dims, chunks: Chunks, max_seq: usize, attn: AttnPrecision, base: usize) -> Vec<usize> {
+    use crate::nemotron_decision::engine as eng;
+    let sites = eng::all_tile_sites(d);
+    // f16 attention up to the FP8 threshold (FP8-attention lengths have their own prewarm reads).
+    let f16_max = match attn {
+        AttnPrecision::Auto { min_tokens } => min_tokens.saturating_sub(1),
+        AttnPrecision::Fp8 => 0,
+        AttnPrecision::F16 => usize::MAX,
+    };
+    let upper = chunks.qkv.max(chunks.mlp).min(max_seq).min(f16_max).max(eng::GRAPH_MAX_T.min(max_seq));
+    let mut out: Vec<usize> = Vec::new();
+    for (lo, hi) in eng::tile_runs(&sites, upper) {
+        let n = lo.max(base);
+        if n <= hi {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// Length of the minimal synthetic prompt (`synthetic_read` with no filler).
+pub fn prompt_base(preparer: &Preparer, layout: Option<Layout>) -> Result<usize> {
+    Ok(synthetic_prepare(preparer, 0, layout)?.ids.len())
+}
+
+fn synthetic_prepare(preparer: &Preparer, k: usize, layout: Option<Layout>) -> Result<PreparedRead> {
     let mut questions = serde_json::Map::new();
     questions.insert("pick".into(), json!({"type": "choice", "instructions": "Pick.", "criteria": {"a": null, "b": null}}));
     if layout.is_some() {
         questions.insert("ok".into(), json!({"type": "noul", "instructions": "Is it ok?"}));
     }
-    let prepare = |k: usize| -> Result<PreparedRead> {
-        let req = json!({"state": {"log": format!("ok{}", " ok".repeat(k))}, "questions": questions});
-        let mut reads = preparer.prepare(&req, layout)?;
-        ensure!(reads.len() == 1, "prewarm request prepared into {} reads", reads.len());
-        Ok(reads.pop().unwrap())
-    };
+    let req = json!({"state": {"log": format!("ok{}", " ok".repeat(k))}, "questions": questions});
+    let mut reads = preparer.prepare(&req, layout)?;
+    ensure!(reads.len() == 1, "prewarm request prepared into {} reads", reads.len());
+    Ok(reads.pop().unwrap())
+}
+
+/// A prepared read of exactly `n` tokens (or `n + 128 j` when `n` is below the minimal prompt), or `None` when
+/// that exceeds `max_seq` or the filler cannot hit the length.
+pub fn synthetic_read(preparer: &Preparer, n: usize, layout: Option<Layout>, max_seq: usize) -> Result<Option<PreparedRead>> {
+    let prepare = |k: usize| synthetic_prepare(preparer, k, layout);
     let base = prepare(0)?.ids.len();
     let mut target = n;
     while target < base {
@@ -205,6 +238,9 @@ impl ReadExecutor for EngineExecutor {
             let kind = if r.mask.is_some() { "packed" } else { "accuracy" };
             eprintln!("grout-decision: prewarm {kind} read of {} tokens: {:.2} s", r.ids.len(), t.elapsed().as_secs_f64());
         }
+        let tg = Instant::now();
+        let graphs = self.engine.capture_graphs()?;
+        eprintln!("grout-decision: prewarm captured {graphs} CUDA graph regimes in {:.2} s", tg.elapsed().as_secs_f64());
         eprintln!("grout-decision: prewarm of {} reads: {:.2} s", reads.len(), t0.elapsed().as_secs_f64());
         Ok(())
     }

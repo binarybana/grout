@@ -13,6 +13,7 @@ pub mod config;
 pub mod dequant;
 pub mod engine;
 pub mod eval;
+pub mod fmha_f16;
 pub mod fmha_fp8;
 pub mod fmha_masked;
 pub mod memplan;

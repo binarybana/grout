@@ -50,6 +50,15 @@
 //! Kept (separate in/out buffers would cost a second residual stream or an
 //! extra pass); guarded by `tests/nemo_fp4_gemm.rs::acc_epilogue_stress`.
 //!
+//! # Row bound (`d_t`, PLAN_ZERO_WARMUP_GRAPHS)
+//! Every kernel except `dense_quant_nvfp4_f32` takes a device `[1]` i32
+//! `d_t`: a CTA whose first row is at or past `d_t[0]` does nothing. With
+//! [`RowLimit`] the caller passes fixed-capacity views (shapes, so the cuTile
+//! JIT key, independent of the read length), a grid over the capacity
+//! (CUDA-graph bodies) and the real length on the device; the exact-shape
+//! API passes a per-device `i32::MAX` word. The guard only skips whole row
+//! tiles, so rows below the bound are bit-identical either way.
+//!
 //! # Fused input quantizers
 //! [`silu_mul_quantize_nvfp4`] / `_fp8` (down input) and
 //! [`rms_quantize_nvfp4`] / `_fp8` (RMSNorm -> qkv / gate_up input) produce
@@ -65,6 +74,16 @@ use cutile::tile_kernel::TileKernel;
 #[cutile::module]
 pub mod dense_fp4_kernels {
     use cutile::core::*;
+
+    /// The device row bound `d_t[0]` (PLAN_ZERO_WARMUP_GRAPHS §2.2): tensors
+    /// are fixed-capacity views, rows at or past the bound are padding and a
+    /// CTA whose first row is there exits before any load (`i32::MAX` = no
+    /// bound, the exact-shape callers).
+    fn row_limit(d_t: &Tensor<i32, { [-1] }>) -> i32 {
+        let tt: Tile<i32, { [1] }> = d_t.partition(const_shape![1]).load([0i32]);
+        let t: i32 = tile_to_scalar(tt.reshape(const_shape![]));
+        t
+    }
 
     /// NVFP4 codes + e4m3 block scales of one `[BR, BK]` f32 tile (values of
     /// an f16 input), static global scale `s` (`six_s = f32(6 * s)`).
@@ -113,17 +132,20 @@ pub mod dense_fp4_kernels {
         x: &Tensor<f16, { [-1, -1] }>,
         s: f32,
         six_s: f32,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let xh: Tile<f16, { [BR, BK] }> = x.partition(const_shape![BR, BK]).load([pid.0, pid.1]);
-        let xf: Tile<f32, { [BR, BK] }> = convert_tile(xh);
-        let (c, s8): (Tile<f4e2m1fn, { [BR, BK] }>, Tile<f8e4m3fn, { [BR, BKS] }>) =
-            nvfp4_quant_tile::<BR, BK, BKS>(xf, s, six_s);
-        let packed: Tile<f4e2m1fnx2, { [BR, BKP] }> = c.pack(const_shape![BR, BKP]);
-        let mut cp = unsafe { codes.partition_full_mut(const_shape![BR, BKP]) };
-        cp.store(packed, [pid.0, pid.1]);
-        let mut sp = unsafe { scales.partition_full_mut(const_shape![BR, BKS]) };
-        sp.store(s8, [pid.0, pid.1]);
+        if pid.0 * BR < row_limit(d_t) {
+            let xh: Tile<f16, { [BR, BK] }> = x.partition(const_shape![BR, BK]).load([pid.0, pid.1]);
+            let xf: Tile<f32, { [BR, BK] }> = convert_tile(xh);
+            let (c, s8): (Tile<f4e2m1fn, { [BR, BK] }>, Tile<f8e4m3fn, { [BR, BKS] }>) =
+                nvfp4_quant_tile::<BR, BK, BKS>(xf, s, six_s);
+            let packed: Tile<f4e2m1fnx2, { [BR, BKP] }> = c.pack(const_shape![BR, BKP]);
+            let mut cp = unsafe { codes.partition_full_mut(const_shape![BR, BKP]) };
+            cp.store(packed, [pid.0, pid.1]);
+            let mut sp = unsafe { scales.partition_full_mut(const_shape![BR, BKS]) };
+            sp.store(s8, [pid.0, pid.1]);
+        }
     }
 
     /// As `dense_quant_nvfp4_f16` for an f32 input, rounded to f16 first (the
@@ -179,15 +201,18 @@ pub mod dense_fp4_kernels {
         eps: f32,
         s: f32,
         six_s: f32,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let xf: Tile<f32, { [1, H] }> = rms_row_tile::<H>(x, w, pid.0, inv_n, eps);
-        let (c, s8): (Tile<f4e2m1fn, { [1, H] }>, Tile<f8e4m3fn, { [1, HS] }>) = nvfp4_quant_tile::<1, H, HS>(xf, s, six_s);
-        let packed: Tile<f4e2m1fnx2, { [1, HP] }> = c.pack(const_shape![1, HP]);
-        let mut cp = unsafe { codes.partition_full_mut(const_shape![1, HP]) };
-        cp.store(packed, [pid.0, 0i32]);
-        let mut sp = unsafe { scales.partition_full_mut(const_shape![1, HS]) };
-        sp.store(s8, [pid.0, 0i32]);
+        if pid.0 < row_limit(d_t) {
+            let xf: Tile<f32, { [1, H] }> = rms_row_tile::<H>(x, w, pid.0, inv_n, eps);
+            let (c, s8): (Tile<f4e2m1fn, { [1, H] }>, Tile<f8e4m3fn, { [1, HS] }>) = nvfp4_quant_tile::<1, H, HS>(xf, s, six_s);
+            let packed: Tile<f4e2m1fnx2, { [1, HP] }> = c.pack(const_shape![1, HP]);
+            let mut cp = unsafe { codes.partition_full_mut(const_shape![1, HP]) };
+            cp.store(packed, [pid.0, 0i32]);
+            let mut sp = unsafe { scales.partition_full_mut(const_shape![1, HS]) };
+            sp.store(s8, [pid.0, 0i32]);
+        }
     }
 
     /// As `dense_rms_quant_nvfp4` with per-tensor FP8 codes `[rows, H]`.
@@ -199,16 +224,19 @@ pub mod dense_fp4_kernels {
         inv_n: f32,
         eps: f32,
         s: f32,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let xf: Tile<f32, { [1, H] }> = rms_row_tile::<H>(x, w, pid.0, inv_n, eps);
-        let st: Tile<f32, { [1, H] }> = broadcast_scalar(s, const_shape![1, H]);
-        let lim: Tile<f32, { [1, H] }> = constant(448.0f32, const_shape![1, H]);
-        let nlim: Tile<f32, { [1, H] }> = constant(-448.0f32, const_shape![1, H]);
-        let v: Tile<f32, { [1, H] }> = min_tile(max_tile(xf / st, nlim), lim);
-        let c8: Tile<f8e4m3fn, { [1, H] }> = convert_tile(v);
-        let mut cp = unsafe { codes.partition_full_mut(const_shape![1, H]) };
-        cp.store(c8, [pid.0, 0i32]);
+        if pid.0 < row_limit(d_t) {
+            let xf: Tile<f32, { [1, H] }> = rms_row_tile::<H>(x, w, pid.0, inv_n, eps);
+            let st: Tile<f32, { [1, H] }> = broadcast_scalar(s, const_shape![1, H]);
+            let lim: Tile<f32, { [1, H] }> = constant(448.0f32, const_shape![1, H]);
+            let nlim: Tile<f32, { [1, H] }> = constant(-448.0f32, const_shape![1, H]);
+            let v: Tile<f32, { [1, H] }> = min_tile(max_tile(xf / st, nlim), lim);
+            let c8: Tile<f8e4m3fn, { [1, H] }> = convert_tile(v);
+            let mut cp = unsafe { codes.partition_full_mut(const_shape![1, H]) };
+            cp.store(c8, [pid.0, 0i32]);
+        }
     }
 
     /// `f32(f16(silu(g) * u))` of the `[BR, BK]` gate tile `(r, c)` and up
@@ -245,16 +273,19 @@ pub mod dense_fp4_kernels {
         s: f32,
         six_s: f32,
         up_tiles: i32,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let xf: Tile<f32, { [BR, BK] }> = silu_mul_tile::<BR, BK>(gu, pid.0, pid.1, up_tiles);
-        let (c, s8): (Tile<f4e2m1fn, { [BR, BK] }>, Tile<f8e4m3fn, { [BR, BKS] }>) =
-            nvfp4_quant_tile::<BR, BK, BKS>(xf, s, six_s);
-        let packed: Tile<f4e2m1fnx2, { [BR, BKP] }> = c.pack(const_shape![BR, BKP]);
-        let mut cp = unsafe { codes.partition_full_mut(const_shape![BR, BKP]) };
-        cp.store(packed, [pid.0, pid.1]);
-        let mut sp = unsafe { scales.partition_full_mut(const_shape![BR, BKS]) };
-        sp.store(s8, [pid.0, pid.1]);
+        if pid.0 * BR < row_limit(d_t) {
+            let xf: Tile<f32, { [BR, BK] }> = silu_mul_tile::<BR, BK>(gu, pid.0, pid.1, up_tiles);
+            let (c, s8): (Tile<f4e2m1fn, { [BR, BK] }>, Tile<f8e4m3fn, { [BR, BKS] }>) =
+                nvfp4_quant_tile::<BR, BK, BKS>(xf, s, six_s);
+            let packed: Tile<f4e2m1fnx2, { [BR, BKP] }> = c.pack(const_shape![BR, BKP]);
+            let mut cp = unsafe { codes.partition_full_mut(const_shape![BR, BKP]) };
+            cp.store(packed, [pid.0, pid.1]);
+            let mut sp = unsafe { scales.partition_full_mut(const_shape![BR, BKS]) };
+            sp.store(s8, [pid.0, pid.1]);
+        }
     }
 
     /// As `dense_silu_mul_quant_nvfp4` with per-tensor FP8 output codes
@@ -265,16 +296,19 @@ pub mod dense_fp4_kernels {
         gu: &Tensor<f32, { [-1, -1] }>,
         s: f32,
         up_tiles: i32,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let xf: Tile<f32, { [BR, BK] }> = silu_mul_tile::<BR, BK>(gu, pid.0, pid.1, up_tiles);
-        let st: Tile<f32, { [BR, BK] }> = broadcast_scalar(s, const_shape![BR, BK]);
-        let lim: Tile<f32, { [BR, BK] }> = constant(448.0f32, const_shape![BR, BK]);
-        let nlim: Tile<f32, { [BR, BK] }> = constant(-448.0f32, const_shape![BR, BK]);
-        let v: Tile<f32, { [BR, BK] }> = min_tile(max_tile(xf / st, nlim), lim);
-        let c8: Tile<f8e4m3fn, { [BR, BK] }> = convert_tile(v);
-        let mut cp = unsafe { codes.partition_full_mut(const_shape![BR, BK]) };
-        cp.store(c8, [pid.0, pid.1]);
+        if pid.0 * BR < row_limit(d_t) {
+            let xf: Tile<f32, { [BR, BK] }> = silu_mul_tile::<BR, BK>(gu, pid.0, pid.1, up_tiles);
+            let st: Tile<f32, { [BR, BK] }> = broadcast_scalar(s, const_shape![BR, BK]);
+            let lim: Tile<f32, { [BR, BK] }> = constant(448.0f32, const_shape![BR, BK]);
+            let nlim: Tile<f32, { [BR, BK] }> = constant(-448.0f32, const_shape![BR, BK]);
+            let v: Tile<f32, { [BR, BK] }> = min_tile(max_tile(xf / st, nlim), lim);
+            let c8: Tile<f8e4m3fn, { [BR, BK] }> = convert_tile(v);
+            let mut cp = unsafe { codes.partition_full_mut(const_shape![BR, BK]) };
+            cp.store(c8, [pid.0, pid.1]);
+        }
     }
 
     /// `(m tile, n tile)` of this CTA. The grid is `(N / BN, M tiles)`;
@@ -376,17 +410,20 @@ pub mod dense_fp4_kernels {
         codes: &Tensor<f8e4m3fn, { [-1, -1] }>,
         x: &Tensor<f16, { [-1, -1] }>,
         s: f32,
+        d_t: &Tensor<i32, { [-1] }>,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let xh: Tile<f16, { [BR, BK] }> = x.partition(const_shape![BR, BK]).load([pid.0, pid.1]);
-        let xf: Tile<f32, { [BR, BK] }> = convert_tile(xh);
-        let st: Tile<f32, { [BR, BK] }> = broadcast_scalar(s, const_shape![BR, BK]);
-        let lim: Tile<f32, { [BR, BK] }> = constant(448.0f32, const_shape![BR, BK]);
-        let nlim: Tile<f32, { [BR, BK] }> = constant(-448.0f32, const_shape![BR, BK]);
-        let v: Tile<f32, { [BR, BK] }> = min_tile(max_tile(xf / st, nlim), lim);
-        let c8: Tile<f8e4m3fn, { [BR, BK] }> = convert_tile(v);
-        let mut cp = unsafe { codes.partition_full_mut(const_shape![BR, BK]) };
-        cp.store(c8, [pid.0, pid.1]);
+        if pid.0 * BR < row_limit(d_t) {
+            let xh: Tile<f16, { [BR, BK] }> = x.partition(const_shape![BR, BK]).load([pid.0, pid.1]);
+            let xf: Tile<f32, { [BR, BK] }> = convert_tile(xh);
+            let st: Tile<f32, { [BR, BK] }> = broadcast_scalar(s, const_shape![BR, BK]);
+            let lim: Tile<f32, { [BR, BK] }> = constant(448.0f32, const_shape![BR, BK]);
+            let nlim: Tile<f32, { [BR, BK] }> = constant(-448.0f32, const_shape![BR, BK]);
+            let v: Tile<f32, { [BR, BK] }> = min_tile(max_tile(xf / st, nlim), lim);
+            let c8: Tile<f8e4m3fn, { [BR, BK] }> = convert_tile(v);
+            let mut cp = unsafe { codes.partition_full_mut(const_shape![BR, BK]) };
+            cp.store(c8, [pid.0, pid.1]);
+        }
     }
 
     /// `[BM, BN]` e4m3 x e4m3 product on the MXFP8 block-scaled MMA with unit
@@ -596,6 +633,71 @@ fn dims2<T: cutile::DType>(t: &Tensor<T>) -> Result<(usize, usize)> {
     Ok((s[0] as usize, s[1] as usize))
 }
 
+/// Row bound of a length-independent launch (PLAN_ZERO_WARMUP_GRAPHS §2.1-2.2).
+///
+/// The tensors passed with it are fixed-capacity views (`cap` rows, a
+/// multiple of 16, so the cuTile variant does not depend on the read
+/// length); the grid covers `grid_m` rows (`<=` the views' rows); every CTA
+/// whose first row is at or past the device value `d_t[0]` exits before
+/// loading anything; tiles are chosen for `m` rows (the real length). Rows
+/// in `d_t[0]..cap` of the outputs hold garbage from stale inputs (row
+/// independent: rows below the bound are bit-identical to an exact-shape
+/// launch over them).
+#[derive(Clone, Copy)]
+pub struct RowLimit<'a> {
+    /// `[1]` i32 on the device: the number of valid rows.
+    pub d_t: &'a Tensor<i32>,
+    /// Rows the tile dispatch is chosen for.
+    pub m: usize,
+    /// Rows the grid covers.
+    pub grid_m: usize,
+}
+
+/// A per-device `[1]` i32 tensor holding `i32::MAX` (no row bound): the
+/// exact-shape API's `d_t`. Allocated once per device and leaked (its
+/// context reference keeps the primary context, and so the pointer, alive).
+fn unbounded_ptr(ctx: &ExecutionContext) -> Result<u64> {
+    use cutile::cuda_async::device_operation::DeviceOp;
+    static P: std::sync::Mutex<Vec<(usize, u64)>> = std::sync::Mutex::new(Vec::new());
+    let dev = ctx.get_device_id();
+    let mut p = P.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ptr)) = p.iter().find(|(d, _)| *d == dev) {
+        return Ok(ptr);
+    }
+    let t = cutile::api::copy_host_vec_to_device(&std::sync::Arc::new(vec![i32::MAX]))
+        .sync_on(ctx.get_cuda_stream())
+        .map_err(|e| anyhow!("dense_fp4: row-bound alloc failed: {e:?}"))?;
+    let ptr = t.device_pointer().cu_deviceptr();
+    std::mem::forget(t);
+    p.push((dev, ptr));
+    Ok(ptr)
+}
+
+/// A borrowed handle of a `d_t` tensor (for a kernel launch).
+pub fn borrow_d_t(d_t: &Tensor<i32>) -> Tensor<i32> {
+    unsafe { Tensor::<i32>::borrow_raw_parts(d_t.device_pointer().cu_deviceptr(), d_t.context().clone(), vec![1], vec![1]) }
+}
+
+/// The no-bound `d_t` (`[1]` = `i32::MAX`) of `like`'s device, for
+/// exact-shape launches of kernels that take a row bound.
+pub fn unbounded_d_t<T: cutile::DType>(ctx: &ExecutionContext, like: &Tensor<T>) -> Result<Tensor<i32>> {
+    let p = unbounded_ptr(ctx)?;
+    Ok(unsafe { Tensor::<i32>::borrow_raw_parts(p, like.context().clone(), vec![1], vec![1]) })
+}
+
+/// The `d_t` tensor, grid rows and tile rows of a launch over `m` view rows
+/// (`like`: any tensor of the launch, for its context).
+fn resolve<T: cutile::DType>(ctx: &ExecutionContext, like: &Tensor<T>, lim: Option<RowLimit>, m: usize) -> Result<(Tensor<i32>, usize, usize)> {
+    match lim {
+        Some(l) => {
+            ensure!(l.grid_m <= m && l.m <= m, "dense_fp4: row limit (m {}, grid {}) past the {m}-row views", l.m, l.grid_m);
+            ensure!(l.d_t.shape().iter().product::<i32>() >= 1, "dense_fp4: empty d_t");
+            Ok((borrow_d_t(l.d_t), l.grid_m, l.m))
+        }
+        None => Ok((unbounded_d_t(ctx, like)?, m, m)),
+    }
+}
+
 /// An NVFP4 weight in the checkpoint layout. The per-tensor scale
 /// (`weight_scale_2`) is not stored here: the caller folds it into the GEMM's
 /// `alpha` (`input_scale * weight_scale_2`).
@@ -639,9 +741,21 @@ pub fn quantize_nvfp4(
     codes: &Tensor<f4e2m1fnx2>,
     scales: &Tensor<f8e4m3fn>,
 ) -> Result<()> {
-    let m = x.shape().first().map_or(0, |&d| d as usize);
+    quantize_nvfp4_lim(ctx, x, input_scale, codes, scales, None)
+}
+
+/// [`quantize_nvfp4`] with a [`RowLimit`] (`None` = exact shapes).
+pub fn quantize_nvfp4_lim(
+    ctx: &ExecutionContext,
+    x: &Tensor<f16>,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+    lim: Option<RowLimit>,
+) -> Result<()> {
+    let m = lim.map_or_else(|| x.shape().first().map_or(0, |&d| d as usize), |l| l.m);
     let (br, bk) = quant_tile(QuantKind::Nvfp4, m);
-    quantize_nvfp4_tiles(ctx, x, input_scale, codes, scales, br, bk)
+    quantize_nvfp4_tiles_lim(ctx, x, input_scale, codes, scales, br, bk, lim)
 }
 
 /// [`quantize_nvfp4`] with an explicit `[br, bk]` CTA tile (benchmarks).
@@ -654,15 +768,31 @@ pub fn quantize_nvfp4_tiles(
     br: usize,
     bk: usize,
 ) -> Result<()> {
+    quantize_nvfp4_tiles_lim(ctx, x, input_scale, codes, scales, br, bk, None)
+}
+
+/// [`quantize_nvfp4_tiles`] with a [`RowLimit`].
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_nvfp4_tiles_lim(
+    ctx: &ExecutionContext,
+    x: &Tensor<f16>,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+    br: usize,
+    bk: usize,
+    lim: Option<RowLimit>,
+) -> Result<()> {
     let (m, k) = dims2(x)?;
     check_act_nvfp4(m, k, codes, scales)?;
     ensure!(k % bk == 0 && bk % 16 == 0, "NVFP4 quantize: K = {k} vs tile {bk}");
-    if m == 0 {
+    let (dt, gm, _) = resolve(ctx, x, lim, m)?;
+    if gm == 0 {
         return Ok(());
     }
-    let grid = (m.div_ceil(br) as u32, (k / bk) as u32, 1);
+    let grid = (gm.div_ceil(br) as u32, (k / bk) as u32, 1);
     let gens = vec![br.to_string(), bk.to_string(), (bk / 2).to_string(), (bk / 16).to_string()];
-    unsafe { dense_quant_nvfp4_f16(codes, scales, x, input_scale, 6.0f32 * input_scale).generics(gens).grid(grid).execute(ctx) }
+    unsafe { dense_quant_nvfp4_f16(codes, scales, x, input_scale, 6.0f32 * input_scale, &dt).generics(gens).grid(grid).execute(ctx) }
         .map_err(kerr("dense_quant_nvfp4_f16"))?;
     Ok(())
 }
@@ -688,22 +818,41 @@ pub fn quantize_nvfp4_f32(
 
 /// Quantizes f16 `x [M, K]` to per-tensor FP8 `codes [M, K]`.
 pub fn quantize_fp8(ctx: &ExecutionContext, x: &Tensor<f16>, input_scale: f32, codes: &Tensor<f8e4m3fn>) -> Result<()> {
-    let m = x.shape().first().map_or(0, |&d| d as usize);
+    quantize_fp8_lim(ctx, x, input_scale, codes, None)
+}
+
+/// [`quantize_fp8`] with a [`RowLimit`].
+pub fn quantize_fp8_lim(ctx: &ExecutionContext, x: &Tensor<f16>, input_scale: f32, codes: &Tensor<f8e4m3fn>, lim: Option<RowLimit>) -> Result<()> {
+    let m = lim.map_or_else(|| x.shape().first().map_or(0, |&d| d as usize), |l| l.m);
     let (br, bk) = quant_tile(QuantKind::Fp8, m);
-    quantize_fp8_tiles(ctx, x, input_scale, codes, br, bk)
+    quantize_fp8_tiles_lim(ctx, x, input_scale, codes, br, bk, lim)
 }
 
 /// [`quantize_fp8`] with an explicit `[br, bk]` CTA tile (benchmarks).
 pub fn quantize_fp8_tiles(ctx: &ExecutionContext, x: &Tensor<f16>, input_scale: f32, codes: &Tensor<f8e4m3fn>, br: usize, bk: usize) -> Result<()> {
+    quantize_fp8_tiles_lim(ctx, x, input_scale, codes, br, bk, None)
+}
+
+/// [`quantize_fp8_tiles`] with a [`RowLimit`].
+pub fn quantize_fp8_tiles_lim(
+    ctx: &ExecutionContext,
+    x: &Tensor<f16>,
+    input_scale: f32,
+    codes: &Tensor<f8e4m3fn>,
+    br: usize,
+    bk: usize,
+    lim: Option<RowLimit>,
+) -> Result<()> {
     let (m, k) = dims2(x)?;
     ensure!(k % QBK == 0, "FP8 quantize: K = {k} not a multiple of {QBK}");
     ensure!(k % bk == 0, "FP8 quantize: K = {k} vs tile {bk}");
     ensure!(dims2(codes)? == (m, k), "FP8 codes {:?}, want {m}x{k}", codes.shape());
-    if m == 0 {
+    let (dt, gm, _) = resolve(ctx, x, lim, m)?;
+    if gm == 0 {
         return Ok(());
     }
-    let grid = (m.div_ceil(br) as u32, (k / bk) as u32, 1);
-    unsafe { dense_quant_fp8_f16(codes, x, input_scale).generics(vec![br.to_string(), bk.to_string()]).grid(grid).execute(ctx) }
+    let grid = (gm.div_ceil(br) as u32, (k / bk) as u32, 1);
+    unsafe { dense_quant_fp8_f16(codes, x, input_scale, &dt).generics(vec![br.to_string(), bk.to_string()]).grid(grid).execute(ctx) }
         .map_err(kerr("dense_quant_fp8_f16"))?;
     Ok(())
 }
@@ -727,17 +876,33 @@ pub fn rms_quantize_nvfp4(
     codes: &Tensor<f4e2m1fnx2>,
     scales: &Tensor<f8e4m3fn>,
 ) -> Result<()> {
+    rms_quantize_nvfp4_lim(ctx, x, w, eps, input_scale, codes, scales, None)
+}
+
+/// [`rms_quantize_nvfp4`] with a [`RowLimit`].
+#[allow(clippy::too_many_arguments)]
+pub fn rms_quantize_nvfp4_lim(
+    ctx: &ExecutionContext,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    eps: f32,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+    lim: Option<RowLimit>,
+) -> Result<()> {
     let (m, h) = dims2(x)?;
     check_act_nvfp4(m, h, codes, scales)?;
     ensure!(w.shape() == [h as i32], "RMSNorm weight {:?}, want [{h}]", w.shape());
-    if m == 0 {
+    let (dt, gm, _) = resolve(ctx, x, lim, m)?;
+    if gm == 0 {
         return Ok(());
     }
     let gens = vec![h.to_string(), (h / 2).to_string(), (h / 16).to_string()];
     unsafe {
-        dense_rms_quant_nvfp4(codes, scales, x, w, 1.0f32 / h as f32, eps, input_scale, 6.0f32 * input_scale)
+        dense_rms_quant_nvfp4(codes, scales, x, w, 1.0f32 / h as f32, eps, input_scale, 6.0f32 * input_scale, &dt)
             .generics(gens)
-            .grid((m as u32, 1, 1))
+            .grid((gm as u32, 1, 1))
             .compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(rms_occ()))
             .execute(ctx)
     }
@@ -747,15 +912,35 @@ pub fn rms_quantize_nvfp4(
 
 /// Fused RMSNorm + per-tensor FP8 quantization: `x [M, H]` -> codes `[M, H]`.
 pub fn rms_quantize_fp8(ctx: &ExecutionContext, x: &Tensor<f32>, w: &Tensor<f32>, eps: f32, input_scale: f32, codes: &Tensor<f8e4m3fn>) -> Result<()> {
+    rms_quantize_fp8_lim(ctx, x, w, eps, input_scale, codes, None)
+}
+
+/// [`rms_quantize_fp8`] with a [`RowLimit`].
+pub fn rms_quantize_fp8_lim(
+    ctx: &ExecutionContext,
+    x: &Tensor<f32>,
+    w: &Tensor<f32>,
+    eps: f32,
+    input_scale: f32,
+    codes: &Tensor<f8e4m3fn>,
+    lim: Option<RowLimit>,
+) -> Result<()> {
     let (m, h) = dims2(x)?;
     ensure!(h % QBK == 0, "FP8 RMSNorm quantize: H = {h} not a multiple of {QBK}");
     ensure!(dims2(codes)? == (m, h), "FP8 codes {:?}, want {m}x{h}", codes.shape());
     ensure!(w.shape() == [h as i32], "RMSNorm weight {:?}, want [{h}]", w.shape());
-    if m == 0 {
+    let (dt, gm, _) = resolve(ctx, x, lim, m)?;
+    if gm == 0 {
         return Ok(());
     }
-    unsafe { dense_rms_quant_fp8(codes, x, w, 1.0f32 / h as f32, eps, input_scale).generics(vec![h.to_string()]).grid((m as u32, 1, 1)).compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(rms_occ())).execute(ctx) }
-        .map_err(kerr("dense_rms_quant_fp8"))?;
+    unsafe {
+        dense_rms_quant_fp8(codes, x, w, 1.0f32 / h as f32, eps, input_scale, &dt)
+            .generics(vec![h.to_string()])
+            .grid((gm as u32, 1, 1))
+            .compile_options(cutile::tile_kernel::CompileOptions::default().occupancy(rms_occ()))
+            .execute(ctx)
+    }
+    .map_err(kerr("dense_rms_quant_fp8"))?;
     Ok(())
 }
 
@@ -769,9 +954,21 @@ pub fn silu_mul_quantize_nvfp4(
     codes: &Tensor<f4e2m1fnx2>,
     scales: &Tensor<f8e4m3fn>,
 ) -> Result<()> {
-    let m = gu.shape().first().map_or(0, |&d| d as usize);
+    silu_mul_quantize_nvfp4_lim(ctx, gu, input_scale, codes, scales, None)
+}
+
+/// [`silu_mul_quantize_nvfp4`] with a [`RowLimit`].
+pub fn silu_mul_quantize_nvfp4_lim(
+    ctx: &ExecutionContext,
+    gu: &Tensor<f32>,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+    lim: Option<RowLimit>,
+) -> Result<()> {
+    let m = lim.map_or_else(|| gu.shape().first().map_or(0, |&d| d as usize), |l| l.m);
     let (br, bk) = silu_quant_tile(QuantKind::Nvfp4, m);
-    silu_mul_quantize_nvfp4_tiles(ctx, gu, input_scale, codes, scales, br, bk)
+    silu_mul_quantize_nvfp4_tiles_lim(ctx, gu, input_scale, codes, scales, br, bk, lim)
 }
 
 /// [`silu_mul_quantize_nvfp4`] with an explicit `[br, bk]` CTA tile.
@@ -785,18 +982,34 @@ pub fn silu_mul_quantize_nvfp4_tiles(
     br: usize,
     bk: usize,
 ) -> Result<()> {
+    silu_mul_quantize_nvfp4_tiles_lim(ctx, gu, input_scale, codes, scales, br, bk, None)
+}
+
+/// [`silu_mul_quantize_nvfp4_tiles`] with a [`RowLimit`].
+#[allow(clippy::too_many_arguments)]
+pub fn silu_mul_quantize_nvfp4_tiles_lim(
+    ctx: &ExecutionContext,
+    gu: &Tensor<f32>,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+    br: usize,
+    bk: usize,
+    lim: Option<RowLimit>,
+) -> Result<()> {
     let (m, i2) = dims2(gu)?;
     let k = i2 / 2;
     ensure!(i2 % 2 == 0 && k % QBK == 0, "silu-mul quantize: 2I = {i2} (I must be a multiple of {QBK})");
     ensure!(k % bk == 0 && bk % 16 == 0, "silu-mul quantize: I = {k} vs tile {bk}");
     check_act_nvfp4(m, k, codes, scales)?;
-    if m == 0 {
+    let (dt, gm, _) = resolve(ctx, gu, lim, m)?;
+    if gm == 0 {
         return Ok(());
     }
-    let grid = (m.div_ceil(br) as u32, (k / bk) as u32, 1);
+    let grid = (gm.div_ceil(br) as u32, (k / bk) as u32, 1);
     let gens = vec![br.to_string(), bk.to_string(), (bk / 2).to_string(), (bk / 16).to_string()];
     unsafe {
-        dense_silu_mul_quant_nvfp4(codes, scales, gu, input_scale, 6.0f32 * input_scale, (k / bk) as i32)
+        dense_silu_mul_quant_nvfp4(codes, scales, gu, input_scale, 6.0f32 * input_scale, (k / bk) as i32, &dt)
             .generics(gens)
             .grid(grid)
             .execute(ctx)
@@ -807,24 +1020,43 @@ pub fn silu_mul_quantize_nvfp4_tiles(
 
 /// Fused SwiGLU + per-tensor FP8 quantization: `gu [M, 2I]` -> codes `[M, I]`.
 pub fn silu_mul_quantize_fp8(ctx: &ExecutionContext, gu: &Tensor<f32>, input_scale: f32, codes: &Tensor<f8e4m3fn>) -> Result<()> {
-    let m = gu.shape().first().map_or(0, |&d| d as usize);
+    silu_mul_quantize_fp8_lim(ctx, gu, input_scale, codes, None)
+}
+
+/// [`silu_mul_quantize_fp8`] with a [`RowLimit`].
+pub fn silu_mul_quantize_fp8_lim(ctx: &ExecutionContext, gu: &Tensor<f32>, input_scale: f32, codes: &Tensor<f8e4m3fn>, lim: Option<RowLimit>) -> Result<()> {
+    let m = lim.map_or_else(|| gu.shape().first().map_or(0, |&d| d as usize), |l| l.m);
     let (br, bk) = silu_quant_tile(QuantKind::Fp8, m);
-    silu_mul_quantize_fp8_tiles(ctx, gu, input_scale, codes, br, bk)
+    silu_mul_quantize_fp8_tiles_lim(ctx, gu, input_scale, codes, br, bk, lim)
 }
 
 /// [`silu_mul_quantize_fp8`] with an explicit `[br, bk]` CTA tile.
 pub fn silu_mul_quantize_fp8_tiles(ctx: &ExecutionContext, gu: &Tensor<f32>, input_scale: f32, codes: &Tensor<f8e4m3fn>, br: usize, bk: usize) -> Result<()> {
+    silu_mul_quantize_fp8_tiles_lim(ctx, gu, input_scale, codes, br, bk, None)
+}
+
+/// [`silu_mul_quantize_fp8_tiles`] with a [`RowLimit`].
+pub fn silu_mul_quantize_fp8_tiles_lim(
+    ctx: &ExecutionContext,
+    gu: &Tensor<f32>,
+    input_scale: f32,
+    codes: &Tensor<f8e4m3fn>,
+    br: usize,
+    bk: usize,
+    lim: Option<RowLimit>,
+) -> Result<()> {
     let (m, i2) = dims2(gu)?;
     let k = i2 / 2;
     ensure!(i2 % 2 == 0 && k % QBK == 0, "silu-mul quantize: 2I = {i2} (I must be a multiple of {QBK})");
     ensure!(k % bk == 0, "silu-mul quantize: I = {k} vs tile {bk}");
     ensure!(dims2(codes)? == (m, k), "FP8 codes {:?}, want {m}x{k}", codes.shape());
-    if m == 0 {
+    let (dt, gm, _) = resolve(ctx, gu, lim, m)?;
+    if gm == 0 {
         return Ok(());
     }
-    let grid = (m.div_ceil(br) as u32, (k / bk) as u32, 1);
+    let grid = (gm.div_ceil(br) as u32, (k / bk) as u32, 1);
     unsafe {
-        dense_silu_mul_quant_fp8(codes, gu, input_scale, (k / bk) as i32)
+        dense_silu_mul_quant_fp8(codes, gu, input_scale, (k / bk) as i32, &dt)
             .generics(vec![br.to_string(), bk.to_string()])
             .grid(grid)
             .execute(ctx)
@@ -845,8 +1077,23 @@ pub fn gemm_nvfp4(
     alpha: f32,
     accumulate: bool,
 ) -> Result<()> {
-    let m = out.shape().first().map_or(0, |&d| d as usize);
-    gemm_nvfp4_tiles(ctx, out, a_codes, a_scales, w, alpha, accumulate, gemm_tiles(true, m, w.n, w.k))
+    gemm_nvfp4_lim(ctx, out, a_codes, a_scales, w, alpha, accumulate, None)
+}
+
+/// [`gemm_nvfp4`] with a [`RowLimit`].
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_nvfp4_lim(
+    ctx: &ExecutionContext,
+    out: &Tensor<f32>,
+    a_codes: &Tensor<f4e2m1fnx2>,
+    a_scales: &Tensor<f8e4m3fn>,
+    w: &Nvfp4Weight,
+    alpha: f32,
+    accumulate: bool,
+    lim: Option<RowLimit>,
+) -> Result<()> {
+    let m = lim.map_or_else(|| out.shape().first().map_or(0, |&d| d as usize), |l| l.m);
+    gemm_nvfp4_tiles_lim(ctx, out, a_codes, a_scales, w, alpha, accumulate, gemm_tiles(true, m, w.n, w.k), lim)
 }
 
 /// [`gemm_nvfp4`] with explicit tiles (benchmarks).
@@ -861,16 +1108,33 @@ pub fn gemm_nvfp4_tiles(
     accumulate: bool,
     t: Tiles,
 ) -> Result<()> {
+    gemm_nvfp4_tiles_lim(ctx, out, a_codes, a_scales, w, alpha, accumulate, t, None)
+}
+
+/// [`gemm_nvfp4_tiles`] with a [`RowLimit`].
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_nvfp4_tiles_lim(
+    ctx: &ExecutionContext,
+    out: &Tensor<f32>,
+    a_codes: &Tensor<f4e2m1fnx2>,
+    a_scales: &Tensor<f8e4m3fn>,
+    w: &Nvfp4Weight,
+    alpha: f32,
+    accumulate: bool,
+    t: Tiles,
+    lim: Option<RowLimit>,
+) -> Result<()> {
     let (m, n) = dims2(out)?;
     let k = w.k;
     ensure!(n == w.n, "NVFP4 gemm: out has {n} columns, weight {} rows", w.n);
     ensure!(k % t.bk == 0 && n % t.bn == 0, "NVFP4 gemm: N = {n} / K = {k} vs tiles {t:?}");
     check_act_nvfp4(m, k, a_codes, a_scales)?;
     ensure!(dims2(&w.codes)? == (n, k / 2) && dims2(&w.scales)? == (n, k / 16), "NVFP4 weight shape mismatch");
-    if m == 0 {
+    let (_, gm, _) = resolve(ctx, out, lim, m)?;
+    if gm == 0 {
         return Ok(());
     }
-    let grid = ((n / t.bn) as u32, m.div_ceil(t.bm) as u32, 1);
+    let grid = ((n / t.bn) as u32, gm.div_ceil(t.bm) as u32, 1);
     let gens = vec![
         t.bm.to_string(),
         t.bn.to_string(),
@@ -894,8 +1158,21 @@ pub fn gemm_nvfp4_tiles(
 /// `out[M, N] (+)= alpha * a · wᵀ` with e4m3 activation codes `a [M, K]`.
 /// `alpha = input_scale * weight_scale` for checkpoint scales.
 pub fn gemm_fp8(ctx: &ExecutionContext, out: &Tensor<f32>, a: &Tensor<f8e4m3fn>, w: &Fp8Weight, alpha: f32, accumulate: bool) -> Result<()> {
-    let m = out.shape().first().map_or(0, |&d| d as usize);
-    gemm_fp8_tiles(ctx, out, a, w, alpha, accumulate, gemm_tiles(false, m, w.n, w.k))
+    gemm_fp8_lim(ctx, out, a, w, alpha, accumulate, None)
+}
+
+/// [`gemm_fp8`] with a [`RowLimit`].
+pub fn gemm_fp8_lim(
+    ctx: &ExecutionContext,
+    out: &Tensor<f32>,
+    a: &Tensor<f8e4m3fn>,
+    w: &Fp8Weight,
+    alpha: f32,
+    accumulate: bool,
+    lim: Option<RowLimit>,
+) -> Result<()> {
+    let m = lim.map_or_else(|| out.shape().first().map_or(0, |&d| d as usize), |l| l.m);
+    gemm_fp8_tiles_lim(ctx, out, a, w, alpha, accumulate, gemm_tiles(false, m, w.n, w.k), lim)
 }
 
 /// [`gemm_fp8`] with explicit tiles (benchmarks).
@@ -909,16 +1186,32 @@ pub fn gemm_fp8_tiles(
     accumulate: bool,
     t: Tiles,
 ) -> Result<()> {
+    gemm_fp8_tiles_lim(ctx, out, a, w, alpha, accumulate, t, None)
+}
+
+/// [`gemm_fp8_tiles`] with a [`RowLimit`].
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_fp8_tiles_lim(
+    ctx: &ExecutionContext,
+    out: &Tensor<f32>,
+    a: &Tensor<f8e4m3fn>,
+    w: &Fp8Weight,
+    alpha: f32,
+    accumulate: bool,
+    t: Tiles,
+    lim: Option<RowLimit>,
+) -> Result<()> {
     let (m, n) = dims2(out)?;
     let k = w.k;
     ensure!(n == w.n, "FP8 gemm: out has {n} columns, weight {} rows", w.n);
     ensure!(k % t.bk == 0 && n % t.bn == 0 && t.bk % 32 == 0, "FP8 gemm: N = {n} / K = {k} vs tiles {t:?}");
     ensure!(dims2(a)? == (m, k), "FP8 gemm: activation {:?}, want {m}x{k}", a.shape());
     ensure!(dims2(&w.codes)? == (n, k), "FP8 weight shape mismatch");
-    if m == 0 {
+    let (_, gm, _) = resolve(ctx, out, lim, m)?;
+    if gm == 0 {
         return Ok(());
     }
-    let grid = ((n / t.bn) as u32, m.div_ceil(t.bm) as u32, 1);
+    let grid = ((n / t.bn) as u32, gm.div_ceil(t.bm) as u32, 1);
     let gens = vec![t.bm.to_string(), t.bn.to_string(), t.bk.to_string(), (t.bk / 32).to_string(), t.lat.to_string(), group_m(&t, n).to_string()];
     let kt = (k / t.bk) as i32;
     if accumulate {

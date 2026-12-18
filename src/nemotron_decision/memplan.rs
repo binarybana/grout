@@ -20,6 +20,7 @@
 //! | `xq` (native) | bytes `max(C_q·H, C_q·Hq·128, C_m·H, C_m·I) + 256` | per chunk: one packed activation (FP8 codes, or NVFP4 codes + 256-aligned scales) |
 //! | `kv8` (`--attn fp8`) | bytes: e4m3 Q `[T, Hq, 128]`, K, V `[Hkv, T, 128]` + e8m0 scales (Q/K per 32 dims, V per 32 tokens) | per layer: quant → FP8 fmha |
 //! | `ids` | u32 `[T]` | embedding gather |
+//! | `d_t` | i32 `[1]` | the read length on the device (row bound of the fixed-capacity launches) |
 //! | rope tables | f32 `cos`/`sin` `[max_seq, 64]`, `qs` `[max_seq]` | persistent (built once for `max_seq`) |
 //!
 //! The O and down projections accumulate into `resid` (cuBLAS `beta = 1`),
@@ -274,6 +275,9 @@ pub struct Arena {
     pub xq: D<f16>,
     /// FP8 attention K/V bytes (`[1]` with f16 attention).
     pub kv8: D<u8>,
+    /// The device read length `[1]` i32 (PLAN_ZERO_WARMUP_GRAPHS §2.1): the
+    /// row bound of the fixed-capacity launches, written before each forward.
+    pub d_t: D<i32>,
 }
 
 impl Arena {
@@ -294,6 +298,7 @@ impl Arena {
             h: alloc(stream, s.h, p)?,
             xq: alloc(stream, s.xq, p)?,
             kv8: alloc(stream, s.kv8, p)?,
+            d_t: alloc(stream, 1, false)?,
         };
         stream.synchronize().map_err(|e| anyhow!("nemo arena: sync: {e:?}"))?;
         Ok(a)
