@@ -2,6 +2,7 @@
 //! arrival order, and the engine keeps its caches between jobs so a prompt
 //! that extends the previous one only prefills the new tokens.
 
+use crate::tok::TokenizerExt;
 use crate::inkling::InklingEngine;
 use crate::inkling::dspark::MtpMode;
 use crate::inkling::engine::{ImageSpan, KvDtype, SamplingParams, SpecStats};
@@ -361,7 +362,7 @@ fn log_divergence(engine: &InklingEngine, ids: &[u32]) {
     }
     let show = |t: &[u32]| {
         let t = &t[..t.len().min(12)];
-        format!("{:?} {:?}", engine.tokenizer().decode(t, false).unwrap_or_default(), t)
+        format!("{:?} {:?}", engine.tokenizer().decode_ids(t, false).unwrap_or_default(), t)
     };
     eprintln!(
         "grout-server: prompt leaves the cached history at token {lcp} (cached {}, prompt {}): cached {} / prompt {}",

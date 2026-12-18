@@ -402,7 +402,7 @@ fn main() -> Result<()> {
     worst.sort_by(|a, b| b.kl.total_cmp(&a.kl));
     let w: Vec<String> = worst.iter().take(6).map(|s| format!("{}: {:.2} (p1 {:.2})", s.pos, s.kl, s.ref_p1)).collect();
     println!("largest KL: {}", w.join(", "));
-    let tok = |i: u32| engine.tokenizer().decode(&[i], false).unwrap_or_default();
+    let tok = |i: u32| grout::tok::TokenizerExt::decode_ids(engine.tokenizer(), &[i], false).unwrap_or_default();
     for (pos, top) in &shown {
         let ours: Vec<String> = top.iter().map(|(i, p)| format!("{:?} {p:.3}", tok(*i))).collect();
         let theirs: Vec<String> = (0..5)

@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
-use tokenizers::{Model, Normalizer, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer, Tokenizer};
+use crate::tok::{Tokenizer, TokenizerExt};
 
 /// Private-use markers that transformers wraps around user-supplied control tokens.
 pub const CONTROL_TOKEN_START: char = '\u{F0000}';
@@ -363,6 +363,8 @@ struct ParsedQuestion {
 /// Checkpoint tokenizer + decision settings: turns requests into prepared reads.
 pub struct Preparer {
     tok: Tokenizer,
+    /// `tok` without its added tokens ([`Self::encode_without_added_tokens`]).
+    plain: Tokenizer,
     pub settings: DecisionSettings,
     env: minijinja::Environment<'static>,
     /// Leftmost-longest automaton over the non-empty control tokens (None if there are none). Upstream's regex is
@@ -385,7 +387,7 @@ pub struct Preparer {
 impl Preparer {
     /// Load `tokenizer.json`, `tokenizer_config.json`, `decision.json` and `decision_template.jinja` from `dir`.
     pub fn load(dir: &Path) -> Result<Self> {
-        let tok = Tokenizer::from_file(dir.join("tokenizer.json"))
+        let tok = crate::tok::load(dir.join("tokenizer.json"))
             .map_err(|e| anyhow!("loading {}: {e}", dir.join("tokenizer.json").display()))?;
         Self::new(tok, DecisionSettings::load(dir)?)
     }
@@ -402,9 +404,7 @@ impl Preparer {
         );
         env.add_template_owned("decision", settings.template.clone())
             .map_err(|e| anyhow!("decision_template.jinja: {e}"))?;
-        let decoder = tok.get_added_tokens_decoder();
-        let mut added: Vec<(u32, tokenizers::AddedToken)> = decoder.into_iter().collect();
-        added.sort_by_key(|(id, _)| *id);
+        let added = tok.added_tokens();
         let added_ids: HashMap<String, u32> = added.iter().map(|(id, t)| (t.content.clone(), *id)).collect();
         let control: Vec<String> = match &settings.chat_control_tokens {
             Some(list) => added
@@ -444,8 +444,10 @@ impl Preparer {
         };
         let added_marker_free = !added_tokens.iter().any(|t| t.contains([CONTROL_TOKEN_START, CONTROL_TOKEN_END]));
         let max_added_len = added_tokens.iter().map(String::len).max().unwrap_or(0);
+        let plain = crate::tok::without_added_tokens(&tok).map_err(|e| anyhow!("tokenizer without added tokens: {e}"))?;
         let mut p = Self {
             tok,
+            plain,
             settings,
             env,
             control_ac,
@@ -470,30 +472,13 @@ impl Preparer {
 
     /// `tokenizer.encode(text, add_special_tokens=False)`: the full pipeline, added tokens matched.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(self.tok.encode_fast(text, false).map_err(|e| anyhow!("tokenize: {e}"))?.get_ids().to_vec())
+        self.tok.encode_ids(text, false).map_err(|e| anyhow!("tokenize: {e}"))
     }
 
     /// transformers `_encode_without_added_tokens`: normalizer, pre-tokenizer and model only (no added-token
     /// matching, special or not).
     pub fn encode_without_added_tokens(&self, text: &str) -> Result<Vec<u32>> {
-        let mut pts = match self.tok.get_normalizer() {
-            Some(n) => {
-                let mut ns = tokenizers::NormalizedString::from(text);
-                n.normalize(&mut ns).map_err(|e| anyhow!("normalize: {e}"))?;
-                PreTokenizedString::from(ns.get())
-            }
-            None => PreTokenizedString::from(text),
-        };
-        if let Some(pt) = self.tok.get_pre_tokenizer() {
-            pt.pre_tokenize(&mut pts).map_err(|e| anyhow!("pre_tokenize: {e}"))?;
-        }
-        let mut ids = Vec::new();
-        for (split, _, _) in pts.get_splits(OffsetReferential::Original, OffsetType::None) {
-            for t in self.tok.get_model().tokenize(split).map_err(|e| anyhow!("tokenize: {e}"))? {
-                ids.push(t.id);
-            }
-        }
-        Ok(ids)
+        self.plain.encode_ids(text, false).map_err(|e| anyhow!("tokenize: {e}"))
     }
 
     /// Upstream `label_token_ids`: each label must encode to one token, not `<unk>`, all distinct.

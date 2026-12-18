@@ -13,11 +13,11 @@
 //! (no lstrip / rstrip / single_word / normalized) and spelled `<|...|>`;
 //! [`PromptEncoder::new`] checks this and otherwise encodes whole prompts.
 
+use crate::tok::{Tokenizer, TokenizerExt};
 use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokenizers::Tokenizer;
 
 pub struct PromptEncoder {
     tok: Arc<Tokenizer>,
@@ -40,23 +40,28 @@ const KNOWN_SPLIT: &str = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\
 const CUT_BYTES: usize = 4 << 10;
 
 /// Whether `tok` pre-tokenizes with exactly `KNOWN_SPLIT` (isolated) then
-/// a ByteLevel without its own regex, with no normalizer.
+/// byte-level BPE, with no normalizer. (tokenizers 1.0 folds a regex-free
+/// ByteLevel pre-tokenizer into the model's `byte_level` flag.)
 fn known_pretokenizer(tok: &Tokenizer) -> bool {
-    if tok.get_normalizer().is_some() {
+    use tokenizers::pipeline::{Model, PreTokenizer};
+    use tokenizers::pre_tokenizers::SplitPattern;
+    if !tok.get_normalizers().is_empty() || tok.get_piece_normalizer().is_some() {
         return false;
     }
-    let Some(pt) = tok.get_pre_tokenizer().and_then(|p| serde_json::to_value(p).ok()) else {
+    if !matches!(tok.get_model(), Model::BPE(bpe) if bpe.is_byte_level()) {
         return false;
+    }
+    let split = match tok.get_pre_tokenizer() {
+        PreTokenizer::Split(s) => s,
+        PreTokenizer::Sequence(seq) => match seq.pre_tokenizers() {
+            [PreTokenizer::Split(s)] => s,
+            _ => return false,
+        },
+        _ => return false,
     };
-    let seq = &pt["pretokenizers"];
-    pt["type"] == "Sequence"
-        && seq.as_array().is_some_and(|a| a.len() == 2)
-        && seq[0]["type"] == "Split"
-        && seq[0]["pattern"]["Regex"] == KNOWN_SPLIT
-        && seq[0]["behavior"] == "Isolated"
-        && seq[0]["invert"] == false
-        && seq[1]["type"] == "ByteLevel"
-        && seq[1]["use_regex"] == false
+    matches!(&split.pattern, SplitPattern::Regex(r) if r.pattern == KNOWN_SPLIT)
+        && split.behavior == tokenizers::SplitDelimiterBehavior::Isolated
+        && !split.invert
 }
 
 /// Byte offsets (ascending, excluding 0 and `text.len()`) at which `text`
@@ -96,9 +101,9 @@ enum Piece<'a> {
 
 impl PromptEncoder {
     pub fn new(tok: Arc<Tokenizer>) -> Self {
-        let added = tok.get_added_tokens_decoder();
+        let added = tok.added_tokens();
         let ok = !added.is_empty()
-            && added.values().all(|t| {
+            && added.iter().all(|(_, t)| {
                 t.special
                     && !t.lstrip
                     && !t.rstrip
@@ -111,7 +116,7 @@ impl PromptEncoder {
             });
         // GROUT_SERVER_SEGMENT_ENCODE=0 encodes whole prompts (A/B switch).
         let on = std::env::var("GROUT_SERVER_SEGMENT_ENCODE").map_or(true, |v| v != "0");
-        let specials = (ok && on).then(|| added.iter().map(|(&id, t)| (t.content.clone(), id)).collect());
+        let specials = (ok && on).then(|| added.iter().map(|(id, t)| (t.content.clone(), *id)).collect());
         // GROUT_SERVER_PARALLEL_ENCODE=0: long segments in one piece.
         let cut_lines = known_pretokenizer(&tok) && std::env::var("GROUT_SERVER_PARALLEL_ENCODE").map_or(true, |v| v != "0");
         Self { tok, specials, cache: Mutex::new(HashMap::new()), cut_lines }
@@ -124,7 +129,7 @@ impl PromptEncoder {
 
     /// Tokenizer encode of the whole text, no extra special tokens.
     pub fn encode_full(&self, text: &str) -> Result<Vec<u32>> {
-        Ok(self.tok.encode(text, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec())
+        self.tok.encode_ids(text, false).map_err(|e| anyhow!("{e}"))
     }
 
     /// Splits at special tokens (any `<|...|>` that is one).
@@ -184,7 +189,7 @@ impl PromptEncoder {
         let parts: Vec<(usize, Vec<u32>)> = jobs
             .par_iter()
             .map(|&(k, piece)| -> Result<_> {
-                Ok((k, self.tok.encode(piece, false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec()))
+                Ok((k, self.tok.encode_ids(piece, false).map_err(|e| anyhow!("{e}"))?))
             })
             .collect::<Result<_>>()?;
         let mut fresh: Vec<Vec<u32>> = vec![Vec::new(); missing.len()];
@@ -220,7 +225,7 @@ mod tests {
 
     fn tokenizer() -> Option<Arc<Tokenizer>> {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hf_models/inkling_2_mini/tokenizer.json");
-        p.exists().then(|| Arc::new(Tokenizer::from_file(p).unwrap()))
+        p.exists().then(|| Arc::new(crate::tok::load(p).unwrap()))
     }
 
     /// Segment-wise encoding equals a full encode, across a growing
@@ -293,11 +298,11 @@ mod tests {
                 line_cuts(text)
             };
             assert!(cuts.len() > 4, "{name}: only {} cuts", cuts.len());
-            let whole = tok.encode(text, false).unwrap().get_ids().to_vec();
+            let whole = tok.encode_ids(text, false).unwrap();
             let bounds: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).chain(std::iter::once(text.len())).collect();
             let pieces: Vec<u32> = bounds
                 .windows(2)
-                .flat_map(|w| tok.encode(&text[w[0]..w[1]], false).unwrap().get_ids().to_vec())
+                .flat_map(|w| tok.encode_ids(&text[w[0]..w[1]], false).unwrap())
                 .collect();
             assert_eq!(pieces.len(), whole.len(), "{name}");
             assert!(pieces == whole, "{name}: piecewise ids differ");

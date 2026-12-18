@@ -25,6 +25,7 @@
 //! replaced, X read back after every half) for layerwise checks against the
 //! reference dumps.
 
+use crate::tok::{Tokenizer, TokenizerExt};
 use super::config::{EOS_TOKEN, HC, HIDDEN, IDX_PROJ_ROWS, LAYERS, PLE_LAYER, Qwen4Config, RESID, ROUTER_ROWS, VOCAB};
 use super::dense::{self, DEQUANT_ELEMS, linear_f16, linear_q8, linear_q8_slice};
 use super::engram::{EngramStore, TOKEN_BYTES};
@@ -52,7 +53,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokenizers::Tokenizer;
 
 /// Default prefill chunk (rows of every activation buffer).
 #[path = "engine_mtp.rs"]
@@ -552,7 +552,7 @@ impl Qwen4Engine {
                 .map(|f| tok_dir.join(f))
                 .find(|p| p.exists())
                 .context("no tokenizer-compat/tokenizer.json or tokenizer.json")
-                .and_then(|p| Tokenizer::from_file(&p).map_err(|e| anyhow!("{}: {e}", p.display())))
+                .and_then(|p| crate::tok::load(&p).map_err(|e| anyhow!("{}: {e}", p.display())))
         });
         // Prewarms the kernels the last Qwen4 run of this tree recorded (or
         // the checked-in seed), compiled while the weights load.
@@ -874,8 +874,8 @@ impl Qwen4Engine {
     /// Encodes text without a chat template (control tokens in `text` are
     /// matched as special tokens; the server's encoder is workstream G's).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let enc = self.tokenizer.encode(text, false).map_err(|e| anyhow!("tokenize failed: {e}"))?;
-        Ok(enc.get_ids().to_vec())
+        let enc = self.tokenizer.encode_ids(text, false).map_err(|e| anyhow!("tokenize failed: {e}"))?;
+        Ok(enc)
     }
 
     /// A single user turn with the generation prompt (compat template,
@@ -1030,7 +1030,7 @@ impl Qwen4Engine {
             self.feed(&[tok])?;
         }
         Ok(Qwen4Output {
-            text: self.tokenizer.decode(&out, true).map_err(|e| anyhow!("detokenize failed: {e}"))?,
+            text: self.tokenizer.decode_ids(&out, true).map_err(|e| anyhow!("detokenize failed: {e}"))?,
             token_ids: out,
             prompt_tokens: ids.len(),
             prompt_elapsed,

@@ -53,6 +53,7 @@
 //! `ops/dspark.py`), but in fp32 activations with f16 weights rather than
 //! bf16 throughout.
 
+use crate::tok::TokenizerExt;
 use super::config::{
     HEAD_DIM, HIDDEN, KV_DIM, MTP_BLOCK, VERIFY_ROWS, MTP_INTERMEDIATE, MTP_LAYERS, MTP_RANK, MTP_TAPS,
     NUM_HEADS, NUM_KV_HEADS, Q_DIM,
@@ -2139,7 +2140,7 @@ impl InklingEngine {
         }
         let text = self
             .tokenizer
-            .decode(&out, false)
+            .decode_ids(&out, false)
             .map_err(|e| anyhow!("decode failed: {e}"))?;
         Ok(InklingOutput {
             text,

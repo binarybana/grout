@@ -21,6 +21,7 @@
 //! vLLM style) or `chat_template_kwargs` {`enable_thinking`,
 //! `reasoning_effort`, `preserve_thinking`}.
 
+use crate::tok::{Tokenizer, TokenizerExt};
 use crate::inkling::engine::SamplingParams;
 use crate::qwen4::config::Qwen4Config;
 use crate::server::api::{StreamOptions, Usage, error_body, now_secs};
@@ -42,7 +43,6 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -517,7 +517,7 @@ impl Generation {
             None => Usage { prompt_tokens: self.prompt_tokens, completion_tokens: self.n_tokens, cached_tokens: 0 },
         };
         if self.st.verbose {
-            let text = self.st.tokenizer.decode(&self.raw, false).unwrap_or_default();
+            let text = self.st.tokenizer.decode_ids(&self.raw, false).unwrap_or_default();
             eprintln!("grout-server: raw output: {text:?}");
         }
         Step::Finished { tail, finish_reason, usage }

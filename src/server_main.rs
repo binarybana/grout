@@ -14,7 +14,6 @@ use grout::server::template::ChatTemplate;
 use grout::server::worker::{self, WorkerConfig};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tokenizers::Tokenizer;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "OpenAI-compatible server for Inkling-2-Mini and Qwen4 on cutile-rs")]
@@ -161,7 +160,7 @@ async fn main() -> Result<()> {
     let template = ChatTemplate::from_model_dir(&args.model)?;
     let tok_path = args.model.join("tokenizer.json");
     let tokenizer = Arc::new(
-        Tokenizer::from_file(&tok_path).map_err(|e| anyhow!("failed to load {}: {e}", tok_path.display()))?,
+        grout::tok::load(&tok_path).map_err(|e| anyhow!("failed to load {}: {e}", tok_path.display()))?,
     );
     let special = SpecialTokens::from_tokenizer(&tokenizer)?;
     let default_effort = args.reasoning_effort.as_deref().map(|e| match e.trim().parse::<f64>() {

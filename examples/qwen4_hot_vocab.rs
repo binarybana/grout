@@ -30,7 +30,7 @@ use clap::Parser;
 use grout::qwen4::config::VOCAB;
 use grout::qwen4::mtp::HOT_VOCAB;
 use std::path::PathBuf;
-use tokenizers::Tokenizer;
+use grout::tok::TokenizerExt;
 
 #[derive(Parser)]
 struct Args {
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
         .map(|f| args.model.join(f))
         .find(|p| p.exists())
         .context("no tokenizer.json")?;
-    let tok = Tokenizer::from_file(&tp).map_err(|e| anyhow!("{e}"))?;
+    let tok = grout::tok::load(&tp).map_err(|e| anyhow!("{e}"))?;
     let hot_n = args.size;
     ensure!(hot_n > 0 && hot_n % 1024 == 0 && hot_n < VOCAB, "--size {hot_n}");
     let mut count0 = vec![0u64; VOCAB];
@@ -142,7 +142,7 @@ fn main() -> Result<()> {
     let mut total = 0usize;
     for f in &files {
         let text = std::fs::read_to_string(f)?;
-        let ids = tok.encode(text.as_str(), false).map_err(|e| anyhow!("{e}"))?.get_ids().to_vec();
+        let ids = tok.encode_ids(text.as_str(), false).map_err(|e| anyhow!("{e}"))?;
         let name = f.file_name().unwrap().to_string_lossy();
         let skip = if name == "wikitext2_test.txt" || name == "grout_code.txt" { args.holdout.min(ids.len()) } else { 0 };
         for &i in &ids[skip..] {
@@ -156,13 +156,13 @@ fn main() -> Result<()> {
     for d in &args.extra {
         let texts = sample(d, args.extra_mb << 20);
         let bytes: usize = texts.iter().map(|t| t.len()).sum();
-        let enc = tok.encode_batch(texts, false).map_err(|e| anyhow!("{e}"))?;
+        let enc = tok.encode(texts, &tokenizers::EncodeOptions::no_specials()).wait().map_err(|e| anyhow!("{e}"))?;
         let mut n = 0;
         for e in &enc {
-            for &i in e.get_ids() {
+            for &i in e.ids() {
                 count2[i as usize] += 1;
             }
-            n += e.get_ids().len();
+            n += e.ids().len();
         }
         eprintln!("{}: {} files, {:.1} MiB, {n} tokens", d.display(), enc.len(), bytes as f64 / (1 << 20) as f64);
     }
@@ -177,7 +177,7 @@ fn main() -> Result<()> {
         hot[i] = true;
         n += 1;
     }
-    let special: Vec<u32> = tok.get_added_tokens_decoder().keys().copied().filter(|&i| (i as usize) < VOCAB).collect();
+    let special: Vec<u32> = tok.added_tokens().iter().map(|(i, _)| *i).filter(|&i| (i as usize) < VOCAB).collect();
     fn add(hot: &mut [bool], i: usize, n: &mut usize) {
         if !hot[i] {
             hot[i] = true;

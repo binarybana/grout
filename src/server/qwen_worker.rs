@@ -15,6 +15,7 @@
 //! (same reasoning, content and tool calls), the generated ids are spliced
 //! in place of the re-rendered ones, so the prompt extends the caches.
 
+use crate::tok::{Tokenizer, TokenizerExt};
 use crate::inkling::engine::SamplingParams;
 use crate::qwen4::Qwen4Engine;
 use crate::qwen4::engine::{Resume, SnapMark, plan_resume};
@@ -25,7 +26,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::time::Instant;
-use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
 pub struct QwenJob {
@@ -125,8 +125,8 @@ pub struct MarkIds {
 impl MarkIds {
     pub fn new(tok: &Tokenizer, sp: &QwenSpecial) -> Result<Self> {
         let one = |s: &str| -> Result<u32> {
-            let e = tok.encode(s, false).map_err(|e| anyhow!("tokenize failed: {e}"))?;
-            match e.get_ids() {
+            let e = tok.encode_ids(s, false).map_err(|e| anyhow!("tokenize failed: {e}"))?;
+            match e.as_slice() {
                 [id] => Ok(*id),
                 ids => Err(anyhow!("{s:?} is {} tokens", ids.len())),
             }
@@ -525,7 +525,7 @@ fn log_divergence(engine: &Qwen4Engine, ids: &[u32], restore: Option<usize>) {
     let lcp = hist.iter().zip(ids).take_while(|(a, b)| a == b).count();
     let show = |t: &[u32]| {
         let t = &t[..t.len().min(12)];
-        format!("{:?} {:?}", engine.tokenizer().decode(t, false).unwrap_or_default(), t)
+        format!("{:?} {:?}", engine.tokenizer().decode_ids(t, false).unwrap_or_default(), t)
     };
     let what = match restore {
         Some(p) => format!("restoring the snapshot at {p}, prefilling {}", ids.len() - p),
@@ -604,7 +604,7 @@ mod tests {
     fn marks_real_template() {
         let dir = std::env::var("GROUT_QWEN4_MODEL").unwrap_or("../hf_models/qwen4_35b_a3b_nvfp4".into());
         let path = std::path::Path::new(&dir).join("tokenizer-compat/tokenizer.json");
-        let Ok(tok) = Tokenizer::from_file(&path) else { return };
+        let Ok(tok) = crate::tok::load(&path) else { return };
         let sp = QwenSpecial::from_tokenizer(&tok).unwrap();
         let m = MarkIds::new(&tok, &sp).unwrap();
         let chat = crate::server::qwen_chat::QwenTokenizer::from_tokenizer(&tok).unwrap();
@@ -617,7 +617,7 @@ mod tests {
         let (segs, _) = crate::server::qwen_chat::encode(&msgs, None, &opts).unwrap();
         let ids = chat.encode_segments(&segs).unwrap();
         let marks = snap_marks(&ids, &m);
-        let dec = |r: &[u32]| tok.decode(r, false).unwrap();
+        let dec = |r: &[u32]| tok.decode_ids(r, false).unwrap();
         assert_eq!(marks.len(), 2, "{marks:?}");
         assert!(marks[0].pin && dec(&ids[..marks[0].pos]).ends_with("You are a coding agent.<|im_end|>\n"), "{}", dec(&ids[..marks[0].pos]));
         assert!(dec(&ids[marks[0].pos..]).starts_with("<|im_start|>user\nHi"));

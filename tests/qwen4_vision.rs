@@ -110,7 +110,7 @@ fn image_graphs_match_eager() -> Result<()> {
     let graph = run(&mut e, true, Some(&eager))?;
     let bad: Vec<usize> = (0..STEPS).filter(|&i| eager[i].0 != graph[i].0 || eager[i].1 != graph[i].1).collect();
     let greedy: Vec<u32> = eager[..8].iter().map(|s| s.1).collect();
-    println!("greedy start: {:?}", e.tokenizer().decode(&greedy, false).unwrap_or_default());
+    println!("greedy start: {:?}", grout::tok::TokenizerExt::decode_ids(e.tokenizer(), &greedy, false).unwrap_or_default());
     println!("mismatching steps: {} {:?}", bad.len(), &bad[..bad.len().min(16)]);
     ensure!(bad.is_empty(), "graph decode differs from eager after an image at {} of {STEPS} steps", bad.len());
     Ok(())

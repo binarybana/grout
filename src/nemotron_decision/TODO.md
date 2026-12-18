@@ -488,3 +488,56 @@ stays on f16 and bit-identical to single reads) is >= the threshold; dequant-f16
 (`AttnPrecision::for_mode`). `--attn f16|fp8` force one. The server prewarms FP8 reads at threshold + 1/2/4/8/16/0
 tokens (`GROUT_DECISION_PREWARM_FP8`): first read per length class at 8K otherwise costs 0.7-2.6 s with a warm JIT
 disk cache (of which f16 native costs 0.4-2.4 s too: the long-read chunk shapes were never prewarmed before).
+
+## Short-read latency (T: tokenizers 1.0), 2026-12-17
+
+`tokenizers` 0.20.4 -> 1.0.0 (released 2026-12-16; new crate split tk-encode / tk-serialize / tk-convert, SIMD
+"bitcannon" pre-tokenizer FSMs for GPT-2 / cl100k / o200k / tekken / kimi patterns, perfect-hash vocab, scratch
+pools; read-only `Tokenizer`, ids only (no offsets), no training). Feature `regex` (fancy-regex) is required:
+Qwen4's Split pattern has no native FSM and fails at *encode* time without it (Nemotron = tekken and Inkling = o200k
+run natively). Adapter `src/tok.rs` (`load`, `TokenizerExt::{encode_ids, decode_ids, added_tokens}`,
+`without_added_tokens`, `with_added_special_tokens` for the nemo test); every user ported (nemo prompt, server
+encoder / parse / qwen_* / api / http / worker, inkling + qwen4 engines, model.rs, examples, benches).
+
+Parity (0.20.4 vs 1.0.0, `~/.cache/grout-nemo/sr/T/parity`, `tokparity <tokenizer.json> <name> <corpora...>`): per
+tokenizer ~124-128K strings / 43 MB (hand-written multilingual + rare-script samples, 60K fragment-fuzz strings
+mixing whitespace runs / contractions / digits in several scripts / emoji ZWJ / controls / noncharacters / PUA /
+tag chars / added tokens and partial ones, 40K random-scalar strings over ~100 Unicode blocks incl. planes 1-3 and
+16, 5K whitespace/digit runs, 10K lossy random-byte strings, whole corpora files of 0.27-1.3 MB and 9K slices):
+**0 mismatches** for Nemotron-Decision, Inkling, Qwen4 (tokenizer-compat) in encode (add_special false and true;
+`encode` and `encode_into`), decode (skip_special false/true), single-id decode over the whole vocab (131K / 200K /
+248K ids), 200K random id sequences (partial UTF-8, specials), streaming TGI-style detok (`server::parse::Detok`) on
+~25K id sequences; token_to_id over the vocab and the added-token tables identical. Repo gates: nemo_prompt
+`prepared_reads_match_python` 77 cases / 372167 ids identical, `tokenizer_crate_matches_python` 362 corpus strings
+(with and without added tokens), server tests (Inkling template + PromptEncoder line cuts, Qwen4 chat/tiktoken/
+parse/stream) pass; 77 fixture requests through the server give byte-identical responses on all four builds below.
+
+Prepare microbench (`examples/nemo_prepare_bench`, single thread, median ms of 2000, ABBA base/new/new/base;
+"distinct" = 512 different wikitext windows, cold word caches):
+
+| T | filler 0.20 -> 1.0 | varied 0.20 -> 1.0 | distinct 0.20 -> 1.0 |
+|---|---|---|---|
+| 128 | 0.071 -> 0.0057 | 0.071 -> 0.0057 | 0.072 -> 0.0057 |
+| 256 | 0.149 -> 0.0086 | 0.136 -> 0.0077 | 0.136 -> 0.0088 |
+| 512 | 0.333 -> 0.0150 | 0.294 -> 0.0129 | 0.286 -> 0.0153 |
+| 1024 | 0.694 -> 0.0284 | 0.567 -> 0.0220 | 0.568 -> 0.0259 |
+
+Raw single-thread encode (tokparity, wikitext prefix, µs, 0.20 `encode_fast` -> 1.0 `encode_into`): Nemotron 1000 B
+140 -> 2.3, 4000 B 675 -> 8.7, 1 MB 200 ms -> 3.2 ms; Inkling 170 -> 2.3, 825 -> 8.7, 210 ms -> 3.6 ms; Qwen4
+(fancy-regex Split, no FSM) 143 -> 18.9, 686 -> 76, 174 ms -> 20 ms (7-9x). grout-server chat tokenization only
+gets faster (Inkling 3.3 MB cold PromptEncoder encode 13.6 ms, whole 21.5 ms).
+
+Server (`srv_bench.sh` under gpu-run, c1 x10 at 128..1024 + c32, ABBA base/new/new/base interleaved with the
+mimalloc builds; means of 2 runs, ms): prepare header 0.26 / 0.27 / 0.47 / 0.87 -> 0.08 / 0.09 / 0.09 / 0.15;
+`total - service` 0.39 / 0.41 / 0.66 / 1.09 -> 0.17 / 0.22 / 0.19 / 0.33; wall p50 11.95 / 13.80 / 20.85 / 35.70 ->
+11.40 / 13.70 / 20.30 / 34.95 (wall drifts ~1.5 ms across the session; the CPU-side columns are the clean signal).
+c32: T=256 113.4/117.5 -> 111.8/116.5 req/s, T=1024 32.7/33.9 -> 32.2/33.6 req/s (noise), 255/256 batched.
+Startup unchanged (15.7-18.6 s vs 15.9-17.8 s, prewarm-dominated); `Preparer::load` 240 -> 600 ms (1.0 load ~290
+-> 460 ms plus the added-token-free copy via `to_json` / `from_json`, ~330 ms). RSS at ready 546 -> 636 MiB (glibc
+keeps the load transients; with mimalloc 458 -> 461 MiB).
+
+Dependencies: compiled crates 223 -> 244. Gone: onig + onig_sys (C), esaxx-rs (C++), derive_builder / darling,
+monostate, macro_rules_attribute, unicode-normalization-alignments, rayon-cond, paste, pkg-config. New: tk-encode /
+tk-serialize / tk-convert, bitcannon, hifijson, fancy-regex, ptr_hash (+ bitvec, rand 0.10, rdst, mem_dbg, colored,
+tempfile, prefetch-index, fxhash), ahash, wide, unicode-normalization; lock bumps rayon 1.11 -> 1.12, memchr, regex-*.
+Clean build of the tokenizers tree alone, -j 8: 12.0 s (0.20.4) vs 11.6 s (1.0.0). No C/C++ build left in it.

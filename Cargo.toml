@@ -25,7 +25,8 @@ base64 = "0.22"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order", "float_roundtrip"] }
 tokio = { version = "1.49.0", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
-tokenizers = "0.20.4"
+# `regex`: fancy-regex for Split patterns without a native pre-tokenizer (Qwen4's).
+tokenizers = { version = "1.0.0", features = ["regex"] }
 # Control-token marking in the Nemotron-Decision prompt (already in the tree via tokenizers/regex).
 aho-corasick = "1.1"
 # Gzip'd fixtures (nemotron_decision::eval); already in the tree via image -> png.

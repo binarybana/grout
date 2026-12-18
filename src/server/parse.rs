@@ -20,11 +20,11 @@
 //! except the closing `}` of the outer object is the arguments JSON.
 //! Otherwise the body is buffered and parsed whole at `<|end_message|>`.
 
+use crate::tok::{Tokenizer, TokenizerExt};
 use anyhow::{Result, anyhow};
 use rand::Rng;
 use rand::distributions::Alphanumeric;
 use std::sync::Arc;
-use tokenizers::Tokenizer;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta {
@@ -110,7 +110,7 @@ impl Detok {
     }
 
     fn decode(tok: &Tokenizer, ids: &[u32]) -> String {
-        tok.decode(ids, false).unwrap_or_default()
+        tok.decode_ids(ids, false).unwrap_or_default()
     }
 
     pub(crate) fn push(&mut self, tok: &Tokenizer, id: u32) -> Option<String> {
@@ -427,12 +427,12 @@ mod tests {
             eprintln!("skipping: {} not found", path.display());
             return None;
         }
-        Some(Arc::new(Tokenizer::from_file(path).unwrap()))
+        Some(Arc::new(crate::tok::load(path).unwrap()))
     }
 
     fn run(tok: &Arc<Tokenizer>, text: &str) -> (Collected, OutputParser) {
         let sp = SpecialTokens::from_tokenizer(tok).unwrap();
-        let ids = tok.encode(text, false).unwrap().get_ids().to_vec();
+        let ids = tok.encode_ids(text, false).unwrap();
         let mut p = OutputParser::new(tok.clone(), sp);
         let mut c = Collected::default();
         for id in ids {
@@ -450,7 +450,7 @@ mod tests {
     fn system_prefix_len_stops_at_first_other_message() {
         let Some(tok) = tokenizer() else { return };
         let sp = SpecialTokens::from_tokenizer(&tok).unwrap();
-        let enc = |t: &str| tok.encode(t, false).unwrap().get_ids().to_vec();
+        let enc = |t: &str| tok.encode_ids(t, false).unwrap();
         let sys = "<|message_system|>tool_declare<|content_xml|>[]<|end_message|>\
             <|message_system|><|content_text|>You are a coding agent.<|end_message|>\
             <|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";

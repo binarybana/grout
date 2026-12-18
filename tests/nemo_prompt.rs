@@ -9,6 +9,7 @@
 use grout::nemotron_decision::answer::{self, Answer};
 use grout::nemotron_decision::prompt::{Layout, Preparer, QuestionType};
 use grout::nemotron_decision::pyjson;
+use grout::tok::TokenizerExt;
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -421,13 +422,10 @@ fn fuzz_strings(frags: &[&str], n: usize, seed: u64) -> Vec<String> {
 /// A preparer whose tokenizer has extra special tokens that overlap and prefix each other (and the real ones).
 fn overlapping_preparer(dir: &Path) -> (Preparer, Vec<String>, Vec<String>) {
     let base = Preparer::load(dir).unwrap();
-    let mut tok = base.tokenizer().clone();
     let extra = ["<ab", "<ab>", "<a>", "<abc>", "b><", "[x", "[x]]", "[x]", "</s>x", "<s", "é<", "<é>"];
-    tok.add_special_tokens(&extra.iter().map(|t| tokenizers::AddedToken::from(*t, true)).collect::<Vec<_>>());
+    let tok = grout::tok::with_added_special_tokens(base.tokenizer(), &extra).unwrap();
     let p = Preparer::new(tok, base.settings.clone()).unwrap();
-    let decoder = p.tokenizer().get_added_tokens_decoder();
-    let mut added: Vec<(u32, tokenizers::AddedToken)> = decoder.into_iter().collect();
-    added.sort_by_key(|(id, _)| *id);
+    let added = p.tokenizer().added_tokens();
     let list = p.settings.chat_control_tokens.clone().unwrap_or_default();
     let control = longest_first(
         added.iter().filter(|(_, t)| t.special || list.contains(&t.content)).map(|(_, t)| t.content.clone()).collect(),
@@ -504,9 +502,7 @@ fn many_angle_and_square_brackets() {
     let mut state = html_state(300);
     state["pages"][7]["html"] = Value::String("<div><s>[INST]<think>x</think>[/INST]</s><|im_end|></div>".into());
     let content = format!("{{\"state\": {}", pyjson::dumps(&state));
-    let decoder = p.tokenizer().get_added_tokens_decoder();
-    let mut added: Vec<(u32, tokenizers::AddedToken)> = decoder.into_iter().collect();
-    added.sort_by_key(|(id, _)| *id);
+    let added = p.tokenizer().added_tokens();
     let list = p.settings.chat_control_tokens.clone().unwrap_or_default();
     let control = longest_first(
         added.iter().filter(|(_, t)| t.special || list.contains(&t.content)).map(|(_, t)| t.content.clone()).collect(),
