@@ -602,7 +602,7 @@ impl TileSite {
 
     /// The tile `dense_fp4` dispatches for `m` rows (whatever its tables say
     /// at run time: derived, never hardcoded here).
-    fn choice(&self, m: usize) -> [usize; 5] {
+    pub fn choice(&self, m: usize) -> [usize; 5] {
         use crate::dense_fp4 as df;
         let q = |fp4: bool| if fp4 { df::QuantKind::Nvfp4 } else { df::QuantKind::Fp8 };
         match *self {

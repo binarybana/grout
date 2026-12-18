@@ -115,10 +115,21 @@ pub fn accuracy_prewarm_lengths(d: &Dims, chunks: Chunks, max_seq: usize, attn: 
         AttnPrecision::F16 => usize::MAX,
     };
     let upper = chunks.qkv.max(chunks.mlp).min(max_seq).min(f16_max).max(eng::GRAPH_MAX_T.min(max_seq));
+    // A cuTile variant is keyed by (kernel, tile) only: capacity views make the shape / stride hints the same for
+    // every length. So one read per distinct (site, tile) pair is enough, not one per tile-choice run (the GEMM
+    // rule alternates between a few tiles, giving many runs but few pairs): greedy cover in run order.
+    let mut seen = std::collections::BTreeSet::new();
     let mut out: Vec<usize> = Vec::new();
     for (lo, hi) in eng::tile_runs(&sites, upper) {
         let n = lo.max(base);
-        if n <= hi {
+        if n > hi {
+            continue;
+        }
+        let mut new = false;
+        for (i, s) in sites.iter().enumerate() {
+            new |= seen.insert((i, s.choice(n)));
+        }
+        if new {
             out.push(n);
         }
     }
