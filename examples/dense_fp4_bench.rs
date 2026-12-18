@@ -12,6 +12,8 @@
 //! # RMSNorm -> quantize fusion (review 2.7.2): unfused (engine RMSNorm
 //! # kernel copy + quantizer) vs fused, H = 4096, plus a bit-identity check:
 //! gpu-run -m "dense fp4 bench" -M 8 -- ./target/release/examples/dense_fp4_bench --rms --rows 1024,8192
+//! # SwiGLU quantizer tiles (rows,cols;...; default = dispatched), down shape:
+//! gpu-run -m "dense fp4 bench" -M 8 -- ./target/release/examples/dense_fp4_bench --shape down --silu --rows 128,256 --sqtiles "64,256;16,256"
 //! ```
 
 use anyhow::{Result, anyhow};
@@ -177,8 +179,61 @@ fn time(s: &Arc<Stream>, iters: usize, mut f: impl FnMut() -> Result<()>) -> Res
     Ok(v[v.len() / 2])
 }
 
-/// `--tiles` / `--fp8-tiles` default: the dispatched tiles ([`dense_fp4::gemm_tiles`]).
+/// `--tiles` default: the dispatched tiles ([`dense_fp4::gemm_tiles`]) per chunk.
 const AUTO: Tiles = Tiles { bm: 0, bn: 0, bk: 0, lat: 0, gm: 0 };
+
+/// Fused SwiGLU quantizers (down input, I = `k`) at `m` rows per tile
+/// choice (`(0, 0)` = dispatched): us/call and effective GB/s of the f32 input.
+#[allow(clippy::too_many_arguments)]
+fn silu_bench(
+    s: &Arc<Stream>,
+    ctx: &ExecutionContext,
+    gu: &Arc<Tensor<f32>>,
+    a4b: &Arc<Tensor<u8>>,
+    a4s: &Arc<Tensor<u8>>,
+    a8b: &Arc<Tensor<u8>>,
+    m: usize,
+    c: usize,
+    k: usize,
+    iters: usize,
+    sqtiles: &[(usize, usize)],
+) -> Result<()> {
+    let chunks: Vec<usize> = (0..m).step_by(c).map(|r0| c.min(m - r0)).collect();
+    let guv = |rows: usize| view(s, &**gu, 0, rows, 2 * k);
+    let bytes = (m * 2 * k * 4) as f64;
+    for &(br, bk) in sqtiles {
+        let t4 = time(s, iters.max(20), || {
+            for &rows in &chunks {
+                let (cd, sc) = (as_t(s, a4b, rows, k / 2), as_t(s, a4s, rows, k / 16));
+                if br == 0 {
+                    dense_fp4::silu_mul_quantize_nvfp4(ctx, &guv(rows), 0.01, &cd, &sc)?;
+                } else {
+                    dense_fp4::silu_mul_quantize_nvfp4_tiles(ctx, &guv(rows), 0.01, &cd, &sc, br, bk)?;
+                }
+            }
+            Ok(())
+        })?;
+        let t8 = time(s, iters.max(20), || {
+            for &rows in &chunks {
+                let cd = as_t(s, a8b, rows, k);
+                if br == 0 {
+                    dense_fp4::silu_mul_quantize_fp8(ctx, &guv(rows), 0.01, &cd)?;
+                } else {
+                    dense_fp4::silu_mul_quantize_fp8_tiles(ctx, &guv(rows), 0.01, &cd, br, bk)?;
+                }
+            }
+            Ok(())
+        })?;
+        println!(
+            "  silu_quant m {m} tile {br}x{bk}: nvfp4 {:.1} us ({:.0} GB/s) | fp8 {:.1} us ({:.0} GB/s)",
+            t4 * 1e6,
+            bytes / t4 / 1e9,
+            t8 * 1e6,
+            bytes / t8 / 1e9
+        );
+    }
+    Ok(())
+}
 
 fn parse_list(s: &str) -> Vec<usize> {
     s.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().parse().unwrap()).collect()
@@ -213,7 +268,11 @@ fn main() -> Result<()> {
     let skip_fp8 = args.iter().any(|a| a == "--no-fp8");
     let qtiles: Vec<(usize, usize)> = get("--qtiles")
         .map(|t| t.split(';').map(|x| { let v = parse_list(x); (v[0], v[1]) }).collect())
-        .unwrap_or(vec![(dense_fp4::QBR, dense_fp4::QBK)]);
+        .unwrap_or(vec![(0, 0)]);
+    // SwiGLU quantizer tiles (down shape only; input gu [rows, 2 * 14336] f32).
+    let sqtiles: Vec<(usize, usize)> = get("--sqtiles")
+        .map(|t| t.split(';').map(|x| { let v = parse_list(x); (v[0], v[1]) }).collect())
+        .unwrap_or(vec![(0, 0)]);
 
     let dev = Context::new(0).map_err(|e| anyhow!("{e:?}"))?;
     let s = dev.new_stream().map_err(|e| anyhow!("{e:?}"))?;
@@ -244,6 +303,11 @@ fn main() -> Result<()> {
         let a8b = up(&s, vec![0u8; c * k], &[c * k])?;
         let out = up(&s, vec![0f32; c * n], &[c * n])?;
         let ctx = ExecutionContext::new(s.clone());
+        let gu = if name == "down" && args.iter().any(|a| a == "--silu") {
+            up(&s, (0..c * 2 * k).map(|i| ((i * 7919) % 2047) as f32 / 256.0 - 4.0).collect::<Vec<_>>(), &[c * 2 * k])?
+        } else {
+            up(&s, vec![0f32; 1], &[1])?
+        };
         for &m in &rows_list {
             let flops = 2.0 * (m * n * k) as f64;
             let chunks: Vec<(usize, usize)> = (0..m).step_by(c).map(|r0| (r0, c.min(m - r0))).collect();
@@ -259,7 +323,11 @@ fn main() -> Result<()> {
             for &(br, bk) in &qtiles {
                 let tq = time(&s, iters, || {
                     for &(_, rows) in &chunks {
-                        dense_fp4::quantize_nvfp4_tiles(&ctx, &xv(rows), 0.01, &as_t(&s, &a4b, rows, k / 2), &as_t(&s, &a4s, rows, k / 16), br, bk)?;
+                        if br == 0 {
+                            dense_fp4::quantize_nvfp4(&ctx, &xv(rows), 0.01, &as_t(&s, &a4b, rows, k / 2), &as_t(&s, &a4s, rows, k / 16))?;
+                        } else {
+                            dense_fp4::quantize_nvfp4_tiles(&ctx, &xv(rows), 0.01, &as_t(&s, &a4b, rows, k / 2), &as_t(&s, &a4s, rows, k / 16), br, bk)?;
+                        }
                     }
                     Ok(())
                 })?;
@@ -273,6 +341,7 @@ fn main() -> Result<()> {
                 let r4 = time(&s, iters, || {
                     for &(_, rows) in &chunks {
                         let o = view(&s, &*out, 0, rows, n);
+                        let t = if t == AUTO { dense_fp4::gemm_tiles(true, rows, n, k) } else { t };
                         if t == AUTO {
                             dense_fp4::gemm_nvfp4(&ctx, &o, &as_t(&s, &a4b, rows, k / 2), &as_t(&s, &a4s, rows, k / 16), &w4, 1.0, false)?;
                         } else {
@@ -295,17 +364,29 @@ fn main() -> Result<()> {
             }
             let (mut t8, mut tq8) = (f64::NAN, f64::NAN);
             if !skip_fp8 {
-                tq8 = time(&s, iters, || {
-                    for &(_, rows) in &chunks {
-                        dense_fp4::quantize_fp8(&ctx, &xv(rows), 0.01, &as_t(&s, &a8b, rows, k))?;
+                tq8 = f64::INFINITY;
+                for &(br, bk) in &qtiles {
+                    let tq = time(&s, iters, || {
+                        for &(_, rows) in &chunks {
+                            if br == 0 {
+                                dense_fp4::quantize_fp8(&ctx, &xv(rows), 0.01, &as_t(&s, &a8b, rows, k))?;
+                            } else {
+                                dense_fp4::quantize_fp8_tiles(&ctx, &xv(rows), 0.01, &as_t(&s, &a8b, rows, k), br, bk)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    if qtiles.len() > 1 {
+                        println!("  quant8 {name} m {m} tile {br}x{bk}: {:.1} us", tq * 1e6);
                     }
-                    Ok(())
-                })?;
+                    tq8 = tq8.min(tq);
+                }
                 t8 = f64::INFINITY;
                 for &t in &fp8_tiles {
-                    let r8 = time(&s, iters, || {
+                        let r8 = time(&s, iters, || {
                         for &(_, rows) in &chunks {
                             let o = view(&s, &*out, 0, rows, n);
+                            let t = if t == AUTO { dense_fp4::gemm_tiles(false, rows, n, k) } else { t };
                             if t == AUTO {
                                 dense_fp4::gemm_fp8(&ctx, &o, &as_t(&s, &a8b, rows, k), &w8, 1.0, false)?;
                             } else {
@@ -324,6 +405,9 @@ fn main() -> Result<()> {
                         Err(e) => println!("  fp8 {name} tiles {t:?} failed: {e}"),
                     }
                 }
+            }
+            if name == "down" && args.iter().any(|a| a == "--silu") {
+                silu_bench(&s, &ctx, &gu, &a4b, &a4s, &a8b, m, c, k, iters, &sqtiles)?;
             }
             let tfs = |t: f64| flops / t / 1e12;
             let qbytes = (m * k * 2 + m * k / 2 + m * k / 16) as f64;

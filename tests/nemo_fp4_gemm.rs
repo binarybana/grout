@@ -789,6 +789,65 @@ fn small_m_tiles_bit_identical() -> Result<()> {
     Ok(())
 }
 
+/// G2: the quantizer CTA tile only partitions rows / columns, so every tile
+/// (and the dispatched one) writes the bytes of the default `QBR x QBK` tile:
+/// standalone NVFP4 / FP8 quantizers (K = 4096) and the fused SwiGLU ones
+/// (I = 14336), at aligned and odd `M`.
+#[test]
+fn quant_tiles_bit_identical() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let (qb, qk) = (dense_fp4::QBR, dense_fp4::QBK);
+    let tiles: [(usize, usize); 7] = [(0, 0), (qb, qk), (32, 256), (16, 256), (8, 256), (16, 128), (16, 512)];
+    let ms = [1usize, 37, 128, 140, 200, 256, 512, 1024];
+    let mmax = *ms.iter().max().unwrap();
+    let (k, inter) = (4096usize, 14336usize);
+    let mut r = Rng(0x9a_7e57);
+    let x: Vec<f16> = activations(mmax, k, 0.05, 99);
+    let xd = up(&s, x, &[mmax, k])?;
+    let gu: Vec<f32> = (0..mmax * 2 * inter).map(|i| r.unit() * if i % 31 == 0 { 12.0 } else { 3.0 }).collect();
+    let gud = up(&s, gu, &[mmax * 2 * inter])?;
+    let mut checked = 0;
+    for &m in &ms {
+        let xv: Tensor<f16> = unsafe { Tensor::borrow_raw_parts(dptr(&xd), s.context().clone(), vec![m as i32, k as i32], vec![k as i32, 1]) };
+        let guv: Tensor<f32> =
+            unsafe { Tensor::borrow_raw_parts(dptr(&gud), s.context().clone(), vec![m as i32, 2 * inter as i32], vec![2 * inter as i32, 1]) };
+        for is in [0.0123f32, 0.6786] {
+            // (name, cols, NVFP4?, silu?)
+            for (name, kk, fp4, silu) in [("quant nvfp4", k, true, false), ("quant fp8", k, false, false), ("silu nvfp4", inter, true, true), ("silu fp8", inter, false, true)] {
+                let run = |(br, bk): (usize, usize)| -> Result<Vec<u8>> {
+                    let len = if fp4 { m * kk / 2 + m * kk / 16 } else { m * kk };
+                    let b = up(&s, vec![0xAAu8; len], &[len])?;
+                    let off = (m * kk / 2) as u64;
+                    let sc: Tensor<f8e4m3fn> =
+                        unsafe { Tensor::borrow_raw_parts(dptr(&b) + off, s.context().clone(), vec![m as i32, (kk / 16) as i32], vec![(kk / 16) as i32, 1]) };
+                    let auto = br == 0;
+                    match (fp4, silu) {
+                        (true, false) if auto => dense_fp4::quantize_nvfp4(&ctx, &xv, is, &as_t(&s, &b, m, kk / 2), &sc)?,
+                        (true, false) => dense_fp4::quantize_nvfp4_tiles(&ctx, &xv, is, &as_t(&s, &b, m, kk / 2), &sc, br, bk)?,
+                        (false, false) if auto => dense_fp4::quantize_fp8(&ctx, &xv, is, &as_t(&s, &b, m, kk))?,
+                        (false, false) => dense_fp4::quantize_fp8_tiles(&ctx, &xv, is, &as_t(&s, &b, m, kk), br, bk)?,
+                        (true, true) if auto => dense_fp4::silu_mul_quantize_nvfp4(&ctx, &guv, is, &as_t(&s, &b, m, kk / 2), &sc)?,
+                        (true, true) => dense_fp4::silu_mul_quantize_nvfp4_tiles(&ctx, &guv, is, &as_t(&s, &b, m, kk / 2), &sc, br, bk)?,
+                        (false, true) if auto => dense_fp4::silu_mul_quantize_fp8(&ctx, &guv, is, &as_t(&s, &b, m, kk))?,
+                        (false, true) => dense_fp4::silu_mul_quantize_fp8_tiles(&ctx, &guv, is, &as_t(&s, &b, m, kk), br, bk)?,
+                    }
+                    host(&s, &b)
+                };
+                let want = run((qb, qk))?;
+                for &t in &tiles[..] {
+                    let got = run(t)?;
+                    let bad = count_diff(&got, &want);
+                    assert_eq!(bad, 0, "{name} m {m} is {is} tile {t:?}: {bad} bytes differ from {qb}x{qk}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    eprintln!("quantizer tiles: {checked} runs bit-identical to {qb}x{qk}");
+    Ok(())
+}
+
 // ---- Gate 4 at model level (native engine vs the emulated P0 oracle) ----------
 
 mod gate4 {

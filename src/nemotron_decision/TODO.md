@@ -488,3 +488,52 @@ stays on f16 and bit-identical to single reads) is >= the threshold; dequant-f16
 (`AttnPrecision::for_mode`). `--attn f16|fp8` force one. The server prewarms FP8 reads at threshold + 1/2/4/8/16/0
 tokens (`GROUT_DECISION_PREWARM_FP8`): first read per length class at 8K otherwise costs 0.7-2.6 s with a warm JIT
 disk cache (of which f16 native costs 0.4-2.4 s too: the long-read chunk shapes were never prewarmed before).
+
+## Short-read latency (G: dense_fp4 small-M kernels, agent G, 2026-12-17)
+
+Track G of `PLAN_SHORT_READ_LATENCY.md`, base pzxxnklm. Changes: ylqosuyn (G1 GEMM tiles + prewarm lengths), kuovlont
+(G2 quantizer tiles). G3 (split-K) built, measured, rejected. Raw data: `~/.cache/grout-nemo/sr/G/` (`sweep/`,
+`nsys/` + `nsys_stages2.py`, `abba/`, `bitid/`, `g3_snapshot/` = the split-K code).
+
+- **G1** (`dense_fp4::gemm_tiles`): when the default 128x128 tile launches at most one wave (<= 170 CTAs), use the
+  first smaller tile that still fits one wave: 64x64 (NVFP4 lat 2 / FP8 lat 4), else 64x128 (lat 3 / 4). o / down
+  (N = 4096): 64x64 to M = 128, 64x128 to 320; qkv (N = 6144): 64x128 for 65..192; gate_up unchanged. Past one
+  wave the small tiles lost in the engine (two waves of 64-row tiles vs one of 128x128: o / down +13-30% at T =
+  384 / 512, qkv +25% at T = 256), and 64x64 lost to 64x128 when it needed two waves (o / down at T = 140 / 256:
+  1957 / 2078 vs 1541 / 1516 us per forward). A 10%-margin wave-cost model picked extra tail-wave pockets (o / down
+  at 641..960, qkv 385..448) worth <= 5-10% and was not taken. `GROUT_DENSE_FP4_SMALL=0` turns G1 off.
+- **G2** (`quant_tile` / `silu_quant_tile`): standalone quantizer (o input) NVFP4 16x256 to 256 rows (64x256 above),
+  FP8 16x128 at every M; fused SwiGLU quantizer NVFP4 32x256 at every M (also 768 -> 630 us at 8192 rows in the
+  bench), FP8 16x128 to 512 rows (16x128 lost at T = 1024 in the engine: 355 -> 530 us). The NVFP4 SwiGLU quantizer
+  is still ~2x the FP8 one per row; its quantize math, not the tile, is the remaining cost.
+- **Bit identity**: small tiles only re-tile the output (same K-tile MMA chain per element), quantizer tiles only
+  partition rows / columns. Kernel tests `small_m_tiles_bit_identical` (704 GEMMs: NVFP4 + FP8, store + accumulate,
+  M = 1, 37, 128, 140, 200, 256, 512, 1024, N x K = 4096x4096 / 6144x4096 / 4096x14336 / 1024x4096, every small
+  tile + the dispatched one vs 128x128) and `quant_tiles_bit_identical` (448 runs). `nemo_run --prepared` option
+  logits identical to the base on 22 fixtures (63..20000 tokens incl. odd lengths, multi-question, packed
+  throughput layouts, 8193 / 16385). So KL vs BF16 / emulated is unchanged by construction (no KL run needed).
+- **Per-stage GPU time** (nsys, us per forward, base -> G1+G2, T = 128 / 256 / 512): down NVFP4 2532 -> 1035 /
+  2523 -> 1506 / 2784 -> 2765; down FP8 521 -> 242 / 527 -> 364; o FP8 717 -> 339 / 787 -> 528; o NVFP4 359 -> 152
+  / 372 -> 217; qkv FP8 722 -> 460 (128); qkv NVFP4 306 -> 218 (128); silu_mul_quant NVFP4 806 -> 306 / 1240 -> 462
+  / 1786 -> 919 (1024: 3521 -> 2098); o_quant FP8 175 -> 43. GPU busy 9.26 -> 5.78 / 11.13 -> 8.47 / 17.23 -> 16.12 ms.
+- **Engine ABBA** (`nemo_run --mode native --prealloc --max-seq 131072 --repeat 7`, 2 rounds ABBA, mean of
+  medians, ms): T=128 9.85 -> 6.28 (-36%); 140 10.93 -> 7.83 (-28%); 256 12.03 -> 9.25 (-23%); 320 12.85 -> 10.83
+  (-16%); 384 14.10 -> 13.20 (-6%); 512 17.80 -> 16.68 (-6%); 513 19.85 -> 18.38 (-7%); 1024 34.35 -> 32.90 (-4%);
+  8192 313.2 -> 313.9 (+0.2%, noise); 65536 8023 -> 8028 (+0.1%, noise). G1 alone (1 round ABBA): 128 9.6 -> 6.8,
+  140 10.6 -> 8.6, 256 11.5 -> 10.3, 320 12.8 -> 12.0, 512 / 1024 unchanged; the rest is G2.
+- **Server** (Track S `srv_bench.sh`, ABBA base/new/new/base, concurrency 1, wall p50 ms): 140 tok 12.0 -> 9.05;
+  263 tok 14.35 -> 11.85; 513 tok 21.3 -> 19.8; 1022 tok 36.45 -> 34.9. Concurrency 32 req/s: T=256 115.0 ->
+  116.9, T=1024 33.0 -> 33.8 (no regression).
+- **JIT / prewarm**: each new tile is a cuTile variant per row-count divisibility class. `PREWARM_ACCURACY`
+  (server/engine_exec.rs) gains 120, 122, 124, 129 (small tiles below 128 / odd 64x128) and 513, 514, 516, 520 (the
+  128x128 o / down, 64x256 quantizer and FP8 SwiGLU tiles above 320 / 256 / 512 rows, which the base prewarmed at
+  127..144). Checked with `nemo_run --bench <prewarm lengths>,<probe lengths>`: no JIT on any probe length
+  109..5001 after them (the base also had none). Reads of 107..119 tokens (below the server's minimal prewarm
+  prompt, ~120 with the noul template) still compile 1-2 64x64 variants once (~0.2-0.5 s).
+- **G3 split-K rejected.** Stage 0's gate passed (o NVFP4 at M = 128 / 256 ~47-48% of its M = 8192 efficiency), so a
+  deterministic split-K was built (per-slice f32 partials `[S, Mp, N]` in a 64 MiB per-stream scratch, fixed-order
+  reduction kernel with the alpha / beta = 1 epilogue). It lost everywhere on top of G1: bench (us/call, S = 1 / 2 /
+  4) NVFP4 down M=128 33 / 40 / 42, M=256 48 / 59 / 67, o M=128 11.6 / 18.6 / 20.5; engine nsys with every GEMM
+  split (T = 128): down NVFP4 1028 -> 1296 (S=2) / 1360 (S=4) us, o NVFP4 153 -> 237 / 269, qkv FP8 465 -> 657 /
+  632; busy 5.66 -> 6.97 / 7.40 ms. With 64-row tiles the K loop is no longer the limit; the partial store + reduce
+  pass cost more than the extra CTAs gain. Not kept (code in `g3_snapshot/`), so no KL gate was needed.

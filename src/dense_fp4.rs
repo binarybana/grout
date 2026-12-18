@@ -541,9 +541,50 @@ fn group_m(t: &Tiles, n: usize) -> usize {
         g => g,
     }
 }
-/// Quantizer tile: `QBR` rows x `QBK` columns per CTA (`K % QBK == 0`).
+/// Quantizer tile: `QBR` rows x `QBK` columns per CTA (`K % QBK == 0`, the
+/// contract on every quantizer input; the default tile of the large-`M`
+/// paths, see [`quant_tile`] / [`silu_quant_tile`]).
 pub const QBR: usize = 64;
 pub const QBK: usize = 256;
+
+/// Which quantizer a tile choice is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantKind {
+    Nvfp4,
+    Fp8,
+}
+
+/// `[rows, cols]` CTA tile of [`quantize_nvfp4`] / [`quantize_fp8`] for an
+/// `m`-row input (PLAN_SHORT_READ_LATENCY G2). The tile only partitions the
+/// work: every 16-block (NVFP4) or element (FP8) is quantized the same way,
+/// so all tiles give the same bytes. `dense_fp4_bench --qtiles`, K = 4096,
+/// us/call (2026-12-17): NVFP4 64x256 -> 16x256 at M = 128 / 140 / 256:
+/// 7.9 -> 5.8, 9.8 -> 3.5, 5.0 -> 4.6 (64x256 wins from 384 rows on: 5.1 vs
+/// 6.2, 8192 rows 50 vs 86); FP8 64x256 -> 16x128: 9.1 -> 2.4 (M = 128),
+/// 9.7 -> 4.5 (1024), 40 -> 23 (8192).
+pub fn quant_tile(kind: QuantKind, m: usize) -> (usize, usize) {
+    match kind {
+        QuantKind::Nvfp4 if m <= 256 => (16, QBK),
+        QuantKind::Nvfp4 => (QBR, QBK),
+        QuantKind::Fp8 => (16, 128),
+    }
+}
+
+/// `[rows, cols]` CTA tile of the fused SwiGLU quantizers
+/// ([`silu_mul_quantize_nvfp4`] / `_fp8`) for `m` rows (G2, same bytes for
+/// any tile). `dense_fp4_bench --silu --sqtiles`, I = 14336, us/call: NVFP4
+/// 64x256 -> 32x256 13.6 -> 10.4 (M = 128), 27.7 -> 15.1 (256), 43.9 -> 27.5
+/// (512), 115 -> 89 (1024), 768 -> 630 (8192); FP8 64x256 -> 16x128 9.6 ->
+/// 4.5 (128), 11.1 -> 6.7 (256), 13.6 -> 11.0 (512); in the engine (nsys)
+/// FP8 16x128 lost at T = 1024 (355 -> 530 us per forward), so it stops at
+/// 512 rows.
+pub fn silu_quant_tile(kind: QuantKind, m: usize) -> (usize, usize) {
+    match kind {
+        QuantKind::Nvfp4 => (32, QBK),
+        QuantKind::Fp8 if m <= 512 => (16, 128),
+        QuantKind::Fp8 => (QBR, QBK),
+    }
+}
 
 fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
     move |e| anyhow!("{name} failed: {e:?}")
@@ -598,7 +639,9 @@ pub fn quantize_nvfp4(
     codes: &Tensor<f4e2m1fnx2>,
     scales: &Tensor<f8e4m3fn>,
 ) -> Result<()> {
-    quantize_nvfp4_tiles(ctx, x, input_scale, codes, scales, QBR, QBK)
+    let m = x.shape().first().map_or(0, |&d| d as usize);
+    let (br, bk) = quant_tile(QuantKind::Nvfp4, m);
+    quantize_nvfp4_tiles(ctx, x, input_scale, codes, scales, br, bk)
 }
 
 /// [`quantize_nvfp4`] with an explicit `[br, bk]` CTA tile (benchmarks).
@@ -645,14 +688,22 @@ pub fn quantize_nvfp4_f32(
 
 /// Quantizes f16 `x [M, K]` to per-tensor FP8 `codes [M, K]`.
 pub fn quantize_fp8(ctx: &ExecutionContext, x: &Tensor<f16>, input_scale: f32, codes: &Tensor<f8e4m3fn>) -> Result<()> {
+    let m = x.shape().first().map_or(0, |&d| d as usize);
+    let (br, bk) = quant_tile(QuantKind::Fp8, m);
+    quantize_fp8_tiles(ctx, x, input_scale, codes, br, bk)
+}
+
+/// [`quantize_fp8`] with an explicit `[br, bk]` CTA tile (benchmarks).
+pub fn quantize_fp8_tiles(ctx: &ExecutionContext, x: &Tensor<f16>, input_scale: f32, codes: &Tensor<f8e4m3fn>, br: usize, bk: usize) -> Result<()> {
     let (m, k) = dims2(x)?;
     ensure!(k % QBK == 0, "FP8 quantize: K = {k} not a multiple of {QBK}");
+    ensure!(k % bk == 0, "FP8 quantize: K = {k} vs tile {bk}");
     ensure!(dims2(codes)? == (m, k), "FP8 codes {:?}, want {m}x{k}", codes.shape());
     if m == 0 {
         return Ok(());
     }
-    let grid = (m.div_ceil(QBR) as u32, (k / QBK) as u32, 1);
-    unsafe { dense_quant_fp8_f16(codes, x, input_scale).generics(vec![QBR.to_string(), QBK.to_string()]).grid(grid).execute(ctx) }
+    let grid = (m.div_ceil(br) as u32, (k / bk) as u32, 1);
+    unsafe { dense_quant_fp8_f16(codes, x, input_scale).generics(vec![br.to_string(), bk.to_string()]).grid(grid).execute(ctx) }
         .map_err(kerr("dense_quant_fp8_f16"))?;
     Ok(())
 }
@@ -718,17 +769,35 @@ pub fn silu_mul_quantize_nvfp4(
     codes: &Tensor<f4e2m1fnx2>,
     scales: &Tensor<f8e4m3fn>,
 ) -> Result<()> {
+    let m = gu.shape().first().map_or(0, |&d| d as usize);
+    let (br, bk) = silu_quant_tile(QuantKind::Nvfp4, m);
+    silu_mul_quantize_nvfp4_tiles(ctx, gu, input_scale, codes, scales, br, bk)
+}
+
+/// [`silu_mul_quantize_nvfp4`] with an explicit `[br, bk]` CTA tile.
+#[allow(clippy::too_many_arguments)]
+pub fn silu_mul_quantize_nvfp4_tiles(
+    ctx: &ExecutionContext,
+    gu: &Tensor<f32>,
+    input_scale: f32,
+    codes: &Tensor<f4e2m1fnx2>,
+    scales: &Tensor<f8e4m3fn>,
+    br: usize,
+    bk: usize,
+) -> Result<()> {
     let (m, i2) = dims2(gu)?;
     let k = i2 / 2;
     ensure!(i2 % 2 == 0 && k % QBK == 0, "silu-mul quantize: 2I = {i2} (I must be a multiple of {QBK})");
+    ensure!(k % bk == 0 && bk % 16 == 0, "silu-mul quantize: I = {k} vs tile {bk}");
     check_act_nvfp4(m, k, codes, scales)?;
     if m == 0 {
         return Ok(());
     }
-    let grid = (m.div_ceil(QBR) as u32, (k / QBK) as u32, 1);
+    let grid = (m.div_ceil(br) as u32, (k / bk) as u32, 1);
+    let gens = vec![br.to_string(), bk.to_string(), (bk / 2).to_string(), (bk / 16).to_string()];
     unsafe {
-        dense_silu_mul_quant_nvfp4(codes, scales, gu, input_scale, 6.0f32 * input_scale, (k / QBK) as i32)
-            .generics(qgen())
+        dense_silu_mul_quant_nvfp4(codes, scales, gu, input_scale, 6.0f32 * input_scale, (k / bk) as i32)
+            .generics(gens)
             .grid(grid)
             .execute(ctx)
     }
@@ -738,17 +807,25 @@ pub fn silu_mul_quantize_nvfp4(
 
 /// Fused SwiGLU + per-tensor FP8 quantization: `gu [M, 2I]` -> codes `[M, I]`.
 pub fn silu_mul_quantize_fp8(ctx: &ExecutionContext, gu: &Tensor<f32>, input_scale: f32, codes: &Tensor<f8e4m3fn>) -> Result<()> {
+    let m = gu.shape().first().map_or(0, |&d| d as usize);
+    let (br, bk) = silu_quant_tile(QuantKind::Fp8, m);
+    silu_mul_quantize_fp8_tiles(ctx, gu, input_scale, codes, br, bk)
+}
+
+/// [`silu_mul_quantize_fp8`] with an explicit `[br, bk]` CTA tile.
+pub fn silu_mul_quantize_fp8_tiles(ctx: &ExecutionContext, gu: &Tensor<f32>, input_scale: f32, codes: &Tensor<f8e4m3fn>, br: usize, bk: usize) -> Result<()> {
     let (m, i2) = dims2(gu)?;
     let k = i2 / 2;
     ensure!(i2 % 2 == 0 && k % QBK == 0, "silu-mul quantize: 2I = {i2} (I must be a multiple of {QBK})");
+    ensure!(k % bk == 0, "silu-mul quantize: I = {k} vs tile {bk}");
     ensure!(dims2(codes)? == (m, k), "FP8 codes {:?}, want {m}x{k}", codes.shape());
     if m == 0 {
         return Ok(());
     }
-    let grid = (m.div_ceil(QBR) as u32, (k / QBK) as u32, 1);
+    let grid = (m.div_ceil(br) as u32, (k / bk) as u32, 1);
     unsafe {
-        dense_silu_mul_quant_fp8(codes, gu, input_scale, (k / QBK) as i32)
-            .generics(vec![QBR.to_string(), QBK.to_string()])
+        dense_silu_mul_quant_fp8(codes, gu, input_scale, (k / bk) as i32)
+            .generics(vec![br.to_string(), bk.to_string()])
             .grid(grid)
             .execute(ctx)
     }
