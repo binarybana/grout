@@ -842,3 +842,84 @@ appends (union). Not done: A (fmha 2-6% of GPU time) and C3 (host already ahead 
 - mimalloc on top of C1: the 0.5-0.7 ms service gain T measured on the base build is gone (merge vs
   merge-no-mimalloc within noise, 0-0.3 ms); C1's context reaper removed the same frees from the critical path.
   It still shortens startup (ready ~13.5 s vs ~20 s with no-mimalloc, prewarm), so it stays on by default.
+
+## Zero-warmup / autotune (tuneattn, agent T2, 2026-12-17)
+
+Autotuning of every Nemotron cuTile kernel outside `src/dense_fp4.rs` (attention + glue) on `cutile::tune`.
+
+Code:
+- `src/nemotron_decision/tuned.rs`: per-site launch parameters, precedence env override
+  (`GROUT_NEMO_TILE_<SITE>=k=v,...`, e.g. `GROUT_NEMO_TILE_ATTN_FP8=lat=1`; the old `GROUT_NEMO_FMHA8_TILE` still wins
+  for FP8 attention) > provenance-checked record `benchmarks/tuning/<arch>/nemo_attn_*.json` / `nemo_glue_*.json`
+  (`Record::load_verified` against the site's cuTile module `_SOURCE_HASH`, arch, cutile version; bucket `t=<n>` applies
+  from n tokens up; refused / missing record = built-in) > built-in defaults (which carry the winners).
+  `GROUT_NEMO_TUNED=0` ignores records, `GROUT_NEMO_TUNED_LOG=1` prints what loaded, `GROUT_TUNING_RECORD_DIR` moves
+  the directory (default `benchmarks/tuning` under the cwd, else under the crate root). Loaded once (OnceLock).
+  `Site::valid` clamps illegal entries (attention `bn` must be 64 = the block-masked tile, `bm` <= 64 = the arena's
+  row padding, quantizer blocks multiples of 32). Sites: `attn_f16` (keyed so Z's device-`d_t` f16 fmha can use the
+  same `tuned::attn_f16(cap)`), `attn_fp8`, `attn_fp8_quant`, `attn_masked`, `attn_fp8_masked`, `glue_rope`,
+  `glue_embed`.
+- Launch sites read their params from it (engine f16 fmha + embed, `rope::launch_qkv_rope_pack`,
+  `fmha_fp8::{launch_quant, launch_fmha_fp8, launch_fmha_fp8_masked}`, `fmha_masked::launch_fmha_block_masked`);
+  explicit-parameter variants `launch_quant_blocks`, `launch_fmha_fp8_tiles`, `launch_fmha_fp8_masked_lat_occ`,
+  `launch_fmha_block_masked_lat_occ` for the tuner. `model::TunedDefaults` (Qwen3) skips `nemo_*` records.
+- `examples/nemo_autotune_attn.rs`: sweep = one synthetic layer per bucket at engine shapes, every candidate checked
+  for bit-identity against the built-in config first (non-identical legal configs are timed but recorded Invalid),
+  trials in cutile `TrialLog`s `~/.cache/grout-nemo/zw/tuneattn/<site>.<bucket>.trials.jsonl` (resumable; a config
+  that killed the process is recorded Invalid on restart); emit = per-bucket winners coalesced (one config per run of
+  buckets within 1% of each bucket's best, `--pick` to force) -> record. Raw logs / emit tables: same directory
+  (`*.log`, `emit.txt`).
+
+Results (microbench medians, ms per launch; full tables in `emit.txt`):
+- **FP8 Q/K/V quantizers: token block 64/64 -> 128/128**, bit-identical: 8K 0.161 -> 0.113 ms, 32K 0.604 -> 0.407,
+  128K 2.39 -> 1.64 (-30..-33%; per forward 1.6 ms at 8K, 25 ms at 128K). 32 and 256 blocks are slower. New built-in.
+- f16 fmha (15 buckets 128..8191, bm 16/32/64 x lat 1-4 x occ 1-4 + bm 128 / bn 32 / bn 128 explore): built-in
+  64x64 lat 2 occ 2 is the best bit-identical config everywhere; `lat` has no measurable effect (<0.3%), occ 2 beats
+  1/3/4 by 25-90%. **bm 16/32 are not bit-identical** to bm 64 (15-21 bytes of 1M differ at T=128: the MMA shape
+  changes the reduction order), so they would break the packed-batch bit-identity (the masked kernel's tile is 64)
+  and need a KL gate; they win only at T <= 140 (bm 32: 5.0 vs 5.9 us at 128, 6.7 vs 8.0 at 140; ~30 us per read)
+  and lose from 192 up (bm 32 at 1536: 0.246 vs 0.199 ms). bn 32 ties, bn 128 / bm 128 lose. T <= 2048 needs exactly
+  one f16 attention choice (no new JIT variants / graph regimes).
+- FP8 fmha (8K..128K): occ 2 beats 1/3 by 10-30%; lat 1 is 0.1-1.1% faster than lat 2 at 8K-64K, lat 4 0.9% at
+  128K, i.e. inside the microbench noise. Engine A/B on one binary (env override, A B B A, `--repeat 3`): lat 1 vs
+  lat 2 at 8K / 32K / 128K: pair 1 -1.8% / -2.3% / -1.5%, pair 2 -0.5% / -0.6% / n.a.; the arms drift 2-3% over the
+  session, so not clearly better: built-in kept (lat 2). Explore: bn 128 is 2.5-3% faster at 8K-32K but slower at
+  128K (792 vs 759 ms) and would break the packed bit-identity (masked FP8 tile 64) and need a KL gate; bm 32 not
+  bit-identical and 40% slower; bm 128 2.6x slower.
+- Block-masked f16 (32x128, 16x256, 8x1024 batches, 4K state + 16x192 questions) and FP8 (8K + 8x192, 32K + 32x192):
+  lat 2 occ 2 within 0.7% of the best everywhere (lat no effect; occ 1 2.5-3.4x slower). Kept. The 64-token batch
+  alignment = masked tile = dense f16 tile invariant is untouched.
+- `qkv_rope_pack` BR 4..64 (128..8192 rows): BR 16 within 1% except 512 rows (BR 8 0.2 us faster); launch-bound
+  (4 us at 128 rows). Kept. `nemo_embed_bf16` BC 256..4096: 1024 best at 1K, BC 512 5% faster at 64K (50 us of 8 s).
+  Kept (no extra JIT variant for that). `gather_rows_f32` and `nemo_rms_f16` have no tile parameter (one row per CTA,
+  fixed width): not swept; rms_f16 runs only in dequant / unfused modes, gather once per packed forward. `dequant.rs`
+  (dequant-f16 mode) not swept (low priority, native is the default).
+- Records committed for all seven sites (winners = built-ins except the quantizer); they refuse to load once the
+  kernel module source changes (agents Z / F edit rope.rs, engine.rs kernels, fmha_fp8.rs, fmha_masked.rs), after
+  which the built-ins (same values) apply. Re-tune after such merges with
+  `nemo_autotune_attn --site <s> --t <buckets>` + `--emit` (logs are keyed by source hash, so they start fresh).
+
+Gates (records + new built-ins active):
+- Bit-identity: `bitid.sh` 14 fixtures (63..20000 tokens; 8193 / 16385 / 20K run FP8 attention, i.e. the new
+  quantizer blocks) identical to the base. Every swept config of every site was itself checked bit-identical to the
+  built-in on its synthetic workload before being timed.
+- Tests: `nemo_engine` 4/4, `nemo_packed` 5/5 incl. the ignored `multi_read_batch_matches_single_reads` and
+  `gate5_packed_vs_oracle`, `nemo_fmha_fp8` 6/6, `nemo_server` 25/25, lib `nemotron_decision::tuned` 2/2.
+- ABBA vs the real base (`wuuvymsm` build in `zw/base`, `nemo_run --mode native --prealloc --max-seq 131072`, median
+  s): 128 0.00553/0.00553 vs new 0.00556/0.00553; 140 0.00704/0.00702 vs 0.00709/0.00720; 256 base 0.00837 vs
+  0.00831/0.00812. **The base binary failed CUDA-graph capture** in both base arms (`nemo graph capture (T = 256)` /
+  `(T = 512)`: driver error 901 "operation failed due to a previous error during capture", in the attention launch /
+  embed), so 512..8192 were measured as a same-binary A/B instead (new vs `GROUT_NEMO_TUNED=0
+  GROUT_NEMO_TILE_ATTN_FP8_QUANT=qbt=64,kvbt=64` = the base kernels, A B B A, repeat 7): 512 0.01550/0.01539 vs
+  0.01546/0.01548; 1024 0.03138/0.03118 vs 0.03131/0.03132; 2048 0.06652/0.06594 vs 0.06633/0.06645; 4096
+  0.15136/0.14983 vs 0.15112/0.15093; 8192 0.31166/0.30855 vs 0.31211/0.31223 (-0.7%). Long, vs base (repeat 3):
+  32K 2.286/2.327 vs 2.308/2.319; 64K 7.713/7.835 vs 7.797/7.822; 128K 28.589/28.561 vs 28.623/28.640 (+0.2..0.5%,
+  inside the arm-to-arm drift; the expected gain is 0.1%).
+- Packed (`nemo_packed_bench`, same-binary A/B as above): 8K state x 32 q packed_none 0.573/0.574 s vs 0.588/0.578,
+  32K x 8 2.500/2.513 vs 2.573/2.536; the identical-kernel control rows of the same runs (batched 256 / 1024-token
+  reads, f16 attention, no config change at all) moved by the same 1-1.5% between the middle and outer arms, so
+  this is session drift, not the change. Batched reads stay 32/32 bit-equal to single reads.
+
+Open / not done:
+- f16 attention bm 32 for T <= 140 and FP8 bn 128 for 8K-32K need the masked kernels' tile changed consistently
+  (plan granularity) plus a KL gate; gains are small (~0.3% of a 128-token read; ~1% of an 8K-32K read).

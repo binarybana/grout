@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "kernel": "nemo_glue_rope",
+  "source_hash": "b4a4f0e174a39c8be92560b5b98014d517d299848b59f4c61993defab41fc947",
+  "cutile_version": "0.5.0",
+  "tileiras_fingerprint": "tileiras: NVIDIA (R) Cuda Tile IR optimizing assembler\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Mon_Oct_12_19:27:40_PDT_2026\nCuda compilation tools, release 13.5, V13.5.37\nBuild local.local.39125733_",
+  "arch": "sm_120",
+  "machine": "hamiltower",
+  "created_unix_secs": 1797579969,
+  "space_hash": "acf30b701cbd71a0",
+  "gate": "bit-identical-to-builtin-v1",
+  "entries": [
+    {
+      "bucket": "t=128",
+      "config": {
+        "id": "br=16",
+        "params": {
+          "br": 16
+        }
+      },
+      "median_ms": 0.004209918,
+      "samples": 7,
+      "l2_key": null
+    }
+  ]
+}
