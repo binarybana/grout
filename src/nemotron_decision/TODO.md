@@ -541,3 +541,28 @@ monostate, macro_rules_attribute, unicode-normalization-alignments, rayon-cond, 
 tk-serialize / tk-convert, bitcannon, hifijson, fancy-regex, ptr_hash (+ bitvec, rand 0.10, rdst, mem_dbg, colored,
 tempfile, prefetch-index, fxhash), ahash, wide, unicode-normalization; lock bumps rayon 1.11 -> 1.12, memchr, regex-*.
 Clean build of the tokenizers tree alone, -j 8: 12.0 s (0.20.4) vs 11.6 s (1.0.0). No C/C++ build left in it.
+
+### mimalloc for grout-decision (T, 2026-12-17)
+
+Cargo feature `mimalloc` (on by default): `#[global_allocator] mimalloc::MiMalloc` in `src/decision_main.rs` (and
+`examples/nemo_prepare_bench`) only; grout, grout-server and the library keep glibc malloc (checked with `nm`).
+mimalloc 0.1.52 (libmimalloc-sys 0.1.49, v3, C build via `cc`, no issues with gcc; +2 crates, ~3 s clean build).
+
+2x2 grid {tokenizers 0.20.4, 1.0.0} x {glibc, mimalloc}, same session, ABBA order b / n / n-mi / b-mi / b-mi / n-mi /
+n / b, plus a second new vs new-mi run (ABBAAB, c1 x30). Responses to the 77 fixture requests byte-identical in all.
+
+| | prepare µbench T=128 / 1024 (ms) | server prepare 128 / 1024 | service 128 / 256 / 512 / 1024 (x30 runs) | startup | RSS ready / end / HWM (MiB) |
+|---|---|---|---|---|---|
+| 0.20 glibc | 0.071 / 0.694 | 0.26 / 0.87 | | 15.9-17.8 s | 546 / 571 / 630 |
+| 0.20 mimalloc | 0.057 / 0.470 | 0.23 / 0.70 | | 10.8-12.2 s | 457 / 442 / 749 |
+| 1.0 glibc | 0.0057 / 0.0284 | 0.08 / 0.15 | 11.38 / 13.68 / 20.41 / 35.22 | 15.7-23.2 s | 636 / 660 / 720 |
+| 1.0 mimalloc | 0.0051 / 0.0272 | 0.12 / 0.15 | 10.87 / 13.03 / 19.80 / 34.49 | 11.1-13.1 s | 461 / 434 / 805 |
+
+- With 0.20, mimalloc cuts prepare 20-33% (Track S's ~24% malloc share was right); with 1.0 the tokenizer barely
+  allocates and the prepare gain is in the noise.
+- The real win is elsewhere: GPU read `service` drops 0.5-0.7 ms at every T (c1 wall p50 12.10 / 14.37 / 21.13 /
+  36.03 -> 11.60 / 13.70 / 20.60 / 35.37 ms, each mimalloc run below its glibc neighbours), i.e. host-side
+  allocations in the worker's per-read path (per-chunk ExecutionContext / launch setup) cost ~0.5 ms per read on
+  glibc. Startup prewarm (cuTile JIT + disk-cache loads) drops 15.5 -> 10.0 s. c32 throughput unchanged (noise).
+- Cost: peak RSS +85-120 MiB (HWM 720 -> 805), steady RSS lower. Not profiled further; grout-server's JIT-heavy
+  startup would likely gain too (not measured, out of scope).

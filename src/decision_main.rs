@@ -11,6 +11,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// With the `mimalloc` feature, this binary allocates with mimalloc (request parsing, tokenization and response
+/// building are allocation-heavy); the library and the other binaries keep the system allocator.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser, Debug)]
 #[command(name = "grout-decision", about = "Nemotron-3.5-Decision decision server (/v1/decisions, /v1/systemone)")]
 struct Args {

@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// Same allocator as grout-decision with the `mimalloc` feature.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const WORDS: &str = "the service report customer said that order was late and team will check status again today \
                      system error after update payment failed for account user asked about refund policy while network";
 
