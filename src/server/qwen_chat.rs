@@ -22,12 +22,12 @@
 //! generation prompt: <|im_start|>assistant\n<think>   (effort off: ...<think></think>)
 //! ```
 
+use crate::tok::{Tokenizer, TokenizerExt};
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value as Json};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tokenizers::Tokenizer;
 
 pub const IM_START: &str = "<|im_start|>";
 pub const IM_END: &str = "<|im_end|>";
@@ -568,7 +568,7 @@ impl QwenTokenizer {
             .collect();
         added.clear();
         specials.sort_by_key(|(s, id)| (std::cmp::Reverse(s.len()), *id));
-        let text = Tokenizer::from_bytes(serde_json::to_vec(&v)?).map_err(|e| anyhow!("{e}"))?;
+        let text = tokenizers::from_bytes(serde_json::to_vec(&v)?).map_err(|e| anyhow!("{e}"))?;
         Ok(Self { text, specials, cache: Mutex::new(HashMap::new()) })
     }
 
@@ -578,15 +578,9 @@ impl QwenTokenizer {
     /// specials. The server derives it from the engine's tokenizer.
     pub fn from_tokenizer(full: &Tokenizer) -> Result<Self> {
         let mut specials: Vec<(String, u32)> =
-            full.get_added_tokens_decoder().into_iter().map(|(id, t)| (t.content, id)).collect();
+            full.added_tokens().into_iter().map(|(id, t)| (t.content, id)).collect();
         specials.sort_by_key(|(s, id)| (std::cmp::Reverse(s.len()), *id));
-        let mut text = Tokenizer::new(full.get_model().clone());
-        text.with_normalizer(full.get_normalizer().cloned())
-            .with_pre_tokenizer(full.get_pre_tokenizer().cloned())
-            .with_post_processor(full.get_post_processor().cloned())
-            .with_decoder(full.get_decoder().cloned())
-            .with_padding(full.get_padding().cloned());
-        text.with_truncation(full.get_truncation().cloned()).map_err(|e| anyhow!("{e}"))?;
+        let text = crate::tok::without_added_tokens(full).map_err(|e| anyhow!("{e}"))?;
         Ok(Self { text, specials, cache: Mutex::new(HashMap::new()) })
     }
 
@@ -599,8 +593,8 @@ impl QwenTokenizer {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let enc = self.text.encode(text, false).map_err(|e| anyhow!("tokenize failed: {e}"))?;
-        Ok(enc.get_ids().to_vec())
+        let enc = self.text.encode_ids(text, false).map_err(|e| anyhow!("tokenize failed: {e}"))?;
+        Ok(enc)
     }
 
     /// Scaffolding: control tokens matched (leftmost, longest), the text
@@ -673,7 +667,7 @@ mod tests {
         if !path.exists() {
             return None;
         }
-        Some(QwenTokenizer::from_tokenizer(&Tokenizer::from_file(&path).unwrap()).unwrap())
+        Some(QwenTokenizer::from_tokenizer(&crate::tok::load(&path).unwrap()).unwrap())
     }
 
     fn cases() -> Json {

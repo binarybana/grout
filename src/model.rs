@@ -1,3 +1,4 @@
+use crate::tok::{Tokenizer, TokenizerExt};
 use crate::config::{GenerationConfig, Qwen3Config};
 use crate::cublas;
 use crate::flash_decode::attention_decode_kernel_grouped;
@@ -37,7 +38,6 @@ use std::mem::{MaybeUninit, size_of};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokenizers::Tokenizer;
 
 /// Wraps a closure as a graph-capturable operation for CudaGraph::scope.
 ///
@@ -1531,11 +1531,10 @@ impl Qwen3Engine {
         let max_seq_len = min(max_seq_len.unwrap_or(4096), cfg.max_position_embeddings);
 
         let loader = WeightLoader::new(model_dir)?;
-        let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
+        let tokenizer = crate::tok::load(model_dir.join("tokenizer.json"))
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer.json: {e}"))?;
-        let vocab = tokenizer.get_vocab(true);
         let use_chat_template =
-            vocab.contains_key("<|im_start|>") && vocab.contains_key("<|im_end|>");
+            tokenizer.token_to_id("<|im_start|>").is_some() && tokenizer.token_to_id("<|im_end|>").is_some();
 
         let mut eos_token_ids = vec![cfg.eos_token_id];
         let mut do_sample = false;
@@ -2127,9 +2126,9 @@ impl Qwen3Engine {
     pub fn encode_prompt(&self, prompt: &str) -> Result<Vec<u32>> {
         let encoding = self
             .tokenizer
-            .encode(prompt, true)
+            .encode_ids(prompt, true)
             .map_err(|e| anyhow::anyhow!("tokenizer encode failed: {e}"))?;
-        Ok(encoding.get_ids().to_vec())
+        Ok(encoding)
     }
 
     pub async fn generate(
@@ -2334,7 +2333,7 @@ impl Qwen3Engine {
             String::new()
         } else {
             self.tokenizer
-                .decode(&generated_ids, false)
+                .decode_ids(&generated_ids, false)
                 .map_err(|e| anyhow::anyhow!("tokenizer decode failed: {e}"))?
         };
 
@@ -6558,10 +6557,10 @@ fn summarize_logits(logits: &[f16], tokenizer: &Tokenizer) -> Result<String> {
         }
     }
     let max_tok = tokenizer
-        .decode(&[max_i as u32], false)
+        .decode_ids(&[max_i as u32], false)
         .map_err(|e| anyhow::anyhow!("tokenizer decode failed: {e}"))?;
     let min_tok = tokenizer
-        .decode(&[min_i as u32], false)
+        .decode_ids(&[min_i as u32], false)
         .map_err(|e| anyhow::anyhow!("tokenizer decode failed: {e}"))?;
     Ok(format!(
         "max[{max_i}]={max_v:.6} token={max_tok:?}, min[{min_i}]={min_v:.6} token={min_tok:?}, sum_abs={sum_abs:.6}"

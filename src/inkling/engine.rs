@@ -34,6 +34,7 @@
 //!
 //! Everything else is a cuTile kernel from `kernels.rs`.
 
+use crate::tok::{Tokenizer, TokenizerExt};
 use super::config::{
     CONV_K, HEAD_DIM, HIDDEN, INTERMEDIATE, InklingConfig, KV_DIM, MAX_BLOCK_SLOTS, MTP_BLOCK, VERIFY_ROWS,
     MTP_TAPS, NUM_EXPERTS, NUM_HEADS, NUM_KV_HEADS, Q_DIM, REL_EXTENT, TOP_K,
@@ -71,7 +72,6 @@ use rand::{Rng, SeedableRng};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokenizers::Tokenizer;
 
 /// 256-wide chunks for kernels that parallelize over the hidden dimension.
 const CHUNK: usize = 256;
@@ -1324,7 +1324,7 @@ impl InklingEngine {
         // hold a verify block.
         let t_max = t_max.next_multiple_of(2 * Q8_ROWS).max(VERIFY_ROWS);
 
-        let tokenizer = Tokenizer::from_file(model_dir.join("tokenizer.json"))
+        let tokenizer = crate::tok::load(model_dir.join("tokenizer.json"))
             .map_err(|e| anyhow!("failed to load tokenizer.json: {e}"))?;
 
         let device = Context::new(0).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
@@ -1940,9 +1940,9 @@ impl InklingEngine {
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let enc = self
             .tokenizer
-            .encode(text, false)
+            .encode_ids(text, false)
             .map_err(|e| anyhow!("tokenization failed: {e}"))?;
-        Ok(enc.get_ids().to_vec())
+        Ok(enc)
     }
 
     /// Clears the caches so the next call starts a new sequence.
@@ -5629,7 +5629,7 @@ impl InklingEngine {
         let decode_elapsed = t1.elapsed();
         let text = self
             .tokenizer
-            .decode(&out, false)
+            .decode_ids(&out, false)
             .map_err(|e| anyhow!("decode failed: {e}"))?;
         debug_assert_eq!(self.history.len(), self.pos);
         Ok(InklingOutput {

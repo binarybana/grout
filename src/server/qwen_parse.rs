@@ -28,7 +28,7 @@ use crate::server::parse::{Delta, Detok, new_call_id};
 use serde_json::{Map, Value as Json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokenizers::Tokenizer;
+use crate::tok::Tokenizer;
 
 /// Control-token ids the parser and the worker use.
 #[derive(Debug, Clone)]
@@ -413,7 +413,7 @@ mod tests {
             eprintln!("skipping: {} not found", path.display());
             return None;
         }
-        let tok = Arc::new(Tokenizer::from_file(&path).unwrap());
+        let tok = Arc::new(crate::tok::load(&path).unwrap());
         let sp = QwenSpecial::from_tokenizer(&tok).unwrap();
         Some((tok, sp, QwenTokenizer::from_model_dir(&dir).unwrap()))
     }

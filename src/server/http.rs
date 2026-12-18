@@ -1,6 +1,7 @@
 //! axum routes: `POST /v1/chat/completions` (SSE or JSON), `GET /v1/models`,
 //! `GET /health`.
 
+use crate::tok::{Tokenizer, TokenizerExt};
 use crate::inkling::engine::SamplingParams;
 use crate::server::api::{BadRequest, ChatRequest, Usage, error_body, now_secs};
 use crate::server::encoder::PromptEncoder;
@@ -17,7 +18,6 @@ use axum::{Json, Router};
 use serde_json::{Value as JsonValue, json};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
-use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -282,7 +282,7 @@ impl Generation {
                 };
                 log_request(&stats, finish_reason, &self.host, self.parse_secs);
                 if self.st.verbose {
-                    let text = self.st.tokenizer.decode(&self.raw, false).unwrap_or_default();
+                    let text = self.st.tokenizer.decode_ids(&self.raw, false).unwrap_or_default();
                     eprintln!("grout-server: raw output: {text:?}");
                 }
                 Some(Step::Finished { tail, finish_reason, stats })

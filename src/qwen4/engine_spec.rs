@@ -45,6 +45,7 @@
 //! the host: the drafts reach the host through mapped pinned words
 //! (`Mtp::host_drafts`) as each draft step finishes.
 
+use crate::tok::TokenizerExt;
 use super::{Qwen4Engine, embed_rows, engine_mtp};
 use crate::qwen4::engram::TOKEN_BYTES;
 use crate::qwen4::config::{LAYERS, RESID, VOCAB};
@@ -1148,7 +1149,7 @@ impl Qwen4Engine {
             eprintln!("qwen4: {} | policy {}", stats.line(), self.spec.as_ref().map_or(String::new(), |s| s.policy.table()));
         }
         Ok(super::Qwen4Output {
-            text: self.tokenizer.decode(&out, true).map_err(|e| anyhow!("detokenize failed: {e}"))?,
+            text: self.tokenizer.decode_ids(&out, true).map_err(|e| anyhow!("detokenize failed: {e}"))?,
             token_ids: out,
             prompt_tokens: ids.len(),
             prompt_elapsed,

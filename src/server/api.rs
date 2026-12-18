@@ -200,13 +200,14 @@ mod tests {
     /// transformers' `apply_chat_template`) and compares text and token ids.
     #[test]
     fn inkling_template_matches_transformers() {
+        use crate::tok::TokenizerExt;
         let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hf_models/inkling_2_mini");
         if !model.join("chat_template.jinja").exists() {
             eprintln!("skipping: {} not found", model.display());
             return;
         }
         let tmpl = ChatTemplate::from_model_dir(&model).unwrap();
-        let tok = tokenizers::Tokenizer::from_file(model.join("tokenizer.json")).unwrap();
+        let tok = crate::tok::load(model.join("tokenizer.json")).unwrap();
         let cases: Vec<Json> =
             serde_json::from_str(include_str!("testdata/chat_template_cases.json")).unwrap();
         for case in cases {
@@ -232,7 +233,7 @@ mod tests {
             let req: ChatRequest = serde_json::from_value(req).unwrap();
             let text = tmpl.render(&req.template_context(None, false).unwrap()).unwrap();
             assert_eq!(text, case["expected"].as_str().unwrap(), "case {name}");
-            let ids = tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
+            let ids = tok.encode_ids(text.as_str(), false).unwrap();
             let want: Vec<u32> = serde_json::from_value(case["expected_ids"].clone()).unwrap();
             assert_eq!(ids, want, "case {name} token ids");
         }

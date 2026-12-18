@@ -350,7 +350,7 @@ fn spec_prompt(engine: &Qwen4Engine, class: &str, depth: usize) -> Result<Vec<u3
         doc_ids.extend(again);
     }
     doc_ids.truncate(depth);
-    let ctx = engine.tokenizer().decode(&doc_ids, false).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let ctx = grout::tok::TokenizerExt::decode_ids(engine.tokenizer(), &doc_ids, false).map_err(|e| anyhow::anyhow!("{e}"))?;
     let user = if depth > 0 { format!("Here is some unrelated reference material:\n\n{ctx}\n\n---\n\n{task}") } else { task.to_string() };
     engine.encode(&engine.render_prompt(&user, "off"))
 }
