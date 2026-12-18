@@ -3,6 +3,7 @@
 //! multi-read batch (`Engine::run_batch`: block-diagonal, reads aligned to the attention tile), reads out option
 //! logits on the host (`readout.rs`, BF16 `lm_head` rows). Default mode: native (user decision 2026-12-17).
 
+use crate::nemotron_decision::fmha_fp8::AttnPrecision;
 use super::scheduler::{CancelToken, ReadExecutor};
 use crate::nemotron_decision::engine::Engine;
 use crate::nemotron_decision::memplan::Chunks;
@@ -22,7 +23,7 @@ pub struct EngineExecConfig {
     pub max_seq: usize,
     pub mode: ArithMode,
     /// Attention arithmetic (`--attn`).
-    pub attn: crate::nemotron_decision::fmha_fp8::AttnPrecision,
+    pub attn: AttnPrecision,
     /// Reads run once at prewarm (JIT variants + arena), built by [`EngineExecConfig::prewarm_reads`] from the
     /// checkpoint's own template and label ids. Reads longer than `max_seq` are skipped.
     pub prewarm_reads: Vec<PreparedRead>,
@@ -36,6 +37,10 @@ pub struct EngineExecConfig {
 /// 64+ classes and longer lengths cost nothing extra), so those five are prewarmed (+~2 s startup).
 const PREWARM_ACCURACY: [usize; 10] = [127, 130, 132, 136, 144, 160, 192, 256, 1024, 4096];
 const PREWARM_PACKED: [usize; 5] = [127, 130, 132, 136, 144];
+/// Offsets from the FP8-attention threshold (`--attn auto`, or 0 with `--attn fp8`) of the default FP8 prewarm
+/// reads: the odd, 2, 4, 8, 16 and 64+ classes of the FP8 attention kernels and of the long-read chunk shapes,
+/// which otherwise cost 0.7-2.6 s on the first read of each class (measured 2026-12-17 at 8K, warm disk cache).
+const PREWARM_FP8_OFFSETS: [usize; 6] = [1, 2, 4, 8, 16, 0];
 
 impl EngineExecConfig {
     /// `--mode` values; the first is the default.
@@ -64,8 +69,22 @@ impl EngineExecConfig {
     /// [`Preparer`] (real template, readout token and label ids) with " ok" filler in the state to hit each length
     /// exactly; a length shorter than the minimal prompt is raised by multiples of 128, which keeps its
     /// divisibility class.
-    pub fn prewarm_reads(preparer: &Preparer, max_seq: usize) -> Result<Vec<PreparedRead>> {
+    ///
+    /// When `attn` can use FP8 attention within `max_seq`, also accuracy reads at the FP8 threshold + each of
+    /// [`PREWARM_FP8_OFFSETS`] (`GROUT_DECISION_PREWARM_FP8` overrides the lengths; empty = none).
+    pub fn prewarm_reads(preparer: &Preparer, max_seq: usize, attn: AttnPrecision) -> Result<Vec<PreparedRead>> {
         let mut out = Vec::new();
+        let min = match attn {
+            AttnPrecision::Auto { min_tokens } => Some(min_tokens.max(2)),
+            AttnPrecision::Fp8 => Some(8192),
+            AttnPrecision::F16 => None,
+        };
+        if let Some(min) = min {
+            let fp8: Vec<usize> = PREWARM_FP8_OFFSETS.iter().map(|o| min + o).collect();
+            for n in Self::lengths("GROUT_DECISION_PREWARM_FP8", &fp8, max_seq) {
+                out.extend(synthetic_read(preparer, n, None, max_seq)?);
+            }
+        }
         for n in Self::lengths("GROUT_DECISION_PREWARM", &PREWARM_ACCURACY, max_seq) {
             out.extend(synthetic_read(preparer, n, None, max_seq)?);
         }
@@ -151,7 +170,7 @@ impl EngineExecutor {
             t0.elapsed().as_secs_f64(),
             cfg.max_seq,
             cfg.mode,
-            cfg.attn.name(),
+            cfg.attn.describe(),
             engine.arena_bytes() as f64 / (1u64 << 30) as f64
         );
         Ok(Self { engine, weights: w, final_norm, prewarm_reads: cfg.prewarm_reads.clone(), mode: cfg.mode, _ctx: ctx })

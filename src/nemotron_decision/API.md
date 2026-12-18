@@ -35,6 +35,21 @@ Sources the shapes come from:
 | `dequant-f16` | weights dequantized to f16 at load, f16 activations, cuBLAS f32 accumulation: closest to BF16 | KL mean 0.0116, top-1 100% | 79 ms / 0.75 s / 15.8 s | ~20 GiB process |
 | `emulated` | dequant-f16 weights + fake-quantized activations (the native mode's reference) | KL mean 0.0146, top-1 98.3% | 84 ms / 0.79 s / 16.1 s | ~20 GiB process |
 
+### Attention precision (`--attn` / `GROUT_NEMO_ATTN`)
+
+| `--attn` | what |
+|---|---|
+| `auto` (**default**, user decision 2026-12-17) | in `native` mode: FP8 attention for reads of at least 8192 tokens (`GROUT_NEMO_ATTN_FP8_MIN`; for a batch, its longest read), f16 attention below. In `dequant-f16` / `emulated`: f16 always |
+| `f16` | f16 Q/K/V and MMAs (all reads) |
+| `fp8` | e4m3 QKᵀ and PV on the block-scaled MMA, Hadamard-rotated Q/K (all reads, any mode) |
+
+FP8 attention, native mode: 8K 0.39 -> 0.31 s, 64K 13.0 -> 7.9 s, 128K ~50 -> 28.8 s per read (+0.77 GiB arena at
+128K). Accuracy vs BF16 (59 questions, mean of 4 qk-scale nudges since native mode is chaotic): KL 0.0155 vs
+0.0147 with f16 attention, top-1 57.25 vs 58.25 of 59 (the same low-margin questions flip). With `auto`, reads
+shorter than the threshold are bit-identical to `--attn f16`, and batched short reads stay bit-identical to single
+reads. The server prewarms the FP8 path at startup (`GROUT_DECISION_PREWARM_FP8`, default threshold + 1, 2, 4, 8,
+16, 0 tokens; empty = none).
+
 Answers differ between modes within the drift above; within one mode they are deterministic (same request, same
 bits), and in `native` mode also independent of the other requests a read is batched with (see "Scheduling").
 

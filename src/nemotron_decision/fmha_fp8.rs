@@ -45,13 +45,30 @@ use cutile::tensor::{IntoPartition, Tensor};
 use cutile::tile_kernel::{CompileOptions, TileKernel};
 
 /// Attention arithmetic (engine option).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttnPrecision {
-    /// f16 Q/K/V, f16 MMAs (the default).
-    #[default]
+    /// f16 Q/K/V, f16 MMAs.
     F16,
     /// e4m3 QKᵀ and PV (block-scaled MMA, this module).
     Fp8,
+    /// FP8 for reads of at least `min_tokens` tokens (the longest single read of a packed batch), f16 below
+    /// (the default, with [`AUTO_MIN_TOKENS`]): long reads are attention-bound and FP8 attention makes them
+    /// 1.2x (8K) to 1.75x (128K) faster at native-noise accuracy; short reads gain ~2% and keep f16.
+    Auto { min_tokens: usize },
+}
+
+/// Default threshold of [`AttnPrecision::Auto`] (`GROUT_NEMO_ATTN_FP8_MIN`).
+pub const AUTO_MIN_TOKENS: usize = 8192;
+
+impl Default for AttnPrecision {
+    fn default() -> Self {
+        Self::Auto { min_tokens: auto_min_from_env() }
+    }
+}
+
+/// `GROUT_NEMO_ATTN_FP8_MIN` (tokens; unset = [`AUTO_MIN_TOKENS`]).
+pub fn auto_min_from_env() -> usize {
+    std::env::var("GROUT_NEMO_ATTN_FP8_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(AUTO_MIN_TOKENS)
 }
 
 impl AttnPrecision {
@@ -59,7 +76,8 @@ impl AttnPrecision {
         match s {
             "f16" => Ok(Self::F16),
             "fp8" => Ok(Self::Fp8),
-            _ => Err(anyhow!("unknown attention precision `{s}` (f16 or fp8)")),
+            "auto" => Ok(Self::default()),
+            _ => Err(anyhow!("unknown attention precision `{s}` (auto, f16 or fp8)")),
         }
     }
 
@@ -67,19 +85,47 @@ impl AttnPrecision {
         match self {
             Self::F16 => "f16",
             Self::Fp8 => "fp8",
+            Self::Auto { .. } => "auto",
         }
     }
 
-    /// `GROUT_NEMO_ATTN` (unset or empty = f16).
+    /// `GROUT_NEMO_ATTN` (unset or empty = auto).
     pub fn from_env() -> Result<Self> {
         match std::env::var("GROUT_NEMO_ATTN") {
             Ok(s) if !s.is_empty() => Self::parse(&s),
-            _ => Ok(Self::F16),
+            _ => Ok(Self::default()),
         }
     }
 
-    pub fn is_fp8(self) -> bool {
-        self == Self::Fp8
+    /// The precision an engine in `mode` runs: `Auto` means f16 outside native mode (dequant-f16 is the
+    /// closest-to-BF16 mode, emulated the native reference); explicit `F16` / `Fp8` are kept.
+    pub fn for_mode(self, mode: crate::nemotron_decision::config::ArithMode) -> Self {
+        match self {
+            Self::Auto { .. } if mode != crate::nemotron_decision::config::ArithMode::Native => Self::F16,
+            a => a,
+        }
+    }
+
+    /// Whether a forward whose longest single read has `span` tokens uses FP8 attention.
+    pub fn fp8_for(self, span: usize) -> bool {
+        match self {
+            Self::F16 => false,
+            Self::Fp8 => true,
+            Self::Auto { min_tokens } => span >= min_tokens,
+        }
+    }
+
+    /// Whether any read of up to `cap` tokens can use FP8 attention (sizes the FP8 arena buffers).
+    pub fn may_use_fp8(self, cap: usize) -> bool {
+        self.fp8_for(cap)
+    }
+
+    /// Display form, with the auto threshold.
+    pub fn describe(self) -> String {
+        match self {
+            Self::Auto { min_tokens } => format!("auto (fp8 for reads >= {min_tokens} tokens)"),
+            _ => self.name().to_string(),
+        }
     }
 }
 

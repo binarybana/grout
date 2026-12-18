@@ -150,7 +150,7 @@ impl Sizes {
 
     /// The same sizes with the FP8 attention K/V buffers for `attn`.
     pub fn with_attn(mut self, d: &Dims, t: usize, attn: AttnPrecision) -> Self {
-        self.kv8 = if attn.is_fp8() { super::fmha_fp8::qkv8_bytes(t, d.nq, d.nkv).iter().sum() } else { 0 };
+        self.kv8 = if attn.may_use_fp8(t) { super::fmha_fp8::qkv8_bytes(t, d.nq, d.nkv).iter().sum() } else { 0 };
         self
     }
 

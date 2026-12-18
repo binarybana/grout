@@ -179,9 +179,11 @@ fn main() -> Result<()> {
         ids[len - 1] = readout::READOUT_TOKEN;
         let qs = vec![ReadoutQuestion { row: len - 1, label_ids: vec![1065, 1066, 1067, 1068], temperature: 1.0 }];
         let tw = Instant::now();
+        let jit0 = cutile::tile_kernel::jit_compile_count();
         eng.forward(&ids, None)?;
         readout(&eng, &ids, &qs, &final_w, &head)?;
         let warm = tw.elapsed().as_secs_f64();
+        let jit = cutile::tile_kernel::jit_compile_count() - jit0;
         peak_used = peak_used.max(used_gib());
         let mut times = Vec::new();
         for _ in 0..a.repeat {
@@ -195,7 +197,7 @@ fn main() -> Result<()> {
         times.sort_by(|x, y| x.partial_cmp(y).unwrap());
         let med = times[times.len() / 2];
         println!(
-            "BENCH mode={:?} T={len} median {:.4} s (min {:.4} max {:.4}, n={}) reads/s {:.3} tok/s {:.0} warm {:.2} s; arena {:.3} GiB; device used {:.2} GiB",
+            "BENCH mode={:?} T={len} median {:.4} s (min {:.4} max {:.4}, n={}) reads/s {:.3} tok/s {:.0} warm {:.2} s (jit +{}); arena {:.3} GiB; device used {:.2} GiB",
             a.mode,
             med,
             times[0],
@@ -204,6 +206,7 @@ fn main() -> Result<()> {
             1.0 / med,
             len as f64 / med,
             warm,
+            jit,
             eng.arena_bytes() as f64 / GIB,
             used_gib()
         );

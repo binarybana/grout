@@ -478,3 +478,13 @@ nemo_server_e2e 4/4 (native default vs BF16: KL mean 0.0140, 55/56).
 Speed (`nemo_run --prealloc --max-seq 131072`, medians), native: 1K 33.1 ms, 8K 0.388 s, 64K 12.97 s;
 native + `--attn fp8`: 1K 32.1 ms, 8K 0.313 s, 64K 7.93 s, 128K 28.8 s (arena +0.77 GiB).
 Open decision for the user: FP8 attention as the native default (agent A recommends it, at least for reads >= 8K).
+
+## FP8 attention default for long reads (orchestrator, 2026-12-17)
+
+User decision: FP8 attention becomes the default for longer reads. `AttnPrecision::Auto { min_tokens }` (`--attn
+auto`, the default; threshold `GROUT_NEMO_ATTN_FP8_MIN`, default 8192): native mode uses FP8 attention when the
+forward's longest single read (`PackedBatch::max_read_len` for packed / batched forwards, so a batch of short reads
+stays on f16 and bit-identical to single reads) is >= the threshold; dequant-f16 and emulated resolve `auto` to f16
+(`AttnPrecision::for_mode`). `--attn f16|fp8` force one. The server prewarms FP8 reads at threshold + 1/2/4/8/16/0
+tokens (`GROUT_DECISION_PREWARM_FP8`): first read per length class at 8K otherwise costs 0.7-2.6 s with a warm JIT
+disk cache (of which f16 native costs 0.4-2.4 s too: the long-read chunk shapes were never prewarmed before).

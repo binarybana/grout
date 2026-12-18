@@ -33,9 +33,10 @@ struct Args {
     /// slower and +9 GiB), or emulated (dequantized weights, fake-quantized activations; reference for native).
     #[arg(long, env = "GROUT_DECISION_MODE", default_value = "native")]
     mode: String,
-    /// Attention arithmetic: f16 (default) or fp8 (e4m3 QK^T and PV on the block-scaled MMA; ~1.85x faster attention,
-    /// for long reads; opt-in).
-    #[arg(long, env = "GROUT_NEMO_ATTN", default_value = "f16")]
+    /// Attention arithmetic: auto (default: fp8 for reads of at least GROUT_NEMO_ATTN_FP8_MIN = 8192 tokens, f16
+    /// below), f16, or fp8 (e4m3 QK^T and PV on the block-scaled MMA; ~1.9x faster attention: 8K reads 1.2x, 64K
+    /// 1.6x, 128K 1.75x faster end to end).
+    #[arg(long, env = "GROUT_NEMO_ATTN", default_value = "auto")]
     attn: String,
     /// Serve with the CPU mock executor (no GPU, scripted logits): for API / load testing only.
     #[arg(long, env = "GROUT_DECISION_MOCK")]
@@ -168,12 +169,14 @@ async fn run(args: Args) -> Result<()> {
         server::start(preparer, cfg, move || Ok(m))?
     } else {
         // ENGINE ADAPTER: the GPU engine, built and prewarmed on the worker thread.
+        let mode = EngineExecConfig::parse_mode(&args.mode)?;
+        let attn = grout::nemotron_decision::fmha_fp8::AttnPrecision::parse(&args.attn)?.for_mode(mode);
         let ecfg = EngineExecConfig {
             model: args.model.clone(),
             max_seq,
-            mode: EngineExecConfig::parse_mode(&args.mode)?,
-            attn: grout::nemotron_decision::fmha_fp8::AttnPrecision::parse(&args.attn)?,
-            prewarm_reads: EngineExecConfig::prewarm_reads(&preparer, max_seq)?,
+            mode,
+            attn,
+            prewarm_reads: EngineExecConfig::prewarm_reads(&preparer, max_seq, attn)?,
         };
         server::start(preparer, cfg, move || EngineExecutor::load(&ecfg))?
     };

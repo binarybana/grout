@@ -91,6 +91,9 @@ pub struct PackedBatch {
     /// Readout questions (rows in the concatenation), parallel to `questions`.
     pub readout: Vec<ReadoutQuestion>,
     pub plan: MaskPlan,
+    /// Tokens of the longest read (decides auto FP8 attention, so a batch of short reads attends like each
+    /// read alone).
+    pub max_read_len: usize,
 }
 
 /// Read alignment of [`PackedBatch::aligned`]: the attention tile (`fmha_masked::TILE`, = the dense kernel's
@@ -120,6 +123,7 @@ impl PackedBatch {
         let mut questions = Vec::new();
         let mut readout = Vec::new();
         let mut lay = Vec::new();
+        let mut max_read_len = 0;
         for (ri, r) in reads.iter().enumerate() {
             let gap = ids.len().next_multiple_of(align) - ids.len();
             if gap > 0 {
@@ -130,6 +134,7 @@ impl PackedBatch {
             }
             let n = r.ids.len();
             ensure!(n > 0 && r.positions.len() == n, "read {ri}: ids/positions length");
+            max_read_len = max_read_len.max(n);
             ensure!(r.readout_rows.len() == r.questions.len(), "read {ri}: readout rows vs questions");
             if r.mask.is_none() {
                 ensure!(
@@ -154,7 +159,7 @@ impl PackedBatch {
             lay.push((n, r.mask.as_ref()));
         }
         let plan = MaskPlan::batched(&lay)?;
-        Ok(Self { ids, positions, offsets, questions, readout, plan })
+        Ok(Self { ids, positions, offsets, questions, readout, plan, max_read_len })
     }
 
     pub fn len(&self) -> usize {
@@ -185,6 +190,8 @@ pub struct PackedForward {
     /// `[T, 1]` (read by the engine as a flat `[T]`).
     pub qs: Tensor<f32>,
     pub mask: DeviceMask,
+    /// [`PackedBatch::max_read_len`].
+    pub max_read_len: usize,
 }
 
 impl Engine {
@@ -206,7 +213,7 @@ impl Engine {
         gather_rows_f32(&ctx, &qs, &pos, &tab(&self.qs, 1)?)?;
         let mask = DeviceMask::upload(&ctx, &b.plan)?;
         s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
-        Ok(PackedForward { cos, sin, qs, mask })
+        Ok(PackedForward { cos, sin, qs, mask, max_read_len: b.max_read_len })
     }
 
     /// [`Engine::forward_cancellable`] over a packed batch: explicit
@@ -260,6 +267,20 @@ impl Engine {
     ) -> Result<Vec<Vec<Vec<f32>>>> {
         if let [r] = reads {
             return Ok(vec![self.run_prepared(r, final_norm_w, head, cancel)?]);
+        }
+        // Attention precision is per forward (`--attn auto` picks FP8 by the longest read): reads on different
+        // sides of the threshold run as separate forwards, so each read attends exactly as it would alone.
+        let fp8: Vec<bool> = reads.iter().map(|r| self.cfg.attn.fp8_for(r.ids.len())).collect();
+        if fp8.iter().any(|&f| f) && fp8.iter().any(|&f| !f) {
+            let mut out: Vec<Vec<Vec<f32>>> = vec![Vec::new(); reads.len()];
+            for side in [false, true] {
+                let idx: Vec<usize> = (0..reads.len()).filter(|&i| fp8[i] == side).collect();
+                let group: Vec<&PreparedRead> = idx.iter().map(|&i| reads[i]).collect();
+                for (i, r) in idx.into_iter().zip(self.run_batch_aligned(&group, align, final_norm_w, head, cancel)?) {
+                    out[i] = r;
+                }
+            }
+            return Ok(out);
         }
         let b = PackedBatch::aligned(reads, align)?;
         let flat = self.run_packed(&b, final_norm_w, head, cancel)?;

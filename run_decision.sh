@@ -15,12 +15,15 @@
 # Modes: native (default since 2026-12-17) runs the checkpoint's NVFP4/FP8 weights and activations on the
 #      tensor cores (W4A4/W8A8): 33 ms per 1K read, 0.39 s per 8K, ~5.6 GiB weights. dequant-f16 keeps the
 #      closest-to-BF16 accuracy (KL vs BF16 0.0116 vs native 0.0135; src/nemotron_decision/API.md "Engine mode").
+# Attention: --attn auto (default) = in native mode FP8 attention for reads >= 8192 tokens
+#      (GROUT_NEMO_ATTN_FP8_MIN), f16 below: 64K 13.0 -> 7.9 s, 128K ~50 -> 29 s. --attn f16 / fp8 force one.
 # Env: MODEL (default ../hf_models/nemotron_decision_8b_nvfp4), PORT (8090),
 #      HOST (127.0.0.1), MAX_SEQ (32768), MODE (native); a --model / --host /
 #      --port / --max-seq / --mode flag in the args wins over its env value. Every other
 #      limit has a flag and a GROUT_DECISION_* env var (./target/release/grout-decision --help).
 #      Startup prewarm (JIT) read lengths: GROUT_DECISION_PREWARM (accuracy reads) and
-#      GROUT_DECISION_PREWARM_PACKED (shared-state reads), comma-separated; empty = none.
+#      GROUT_DECISION_PREWARM_PACKED (shared-state reads), GROUT_DECISION_PREWARM_FP8 (FP8-attention
+#      reads, default threshold + 1,2,4,8,16,0), comma-separated; empty = none.
 # Stops on Ctrl-C or SIGTERM: finishes requests in flight, then the GPU worker.
 # Example:
 #   curl -s localhost:8090/v1/decisions -H 'Content-Type: application/json' -d '{

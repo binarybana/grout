@@ -223,7 +223,7 @@ pub struct EngineConfig {
 
 impl EngineConfig {
     pub fn new(max_seq: usize, mode: ArithMode) -> Self {
-        Self { max_seq, chunks: Chunks::from_env(), mode, prealloc: false, native_fuse: native_fuse_from_env(), attn: AttnPrecision::F16 }
+        Self { max_seq, chunks: Chunks::from_env(), mode, prealloc: false, native_fuse: native_fuse_from_env(), attn: AttnPrecision::default() }
     }
 }
 
@@ -412,9 +412,10 @@ impl Engine {
         w: WeightsRef,
         rope: &RopeParams,
         quant: Option<Box<dyn ActQuantizer>>,
-        cfg: EngineConfig,
+        mut cfg: EngineConfig,
     ) -> Result<Self> {
         w.validate()?;
+        cfg.attn = cfg.attn.for_mode(cfg.mode);
         let d = w.dims;
         ensure!(d.hidden % EW_BC == 0 && d.inter % EW_BC == 0, "hidden / inter must be multiples of {EW_BC}");
         ensure!(d.nq % d.nkv == 0, "GQA: {} q heads over {} kv heads", d.nq, d.nkv);
@@ -941,7 +942,8 @@ impl Engine {
         }
 
         // ---- Attention (non-causal; block-masked for packed forwards, P5).
-        if self.cfg.attn.is_fp8() {
+        let span = packed.map_or(t, |p| p.max_read_len);
+        if self.cfg.attn.fp8_for(span) {
             // FP8 attention (review 2.7.3): Q/K/V to e4m3 once per layer
             // (block-masked kernel for packed forwards).
             let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
