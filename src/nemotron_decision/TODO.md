@@ -842,3 +842,72 @@ appends (union). Not done: A (fmha 2-6% of GPU time) and C3 (host already ahead 
 - mimalloc on top of C1: the 0.5-0.7 ms service gain T measured on the base build is gone (merge vs
   merge-no-mimalloc within noise, 0-0.3 ms); C1's context reaper removed the same frees from the critical path.
   It still shortens startup (ready ~13.5 s vs ~20 s with no-mimalloc, prewarm), so it stays on by default.
+
+## Zero-warmup / autotune (cond): Phase 3 conditional-graph primitive (agent B, 2026-12-17)
+
+`grout::cuda_graph_cond` (`src/cuda_graph_cond.rs`, router `src/cuda_graph_cond/router.{cu,ptx}`), independent of
+Nemotron types. Tests `tests/cuda_graph_cond.rs`, bench `examples/cond_graph_bench.rs`.
+
+- **Platform:** driver 620.73.04 (CUDA 13.x API), toolkit 13.5. `cuGraphConditionalHandleCreate`,
+  `CU_GRAPH_COND_TYPE_SWITCH`, `cuStreamBeginCaptureToGraph`, `cuGraphAddNode_v2` are all in grout's driver bindings
+  (`cutile::cuda_core::sys` = cuda-bindings 0.5, bindgen'd from cuda.h, dlopen shims: a missing symbol on an old driver
+  returns NOT_FOUND instead of failing to load). `ConditionalGraph::build` checks `cuDriverGetVersion` (SWITCH
+  >= 12080, IFs >= 12040); `CondKind::best_supported()`.
+- **Router / `cudaGraphSetConditional` from Rust:** it is a CUDA device-runtime builtin. nvcc emits
+  `.extern .func cudaGraphSetConditional` and the linked SASS is `CALL.ABS.NOINC` to an absolute address the driver
+  patches at module load, so plain `ptxas` / `cuModuleLoadData` on the PTX resolve it: no libcudadevrt link, no
+  `-rdc`. The router is a ~20-line CUDA C kernel (`router.cu`, loops fully unrolled so the 112-byte param block stays
+  out of local memory), committed as `compute_75` PTX with `.version 8.4` (JIT-compiles on any CUDA >= 12.4 driver,
+  any arch >= sm_75); loaded once per device with `load_module_from_ptx` like the cuda-oxide kernels. No nvcc at
+  build or run time (regenerate commands in router.cu). cuda-oxide was not needed (and has no binding for the
+  builtin); cuTile cannot call it.
+- **API:** `ConditionalGraph::build(&stream, d_t_ptr, LenType::{I32,F32}, &bounds /* <= 8, ascending */,
+  CondKind::{Switch,Ifs}, |ctx: &ExecutionContext, regime| -> Result<()>)`; `unsafe launch(&stream)`;
+  `regime_for(t)` (host mirror: first bound >= t; t < 1 or t > last bound runs no body); `body_node_counts()`.
+  Graph = router kernel node (1 thread) -> one SWITCH node (size n), or n size-1 IF nodes in parallel (fallback).
+  Bodies are captured with `cuStreamBeginCaptureToGraph` into the node's body graphs, one fresh `ExecutionContext`
+  per body, dropped after upload + sync (same lease rule as `RawGraph`). `PlainGraph` = public `RawGraph` twin
+  (Option A) for benches/tests.
+- **Tests** (`gpu-run -M 6`, 6+1 pass, 0.6 s): every `t` in `0..=2049` plus -5, 4096, i32::MAX picks the right body,
+  SWITCH and IFs, one instantiated graph re-launched each time; bodies = a cuTile kernel reading `d_t` launched via
+  `.execute(ctx)` (grid = regime cap) + a memset; f32 length word; 64 launches with different `t` queued without
+  sync each see their own `t`; `PlainGraph` agrees; bad bounds rejected.
+- **Microbench** (`cond_graph_bench <nodes> <iters> <rounds>`, 7 regimes = PLAN §2.3 bounds, body = `nodes`
+  dependent trivial cuTile launches over grid cap/64, H2D of `t` from pinned + launch, modes interleaved ABBA,
+  medians in us; raw logs `~/.cache/grout-nemo/zw/cond/bench_{1,100,340}.txt`):
+
+  | nodes/body | pattern | enqueue A / SWITCH / IFs | GPU A / SWITCH / IFs | e2e A / SWITCH / IFs |
+  |---|---|---|---|---|
+  | 340 | T=128 | 3.3 / 4.4 / 8.4 | 253.8 / 261.9 / 268.7 | 258.0 / 266.1 / 273.1 |
+  | 340 | T=1024 | 7.7 / 11.0 / 8.8 | 263.9 / 272.0 / 275.0 | 269.1 / 277.3 / 279.5 |
+  | 340 | mixed (64 lengths) | 3.9 / 5.0 / 8.8 | 265.9 / 273.2 / 277.3 | 270.2 / 278.2 / 282.3 |
+  | 100 | mixed | 3.4 / 4.6 / 8.4 | 81.2 / 89.7 / 93.9 | 85.8 / 94.2 / 98.2 |
+  | 1 | mixed | 6.0 / 8.0 / 13.7 | 4.5 / 13.8 / 16.4 | 9.2 / 18.3 / 21.0 |
+
+  SWITCH costs a **fixed ~8 us of GPU time per launch** (independent of body size: +8.1 at 340 nodes, +8.5 at 100,
+  +9.3 at 1), IFs ~12-14 us; host enqueue +1-3 us (SWITCH) / +5 us (IFs). Host-dispatch switching between 7
+  graphs costs nothing measurable (mixed vs fixed T within noise). nsys (1-node bodies, `--cuda-graph-trace=node`):
+  H2D end -> first kernel 1.4 us for a plain graph vs 5.1 us to the router of the conditional graph, router 1.1 us,
+  router end -> body kernel 3.5 us. Build: 7 plain 340-node graphs 12.1 ms total vs 20.0 ms for one SWITCH graph
+  (19.5 IFs).
+- **Verdict:** Option A (host-dispatched per-regime graphs, agent Z) is strictly faster; Option B adds ~8 us per
+  short read (~0.15% of a 5.5 ms T=128 read: inside the 1% gate but not "matches or beats A") and has more
+  constraints (no event/host/alloc nodes in bodies; PDL edges inside conditional bodies untested). Recommendation:
+  ship A; keep B as an available primitive (e.g. for a future device-side loop / CUDA-graph-only server path where
+  the host must not know `t`). Not wired into the engine (`engine.rs` is Z's).
+- **Integration recipe (if B is wanted later), on top of Z's regime capture:**
+  1. Z's engine owns `d_t` (i32, 1 word, arena) written by H2D from pinned staging before each forward, and a
+     regime table `bounds[r] = cap_r` (from `dense_fp4::sm_count()` / `Dims`), plus a capture fn
+     `capture_regime(ctx, r)` that enqueues `embed + 34 layers` at `cap_r` (kernels read `d_t`).
+  2. Build once (lazily on the first short read, or at startup after JIT prewarm of every regime's kernels: capture
+     only records, the JIT happens at capture time otherwise):
+     `ConditionalGraph::build(&self.stream, dptr(&arena.d_t), LenType::I32, &bounds, CondKind::best_supported()?,
+     |ctx, r| self.capture_regime(ctx, r))`. Store it next to the regime graphs; clear it whenever the arena is
+     reallocated/released (it references arena buffers, like the regime graphs).
+  3. Per read with `t <= bounds.last()`: H2D ids + `t` (as today), `unsafe { g.launch(&self.stream) }`, readout D2H,
+     one sync. Fall back to A / eager if `build` fails (old driver, a body op not allowed in conditional bodies) or a
+     launch fails. Gate with an env switch (e.g. `GROUT_NEMO_GRAPH=cond`) and bit-identity check: bodies are the same
+     captures as A, so logits must match A bit for bit.
+- Reproduce: `cargo test --release --test cuda_graph_cond --no-run`, then
+  `gpu-run -m cond -M 6 -- target/release/deps/cuda_graph_cond-* --test-threads=1`;
+  `cargo build --release --example cond_graph_bench`, `gpu-run -m cond -M 4 -- target/release/examples/cond_graph_bench 340 200 4`.

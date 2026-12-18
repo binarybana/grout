@@ -3,6 +3,7 @@ mod cublas;
 mod flash_decode;
 mod loader;
 
+pub mod cuda_graph_cond;
 pub mod dense_fp4;
 pub mod hf_cache;
 pub mod inkling;
