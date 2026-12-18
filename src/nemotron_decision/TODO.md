@@ -520,3 +520,39 @@ Change `nemo short-read C1` (engine.rs; 3 lines in packed.rs `run_packed`; nemo_
 - C3 (pre-formatting per-launch generic strings): only the f16 FMHA launch (9 strings x 34 layers) formats generics
   in this track's files; the native layer's other launches live in dense_fp4.rs / rope.rs. Stage 0: the host
   enqueues 340 launches in ~1.5 ms while the GPU needs >= 9 ms, so this cannot move wall time. Not done.
+
+## Short-read latency (C2: CUDA graphs) (agent C, 2026-12-17)
+
+Change `nemo short-read C2` (engine.rs only). Done on the user's request although Stage 0's gate (>= 1 ms host
+overhead at T=128) failed.
+- Exact-length graphs, no buckets: native-mode single reads with T <= 2048 (`GRAPH_MAX_T`), no dump, not packed /
+  batched (those stay eager). The graph holds the embedding + 34 layers (341 nodes); the pinned ids H2D, the Q-pad
+  memset and the readout D2H stay eager on the same stream (one sync). Replayed with `inkling::engine::RawGraph`
+  (driver API, no per-replay lease tracking). Same kernels and arguments as the eager forward, so bit-identical
+  without any kernel change, and whatever tile dispatch `dense_fp4` picks for that M is captured (G1/G2 included).
+  Buckets were rejected: padding to 64-row buckets costs real GPU time (Stage 0: 140 tokens +1.9 ms over 128) and
+  needs a device-side kv_len in fmha whose cuTile variant depends on the length's divisibility.
+- Policy: a length is captured on its second read (the first runs eagerly and JIT-compiles its variants, and
+  `dense_fp4::sm_count()` is initialized before any capture); LRU of 32 graphs (`GROUT_NEMO_GRAPH_CACHE`); the cache
+  is cleared when the arena is reallocated or released. Capture + instantiate + upload: 2.7-3.7 ms host per length
+  (T=300..2000, warm JIT), ~0-2 MiB device per graph. `GROUT_NEMO_GRAPH=0` = off, `=always` = capture on the first
+  read (tests; a cold-JIT capture takes ~1.2 s but works), `GROUT_NEMO_GRAPH_LOG=1` logs captures.
+- Dequant-f16 / emulated forwards are excluded: they allocate inside the forward (cuBLAS / fake-quant temporaries)
+  and their graphs failed to relaunch (`cuGraphLaunch` invalid argument). As a guard, a failed replay disables
+  graphs for the engine and falls back to eager. If a future native kernel path allocates inside the forward (e.g.
+  split-K scratch from `api::zeros`), this guard turns graphs off; keep scratch in the arena.
+- Server prewarm unchanged (`PREWARM_ACCURACY` incl. G's lengths): exact-length graphs gain nothing from prewarm
+  lengths that real requests do not repeat. Risk: traffic with > 32 recurring lengths thrashes the LRU (each
+  recapture ~3 ms host, GPU idle meanwhile).
+- Bit-identical (`GROUT_NEMO_GRAPH=always`, every short read through a graph) on the 14 C1 fixtures, both on top of
+  C1 and on C1 + G1 + G2. Tests: nemo_fp4_gemm 12/12, nemo_engine 4/4, nemo_packed 5/5, nemo_server 26/26,
+  nemo_server_e2e 4/4, also with `GROUT_NEMO_GRAPH=always`.
+- ABBA on C1 + G1 + G2 (scratch merge; `nemo_run ... --bench --repeat 7`, 2 rounds; median / mean of the 4 per-run
+  medians, ms): quiet: T=128 5.74 -> 5.535 (mean 5.857 -> 5.613, -4%), 256 8.39 -> 8.40 (8.402 -> 8.390), 512
+  15.535 -> 15.39 (15.808 -> 15.723), 1024 31.03 -> 30.755 (31.06 -> 31.55, one 33.95 outlier), 8192 301.1 -> 301.2
+  (301.2 -> 302.2). With 8 busy-loop CPU burners: 128 5.855 -> 5.555 (-5%), 256 8.425 -> 8.225, 512 15.535 ->
+  15.31, 1024 31.0 -> 30.67. On top of C1 alone (no G), quiet: 128 9.93 -> 9.66, 256 11.83 -> 11.50, 512/1024 flat.
+- Server ABBA on C1 + G (`srv_bench.sh`, c1 wall p50 ms, A1/A4 vs B2/B3): 128: 8.1/8.0 vs 7.8/7.7; 256: 10.9/10.8
+  vs 10.6/10.6; 512: 18.1/18.1 vs 17.6/18.7; 1024: 32.5/32.6 vs 31.8/31.9. c32 req/s: 256: 120.0/119.9 vs
+  120.1/119.9; 1024: 35.1/34.4 vs 34.5/34.7 (flat; batches stay eager).
+- Net: ~0.2-0.3 ms per short read (3-5% at T=128 after G), nothing measurable at T >= 8192.
