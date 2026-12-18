@@ -488,3 +488,111 @@ stays on f16 and bit-identical to single reads) is >= the threshold; dequant-f16
 (`AttnPrecision::for_mode`). `--attn f16|fp8` force one. The server prewarms FP8 reads at threshold + 1/2/4/8/16/0
 tokens (`GROUT_DECISION_PREWARM_FP8`): first read per length class at 8K otherwise costs 0.7-2.6 s with a warm JIT
 disk cache (of which f16 native costs 0.4-2.4 s too: the long-read chunk shapes were never prewarmed before).
+
+## Short-read latency (Stage 0)
+
+Agent P0, 2026-12-17, base pzxxnklm (`PLAN_SHORT_READ_LATENCY.md` §2). Measurement only; no code left behind.
+Raw data, traces and scripts: `~/.cache/grout-nemo/sr/P0/` (`native_short.nsys-rep`/`.sqlite`, `nsys_stages.py`,
+`sweep.log` + `sweep_parse.py`, `server_c1.json`, `p0_timing_instrumentation.diff` = the temporary env-gated
+event/host timers used for the wall columns). Desktop GPU shared with Chrome and other agents' builds: run-to-run
+noise 3-10% (host-side numbers up to 2x under CPU load); trends below are far outside that.
+
+Native, `nemo_run --prealloc`, warm JIT, 1 read. GPU per stage = sum of kernel times per forward (nsys, median of 6):
+
+| stage (x34 unless noted) | T=128 us | % | T=256 us | % | T=512 us | % | T=1024 us | % |
+|---|---|---|---|---|---|---|---|---|
+| embed (x1) | 2 | 0.0 | 3 | 0.0 | 5 | 0.0 | 8 | 0.0 |
+| rms_quant (qkv) | 126 | 1.4 | 161 | 1.4 | 303 | 1.8 | 415 | 1.2 |
+| qkv GEMM | 1028 | 11.3 | 1073 | 9.6 | 2307 | 13.7 | 3433 | 10.1 |
+| qkv_rope_pack | 99 | 1.1 | 140 | 1.2 | 232 | 1.4 | 400 | 1.2 |
+| fmha (f16) | 211 | 2.3 | 347 | 3.1 | 998 | 5.9 | 3662 | 10.8 |
+| o_quant | 240 | 2.6 | 245 | 2.2 | 249 | 1.5 | 320 | 0.9 |
+| o GEMM (acc) | 1076 | 11.8 | 1156 | 10.3 | 1140 | 6.8 | 2604 | 7.7 |
+| rms_quant (gate_up) | 126 | 1.4 | 157 | 1.4 | 301 | 1.8 | 462 | 1.4 |
+| gate_up GEMM | 2259 | 24.8 | 3298 | 29.4 | 5777 | 34.4 | 11208 | 33.0 |
+| silu_mul_quant | 887 | 9.7 | 1330 | 11.8 | 1918 | 11.4 | 3865 | 11.4 |
+| down GEMM (acc) | 3053 | 33.5 | 3048 | 27.1 | 3395 | 20.2 | 6891 | 20.3 |
+| **GPU busy** | **9107** | | **11229** | | **16785** | | **33954** | |
+| GEMMs / quantizers | 81.4% / 15.1% | | 76.4% / 16.9% | | 75.1% / 16.5% | | 71.1% / 14.9% | |
+
+Layer formats (per projection, layers 0..33): qkv and o FP8 in 21 layers (0-18, 22, 25), NVFP4 in 13; gate_up and
+down FP8 in 5 (0-3, 33), NVFP4 in 29. Per-call engine times at T=128: down NVFP4 87.2 / FP8 104.2 us, gate_up 70.2 /
+97.5, o 27.7 / 34.2, qkv 23.5 / 34.7, silu_mul_quant NVFP4 28.0 / FP8 14.9 (NVFP4 is 2x the FP8 variant on the same
+f32 input: 525 GB/s), o_quant NVFP4 5.0 / FP8 8.3 us. down at T=128..512 is flat (87-96 us NVFP4): latency-bound K
+loop on 32-128 CTAs (BW floor ~20 us).
+
+Wall vs GPU (temporary event timers, clean run, medians of 15; nsys for gaps/launches/syncs):
+
+| T | fwd + readout wall ms | layer loop GPU span (events) ms | inter-kernel gaps (nsys) ms | host enqueue of 340 launches ms | ExecutionContext drop ms | readout (D2H + host dot) ms | wall - GPU busy ms |
+|---|---|---|---|---|---|---|---|
+| 128 | 9.41 | 9.14 | 0.10 (median gap 0.26 us) | 1.55 (1.8-4.1 under CPU load) | 0.2-0.45 (0.6-0.8 loaded) | 0.03 | ~0.3-0.4 (3-4%) |
+| 256 | 11.26 | 10.99 | 0.10-0.24 | 1.49 | 0.2-0.4 | 0.03 | ~0.3-0.5 |
+| 512 | 16.74 | 16.43 | 0.10 | 1.54 | 0.2-0.5 | 0.03 | ~0.4 |
+| 1024 | 33.00 | 32.53 | 0.12 | 1.65 | 0.2-0.5 | 0.04 | ~0.5 |
+
+- The host enqueues all 340 layer launches in ~1.5-1.9 ms while the GPU needs >= 9 ms: the GPU is fed from the first
+  launch on (cuLaunchKernel API ~1.8 us each, 0.6 ms total under nsys). Gaps inside the layer loop are 0.1 ms total.
+- Syncs per read (`Engine::forward` + `readout`): 4 `cuStreamSynchronize` (after `nemo_embed_bf16`, end of the layer
+  loop, before and after the readout D2H in `read_rows_t`), 1 pageable ids H2D, 1 pageable 16 KiB D2H. The embed sync
+  costs ~10-15 us (embed->layer-0 gap 9-15 us).
+- The biggest host item on the critical path is dropping the forward's `ExecutionContext` after the final sync
+  (releases ~340 launches' access leases; `cuStreamIsCapturing` + host frees): 0.2-0.45 ms idle GPU per read, up to
+  0.8 ms with other builds running. Deferring that drop (keep the context until the next forward / drop it after the
+  readout or on another thread) is a cheap bit-identical C1-style fix.
+- Server (`decision_bench.py --concurrency 1 --repeat 20`, private port, 32K max-seq, headers; wall = Python client):
+
+| target | tokens | wall p50 / p90 / max ms | total p50 ms | service p50 / p90 ms | prepare p50 ms | total - service p50 / p90 / max ms | wall - total p50 / max ms | engine `nemo_run` same T ms |
+|---|---|---|---|---|---|---|---|---|
+| 128 | 140 | 11.93 / 12.68 / 13.46 | 11.55 | 11.26 / 11.78 | 0.20 | 0.32 / 0.37 / 0.53 | 0.35 / 1.28 | 11.5 |
+| 256 | 263 | 14.49 / 14.95 / 15.11 | 13.94 | 13.51 / 14.01 | 0.38 | 0.47 / 0.55 / 0.74 | 0.51 / 1.25 | 13.4 |
+| 512 | 513 | 21.65 / 22.11 / 22.58 | 21.11 | 20.26 / 20.78 | 0.59 | 0.68 / 1.03 / 1.19 | 0.53 / 1.14 | 20.4 |
+| 1024 | 1022 | 36.55 / 37.29 / 37.75 | 36.07 | 35.01 / 35.33 | 0.87 | 0.95 / 1.39 / 1.50 | 0.50 / 1.28 | 34.7 |
+
+  service = engine time for the same length; total - service is mostly prepare (tokenization). Note the
+  odd lengths: 140 vs 128 tokens costs +1.9 ms (2 m-tiles in every GEMM), 513 vs 512 +2.5 ms, so the per-M GEMM
+  tiles matter more than the server.
+
+Small-M tile sweep (`dense_fp4_bench`, all 36 tiles per format: BMxBN in {64,128}^2, BK 128 NVFP4 / 64 FP8, lat
+2/3/4, gm 1/4/8; L2-warm weights and store epilogue, so absolute us are ~20-30% below the engine's). All small tiles
+compile and run with the existing kernels: **no code change or JIT error** (only `N % bn`, `K % bk` checks, all met).
+Best tile per (format, shape, M), us/call, gain vs the best 128x128 (lat/gm swept):
+
+| fmt | shape | M=128 | M=256 | M=512 | M=1024 |
+|---|---|---|---|---|---|
+| NVFP4 | qkv | 64x128 l3 g1 15.5 (+43%) | 64x64 l2 g4 32.2 (+51%) | 64x64 l2 g8 53.3 (+29%) | 64x128 l3 g1 94.8 (+4%) |
+| NVFP4 | o | 64x64 l2 g4 11.5 (+93%) | 64x64 l2 g1 23.4 (+72%) | 64x64 l2 g1 47.0 (+48%) | 64x64 l4 g1 77.3 (+17%) |
+| NVFP4 | gate_up | 64x128 l3 g4 47.8 (+6%) | 128x128 85.9 (0) | 128x128 166.0 (0) | 128x128 315.1 (0) |
+| NVFP4 | down | 64x64 l2 g4 32.8 (+107%) | 64x128 l3 g8 48.9 (+42%) | 128x128 77.2 (0) | 128x128 169.2 (0) |
+| FP8 | qkv | 64x128 l4 g4 17.0 (+71%) | 128x128 30.4 (0) | 64x128 l4 g4 60.5 (+5%) | 128x128 106.8 (0) |
+| FP8 | o | 64x64 l4 g1 13.4 (+117%) | 64x128 l4 g4 19.2 (+54%) | 128x128 35.0 (0) | 128x128 63.4 (0) |
+| FP8 | gate_up | 128x64 l4 g1 85.4 (+11%) | 128x128 124.5 (0) | 128x128 241.7 (0) | 128x128 460.2 (0) |
+| FP8 | down | 64x64 l4 g4 44.2 (+110%) | 64x128 l4 g1 64.4 (+47%) | 128x128 101.4 (0) | 128x128 215.7 (0) |
+
+Worst tiles are 64x64 at M >= 512 (e.g. FP8 gate_up M=1024 1188 us vs 460) and lat 2 for FP8 (128x128 l2 is
+1.5-1.7x slower than l4 on FP8 qkv/o/down). M=8192 best (128x128): NVFP4 qkv 813 / o 782 / gate_up 782 / down 821
+TF/s, FP8 602 / 580 / 536 / 599. Projected G1 saving (bench deltas x layer counts): ~2.2 ms at T=128 (down 1.27, o
+0.47, qkv 0.34, gate_up 0.14), ~1.4 ms at T=256, ~0.55 ms at T=512.
+
+Quantizer tile probe (`--qtiles`, NVFP4 o input K=4096): QBR 64 -> 16 at M=128 5.0 -> 3.0 us, M=256 5.0 -> 4.5-4.6
+(32 or 16), M >= 512 64 stays best (5.3 vs 7.3-7.5). The FP8 and silu-mul quantizers have no tile flag in the bench.
+
+Gates:
+- **G1 PASS**: small tiles beat 128x128 by far more than 10% on o / down / qkv at M = 128, 256 (and o/qkv NVFP4 at
+  512): NVFP4 down M=128 +107%, FP8 o M=128 +117%. Dispatch must be per (format, shape, M): at M >= 512 128x128 wins
+  on gate_up / down / FP8 o; FP8 wants lat 4 everywhere.
+- **G3 PASS**: with the best G1 tile, NVFP4 o at M=128/256 reaches 374/367 TF/s = 48%/47% of M=8192 (782), NVFP4
+  qkv M=256 400 = 49%; down's best M=128/256 tiles launch only 128 CTAs (< 170) and reach 56%/75% (NVFP4) of M=8192.
+  Engine down is flat at 87-96 us from T=128 to 512 (latency-bound K=14336 loop), so split-K on down is the main
+  target; o/qkv secondary.
+- **C2 FAIL**: host launch + gap overhead at T=128 is ~0.3-0.4 ms (gaps 0.10 ms + out-of-loop host ~0.27 ms, mostly
+  the ExecutionContext drop), < 1.0 ms. Enqueue (1.5-1.9 ms) stays below GPU time even after G1/G2/G3 (~6 ms
+  projected). Do C1 (syncs, pinned ids, deferred context drop) instead; revisit graphs only if GPU time at T=128
+  falls below ~3 ms.
+- **A FAIL**: fmha is 2.3% / 3.1% / 5.9% of GPU time at T=128 / 256 / 512 (10.8% only at 1024).
+- **S FAIL**: total - service p50 0.32 / 0.47 / 0.68 ms at T=128 / 256 / 512 (p90 0.37 / 0.55 / 1.03; max 1.19 at 512);
+  most of it is prepare (tokenize 0.20 / 0.38 / 0.59 ms), which Track S does not touch. No tail spikes in service
+  (p90 within 0.5 ms of p50).
+- **G2 (not gated) worth it for silu_mul_quant**: quantizers are 15-17% of GPU time at T=128..512; silu_mul_quant
+  NVFP4 alone is 0.81 ms (8.9%) at T=128 and 1.25 ms at 256 at ~525 GB/s with 112 / 224 CTAs, while the FP8 variant
+  does the same input in half the time: ~0.4-0.6 ms to gain. o_quant is small (0.24 ms total; QBR 16 saves ~2 us x 13
+  NVFP4 layers at T=128). rms_quant (3.7 us) is fine.
