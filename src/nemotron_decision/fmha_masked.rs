@@ -531,6 +531,25 @@ pub fn launch_fmha_block_masked(
     nkv: usize,
     qk_scale: f32,
 ) -> Result<()> {
+    let (lat, occ) = super::tuned::masked_lat_occ(false, mask.t);
+    launch_fmha_block_masked_lat_occ(ctx, out, q, k, v, mask, nq, nkv, qk_scale, lat, occ)
+}
+
+/// [`launch_fmha_block_masked`] with an explicit K/V pipeline depth and occupancy.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fmha_block_masked_lat_occ(
+    ctx: &ExecutionContext,
+    out: &Tensor<f16>,
+    q: &Tensor<f16>,
+    k: &Tensor<f16>,
+    v: &Tensor<f16>,
+    mask: &DeviceMask,
+    nq: usize,
+    nkv: usize,
+    qk_scale: f32,
+    lat: usize,
+    occ: usize,
+) -> Result<()> {
     const D: usize = 128;
     ensure!(q.shape()[0] as usize == mask.t, "q rows {} != plan t {}", q.shape()[0], mask.t);
     ensure!(out.shape()[0] as usize == mask.t_pad, "out rows {} != t_pad {}", out.shape()[0], mask.t_pad);
@@ -541,7 +560,7 @@ pub fn launch_fmha_block_masked(
     // The output is consumed by value; launch on a view sharing `out`'s memory.
     let o = unsafe { alias(out) };
     let part = o.partition([TILE, 1, D]).map([1, 1, 1], ntb);
-    let gens = vec![TILE.to_string(), TILE.to_string(), D.to_string(), LAT.to_string(), "1".into(), "1".into(), "1".into()];
+    let gens = vec![TILE.to_string(), TILE.to_string(), D.to_string(), lat.to_string(), "1".into(), "1".into(), "1".into()];
     {
         let _ = unsafe {
             fmha_block_masked_desc(
@@ -555,7 +574,7 @@ pub fn launch_fmha_block_masked(
                 value((nq / nkv) as i32),
             )
             .generics(gens)
-            .compile_options(CompileOptions::default().occupancy(2))
+            .compile_options(super::tuned::with_occ(CompileOptions::default(), occ))
             .execute(ctx)
             .map_err(|e| anyhow!("fmha_block_masked_desc failed: {e:?}"))?
         };

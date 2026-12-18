@@ -62,9 +62,9 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+/// Row padding of Q / the attention output (the largest attention BM; the
+/// per-length tile comes from [`super::tuned::attn_f16`]).
 const FMHA_BM: usize = 64;
-const FMHA_BN: usize = 64;
-const FMHA_LAT: usize = 2;
 /// Column tile of the embedding gather and SiLU-mul kernels.
 const EW_BC: usize = super::config::SHAPE_ALIGN;
 
@@ -853,10 +853,12 @@ impl Engine {
         let out = unsafe { view(&a.resid, 0, &[t, d.hidden]) };
         let idv = unsafe { view(&a.ids, 0, &[t]) };
         let table = unsafe { raw_view::<cutile::core::bf16>(&a.resid, *table, &[d.vocab, d.hidden]) };
+        let bc = super::tuned::embed_bc(t);
+        ensure!(d.hidden % bc == 0, "embed tile {bc} does not divide hidden {}", d.hidden);
         unsafe {
             nemo_embed_bf16(&out, &idv, &table)
-                .generics(vec![EW_BC.to_string()])
-                .grid((t as u32, (d.hidden / EW_BC) as u32, 1))
+                .generics(vec![bc.to_string()])
+                .grid((t as u32, (d.hidden / bc) as u32, 1))
                 .execute(ctx)
         }
         .map_err(kerr("nemo_embed_bf16"))?;
@@ -1305,10 +1307,12 @@ impl Engine {
             let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
             let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
             let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };
-            let att = unsafe { view(&a.att, 0, &[tp, d.nq, HEAD_DIM]) };
-            let ntb = (tp / FMHA_BM * d.nq) as u32;
-            let part = att.partition([FMHA_BM, 1, HEAD_DIM]).map([1, 1, 1], ntb);
-            let even_k = (t % FMHA_BN == 0) as i32;
+            let tl = super::tuned::attn_f16(t);
+            let tpb = t.next_multiple_of(tl.bm);
+            let att = unsafe { view(&a.att, 0, &[tpb, d.nq, HEAD_DIM]) };
+            let ntb = (tpb / tl.bm * d.nq) as u32;
+            let part = att.partition([tl.bm, 1, HEAD_DIM]).map([1, 1, 1], ntb);
+            let even_k = (t % tl.bn == 0) as i32;
             let scale = self.qk_scale;
             let _ = unsafe {
                 crate::kernels::fmha_prefill_causal_mapped(
@@ -1322,17 +1326,17 @@ impl Engine {
                     value(0i32),
                 )
                 .generics(vec![
-                    FMHA_BM.to_string(),
-                    FMHA_BN.to_string(),
+                    tl.bm.to_string(),
+                    tl.bn.to_string(),
                     HEAD_DIM.to_string(),
                     "0".to_string(),
                     even_k.to_string(),
-                    FMHA_LAT.to_string(),
+                    tl.lat.to_string(),
                     "1".to_string(),
                     "1".to_string(),
                     "1".to_string(),
                 ])
-                .compile_options(CompileOptions::default().occupancy(2))
+                .compile_options(super::tuned::with_occ(CompileOptions::default(), tl.occ))
                 .execute(ctx)
                 .map_err(|e| anyhow!("nemo attention (layer {l}) failed: {e:?}"))?
             };

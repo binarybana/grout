@@ -295,6 +295,10 @@ impl TunedDefaults {
             else {
                 continue;
             };
+            // Nemotron-Decision records (`nemotron_decision::tuned`) share the directory.
+            if site.starts_with("nemo_") {
+                continue;
+            }
             let ws = cutile::tune::Workspace {
                 kernel: site.clone(),
                 source_hash: crate::kernels::_SOURCE_HASH.to_string(),

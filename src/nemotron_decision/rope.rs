@@ -256,10 +256,11 @@ pub fn launch_qkv_rope_pack(
 ) -> Result<()> {
     ensure!(rows > 0, "qkv_rope_pack: empty chunk");
     ensure!(qkv.shape()[1] as usize == (nq + 2 * nkv) * HEAD_DIM, "qkv_rope_pack: qkv width {:?}", qkv.shape());
+    let br = super::tuned::rope_br(rows);
     unsafe {
         qkv_rope_pack(q, k, v, qkv, cos, sin, qs, 0i32)
-            .generics(vec![ROPE_BR.to_string(), nq.to_string(), nkv.to_string()])
-            .grid((rows.div_ceil(ROPE_BR) as u32, (nq + 2 * nkv) as u32, 1))
+            .generics(vec![br.to_string(), nq.to_string(), nkv.to_string()])
+            .grid((rows.div_ceil(br) as u32, (nq + 2 * nkv) as u32, 1))
             .execute(ctx)
     }
     .map_err(|e| anyhow!("qkv_rope_pack failed: {e:?}"))?;

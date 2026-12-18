@@ -137,8 +137,6 @@ pub const BM: usize = 64;
 pub const BN: usize = 64;
 /// K/V load pipeline depth.
 pub const LAT: usize = 2;
-/// Tokens per CTA of the K/V quantizer.
-const QBT: usize = 64;
 
 #[cutile::module]
 pub mod nemo_fmha_fp8_kernels {
@@ -560,6 +558,14 @@ pub fn qkv8_bytes(t: usize, nq: usize, nkv: usize) -> [usize; 6] {
 
 /// Quantizes Q (`[t, nq, D]` f16) and K/V (`[nkv, t, D]` f16) into `ops`.
 pub fn launch_quant(ctx: &ExecutionContext, ops: &Qkv8, q: &Tensor<f16>, k: &Tensor<f16>, v: &Tensor<f16>, nq: usize, nkv: usize) -> Result<()> {
+    let (qbt, kvbt) = super::tuned::fp8_quant_blocks(q.shape()[0] as usize);
+    launch_quant_blocks(ctx, ops, q, k, v, nq, nkv, qbt, kvbt)
+}
+
+/// [`launch_quant`] with explicit token blocks (multiples of 32) for the Q
+/// and the K/V quantizer (the codes do not depend on them).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_quant_blocks(ctx: &ExecutionContext, ops: &Qkv8, q: &Tensor<f16>, k: &Tensor<f16>, v: &Tensor<f16>, nq: usize, nkv: usize, qbt: usize, kvbt: usize) -> Result<()> {
     let t = q.shape()[0] as usize;
     ensure!(q.shape() == [t as i32, nq as i32, D as i32], "quant: Q shape {:?}", q.shape());
     ensure!(ops.q8.shape() == q.shape() && ops.qs.shape() == [t as i32, nq as i32, DS as i32], "quant: Q8 shapes {:?} {:?}", ops.q8.shape(), ops.qs.shape());
@@ -569,18 +575,19 @@ pub fn launch_quant(ctx: &ExecutionContext, ops: &Qkv8, q: &Tensor<f16>, k: &Ten
     ensure!(ops.vs.shape() == [nkv as i32, t.div_ceil(32) as i32, D as i32], "quant: V scale shape {:?}", ops.vs.shape());
     ensure!(ops.had.shape() == [D as i32, D as i32], "quant: Hadamard shape {:?}", ops.had.shape());
     let rot = (ops.rotate as i32).to_string();
+    ensure!(qbt % 32 == 0 && kvbt % 32 == 0, "quant: token blocks {qbt} / {kvbt} must be multiples of 32");
     unsafe {
         nemo_q_quant_fp8(ops.q8, ops.qs, q, ops.had)
-            .generics(vec![QBT.to_string(), D.to_string(), (QBT * DS).to_string(), DS.to_string(), rot.clone()])
-            .grid((t.div_ceil(QBT) as u32, nq as u32, 1))
+            .generics(vec![qbt.to_string(), D.to_string(), (qbt * DS).to_string(), DS.to_string(), rot.clone()])
+            .grid((t.div_ceil(qbt) as u32, nq as u32, 1))
             .execute(ctx)
     }
     .map_err(|e| anyhow!("nemo_q_quant_fp8 failed: {e:?}"))?;
-    let gens = vec![QBT.to_string(), D.to_string(), (QBT * DS).to_string(), DS.to_string(), (QBT / 32).to_string(), rot];
+    let gens = vec![kvbt.to_string(), D.to_string(), (kvbt * DS).to_string(), DS.to_string(), (kvbt / 32).to_string(), rot];
     unsafe {
         nemo_kv_quant_fp8(ops.k8, ops.ks, ops.v8, ops.vs, k, v, ops.had)
             .generics(gens)
-            .grid((t.div_ceil(QBT) as u32, nkv as u32, 1))
+            .grid((t.div_ceil(kvbt) as u32, nkv as u32, 1))
             .execute(ctx)
     }
     .map_err(|e| anyhow!("nemo_kv_quant_fp8 failed: {e:?}"))?;
@@ -597,16 +604,21 @@ pub struct Fp8Tiles {
     pub occ: usize,
 }
 
-pub fn tiles() -> Fp8Tiles {
-    static T: std::sync::OnceLock<Fp8Tiles> = std::sync::OnceLock::new();
-    *T.get_or_init(|| {
-        let d = Fp8Tiles { bm: BM, bn: BN, lat: LAT, occ: 2 };
-        let Ok(v) = std::env::var("GROUT_NEMO_FMHA8_TILE") else { return d };
+/// The tile at `t` tokens: `GROUT_NEMO_FMHA8_TILE` if set, else
+/// [`super::tuned::attn_fp8`] (records / built-in defaults).
+pub fn tiles(t: usize) -> Fp8Tiles {
+    static ENV: std::sync::OnceLock<Option<Fp8Tiles>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        let v = std::env::var("GROUT_NEMO_FMHA8_TILE").ok()?;
         let x: Vec<usize> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
         if x.len() != 4 || x[0] % 64 != 0 || x[1] % 32 != 0 {
-            return d;
+            return None;
         }
-        Fp8Tiles { bm: x[0], bn: x[1], lat: x[2], occ: x[3] }
+        Some(Fp8Tiles { bm: x[0], bn: x[1], lat: x[2], occ: x[3] })
+    });
+    env.unwrap_or_else(|| {
+        let a = super::tuned::attn_fp8(t);
+        Fp8Tiles { bm: a.bm, bn: a.bn, lat: a.lat, occ: a.occ }
     })
 }
 
@@ -618,8 +630,13 @@ fn eff_scale(kv: &Qkv8, qk_scale: f32) -> f32 {
 /// FP8 attention: `out` `[t_pad, nq, D]` f16 (t_pad = t rounded up to
 /// [`BM`]) from the operands quantized by [`launch_quant`].
 pub fn launch_fmha_fp8(ctx: &ExecutionContext, out: &Tensor<f16>, kv: &Qkv8, nq: usize, nkv: usize, qk_scale: f32) -> Result<()> {
+    let tl = tiles(kv.q8.shape()[0] as usize);
+    launch_fmha_fp8_tiles(ctx, out, kv, nq, nkv, qk_scale, tl)
+}
+
+/// [`launch_fmha_fp8`] with an explicit tile (`bm` <= [`BM`]).
+pub fn launch_fmha_fp8_tiles(ctx: &ExecutionContext, out: &Tensor<f16>, kv: &Qkv8, nq: usize, nkv: usize, qk_scale: f32, tl: Fp8Tiles) -> Result<()> {
     let t = kv.q8.shape()[0] as usize;
-    let tl = tiles();
     let (bm, bn) = (tl.bm, tl.bn);
     let tp = t.next_multiple_of(BM);
     ensure!(out.shape() == [tp as i32, nq as i32, D as i32], "fmha fp8: out shape {:?}", out.shape());
@@ -630,7 +647,7 @@ pub fn launch_fmha_fp8(ctx: &ExecutionContext, out: &Tensor<f16>, kv: &Qkv8, nq:
     let o = unsafe { super::fmha_masked::alias(out) };
     let part = o.partition([bm, 1, D]).map([1, 1, 1], ntb);
     let even_k = (t % bn == 0) as i32;
-    let opts = if tl.occ > 0 { CompileOptions::default().occupancy(tl.occ as i32) } else { CompileOptions::default() };
+    let opts = super::tuned::with_occ(CompileOptions::default(), tl.occ);
     let gens = vec![
         bm.to_string(),
         bn.to_string(),
@@ -665,6 +682,23 @@ pub fn launch_fmha_fp8_masked(
     nkv: usize,
     qk_scale: f32,
 ) -> Result<()> {
+    let (lat, occ) = super::tuned::masked_lat_occ(true, mask.t);
+    launch_fmha_fp8_masked_lat_occ(ctx, out, kv, mask, nq, nkv, qk_scale, lat, occ)
+}
+
+/// [`launch_fmha_fp8_masked`] with an explicit K/V pipeline depth and occupancy.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_fmha_fp8_masked_lat_occ(
+    ctx: &ExecutionContext,
+    out: &Tensor<f16>,
+    kv: &Qkv8,
+    mask: &super::fmha_masked::DeviceMask,
+    nq: usize,
+    nkv: usize,
+    qk_scale: f32,
+    lat: usize,
+    occ: usize,
+) -> Result<()> {
     use super::fmha_masked::TILE;
     const _: () = assert!(TILE == BM && TILE == BN);
     ensure!(kv.q8.shape()[0] as usize == mask.t, "q rows {} != plan t {}", kv.q8.shape()[0], mask.t);
@@ -681,7 +715,7 @@ pub fn launch_fmha_fp8_masked(
         D.to_string(),
         DS.to_string(),
         (BN / 32).to_string(),
-        LAT.to_string(),
+        lat.to_string(),
         "1".into(),
         "1".into(),
         "1".into(),
@@ -701,7 +735,7 @@ pub fn launch_fmha_fp8_masked(
             value((nq / nkv) as i32),
         )
         .generics(gens)
-        .compile_options(CompileOptions::default().occupancy(2))
+        .compile_options(super::tuned::with_occ(CompileOptions::default(), occ))
         .execute(ctx)
         .map_err(|e| anyhow!("nemo_fmha_fp8_masked failed: {e:?}"))?
     };
