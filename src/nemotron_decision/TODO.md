@@ -488,3 +488,35 @@ stays on f16 and bit-identical to single reads) is >= the threshold; dequant-f16
 (`AttnPrecision::for_mode`). `--attn f16|fp8` force one. The server prewarms FP8 reads at threshold + 1/2/4/8/16/0
 tokens (`GROUT_DECISION_PREWARM_FP8`): first read per length class at 8K otherwise costs 0.7-2.6 s with a warm JIT
 disk cache (of which f16 native costs 0.4-2.4 s too: the long-read chunk shapes were never prewarmed before).
+
+## Short-read latency (C1: syncs, pinned staging, context drop) (agent C, 2026-12-17)
+
+Change `nemo short-read C1` (engine.rs; 3 lines in packed.rs `run_packed`; nemo_run bench loop):
+- Token ids go H2D from a persistent pinned staging buffer (grown to a power of two >= 4096 ids), the embedding runs
+  in the same `ExecutionContext` as the layers (no sync after the embedding), and `Engine::forward_full(..,
+  readout_rows)` enqueues the readout rows' D2H (pinned) behind the last layer, inside the forward's final sync.
+  `read_rows` returns those prefetched rows; other rows go through the pinned buffer with one sync (the redundant
+  pre-copy sync is gone). `run_read` (server accuracy reads) and `run_packed` (packed / batched) prefetch.
+- A per-engine reaper thread (`CtxReaper`) drops each finished forward's (idle) `ExecutionContext` off the critical
+  path (Stage 0: 0.2-0.45 ms of lease release per read, 0.6-0.8 ms under CPU load). Still one fresh context per
+  forward / per layer (no lease build-up); the engine's drop joins the thread. `GROUT_NEMO_CTX_REAPER=0` = inline.
+- `GROUT_NEMO_HOST_TIMING=1` prints each short forward's host enqueue and wall time.
+- Syncs (nsys, `cuStreamSynchronize`): 4 per read before (after the embedding, end of the layers, before and after
+  the readout D2H) plus a pageable H2D and a pageable D2H; now 1 per `run_read` / `run_packed` read, 2 for
+  `forward()` + `readout()`. `prepare_packed` (packed.rs / fmha_masked.rs) still syncs ~7 times per packed forward
+  (H2D of positions / mask via `sync_on`, 3 `zeros` allocations): not changed (not this track's files).
+- Bit-identical option logits vs the base change on 14 fixtures / 49 questions (63, 127, 128, 129, 193 tokens,
+  multi_question, syn_choice_1k, packed card_pipeline_throughput / tp_20_questions / tp_long_state_4q,
+  choice_256_options 6632, len_08193 (FP8 attention), len_16385 and syn_choice_20k (per-layer path)).
+- Tests: nemo_fp4_gemm 10/10, nemo_engine 4/4, nemo_packed 3/3 + ignored 2/2 (Gate 5, batch == single reads),
+  nemo_server 25/25, nemo_server_e2e 4/4 (--ignored).
+- ABBA (`nemo_run --mode native --prealloc --max-seq 131072 --bench ... --repeat 7`, bench loop = `run_read`, 2
+  rounds, mean of 4 medians per arm): T=128 9.572 -> 9.235 ms (-3.5%), 256 11.585 -> 11.088 (-4.3%), 512 16.947 ->
+  16.515 (-2.5%), 1024 33.335 -> 32.725 (-1.8%), 8192 308.5 -> 306.7 (-0.6%); 65536 (1 round, `--bench 65536`)
+  7964 -> 8035 ms (+0.9%, inside the A-arm spread 7809-8118).
+- Server ABBA (`srv_bench.sh`, c1 wall p50 ms, A1/A4 vs B2/B3): 128: 11.4/11.4 vs 11.1/10.9; 256: 13.5/13.5 vs
+  13.3/13.2; 512: 20.5/20.3 vs 19.8/20.0; 1024: 34.6/34.4 vs 34.4/34.1. c32 req/s: 256: 117.4/116.2 vs 116.9/116.9;
+  1024: 33.6/33.8 vs 33.4/33.8 (no regression).
+- C3 (pre-formatting per-launch generic strings): only the f16 FMHA launch (9 strings x 34 layers) formats generics
+  in this track's files; the native layer's other launches live in dense_fp4.rs / rope.rs. Stage 0: the host
+  enqueues 340 launches in ~1.5 ms while the GPU needs >= 9 ms, so this cannot move wall time. Not done.

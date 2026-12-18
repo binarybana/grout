@@ -237,7 +237,9 @@ impl Engine {
         head: &dyn LmHead,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<Vec<f32>>> {
-        self.forward_packed(b, None, cancel)?;
+        let pf = self.prepare_packed(b)?;
+        let rows: Vec<usize> = b.readout.iter().map(|q| q.row).collect();
+        self.forward_full(&b.ids, None, cancel, Some(&pf), Some(&rows))?;
         let s = super::readout::readout(self, &b.ids, &b.readout, final_norm_w, head)?;
         Ok(s.into_iter().map(|q| q.logits).collect())
     }

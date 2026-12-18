@@ -188,8 +188,8 @@ fn main() -> Result<()> {
         let mut times = Vec::new();
         for _ in 0..a.repeat {
             let t1 = Instant::now();
-            eng.forward(&ids, None)?;
-            let s = readout(&eng, &ids, &qs, &final_w, &head)?;
+            // The server's path (forward + readout, `Engine::run_read`).
+            let s = eng.run_read(&ids, &qs, &final_w, &head, &|| false)?;
             times.push(t1.elapsed().as_secs_f64());
             std::hint::black_box(s);
         }
@@ -197,7 +197,7 @@ fn main() -> Result<()> {
         times.sort_by(|x, y| x.partial_cmp(y).unwrap());
         let med = times[times.len() / 2];
         println!(
-            "BENCH mode={:?} T={len} median {:.4} s (min {:.4} max {:.4}, n={}) reads/s {:.3} tok/s {:.0} warm {:.2} s (jit +{}); arena {:.3} GiB; device used {:.2} GiB",
+            "BENCH mode={:?} T={len} median {:.5} s (min {:.5} max {:.5}, n={}) reads/s {:.3} tok/s {:.0} warm {:.2} s (jit +{}); arena {:.3} GiB; device used {:.2} GiB",
             a.mode,
             med,
             times[0],
