@@ -992,3 +992,163 @@ Gates (records + new built-ins active):
 Open / not done:
 - f16 attention bm 32 for T <= 140 and FP8 bn 128 for 8K-32K need the masked kernels' tile changed consistently
   (plan granularity) plus a KL gate; gains are small (~0.3% of a 128-token read; ~1% of an 8K-32K read).
+
+## Zero-warmup / autotune (core) (agent Z, 2026-12-17)
+
+PLAN_ZERO_WARMUP_GRAPHS Phases 0-2 (Option A, host-dispatched regime graphs).
+Logs: `~/.cache/grout-nemo/zw/core/`.
+
+**What changed**
+- Device read length `d_t` (one i32 in the arena, `Arena::d_t`), written by an
+  async H2D from pinned staging next to the ids (no extra sync). Every row
+  kernel of the native path except the GEMMs takes it as its last argument:
+  dense_fp4 quantizers / fused RMSNorm-quant / SwiGLU-quant (`*_lim` host
+  functions with a `RowLimit { d_t, m, grid_m }`; the old signatures pass an
+  unbounded sentinel), `nemo_embed_bf16`, `nemo_rms_f16`, `nemo_silu_mul`,
+  `qkv_rope_pack`. Guards are structured `if row0 < d_t[0] { body }` (cuTile
+  rejects `return` inside `if`). The GEMMs (`gemm_*_lim`) take a `RowLimit`
+  only for the grid, with no device guard: with the guard, the NVFP4
+  128x128x128 GEMM ran 5-8% slower at every M (dense_fp4_bench ABBA, `dfb/`:
+  qkv 8192 834 -> 790 TF/s, o 1024 690 -> 640; FP8 unchanged), and the
+  first end-to-end ABBA was +3..5% at every length, 8192 and 65536 included.
+  Removed, since the regimes keep GEMM grids exact.
+- Fixed-capacity views on the native path: eager reads use views of
+  `cap = T` rounded up to 16 (`CAP_ALIGN`; cuTile shape hints cap at 16, so
+  every length gets the same JIT key) with exact grids. Chunk rows now come
+  from `chunks.for_len(cap)`. With `for_len(t)` a single-chunk read's views had
+  `t` rows, so the shape divisibility (1/2/4/8 vs 16) followed the length and
+  every length class re-JITted (found via `SpecializationBits`, 13-28 compiles
+  per new class).
+- Nemotron-only non-causal f16 attention `fmha_f16.rs` (`nemo_fmha_f16`):
+  kv_len from `d_t`, query tiles past it skip (`QEXIT`), mapped `[BM,1,D]`
+  output partition, `load_pipelined`, unchecked_accesses=false, occupancy 2,
+  the same arithmetic as `fmha_prefill_causal_mapped` (CAUSAL=0). Instead of
+  zeroing stale K/V rows in registers (`ZTAIL`, +17..43%), `qkv_rope_pack`
+  writes zeros to K/V rows `t..roundup(t,64)` inside the view (the only
+  stale rows the last key tile can read; rows past the view load as zeros).
+  The output view is the capacity rounded up to 64 (the arena is 64-aligned).
+  `src/kernels.rs` is unchanged.
+- Regimes (`engine::regimes_for`): runs of T over which every site's tile
+  choice (`dense_fp4::gemm_tiles` / `quant_tile` / `silu_quant_tile` and
+  `sm_count`, at runtime, never hardcoded) and every GEMM's row-tile count
+  match, also cut every 16 rows. So a regime graph launches exactly the
+  eager GEMM grids; only the cheap row kernels have CTAs past T. Capacity =
+  hi (rounded up to 16). On the 5090 at default chunks that is 128 regimes
+  for 1..2048, about 4 ms of capture each and 0-2 MiB of device memory.
+  Rejected: run-only regimes with a 64-row alignment (19 regimes, 64- then
+  128-wide). The GEMM epilogues store every row of their view, so a replay
+  wrote up to 68 padding rows per GEMM. The NVFP4 GEMMs were +4..6% in
+  nsys at T=700/140 (`prof/`; base dense_fp4_bench itself: gate_up 768 rows
+  take ~9% longer than 700), and end to end +2.3% at T=140, +2.2% at 700,
+  +1.1% at 450 (`old/abba2_align64`).
+- `GraphCache` is one `Option<RawGraph>` per regime (the 32-entry exact-length
+  LRU and `GROUT_NEMO_GRAPH_CACHE` are gone). A regime is captured after its
+  first eager read, or all at once with `Engine::capture_graphs()` (server
+  prewarm: the 120 regimes the prewarm reads did not capture take 0.53 s
+  once the kernels are compiled). Then every
+  length in a captured regime replays. `GROUT_NEMO_GRAPH=0|always` and
+  `GROUT_NEMO_GRAPH_LOG` are kept. `Engine::record_regime` / `capture_regime`
+  are `pub(crate)` for the conditional-graph work (B).
+- `PREWARM_ACCURACY` (the old hand list) is replaced by
+  `accuracy_prewarm_lengths()`: the first length >= the minimal prompt of each
+  tile-choice run (`tile_runs` over all projection shapes, both formats) up to
+  the longest f16-attention chunk. That is 8 reads at defaults
+  (107,129,193,257,321,513,641,1345), then `capture_graphs()`.
+
+**Phase 0 (`examples/nemo_zw_bench.rs`, `phase0_bench.log`, `diag1.log`)**
+- f16 fmha with device kv_len: bit-identical to the mapped kernel at every
+  (T, cap) tested (128..2047, caps up to 2048, NaN-poisoned tails). The first
+  version (unmapped grid, V load before QK) was 2-4x slower (rejected).
+  The final kernel is within +-1.8% of mapped (`q1z0`). Without the query-tile
+  exit, a cap grid is +72..86% at T=513/1024 with cap 1024/2048 (`q0z0`), so
+  the exit is required.
+- GEMM early exit (exact T-row grid vs grid over cap with exiting CTAs):
+  about 0% when the padding stays within the last wave, but +3..11% once the
+  real CTAs fill the GPU (gate_up 129/192 +5% nvfp4 / +11.5% fp8, gate_up
+  513/1024 +9%, o 513/1024 +10.5%, down fp8 1025/2048 +7.4%). Decision: no
+  early-exit GEMM CTAs. Regimes are cut at row-tile-count changes (see
+  above); only quantizers, RMSNorm, rope, embed and attention have
+  early-exit tiles. Rejected: power-of-two regimes (cap <= 2x), which cost up
+  to ~10% per GEMM.
+
+**Capture vs context-reaper race (base bug, seen by T1 at T=384, 1 in ~48
+reads: `dense_gemm_fp8 failed: DriverError(901 ...previous error during
+capture)`)**: a context dropped on the C1 reaper thread runs cuda-async's
+`Submission::drop` -> `probe_stream` (cuStreamQuery, and on a busy stream an
+enqueued callback) on the engine stream. When that lands inside
+`RawGraph::capture`, the capture is invalidated, and the capture right
+after an eager read's reap is the common case. Fixes: (1)
+`Engine::capture_regime` first `CtxReaper::drain()`s (a flush marker through
+the reaper channel, waits for its ack), so no context drop can touch the
+stream during a capture. (2) A failed capture is no longer fatal: the
+stream's capture state is ended and cleared (`end_stale_capture`), the
+failure is logged and counted (`Engine::graph_capture_failures`), and the
+read runs (or ran) eagerly. After 8 failures the engine turns graphs off.
+Stress test: `nemo_zw_check --stress N` (drop graphs, eager read of 2049..3000
+whose context goes to the reaper, then a new regime read (eager + capture
+right after the reap), then a replay compared bitwise with the eager engine);
+`GROUT_NEMO_CAPTURE_DRAIN=0` is the control without fix (1).
+
+Stress results: 300 iterations (`check3.log`), then a variant with all
+regimes captured right behind each eager read's reap and
+`GROUT_NEMO_GRAPH=always` (capture at read start, behind the queued H2D
+copies; `stress3_*.log`, 3000 captures), and 200 iterations on the final
+16-row build (`check4.log`, 12900 captures). Every run: 0 failed captures and
+0 replay-vs-eager diffs. The no-drain control was also clean (3000
+captures), so the race did not reproduce on this build. Its window is the
+gap between `cuStreamIsCapturing` and `cuStreamQuery` / the completion
+enqueue in `probe_stream`, and this build captures on an idle stream except
+with `=always`. The base binary did fail this way in 2 of my first 2 base
+`nemo_run --bench` runs (T=1024, T=180), so base ABBAs ran with
+`GROUT_NEMO_CTX_REAPER=0` on both sides (steady-state graph replays create
+no contexts). The drain makes the race impossible by construction. The
+fallback covers any other capture error.
+
+**Gates**
+- Zero runtime JIT and zero recaptures (`nemo_zw_check`, `check4.log`, final
+  build): after the 8-read prewarm + `capture_graphs` (2.66 s with a warm
+  disk cache, 25 compiles, 128 regime graphs), 125 probe lengths (107..119,
+  100 random distinct in 128..2048, 2049..5001): 0 JIT compiles, 0 graph
+  captures, 113 replays, eager (`GROUT_NEMO_GRAPH=0`) vs graph logits
+  bit-identical on all 125.
+- Mid-regime ABBA (`abba2/`, `--repeat 25`, reaper off on both, A = base
+  wuuvymsm, B = core, means of 3 runs each, ms): T=140 7.217 vs 7.233
+  (+0.2%), 180 7.540 vs 7.550 (+0.1%), 300 10.003 vs 10.020 (+0.2%), 450
+  15.070 vs 15.060 (-0.1%), 700 23.590 vs 23.687 (+0.4%), 1500 46.94 vs
+  47.14 (+0.4%). These are steady-state replays on both sides: base replays
+  an exact-length graph from a length's 2nd read; core replays from the first
+  read of any length once the server prewarm has run.
+- Single-read ABBA (`abba/`, `nemo_run --mode native --prealloc --max-seq
+  131072 --bench ... --repeat 7`, reaper off on both, A = base wuuvymsm, B =
+  core, mean of 2 runs each, ms): T=128 5.53 vs 5.56 (+0.5%), 140 7.03 vs
+  7.05 (+0.4%), 256 8.37 vs 8.26 (-1.4%), 512 15.25 vs 15.26 (+0.0%), 1024
+  30.80 vs 30.99 (+0.6%), 8192 300.5 vs 302.2 (+0.6%), 65536 7789 vs 7817
+  (+0.4%). Within run-to-run noise (base alone varied 7.03..7.27 ms at
+  T=140 across runs). No piece was abandoned. The 64-row alignment and the
+  GEMM guard, the two variants that regressed by more than 1%, were replaced
+  as described above.
+- Server warm startup (`grout-decision`, warm JIT disk cache, srv_bench c1,
+  A B A B B A, `~/.cache/grout-nemo/sr/S/runs/zwcore_*`): base prewarm of 29
+  reads 10.8-11.3 s, worker ready 12.4-12.9 s. Core prewarm of 19 reads
+  (8 accuracy + F's packed / FP8 lists) 6.8 s including "captured 120 CUDA
+  graph regimes in 0.26 s", worker ready 8.4-8.5 s (-4 s, -33%). c1 latency
+  p50 is equal (T=128/256/512/1024: 7.7/10.4/17.5/31.8 base vs
+  7.7/10.4/17.4/31.7 ms core). p90 is lower on core (base 8.2-8.3 / 10.9-11.1 /
+  17.8-18.4 / 32.2-33.0, core 7.7-7.9 / 10.4-10.6 / 17.6-17.9 / 31.8-32.0): base's
+  first request of each length runs eagerly and captures on the second.
+- Tests (final build, default and `GROUT_NEMO_GRAPH=0`, GPU-ignored tests
+  included): nemo_rope 3, nemo_fp4_gemm 12 (+2 ignored benches),
+  nemo_engine 4, nemo_packed 5, nemo_server 26, nemo_server_e2e 4: all pass.
+- Bit identity (`~/.cache/grout-nemo/zw/bitid.sh`, 14 fixtures from 63
+  tokens to 20K incl. 256 options, packed throughput, 8193 / 16385): default,
+  `GROUT_NEMO_GRAPH=0`, and `GROUT_NEMO_GRAPH=always` +
+  `GROUT_NEMO_ARENA_POISON=1` are all byte-identical to base (`diff -r`, 42
+  logit lines each). KL is not needed because the output bits are unchanged.
+
+**Not done / follow-ups**
+- Graph bodies cover one chunk (`max_t = min(2048, chunk sizes)`); longer
+  reads stay eager (no JIT either: fixed-capacity views).
+- `regime_of` is a linear scan over 128 regimes (ns, not measurable).
+- The Phase 0 GEMM `--gemm` mode of `nemo_zw_bench` now measures padded
+  grids without early exit (the GEMM guard is gone); its fmha mode compares
+  the `(QEXIT, ZTAIL)` variants.

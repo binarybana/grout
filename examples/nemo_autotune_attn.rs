@@ -408,8 +408,9 @@ impl Fixture {
                 let k: Tensor<f16> = as_t(&self.bufs[5], &[NKV, t, D]);
                 let v: Tensor<f16> = as_t(&self.bufs[6], &[NKV, t, D]);
                 let br = p.get("br");
+                let dt = grout::dense_fp4::unbounded_d_t(ctx, &qkv)?;
                 unsafe {
-                    grout::nemotron_decision::rope::qkv_rope_pack(&q, &k, &v, &qkv, &cos, &sin, &qs, 0i32)
+                    grout::nemotron_decision::rope::qkv_rope_pack(&q, &k, &v, &qkv, &cos, &sin, &qs, 0i32, &dt, 0i32)
                         .generics(vec![br.to_string(), NH.to_string(), NKV.to_string()])
                         .grid((t.div_ceil(br) as u32, (NH + 2 * NKV) as u32, 1))
                         .execute(ctx)
@@ -420,8 +421,9 @@ impl Fixture {
                 let table: Tensor<bf16> = as_t(&self.bufs[0], &[32768, HIDDEN]);
                 let out: Tensor<f32> = as_t(&self.bufs[1], &[t, HIDDEN]);
                 let bc = p.get("bc");
+                let dt = grout::dense_fp4::unbounded_d_t(ctx, &out)?;
                 unsafe {
-                    grout::nemotron_decision::engine::nemo_embed_bf16(&out, self.ids.as_ref().unwrap(), &table)
+                    grout::nemotron_decision::engine::nemo_embed_bf16(&out, self.ids.as_ref().unwrap(), &table, &dt)
                         .generics(vec![bc.to_string()])
                         .grid((t as u32, (HIDDEN / bc) as u32, 1))
                         .execute(ctx)

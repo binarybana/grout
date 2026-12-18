@@ -183,7 +183,12 @@ pub mod nemo_rope_kernels {
     /// the chunk's positions (views offset by the host); `q` `[C, NQ, 128]`
     /// f16, `k` / `v` `[NKV, C, 128]` f16 (views of the chunk's rows of the
     /// full head-major buffers). Partial row tiles are masked by the views.
-    /// `zero` must be 0. Grid: (⌈C / BR⌉, NQ + 2·NKV, 1).
+    /// `zero` must be 0. Fixed-capacity views (PLAN_ZERO_WARMUP_GRAPHS): the
+    /// chunk starts at row `row0` of a read of `d_t[0]` rows (`i32::MAX` =
+    /// no bound); K / V rows from `d_t[0]` up to the next multiple of 64 are
+    /// written as zeros (what the attention's last key tile reads, so no
+    /// stale value can reach it), row tiles past that do nothing.
+    /// Grid: (⌈C / BR⌉, NQ + 2·NKV, 1).
     #[cutile::entry(print_ir = false)]
     unsafe fn qkv_rope_pack<const BR: i32, const NQ: i32, const NKV: i32>(
         q: &Tensor<f16, { [-1, -1, -1] }>,
@@ -194,43 +199,58 @@ pub mod nemo_rope_kernels {
         sin: &Tensor<f32, { [-1, -1] }>,
         qs: &Tensor<f32, { [-1] }>,
         zero: i32,
+        d_t: &Tensor<i32, { [-1] }>,
+        row0: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
         let tb: i32 = pid.0;
-        // `+ zero` (a runtime 0): the head axis spans q, k and v, so the
-        // launch check must not tie it to one tensor's extent.
-        let h: i32 = pid.1 + zero;
-        let x: Tile<f32, { [BR, 128] }> = qkv.partition(const_shape![BR, 128]).load([tb, h]);
-        if h >= NQ + NKV {
-            let x16: Tile<f16, { [BR, 128] }> = convert_tile(x);
-            let mut op = unsafe { v.partition_full_mut(const_shape![1, BR, 128]) };
-            op.store(x16.reshape(const_shape![1, BR, 128]), [h - NQ - NKV, tb, 0i32]);
-        } else {
-            let x3: Tile<f32, { [BR, 2, 64] }> = x.reshape(const_shape![BR, 2, 64]);
-            let z: Tile<i32, { [] }> = scalar_to_tile(0i32);
-            let x1: Tile<f32, { [BR, 1, 64] }> = extract(x3, [z, scalar_to_tile(0i32), z]);
-            let x2: Tile<f32, { [BR, 1, 64] }> = extract(x3, [z, scalar_to_tile(1i32), z]);
-            let c: Tile<f32, { [BR, 64] }> = cos.partition(const_shape![BR, 64]).load([tb, 0i32]);
-            let sn: Tile<f32, { [BR, 64] }> = sin.partition(const_shape![BR, 64]).load([tb, 0i32]);
-            let c3: Tile<f32, { [BR, 1, 64] }> = c.reshape(const_shape![BR, 1, 64]);
-            let s3: Tile<f32, { [BR, 1, 64] }> = sn.reshape(const_shape![BR, 1, 64]);
-            // x·cos + rotate_half(x)·sin, rotate_half = cat(−x2, x1).
-            let y1: Tile<f32, { [BR, 1, 64] }> = x1 * c3 - x2 * s3;
-            let y2: Tile<f32, { [BR, 1, 64] }> = x2 * c3 + x1 * s3;
-            let y: Tile<f32, { [BR, 2, 64] }> = cat(y1, y2, 1i32);
-            let y2d: Tile<f32, { [BR, 128] }> = y.reshape(const_shape![BR, 128]);
-            if h < NQ {
-                let sc: Tile<f32, { [BR] }> = qs.partition(const_shape![BR]).load([tb]);
-                let sc1: Tile<f32, { [BR, 1] }> = sc.reshape(const_shape![BR, 1]);
-                let sc2: Tile<f32, { [BR, 128] }> = sc1.broadcast(const_shape![BR, 128]);
-                let yq: Tile<f32, { [BR, 128] }> = y2d * sc2;
-                let y16: Tile<f16, { [BR, 128] }> = convert_tile(yq);
-                let mut op = unsafe { q.partition_full_mut(const_shape![BR, 1, 128]) };
-                op.store(y16.reshape(const_shape![BR, 1, 128]), [tb, h, 0i32]);
+        let tt: Tile<i32, { [1] }> = d_t.partition(const_shape![1]).load([0i32]);
+        let t_lim: i32 = tile_to_scalar(tt.reshape(const_shape![]));
+        let t64: i32 = ((min(t_lim, 1073741824i32) + 63i32) / 64i32) * 64i32;
+        if row0 + tb * BR < t64 {
+            // Rows of this tile that belong to the read (K / V rows past it are zeroed).
+            let r1: Tile<i32, { [BR] }> = iota(const_shape![BR]);
+            let rows: Tile<i32, { [BR, 128] }> =
+                broadcast_scalar(row0 + tb * BR, const_shape![BR, 128]) + r1.reshape(const_shape![BR, 1]).broadcast(const_shape![BR, 128]);
+            let valid: Tile<bool, { [BR, 128] }> = lt_tile(rows, broadcast_scalar(t_lim, const_shape![BR, 128]));
+            let zero16: Tile<f16, { [BR, 128] }> = constant(f16::ZERO, const_shape![BR, 128]);
+            // `+ zero` (a runtime 0): the head axis spans q, k and v, so the
+            // launch check must not tie it to one tensor's extent.
+            let h: i32 = pid.1 + zero;
+            let x: Tile<f32, { [BR, 128] }> = qkv.partition(const_shape![BR, 128]).load([tb, h]);
+            if h >= NQ + NKV {
+                let x16: Tile<f16, { [BR, 128] }> = convert_tile(x);
+                let x16: Tile<f16, { [BR, 128] }> = select(valid, x16, zero16);
+                let mut op = unsafe { v.partition_full_mut(const_shape![1, BR, 128]) };
+                op.store(x16.reshape(const_shape![1, BR, 128]), [h - NQ - NKV, tb, 0i32]);
             } else {
-                let y16: Tile<f16, { [BR, 128] }> = convert_tile(y2d);
-                let mut op = unsafe { k.partition_full_mut(const_shape![1, BR, 128]) };
-                op.store(y16.reshape(const_shape![1, BR, 128]), [h - NQ, tb, 0i32]);
+                let x3: Tile<f32, { [BR, 2, 64] }> = x.reshape(const_shape![BR, 2, 64]);
+                let z: Tile<i32, { [] }> = scalar_to_tile(0i32);
+                let x1: Tile<f32, { [BR, 1, 64] }> = extract(x3, [z, scalar_to_tile(0i32), z]);
+                let x2: Tile<f32, { [BR, 1, 64] }> = extract(x3, [z, scalar_to_tile(1i32), z]);
+                let c: Tile<f32, { [BR, 64] }> = cos.partition(const_shape![BR, 64]).load([tb, 0i32]);
+                let sn: Tile<f32, { [BR, 64] }> = sin.partition(const_shape![BR, 64]).load([tb, 0i32]);
+                let c3: Tile<f32, { [BR, 1, 64] }> = c.reshape(const_shape![BR, 1, 64]);
+                let s3: Tile<f32, { [BR, 1, 64] }> = sn.reshape(const_shape![BR, 1, 64]);
+                // x·cos + rotate_half(x)·sin, rotate_half = cat(−x2, x1).
+                let y1: Tile<f32, { [BR, 1, 64] }> = x1 * c3 - x2 * s3;
+                let y2: Tile<f32, { [BR, 1, 64] }> = x2 * c3 + x1 * s3;
+                let y: Tile<f32, { [BR, 2, 64] }> = cat(y1, y2, 1i32);
+                let y2d: Tile<f32, { [BR, 128] }> = y.reshape(const_shape![BR, 128]);
+                if h < NQ {
+                    let sc: Tile<f32, { [BR] }> = qs.partition(const_shape![BR]).load([tb]);
+                    let sc1: Tile<f32, { [BR, 1] }> = sc.reshape(const_shape![BR, 1]);
+                    let sc2: Tile<f32, { [BR, 128] }> = sc1.broadcast(const_shape![BR, 128]);
+                    let yq: Tile<f32, { [BR, 128] }> = y2d * sc2;
+                    let y16: Tile<f16, { [BR, 128] }> = convert_tile(yq);
+                    let mut op = unsafe { q.partition_full_mut(const_shape![BR, 1, 128]) };
+                    op.store(y16.reshape(const_shape![BR, 1, 128]), [tb, h, 0i32]);
+                } else {
+                    let y16: Tile<f16, { [BR, 128] }> = convert_tile(y2d);
+                    let y16: Tile<f16, { [BR, 128] }> = select(valid, y16, zero16);
+                    let mut op = unsafe { k.partition_full_mut(const_shape![1, BR, 128]) };
+                    op.store(y16.reshape(const_shape![1, BR, 128]), [h - NQ, tb, 0i32]);
+                }
             }
         }
     }
@@ -254,11 +274,39 @@ pub fn launch_qkv_rope_pack(
     nq: usize,
     nkv: usize,
 ) -> Result<()> {
+    launch_qkv_rope_pack_lim(ctx, q, k, v, qkv, cos, sin, qs, rows, nq, nkv, None, 0)
+}
+
+/// [`launch_qkv_rope_pack`] over fixed-capacity views with the device read
+/// length `d_t` (`None` = no bound) for a chunk starting at read row `row0`;
+/// the grid covers `rows` rows (cover up to the read length rounded up to 64
+/// so the K / V tail rows are zeroed, see the kernel doc).
+#[allow(clippy::too_many_arguments)]
+pub fn launch_qkv_rope_pack_lim(
+    ctx: &ExecutionContext,
+    q: &Tensor<cutile::core::f16>,
+    k: &Tensor<cutile::core::f16>,
+    v: &Tensor<cutile::core::f16>,
+    qkv: &Tensor<f32>,
+    cos: &Tensor<f32>,
+    sin: &Tensor<f32>,
+    qs: &Tensor<f32>,
+    rows: usize,
+    nq: usize,
+    nkv: usize,
+    d_t: Option<&Tensor<i32>>,
+    row0: usize,
+) -> Result<()> {
     ensure!(rows > 0, "qkv_rope_pack: empty chunk");
     ensure!(qkv.shape()[1] as usize == (nq + 2 * nkv) * HEAD_DIM, "qkv_rope_pack: qkv width {:?}", qkv.shape());
     let br = super::tuned::rope_br(rows);
+    ensure!(rows <= qkv.shape()[0] as usize, "qkv_rope_pack: grid of {rows} rows over {:?}", qkv.shape());
+    let dt = match d_t {
+        Some(t) => crate::dense_fp4::borrow_d_t(t),
+        None => crate::dense_fp4::unbounded_d_t(ctx, qkv)?,
+    };
     unsafe {
-        qkv_rope_pack(q, k, v, qkv, cos, sin, qs, 0i32)
+        qkv_rope_pack(q, k, v, qkv, cos, sin, qs, 0i32, &dt, row0 as i32)
             .generics(vec![br.to_string(), nq.to_string(), nkv.to_string()])
             .grid((rows.div_ceil(br) as u32, (nq + 2 * nkv) as u32, 1))
             .execute(ctx)
