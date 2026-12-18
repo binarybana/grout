@@ -484,6 +484,55 @@ pub const WIDE_GM: usize = 16;
 /// See [`WIDE_GM`].
 pub const WIDE_N_TILES: usize = 128;
 
+/// Small-`M` NVFP4 GEMM tiles, most preferred first (PLAN_SHORT_READ_LATENCY
+/// G1; see [`gemm_tiles`]).
+pub const NVFP4_SMALL: [Tiles; 2] =
+    [Tiles { bm: 64, bn: 64, bk: 128, lat: 2, gm: 0 }, Tiles { bm: 64, bn: 128, bk: 128, lat: 3, gm: 0 }];
+/// Small-`M` FP8 GEMM tiles (lat 4 throughout: lat 2 is 1.5-1.7x slower on FP8).
+pub const FP8_SMALL: [Tiles; 2] =
+    [Tiles { bm: 64, bn: 64, bk: 64, lat: 4, gm: 0 }, Tiles { bm: 64, bn: 128, bk: 64, lat: 4, gm: 0 }];
+
+/// Streaming multiprocessors of device 0 (170 on the RTX 5090).
+fn sm_count() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        cutile::cuda_core::Context::new(0).ok().and_then(|c| c.multiprocessor_count().ok()).map_or(170, |n| n as usize)
+    })
+}
+
+/// `GROUT_DENSE_FP4_SMALL=0` turns the small-`M` tiles off (A/B switch).
+fn small_enabled() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("GROUT_DENSE_FP4_SMALL").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Tiles [`gemm_nvfp4`] (`fp4`) / [`gemm_fp8`] use for an `[m, n]` output
+/// with `k` reduction.
+///
+/// When the default 128x128 tile launches at most one wave of CTAs (one per
+/// SM), each CTA's K loop is the whole latency and most SMs idle: o / down
+/// (N = 4096) launch 32 CTAs at M = 128 and 64 at M = 256 on 170 SMs. Then
+/// the first small tile that still fits in one wave is used: 64x64 (o / down
+/// to M = 128 rows, 128 CTAs), else 64x128 (o / down to M = 320, qkv
+/// N = 6144 to M = 192). Engine (nsys, per forward, 2026-12-17): NVFP4 down
+/// 2648 -> 1039 us at T = 128, 2513 -> 1516 at 256; o FP8 722 -> 339 at
+/// 128. Past one wave the 64-row tiles lost (two waves of small tiles vs
+/// one of 128x128: o / down at T = 384 / 512 +13-30%, qkv at T = 256 +25%),
+/// and so did 64x64 vs 64x128 when 64x64 needs two waves.
+///
+/// A small tile only re-tiles the output: each element is the same K-tile
+/// chain of MMAs, so the result is bit-identical to 128x128
+/// (`tests/nemo_fp4_gemm.rs::small_m_tiles_bit_identical`).
+pub fn gemm_tiles(fp4: bool, m: usize, n: usize, k: usize) -> Tiles {
+    let (def, small) = if fp4 { (NVFP4_TILES, &NVFP4_SMALL) } else { (FP8_TILES, &FP8_SMALL) };
+    let ctas = |t: &Tiles| (n / t.bn) * m.div_ceil(t.bm);
+    let sms = sm_count();
+    if !small_enabled() || n % def.bn != 0 || ctas(&def) > sms {
+        return def;
+    }
+    small.iter().find(|t| n % t.bn == 0 && k % t.bk == 0 && ctas(t) <= sms).copied().unwrap_or(def)
+}
+
 /// The CTA order group for an `n`-wide GEMM with tiles `t`.
 fn group_m(t: &Tiles, n: usize) -> usize {
     match t.gm {
@@ -719,7 +768,8 @@ pub fn gemm_nvfp4(
     alpha: f32,
     accumulate: bool,
 ) -> Result<()> {
-    gemm_nvfp4_tiles(ctx, out, a_codes, a_scales, w, alpha, accumulate, NVFP4_TILES)
+    let m = out.shape().first().map_or(0, |&d| d as usize);
+    gemm_nvfp4_tiles(ctx, out, a_codes, a_scales, w, alpha, accumulate, gemm_tiles(true, m, w.n, w.k))
 }
 
 /// [`gemm_nvfp4`] with explicit tiles (benchmarks).
@@ -767,7 +817,8 @@ pub fn gemm_nvfp4_tiles(
 /// `out[M, N] (+)= alpha * a · wᵀ` with e4m3 activation codes `a [M, K]`.
 /// `alpha = input_scale * weight_scale` for checkpoint scales.
 pub fn gemm_fp8(ctx: &ExecutionContext, out: &Tensor<f32>, a: &Tensor<f8e4m3fn>, w: &Fp8Weight, alpha: f32, accumulate: bool) -> Result<()> {
-    gemm_fp8_tiles(ctx, out, a, w, alpha, accumulate, FP8_TILES)
+    let m = out.shape().first().map_or(0, |&d| d as usize);
+    gemm_fp8_tiles(ctx, out, a, w, alpha, accumulate, gemm_tiles(false, m, w.n, w.k))
 }
 
 /// [`gemm_fp8`] with explicit tiles (benchmarks).

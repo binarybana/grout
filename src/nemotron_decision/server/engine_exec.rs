@@ -35,7 +35,11 @@ pub struct EngineExecConfig {
 /// reads add the masked attention and row gathers; measured 2026-12-17 (RTX 5090, warm disk cache), only the odd,
 /// 2, 4, 8 and 16 classes compile new variants (~0.4-0.5 s each, first packed request 390-470 ms -> 25 ms; the 32 /
 /// 64+ classes and longer lengths cost nothing extra), so those five are prewarmed (+~2 s startup).
-const PREWARM_ACCURACY: [usize; 10] = [127, 130, 132, 136, 144, 160, 192, 256, 1024, 4096];
+/// `dense_fp4` picks GEMM / quantizer tiles by row count (short-read G1/G2: 64-row GEMM tiles up to 128 / 320 rows,
+/// quantizer tiles switch at 256 / 512 rows), so the odd, 2, 4 and 8 classes are also prewarmed at 120..129 and above
+/// 512 (513..520): without them the first read in each range compiled 1-6 kernels (+~3 s prewarm). Shorter prompts
+/// (107..119 tokens, below this template's minimal prewarm prompt) still compile 1-2 small-tile variants once.
+const PREWARM_ACCURACY: [usize; 18] = [120, 122, 124, 127, 129, 130, 132, 136, 144, 160, 192, 256, 513, 514, 516, 520, 1024, 4096];
 const PREWARM_PACKED: [usize; 5] = [127, 130, 132, 136, 144];
 /// Offsets from the FP8-attention threshold (`--attn auto`, or 0 with `--attn fp8`) of the default FP8 prewarm
 /// reads: the odd, 2, 4, 8, 16 and 64+ classes of the FP8 attention kernels and of the long-read chunk shapes,

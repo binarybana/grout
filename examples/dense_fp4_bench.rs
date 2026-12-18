@@ -177,6 +177,9 @@ fn time(s: &Arc<Stream>, iters: usize, mut f: impl FnMut() -> Result<()>) -> Res
     Ok(v[v.len() / 2])
 }
 
+/// `--tiles` / `--fp8-tiles` default: the dispatched tiles ([`dense_fp4::gemm_tiles`]).
+const AUTO: Tiles = Tiles { bm: 0, bn: 0, bk: 0, lat: 0, gm: 0 };
+
 fn parse_list(s: &str) -> Vec<usize> {
     s.split(',').filter(|x| !x.is_empty()).map(|x| x.trim().parse().unwrap()).collect()
 }
@@ -195,7 +198,7 @@ fn main() -> Result<()> {
                 Tiles { bm: v[0], bn: v[1], bk: v[2], lat: v[3], gm: v.get(4).copied().unwrap_or(0) }
             })
             .collect(),
-        None => vec![dense_fp4::NVFP4_TILES],
+        None => vec![AUTO],
     };
     let fp8_tiles: Vec<Tiles> = match get("--fp8-tiles") {
         Some(t) => t
@@ -205,7 +208,7 @@ fn main() -> Result<()> {
                 Tiles { bm: v[0], bn: v[1], bk: v[2], lat: v[3], gm: v.get(4).copied().unwrap_or(0) }
             })
             .collect(),
-        None => vec![dense_fp4::FP8_TILES],
+        None => vec![AUTO],
     };
     let skip_fp8 = args.iter().any(|a| a == "--no-fp8");
     let qtiles: Vec<(usize, usize)> = get("--qtiles")
@@ -270,14 +273,18 @@ fn main() -> Result<()> {
                 let r4 = time(&s, iters, || {
                     for &(_, rows) in &chunks {
                         let o = view(&s, &*out, 0, rows, n);
-                        dense_fp4::gemm_nvfp4_tiles(&ctx, &o, &as_t(&s, &a4b, rows, k / 2), &as_t(&s, &a4s, rows, k / 16), &w4, 1.0, false, t)?;
+                        if t == AUTO {
+                            dense_fp4::gemm_nvfp4(&ctx, &o, &as_t(&s, &a4b, rows, k / 2), &as_t(&s, &a4s, rows, k / 16), &w4, 1.0, false)?;
+                        } else {
+                            dense_fp4::gemm_nvfp4_tiles(&ctx, &o, &as_t(&s, &a4b, rows, k / 2), &as_t(&s, &a4s, rows, k / 16), &w4, 1.0, false, t)?;
+                        }
                     }
                     Ok(())
                 });
                 match r4 {
                     Ok(t4) => {
                         if tiles.len() > 1 {
-                            println!("  nvfp4 {name} m {m} tiles {:?}: {:.1} TF/s", t, flops / t4 / 1e12);
+                            println!("  nvfp4 {name} m {m} tiles {:?}: {:.1} TF/s ({:.1} us)", t, flops / t4 / 1e12, t4 * 1e6);
                         }
                         if t4 < best4.0 {
                             best4 = (t4, t);
@@ -299,14 +306,18 @@ fn main() -> Result<()> {
                     let r8 = time(&s, iters, || {
                         for &(_, rows) in &chunks {
                             let o = view(&s, &*out, 0, rows, n);
-                            dense_fp4::gemm_fp8_tiles(&ctx, &o, &as_t(&s, &a8b, rows, k), &w8, 1.0, false, t)?;
+                            if t == AUTO {
+                                dense_fp4::gemm_fp8(&ctx, &o, &as_t(&s, &a8b, rows, k), &w8, 1.0, false)?;
+                            } else {
+                                dense_fp4::gemm_fp8_tiles(&ctx, &o, &as_t(&s, &a8b, rows, k), &w8, 1.0, false, t)?;
+                            }
                         }
                         Ok(())
                     });
                     match r8 {
                         Ok(v) => {
                             if fp8_tiles.len() > 1 {
-                                println!("  fp8 {name} m {m} tiles {:?}: {:.1} TF/s", t, flops / v / 1e12);
+                                println!("  fp8 {name} m {m} tiles {:?}: {:.1} TF/s ({:.1} us)", t, flops / v / 1e12, v * 1e6);
                             }
                             t8 = t8.min(v);
                         }
@@ -319,7 +330,10 @@ fn main() -> Result<()> {
             println!(
                 "{name:8} {m:6} | {:7.1}          | {:?} {:6.1} {:5.2}x  | {:7.1} ({:5.0})  | {:6.1} {:5.2}x  | {:7.1}",
                 tfs(t_cub),
-                (best4.1.bm, best4.1.bn, best4.1.bk, best4.1.lat),
+                {
+                    let t = if best4.1 == AUTO { dense_fp4::gemm_tiles(true, c.min(m), n, k) } else { best4.1 };
+                    (t.bm, t.bn, t.bk, t.lat)
+                },
                 tfs(best4.0),
                 t_cub / best4.0,
                 t_q4 * 1e6,

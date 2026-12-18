@@ -714,6 +714,81 @@ fn acc_epilogue_stress() -> Result<()> {
     Ok(())
 }
 
+/// G1 (PLAN_SHORT_READ_LATENCY): the small-`M` GEMM tiles only re-tile the
+/// output (each element is the same chain of K-tile MMAs), so every small
+/// tile and the dispatched choice ([`dense_fp4::gemm_tiles`]) must give
+/// exactly the bits of the default 128x128 tile, with the store and the
+/// accumulate (beta = 1) epilogue, at aligned and odd `M` and at the engine's
+/// narrow shapes (o / down / qkv / a 1024-row part).
+#[test]
+fn small_m_tiles_bit_identical() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let mut r = Rng(0x5a11_0f_7e57);
+    let ms = [1usize, 37, 128, 140, 200, 256, 512, 1024];
+    let mmax = *ms.iter().max().unwrap();
+    let mut checked = 0;
+    for (n, k) in [(4096usize, 4096usize), (6144, 4096), (4096, 14336), (1024, 4096)] {
+        let (wp, wsc) = rand_nvfp4(&mut r, n, k);
+        let wn = up_nvfp4(&s, &wp, &wsc, n, k)?;
+        let w4 = wn.weight(&s, n, k);
+        let (xp, xsc) = rand_nvfp4(&mut r, mmax, k);
+        let w8b = up(&s, (0..n * k).map(|_| (r.next() as u8) & 0x77).collect::<Vec<u8>>(), &[n * k])?;
+        let w8 = Fp8Weight { codes: as_t(&s, &w8b, n, k), n, k };
+        let x8b = up(&s, (0..mmax * k).map(|_| (r.next() as u8) & 0x77).collect::<Vec<u8>>(), &[mmax * k])?;
+        let prev: Vec<f32> = (0..mmax * n).map(|_| r.unit() * 50.0).collect();
+        for &m in &ms {
+            let xn = up_nvfp4(&s, &xp[..m * k / 2], &xsc[..m * k / 16], m, k)?;
+            let x8 = as_t::<f8e4m3fn>(&s, &x8b, m, k);
+            for fp4 in [true, false] {
+                let def = if fp4 { dense_fp4::NVFP4_TILES } else { dense_fp4::FP8_TILES };
+                let bk = def.bk;
+                let lats: &[usize] = if fp4 { &[2, 3] } else { &[4] };
+                let mut cands: Vec<Option<dense_fp4::Tiles>> = vec![None]; // None = dispatched (gemm_nvfp4 / gemm_fp8)
+                for (bm, bn) in [(64usize, 64usize), (64, 128), (128, 64)] {
+                    for &lat in lats {
+                        cands.push(Some(dense_fp4::Tiles { bm, bn, bk, lat, gm: 0 }));
+                    }
+                }
+                for acc in [false, true] {
+                    let run = |t: Option<dense_fp4::Tiles>| -> Result<Vec<f32>> {
+                        let init = if acc { prev[..m * n].to_vec() } else { vec![f32::NAN; m * n] };
+                        let od = up(&s, init, &[m, n])?;
+                        match (fp4, t) {
+                            (true, None) => dense_fp4::gemm_nvfp4(&ctx, &od, &xn.codes, &xn.scales, &w4, 0.0625, acc)?,
+                            (true, Some(t)) => dense_fp4::gemm_nvfp4_tiles(&ctx, &od, &xn.codes, &xn.scales, &w4, 0.0625, acc, t)?,
+                            (false, None) => dense_fp4::gemm_fp8(&ctx, &od, &x8, &w8, 0.25, acc)?,
+                            (false, Some(t)) => dense_fp4::gemm_fp8_tiles(&ctx, &od, &x8, &w8, 0.25, acc, t)?,
+                        }
+                        host(&s, &od)
+                    };
+                    let want = run(Some(def))?;
+                    assert!(want.iter().all(|v| v.is_finite()), "{n}x{k} m {m}: non-finite reference");
+                    for &t in &cands {
+                        let got = run(t)?;
+                        let bad = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                        assert_eq!(
+                            bad,
+                            0,
+                            "{} {n}x{k} m {m} acc {acc} tiles {:?} (dispatched {:?}): {bad} elements differ from 128x128",
+                            if fp4 { "nvfp4" } else { "fp8" },
+                            t,
+                            dense_fp4::gemm_tiles(fp4, m, n, k)
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    // The dispatch really switches at short reads (else this test proves nothing).
+    assert_ne!(dense_fp4::gemm_tiles(true, 128, 4096, 14336), dense_fp4::NVFP4_TILES);
+    assert_ne!(dense_fp4::gemm_tiles(false, 128, 4096, 4096), dense_fp4::FP8_TILES);
+    assert_eq!(dense_fp4::gemm_tiles(true, 8192, 4096, 14336), dense_fp4::NVFP4_TILES);
+    eprintln!("small-M tiles: {checked} GEMMs bit-identical to 128x128");
+    Ok(())
+}
+
 // ---- Gate 4 at model level (native engine vs the emulated P0 oracle) ----------
 
 mod gate4 {
