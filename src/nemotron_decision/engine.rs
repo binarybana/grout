@@ -1095,6 +1095,13 @@ impl Engine {
             unsafe { cutile::cuda_core::memset_d8_async(dptr(&a.q) + off as u64, 0, (tp - t) * d.q_width() * 2, s) }
                 .map_err(|e| anyhow!("memset: {e:?}"))?;
         }
+        // Packed forwards: the block-masked attention reads K/V capacity views (one JIT variant for every length);
+        // their rows past `t` must be finite (see `fmha_masked::zero_kv_tails`).
+        if packed.is_some() {
+            for b in [&a.k, &a.v] {
+                super::fmha_masked::zero_kv_tails(b, d.nkv, t, kv_head_stride(a, d, t), s)?;
+            }
+        }
         let mut dump = dump_rows.map(|r| ForwardDump { rows: r.to_vec(), ..Default::default() });
         if let Some(r) = regime
             && self.forward_graph(r, t, readout_rows, cancel, &mut st, t0)?
@@ -1686,7 +1693,10 @@ impl Engine {
             (rows, chunk.min(geo.cap - c0).max(rows))
         };
         let lim = |rows: usize, vr: usize| crate::dense_fp4::RowLimit { d_t: &a.d_t, m: rows, grid_m: if geo.grid_cap { vr } else { rows } };
-        let kh = geo.kv_rows();
+        // K / V head stride (rows): the capacity on the native f16 path; on the FP8 / packed paths `t` rounded up to
+        // the attention tile when the arena has room, so their capacity views are disjoint (`kv_head_stride`).
+        let kh = if geo.attn_cap { geo.kv_rows() } else { kv_head_stride(a, d, t) / HEAD_DIM };
+        let kv_hs = kh * HEAD_DIM;
 
         // ---- QKV + rope pack, chunked.
         for c0 in (0..t).step_by(c.qkv) {
@@ -1701,10 +1711,12 @@ impl Engine {
                 self.rms(ctx, &xn, &xr, w.attn_norm, lm.grid_m)?;
                 self.linear(ctx, &w.qkv, &xn, vr, dptr(&qkv), qkvn, false, &a.xq, Some(lm))?;
             }
-            // Rope views: fixed capacity on the f16 path (K / V head stride
-            // `kh` = cap), exact rows for FP8 / packed attention (whose K / V
-            // are contiguous `[Hkv, T, 128]`).
-            let rr = if geo.attn_cap { vr } else { rows };
+            // Rope views: capacity rows on every path (fixed capacity on the
+            // f16 path, K / V head stride `kh` = cap; `t` rounded up to
+            // CAP_ALIGN for FP8 / packed attention, head stride `kh` >= that),
+            // so the rope pack's JIT key does not follow the read length (the
+            // device length bounds the work; `vr` = `rows` on the exact path).
+            let rr = vr;
             let qkv = unsafe { view(&a.f32s, 0, &[rr, qkvn]) };
             let qv = unsafe { view(&a.q, c0 * qw, &[rr, d.nq, HEAD_DIM]) };
             let kst = [kh * HEAD_DIM, HEAD_DIM, 1];
@@ -1733,19 +1745,22 @@ impl Engine {
 
         // ---- Attention (non-causal; block-masked for packed forwards, P5).
         let span_len = packed.map_or(t, |p| p.max_read_len);
+        // The FP8 and block-masked kernels take capacity views (rows rounded
+        // up to `fmha_masked::CAP_ALIGN`, length as an f32 scalar): one JIT
+        // variant for every read / batch length.
         if self.cfg.attn.fp8_for(span_len) {
             // FP8 attention (review 2.7.3): Q/K/V to e4m3 once per layer
             // (block-masked kernel for packed forwards).
-            let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
-            let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
-            let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };
+            let q = unsafe { view(&a.q, 0, &[tp, d.nq, HEAD_DIM]) };
+            let k = unsafe { super::fmha_masked::kv_cap_view(&a.k, d.nkv, t, kv_hs) };
+            let v = unsafe { super::fmha_masked::kv_cap_view(&a.v, d.nkv, t, kv_hs) };
             let sz = fmha_fp8::qkv8_bytes(t, d.nq, d.nkv);
+            let sh = fmha_fp8::qkv8_shapes(t, d.nq, d.nkv);
             let off = |i: usize| dptr(&a.kv8) + sz[..i].iter().sum::<usize>() as u64;
-            let ds = fmha_fp8::DS;
-            let (q8, qs) = unsafe { (raw_as(&a.xq, off(0), &[t, d.nq, HEAD_DIM]), raw_as(&a.xq, off(1), &[t, d.nq, ds])) };
-            let (k8, ks) = unsafe { (raw_as(&a.xq, off(2), &[d.nkv, t, HEAD_DIM]), raw_as(&a.xq, off(3), &[d.nkv, t, ds])) };
-            let (v8, vs) = unsafe { (raw_as(&a.xq, off(4), &[d.nkv, t, HEAD_DIM]), raw_as(&a.xq, off(5), &[d.nkv, t.div_ceil(32), HEAD_DIM])) };
-            let ops = Qkv8 { q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: &self.hadamard, rotate: self.attn_rotate };
+            let (q8, qs) = unsafe { (raw_as(&a.xq, off(0), &sh[0]), raw_as(&a.xq, off(1), &sh[1])) };
+            let (k8, ks) = unsafe { (raw_as(&a.xq, off(2), &sh[2]), raw_as(&a.xq, off(3), &sh[3])) };
+            let (v8, vs) = unsafe { (raw_as(&a.xq, off(4), &sh[4]), raw_as(&a.xq, off(5), &sh[5])) };
+            let ops = Qkv8 { t, q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: &self.hadamard, rotate: self.attn_rotate };
             fmha_fp8::launch_quant(ctx, &ops, &q, &k, &v, d.nq, d.nkv)?;
             let att = unsafe { view(&a.att, 0, &[tp, d.nq, HEAD_DIM]) };
             match packed {
@@ -1754,9 +1769,9 @@ impl Engine {
             }
             .with_context(|| format!("layer {l}"))?;
         } else if let Some(p) = packed {
-            let q = unsafe { view(&a.q, 0, &[t, d.nq, HEAD_DIM]) };
-            let k = unsafe { view(&a.k, 0, &[d.nkv, t, HEAD_DIM]) };
-            let v = unsafe { view(&a.v, 0, &[d.nkv, t, HEAD_DIM]) };
+            let q = unsafe { view(&a.q, 0, &[tp, d.nq, HEAD_DIM]) };
+            let k = unsafe { super::fmha_masked::kv_cap_view(&a.k, d.nkv, t, kv_hs) };
+            let v = unsafe { super::fmha_masked::kv_cap_view(&a.v, d.nkv, t, kv_hs) };
             let att = unsafe { view(&a.att, 0, &[tp, d.nq, HEAD_DIM]) };
             super::fmha_masked::launch_fmha_block_masked(ctx, &att, &q, &k, &v, &p.mask, d.nq, d.nkv, self.qk_scale)?;
         } else {
@@ -1920,6 +1935,15 @@ fn one_input_quant(lin: &LinearRef) -> bool {
 /// Byte offset of the NVFP4 activation block scales `[rows, k/16]` in the
 /// native activation scratch (after the codes `[rows, k/2]`), 256-byte
 /// aligned whatever `rows` and `k` are.
+/// Head stride (elements) of the arena K/V (`[Hkv, T, 128]` per layer, written by the rope pack): `T` rounded up to
+/// the attention tile when the arena has room, so the long / packed attention kernels get disjoint capacity views of
+/// one JIT variant for every length (`fmha_masked::kv_cap_view`); else `T` (a read at an unaligned capacity). The
+/// stride's divisibility hint is 16 either way, so the rope pack and dense attention keys do not change.
+fn kv_head_stride(a: &Arena, d: Dims, t: usize) -> usize {
+    let tp = t.next_multiple_of(FMHA_BM);
+    (if d.nkv * tp * HEAD_DIM <= a.sizes.kv { tp } else { t }) * HEAD_DIM
+}
+
 pub(crate) fn native_scale_off(rows: usize, k: usize) -> usize {
     (rows * k / 2).next_multiple_of(256)
 }

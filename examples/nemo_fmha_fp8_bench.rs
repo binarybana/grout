@@ -134,7 +134,7 @@ fn main() -> Result<()> {
         let ks: Tensor<f8e8m0fnu> = as_t(&bufs[3], &[NKV, l, fmha_fp8::DS]);
         let v8: Tensor<f8e4m3fn> = as_t(&bufs[4], &[NKV, l, D]);
         let vs: Tensor<f8e8m0fnu> = as_t(&bufs[5], &[NKV, l.div_ceil(32), D]);
-        let kv = Qkv8 { q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: &had, rotate };
+        let kv = Qkv8 { t: l, q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: &had, rotate };
         let flops = 4.0 * (l as f64).powi(2) * D as f64 * NH as f64;
         let mut outs: Vec<(String, Vec<f16>)> = Vec::new();
         for kern in kernels.split(',') {

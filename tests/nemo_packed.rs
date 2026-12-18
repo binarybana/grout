@@ -12,7 +12,7 @@ use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cutile::cuda_core::Context;
 use cutile::tensor::{Reshape, Tensor};
-use grout::nemotron_decision::fmha_masked::{DeviceMask, MaskPlan, TILE, launch_fmha_block_masked};
+use grout::nemotron_decision::fmha_masked::{CAP_ALIGN, DeviceMask, MaskPlan, TILE, kv_cap_view, launch_fmha_block_masked, zero_kv_tails};
 use grout::nemotron_decision::prompt::{Layout, MaskLayout};
 use std::sync::Arc;
 
@@ -166,6 +166,42 @@ fn gpu_case(ctx: &ExecutionContext, name: &str, reads: &[(usize, Option<&MaskLay
     launch_fmha_block_masked(ctx, &out, &q, &k, &v, &dm, NQ, NKV, scale)?;
     ctx.get_cuda_stream().synchronize()?;
     let got: Vec<f16> = api::copy_device_to_host_vec(&Arc::new(out)).sync_on(ctx.get_cuda_stream())?;
+    // The engine's capacity views (rows rounded up to `CAP_ALIGN`, one JIT
+    // variant for every length): bit-identical rows < t, with NaN in every
+    // K/V row past t (stale arena data; head stride t, as the engine's
+    // contiguous K/V, t + 37 and t rounded up as the engine's layout, with NaN
+    // gaps) cleared by `zero_kv_tails`.
+    for gap in [0usize, 37, plan.t_pad - t] {
+        let tp = plan.t_pad;
+        let mut qc = qh.clone();
+        qc.resize(tp * NQ * D, f16::from_f32(0.0));
+        let qc = upload(ctx, qc, &[tp, NQ, D])?;
+        let hs = (t + gap) * D;
+        let lay = |x: &[f16]| -> Vec<f16> {
+            let mut o = vec![f16::NAN; NKV * hs + tp * D];
+            for h in 0..NKV {
+                o[h * hs..h * hs + t * D].copy_from_slice(&x[h * t * D..(h + 1) * t * D]);
+            }
+            o
+        };
+        let (kb, vb) = (lay(&kh), lay(&vh));
+        let (kn, vn) = (kb.len(), vb.len());
+        let (kb, vb) = (upload(ctx, kb, &[kn])?, upload(ctx, vb, &[vn])?);
+        // As the engine, once per packed forward: stale (here NaN) rows of the views past t -> 0.
+        for b in [&kb, &vb] {
+            zero_kv_tails(b, NKV, t, hs, ctx.get_cuda_stream())?;
+        }
+        let kc = unsafe { kv_cap_view(&kb, NKV, t, hs) };
+        let vc = unsafe { kv_cap_view(&vb, NKV, t, hs) };
+        assert!(kc.shape()[1] as usize >= t.next_multiple_of(CAP_ALIGN) && kc.shape()[1] as usize % CAP_ALIGN == 0);
+        let out2 = upload(ctx, vec![f16::NAN; tp * NQ * D], &[tp, NQ, D])?;
+        launch_fmha_block_masked(ctx, &out2, &qc, &kc, &vc, &dm, NQ, NKV, scale)?;
+        ctx.get_cuda_stream().synchronize()?;
+        let got2: Vec<f16> = api::copy_device_to_host_vec(&Arc::new(out2)).sync_on(ctx.get_cuda_stream())?;
+        let n = t * NQ * D;
+        let diff = (0..n).filter(|&i| got[i].to_bits() != got2[i].to_bits()).count();
+        assert_eq!(diff, 0, "{name} gap {gap}: capacity views differ from exact views in {diff} of {n} values");
+    }
 
     let (mut emax, mut e2, mut r2) = (0f64, 0f64, 0f64);
     for i in 0..t {

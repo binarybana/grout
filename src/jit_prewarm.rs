@@ -11,7 +11,8 @@
 //! manifest. [`start`] reads it at the next startup and compiles every entry
 //! through the public `compile_from_context` on a thread pool, in the
 //! background, while the weights load. `InklingEngine::load` and
-//! `Qwen4Engine::load` call [`start`] with their [`Model`] (once per
+//! `Qwen4Engine::load` (and `grout-decision`'s `EngineExecutor::load`) call
+//! [`start`] with their [`Model`] (once per
 //! process; later calls are no-ops), and the engine records when it is
 //! dropped ([`RecordOnDrop`]); `grout-server` also records right after its
 //! warmup and after any request that compiled something. Each entry is rebuilt
@@ -67,7 +68,7 @@ use std::time::Instant;
 /// so each kernel module needs its own unique name — e.g. the vision encoder's
 /// module must not share a name with the root `kernels` module or the manifest
 /// entries for one would record/prewarm against the other.
-fn modules() -> [(&'static str, ModuleAstFn, &'static str); 18] {
+fn modules() -> [(&'static str, ModuleAstFn, &'static str); 27] {
     use crate::inkling::dspark_kernels::dspark_kernels as dk;
     use crate::inkling::kernels::inkling_kernels as ik;
     use crate::inkling::vision_kernels::vision_kernels as vk;
@@ -85,6 +86,15 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 18] {
     use crate::qwen4::qsa::idx::qwen4_qsa_idx_kernels as q4x;
     use crate::qwen4::sample::qwen4_sample_kernels as q4s;
     use crate::qwen4::vision_encoder::qwen4_vision_kernels as q4v;
+    use crate::dense_fp4::dense_fp4_kernels as df;
+    use crate::nemotron_decision::dequant::nemo_dequant_kernels as nd;
+    use crate::nemotron_decision::engine::nemo_engine_kernels as ne;
+    use crate::nemotron_decision::fmha_f16::nemo_fmha_f16_kernels as nf;
+    use crate::nemotron_decision::fmha_fp8::nemo_fmha_fp8_kernels as n8;
+    use crate::nemotron_decision::fmha_masked::nemo_fmha_masked_kernels as nm;
+    use crate::nemotron_decision::packed::nemo_packed_kernels as np;
+    use crate::nemotron_decision::quant_emu::nemo_quant_emu_kernels as nq;
+    use crate::nemotron_decision::rope::nemo_rope_kernels as nr;
     use cutile::kernels::creation as ck;
     [
         ("inkling_kernels", ik::__module_ast_self, ik::_SOURCE_HASH),
@@ -105,6 +115,15 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 18] {
         ("qwen4_sample_kernels", q4s::__module_ast_self, q4s::_SOURCE_HASH),
         ("qwen4_mtp_kernels", q4t::__module_ast_self, q4t::_SOURCE_HASH),
         ("qwen4_vision_kernels", q4v::__module_ast_self, q4v::_SOURCE_HASH),
+        ("dense_fp4_kernels", df::__module_ast_self, df::_SOURCE_HASH),
+        ("nemo_engine_kernels", ne::__module_ast_self, ne::_SOURCE_HASH),
+        ("nemo_rope_kernels", nr::__module_ast_self, nr::_SOURCE_HASH),
+        ("nemo_fmha_f16_kernels", nf::__module_ast_self, nf::_SOURCE_HASH),
+        ("nemo_fmha_masked_kernels", nm::__module_ast_self, nm::_SOURCE_HASH),
+        ("nemo_fmha_fp8_kernels", n8::__module_ast_self, n8::_SOURCE_HASH),
+        ("nemo_packed_kernels", np::__module_ast_self, np::_SOURCE_HASH),
+        ("nemo_dequant_kernels", nd::__module_ast_self, nd::_SOURCE_HASH),
+        ("nemo_quant_emu_kernels", nq::__module_ast_self, nq::_SOURCE_HASH),
     ]
 }
 
@@ -113,6 +132,8 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 18] {
 pub enum Model {
     Inkling,
     Qwen4,
+    /// Nemotron-Decision (`grout-decision`; `dense_fp4` + `nemo_*` modules).
+    NemotronDecision,
 }
 
 impl Model {
@@ -120,6 +141,7 @@ impl Model {
         match self {
             Model::Inkling => "inkling",
             Model::Qwen4 => "qwen4",
+            Model::NemotronDecision => "nemotron_decision",
         }
     }
 }
@@ -348,6 +370,8 @@ fn fallback(model: Model) -> Option<Manifest> {
             m.warmed.clear();
             Some(m)
         }
+        // No seed: the first start compiles serially and records.
+        Model::NemotronDecision => None,
     }
 }
 
@@ -704,6 +728,9 @@ mod tests {
             mods.iter().any(|m| m.0 == "vision_kernels"),
             "vision_kernels must be registered in the prewarm table"
         );
+        for m in ["dense_fp4_kernels", "nemo_engine_kernels", "nemo_rope_kernels", "nemo_fmha_f16_kernels", "nemo_fmha_masked_kernels", "nemo_fmha_fp8_kernels", "nemo_packed_kernels"] {
+            assert!(mods.iter().any(|x| x.0 == m), "{m} must be registered in the prewarm table");
+        }
     }
 
     /// The Qwen4 seed parses and names only registered modules. Entries of a
@@ -748,7 +775,9 @@ mod tests {
             return;
         }
         let (i, q) = (manifest_path(Model::Inkling).unwrap(), manifest_path(Model::Qwen4).unwrap());
+        let n = manifest_path(Model::NemotronDecision).unwrap();
         assert_ne!(i, q);
+        assert!(n != i && n != q && n.to_string_lossy().ends_with("-nemotron_decision.json"), "{}", n.display());
         assert!(q.to_string_lossy().ends_with("-qwen4.json"), "{}", q.display());
     }
 }

@@ -1338,3 +1338,81 @@ Engine ABBA vs a yrsppspq build (median ms, A B B A, all arms complete):
     binary.
   - Fix: drain the reaper before `RawGraph::capture`, or fall back to
     eager on a capture error. `GROUT_NEMO_CTX_REAPER=0` avoids it.
+
+## Zero-warmup / autotune (attn4: PLAN_ZERO_WARMUP_GRAPHS Phase 4 + long/packed lengths), 2026-12-18
+
+This change is rebased onto rnprwnwx (Z core, T2 tuneattn, B cond, T1 tunegemm, and the integration change). It is
+bit-identical to base on all 14 bitid fixtures: in a plain run, with `GROUT_NEMO_ARENA_POISON=1`, and, before the
+rebase, with `GROUT_NEMO_GRAPH=always`. `nemo_zw_check` on 125 probes: 0 JIT compiles, 0 graph captures, 113 replays,
+eager vs graph all bit-identical.
+
+**Phase 4: JIT prewarm manifest.** `jit_prewarm::Model::NemotronDecision` registers `dense_fp4` and the eight
+`nemo_*` cuTile modules (27 modules in total).
+- `EngineExecutor::load` calls `jit_prewarm::start` right after `enable_jit_disk_cache`, before `Context::new(0)`.
+  `start` retains the primary context on the caller's thread, so the 2026-11 startup deadlock cannot happen. The
+  replay pool overlaps the weight load.
+- `prewarm()` waits for the pool, runs the reads, then records the manifest. `RecordOnDrop` also records at exit.
+- The manifest is `~/.cache/grout/jit_manifest-<tree>-nemotron_decision.json`.
+- No hangs in 50+ starts.
+
+**Long / packed attention kernels take capacity views and an f32 length.** Integer scalars carry a DivHint in the
+JIT key; f32 scalars do not (`fmha_masked::hint_free`).
+- `nemo_fmha_fp8` and `nemo_kv_quant_fp8` take `kv_len` / `t_len: f32`. The K/V quantizer zeroes rows >= T in
+  its last block, so its codes match an exact-length view.
+- The block-masked f16 kernel is unchanged: it already takes its length from the mask plan. It now gets capacity
+  views; see "Rejected" below for the in-kernel mask that was tried.
+- On the FP8 and packed paths, the engine passes capacity views:
+  - `fmha_masked::kv_cap_view`
+  - `fmha_fp8::qkv8_shapes`: rows are T rounded up to 64; V scales are rounded up to 512 tokens.
+  - Q is `[tp, ...]`.
+  - Rope-pack views use capacity rows on every path (`rr = vr`). After the Z rebase, the exact-row rope view
+    compiled once per length class on the first packed / FP8 reads.
+- K/V layout: the head stride is T rounded up to 64 when the arena has room (`engine::kv_head_stride`), so the
+  capacity views are disjoint.
+  - The alternative layout (head stride T, view rows above it) was 1-2.5% slower end to end at T = 8192..131072
+    (FP8 quantizer).
+  - `elements_disjoint` is part of the JIT key. `kv_cap_view` falls back to always-overlapping rows only when the
+    arena has no room.
+- Packed forwards zero the K/V rows past T once per forward (`fmha_masked::zero_kv_tails`, 1-2 memsets). The masked
+  kernel multiplies those rows by p = 0, so a stale NaN would otherwise leak. The kernel tests fill them with NaN.
+- `packed::prepare_packed` sizes the per-token rope tables at T rounded up to 128 rows (`TABLE_ALIGN`).
+- Prewarm reads:
+  - `PREWARM_PACKED` 5 -> 1 ([144]).
+  - `PREWARM_FP8_OFFSETS` 6 -> 2 ([0, 1]; +0 covers the `EVEN_K` variant).
+  - Server prewarm: 10 reads (base: 18).
+- Zero-JIT probe (`GROUT_JIT_PREWARM=0`, server after prewarm, `CUTILE_JIT_TIMING`): 0 compiles on
+  - 13 packed lengths 209..1701
+  - 5 multi-read batches
+  - 9 FP8 reads 8229..19629
+  - FP8 chunk remainders r = 2/4/8/16. Before the rebase their `dense_fp4` GEMMs still compiled; Z's capacity views
+    fixed that.
+  - aligned FP8 lengths 8320..24576
+- Re-tuned the FP8 sites, because their kernel source changed and T2's records were refused on `source_hash`. The
+  emit sweep ran on `attn_fp8`, `attn_fp8_quant` and `attn_fp8_masked` at T2's buckets. The records keep the same
+  configs: built-in within 1%, except `attn_fp8_masked` lat 4 at +1.9% / +0.7%. That one was picked back to lat 2,
+  per T2's rule (kernel-level, inside the drift). The `glue_rope` / `glue_embed` records are still stale since Z
+  changed those modules; they fall back to the built-ins, which are the same configs.
+
+**Rejected:**
+- *EVEN_K = 0 always* (one FP8 attention variant): +1.0% at T = 65536 and +1.6% at 131072 (ABBA). Kept
+  `even_k = t % bn == 0` plus the +0 prewarm read.
+- *Length mask inside the block-masked f16 kernel* (a `select` on the scores plus a V-row select in the last tile):
+  150 instead of 207 TFLOP/s (mask_acc 2.57 -> 3.56 ms/layer). Building the tail tiles only in the last-tile branch
+  was still 1.37x slower. Replaced by `zero_kv_tails` with the unchanged kernel.
+- *Overlapping K/V capacity views*: see the layout notes above.
+
+**Numbers (RTX 5090; base = rnprwnwx build, ABBA):**
+- Server time to /health ready, 5 alternating runs each: base 9.25-9.39 s (18 prewarm reads, 7.1 s) -> new
+  3.24-3.27 s (pool of 72 kernels on 8 threads in 1.3 s, overlapping the load; 10 reads, 1.0 s). Before the rebase,
+  against wuuvymsm: 13.1 -> 3.0-3.5 s.
+- Packed batch throughput (`srv_bench.sh`, A B B A): c32 at 256 tokens 119.1 -> 120.4 req/s; at 1024 tokens
+  34.3 -> 34.7 req/s; c1 128..1024 within noise.
+- Kernels (`nemo_fmha_masked_bench`, `nemo_fmha_fp8_bench`, A B B A):
+  - masked f16: within noise (mask_acc 4096:8, 2.56 vs 2.57 ms/layer)
+  - FP8 attention: within noise
+  - FP8 K/V quantizer: +1-2% (0.116 -> 0.118 ms/layer at 8193; < 0.05% of a layer)
+- Engine prefill (`nemo_run --bench`, A B B A, 5 repeats): T = 8192 0.3032 -> 0.3081 s (+1.6%), 65536 7.847 ->
+  7.926 s (+1.0%), 131072 28.80 -> 28.92 s (+0.4%). Follow-up, 2x (A B B A), 9 repeats: T = 8192 0.3008 -> 0.3014 s
+  (+0.2%), 16384 0.7852 -> 0.7864 s (+0.15%). The arms drifted +3.5% monotonically over that session (0.295 -> 0.305 s
+  at 8192), so the first run's +1.6% at 8192 was mostly drift. The code at an aligned T is the base code except for the
+  f32 length scalars.

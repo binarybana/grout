@@ -164,6 +164,11 @@ pub mod nemo_fmha_fp8_kernels {
     /// K and V of one `[BT]`-token block of one kv head to e4m3:
     /// K scales per (token, 32 dims), V scales per (32 tokens, channel).
     /// Grid: (ceil(T / BT), nkv). `R = BT·D/32`, `DS = D/32`, `VB = BT/32`.
+    /// `t_len` = T as f32 (no divisibility hint: one variant for every
+    /// length): `k`/`v` may be capacity views whose rows past T hold stale
+    /// data; those rows are quantized as zeros (what an out-of-bounds load of
+    /// an exact-length view reads), so the codes and scales are those of the
+    /// exact-length launch.
     #[cutile::entry(print_ir = false)]
     unsafe fn nemo_kv_quant_fp8<const BT: i32, const D: i32, const R: i32, const DS: i32, const VB: i32, const ROT: i32>(
         k8: &Tensor<f8e4m3fn, { [-1, -1, D] }>,
@@ -173,8 +178,16 @@ pub mod nemo_fmha_fp8_kernels {
         k: &Tensor<f16, { [-1, -1, D] }>,
         v: &Tensor<f16, { [-1, -1, D] }>,
         had: &Tensor<f16, { [D, D] }>,
+        t_len: f32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
+        let t_len: i32 = convert_scalar(t_len);
+        // Row mask of the last block (built only there, see the two branches).
+        let rows: Tile<i32, { [BT] }> = iota(const_shape![BT]);
+        let rows: Tile<i32, { [1, BT, 1] }> =
+            broadcast_scalar(pid.0 * BT, const_shape![1, BT, 1]) + rows.reshape(const_shape![1, BT, 1]);
+        let t_col: Tile<i32, { [1, BT, 1] }> = t_len.broadcast(const_shape![1, BT, 1]);
+        let live_col: Tile<bool, { [1, BT, 1] }> = lt_tile(rows, t_col);
         let kt: Tile<f16, { [1, BT, D] }> = k.partition(const_shape![1, BT, D]).load([pid.1, pid.0, 0i32]);
         let mut kf: Tile<f32, { [1, BT, D] }> = convert_tile(kt);
         if ROT == 1i32 {
@@ -183,6 +196,11 @@ pub mod nemo_fmha_fp8_kernels {
             let z: Tile<f32, { [BT, D] }> = constant(0.0f32, const_shape![BT, D]);
             let kr: Tile<f32, { [BT, D] }> = mma(k16, ht, z);
             kf = kr.reshape(const_shape![1, BT, D]);
+        }
+        if (pid.0 + 1i32) * BT > t_len {
+            let live: Tile<bool, { [1, BT, D] }> = live_col.broadcast(const_shape![1, BT, D]);
+            let zero_f: Tile<f32, { [1, BT, D] }> = constant(0.0f32, const_shape![1, BT, D]);
+            kf = select(live, kf, zero_f);
         }
         let kf: Tile<f32, { [R, 32] }> = kf.reshape(const_shape![R, 32]);
         let (kc, ksc): (Tile<f8e4m3fn, { [R, 32] }>, Tile<f8e8m0fnu, { [R, 1] }>) = mx8_rows::<R>(kf);
@@ -194,7 +212,12 @@ pub mod nemo_fmha_fp8_kernels {
         ksp.store(ksc, [pid.1, pid.0, 0i32]);
 
         let vt: Tile<f16, { [1, BT, D] }> = v.partition(const_shape![1, BT, D]).load([pid.1, pid.0, 0i32]);
-        let vf: Tile<f32, { [1, BT, D] }> = convert_tile(vt);
+        let mut vf: Tile<f32, { [1, BT, D] }> = convert_tile(vt);
+        if (pid.0 + 1i32) * BT > t_len {
+            let live: Tile<bool, { [1, BT, D] }> = live_col.broadcast(const_shape![1, BT, D]);
+            let zero_f: Tile<f32, { [1, BT, D] }> = constant(0.0f32, const_shape![1, BT, D]);
+            vf = select(live, vf, zero_f);
+        }
         let vf: Tile<f32, { [VB, 32, D] }> = vf.reshape(const_shape![VB, 32, D]);
         let tiny: Tile<f32, { [VB, D] }> = constant(1.0e-30f32, const_shape![VB, D]);
         let inv448: Tile<f32, { [VB, D] }> = constant(0.002232142857f32, const_shape![VB, D]);
@@ -275,8 +298,10 @@ pub mod nemo_fmha_fp8_kernels {
         vs: &Tensor<f8e8m0fnu, { [-1, -1, D] }>,
         qk_scale: f32,
         query_group_size: i32,
-        kv_len: i32,
+        kv_len: f32,
     ) {
+        // f32: no divisibility hint (one variant for every length).
+        let kv_len: i32 = convert_scalar(kv_len);
         let two: Tile<f32, { [] }> = constant(2.0f32, const_shape![]);
         let log2: f32 = tile_to_scalar(log(two));
         let qk_scale_log2: f32 = qk_scale / log2;
@@ -518,7 +543,12 @@ pub mod nemo_fmha_fp8_kernels {
 pub use nemo_fmha_fp8_kernels::{nemo_fmha_fp8, nemo_fmha_fp8_masked, nemo_kv_quant_fp8, nemo_q_quant_fp8};
 
 /// Device FP8 Q/K/V of one layer (views into the arena or owned buffers).
+/// Row counts are at least `t` (exact-length views) or the capacity rows of
+/// [`qkv8_shapes`] (the engine: every length-derived extent a multiple of 16,
+/// so the JIT key does not depend on `t`).
 pub struct Qkv8<'a> {
+    /// Real tokens.
+    pub t: usize,
     /// `[t, nq, D]`
     pub q8: &'a Tensor<f8e4m3fn>,
     /// `[t, nq, DS]`
@@ -549,16 +579,44 @@ pub fn rotate_from_env() -> bool {
     std::env::var("GROUT_NEMO_ATTN_ROT").as_deref() != Ok("0")
 }
 
-/// Bytes of the FP8 operand buffers for `t` tokens (Q codes, Q scales, K
-/// codes, K scales, V codes, V scales), each rounded up to 256 bytes.
-pub fn qkv8_bytes(t: usize, nq: usize, nkv: usize) -> [usize; 6] {
-    let r = |b: usize| b.next_multiple_of(256);
-    [r(t * nq * D), r(t * nq * DS), r(nkv * t * D), r(nkv * t * DS), r(nkv * t * D), r(nkv * t.div_ceil(32) * D)]
+/// Token rows of the V scale buffer: [`V_SCALE_ALIGN`] tokens per 16 scale
+/// rows, so its extent is a multiple of 16 for every length.
+pub const V_SCALE_ALIGN: usize = 512;
+
+/// Capacity shapes of the FP8 operands for `t` tokens (Q codes, Q scales,
+/// K codes, K scales, V codes, V scales): `t` rounded up to
+/// [`super::fmha_masked::CAP_ALIGN`] rows (the V scales to
+/// [`V_SCALE_ALIGN`] tokens), so no extent or stride depends on `t`'s
+/// divisibility (one cuTile variant per kernel for every length).
+pub fn qkv8_shapes(t: usize, nq: usize, nkv: usize) -> [[usize; 3]; 6] {
+    let r = t.next_multiple_of(super::fmha_masked::CAP_ALIGN);
+    let rv = t.next_multiple_of(V_SCALE_ALIGN) / 32;
+    [[r, nq, D], [r, nq, DS], [nkv, r, D], [nkv, r, DS], [nkv, r, D], [nkv, rv, D]]
 }
 
-/// Quantizes Q (`[t, nq, D]` f16) and K/V (`[nkv, t, D]` f16) into `ops`.
+/// Bytes of the FP8 operand buffers of [`qkv8_shapes`] for `t` tokens, each
+/// rounded up to 256 bytes.
+pub fn qkv8_bytes(t: usize, nq: usize, nkv: usize) -> [usize; 6] {
+    qkv8_shapes(t, nq, nkv).map(|s| s.iter().product::<usize>().next_multiple_of(256))
+}
+
+/// Checks a `[a, b, c]` tensor whose `rows_dim` extent is at least `rows`.
+fn check3<T: cutile::DType>(what: &str, x: &Tensor<T>, rows_dim: usize, rows: usize, other: [usize; 2]) -> Result<()> {
+    let s = x.shape();
+    let mut o = s.iter().enumerate().filter(|&(i, _)| i != rows_dim).map(|(_, &d)| d as usize);
+    ensure!(
+        s.len() == 3 && s[rows_dim] as usize >= rows && o.next() == Some(other[0]) && o.next() == Some(other[1]),
+        "fmha fp8: {what} shape {s:?} (need {rows}+ rows in dim {rows_dim}, others {other:?})"
+    );
+    Ok(())
+}
+
+/// Quantizes Q (`[t.., nq, D]` f16) and K/V (`[nkv, t.., D]` f16; rows past
+/// `ops.t` may be stale capacity rows, quantized as zeros) into `ops`.
+/// Q rows past `t` (up to the next 64) are quantized as they are; their
+/// attention outputs are unused.
 pub fn launch_quant(ctx: &ExecutionContext, ops: &Qkv8, q: &Tensor<f16>, k: &Tensor<f16>, v: &Tensor<f16>, nq: usize, nkv: usize) -> Result<()> {
-    let (qbt, kvbt) = super::tuned::fp8_quant_blocks(q.shape()[0] as usize);
+    let (qbt, kvbt) = super::tuned::fp8_quant_blocks(ops.t);
     launch_quant_blocks(ctx, ops, q, k, v, nq, nkv, qbt, kvbt)
 }
 
@@ -566,13 +624,18 @@ pub fn launch_quant(ctx: &ExecutionContext, ops: &Qkv8, q: &Tensor<f16>, k: &Ten
 /// and the K/V quantizer (the codes do not depend on them).
 #[allow(clippy::too_many_arguments)]
 pub fn launch_quant_blocks(ctx: &ExecutionContext, ops: &Qkv8, q: &Tensor<f16>, k: &Tensor<f16>, v: &Tensor<f16>, nq: usize, nkv: usize, qbt: usize, kvbt: usize) -> Result<()> {
-    let t = q.shape()[0] as usize;
-    ensure!(q.shape() == [t as i32, nq as i32, D as i32], "quant: Q shape {:?}", q.shape());
-    ensure!(ops.q8.shape() == q.shape() && ops.qs.shape() == [t as i32, nq as i32, DS as i32], "quant: Q8 shapes {:?} {:?}", ops.q8.shape(), ops.qs.shape());
-    ensure!(k.shape() == [nkv as i32, t as i32, D as i32] && v.shape() == k.shape(), "quant: K/V shape {:?}", k.shape());
-    ensure!(ops.k8.shape() == k.shape() && ops.v8.shape() == k.shape(), "quant: code shape {:?}", ops.k8.shape());
-    ensure!(ops.ks.shape() == [nkv as i32, t as i32, DS as i32], "quant: K scale shape {:?}", ops.ks.shape());
-    ensure!(ops.vs.shape() == [nkv as i32, t.div_ceil(32) as i32, D as i32], "quant: V scale shape {:?}", ops.vs.shape());
+    let t = ops.t;
+    ensure!(t > 0, "quant: empty read");
+    check3("Q", q, 0, t, [nq, D])?;
+    check3("Q8", ops.q8, 0, t, [nq, D])?;
+    check3("Q scales", ops.qs, 0, t, [nq, DS])?;
+    for (what, x) in [("K", k), ("V", v)] {
+        check3(what, x, 1, t, [nkv, D])?;
+    }
+    check3("K8", ops.k8, 1, t, [nkv, D])?;
+    check3("V8", ops.v8, 1, t, [nkv, D])?;
+    check3("K scales", ops.ks, 1, t, [nkv, DS])?;
+    check3("V scales", ops.vs, 1, t.div_ceil(32), [nkv, D])?;
     ensure!(ops.had.shape() == [D as i32, D as i32], "quant: Hadamard shape {:?}", ops.had.shape());
     let rot = (ops.rotate as i32).to_string();
     ensure!(qbt % 32 == 0 && kvbt % 32 == 0, "quant: token blocks {qbt} / {kvbt} must be multiples of 32");
@@ -585,7 +648,7 @@ pub fn launch_quant_blocks(ctx: &ExecutionContext, ops: &Qkv8, q: &Tensor<f16>, 
     .map_err(|e| anyhow!("nemo_q_quant_fp8 failed: {e:?}"))?;
     let gens = vec![kvbt.to_string(), D.to_string(), (kvbt * DS).to_string(), DS.to_string(), (kvbt / 32).to_string(), rot];
     unsafe {
-        nemo_kv_quant_fp8(ops.k8, ops.ks, ops.v8, ops.vs, k, v, ops.had)
+        nemo_kv_quant_fp8(ops.k8, ops.ks, ops.v8, ops.vs, k, v, ops.had, super::fmha_masked::hint_free(t))
             .generics(gens)
             .grid((t.div_ceil(kvbt) as u32, nkv as u32, 1))
             .execute(ctx)
@@ -630,13 +693,13 @@ fn eff_scale(kv: &Qkv8, qk_scale: f32) -> f32 {
 /// FP8 attention: `out` `[t_pad, nq, D]` f16 (t_pad = t rounded up to
 /// [`BM`]) from the operands quantized by [`launch_quant`].
 pub fn launch_fmha_fp8(ctx: &ExecutionContext, out: &Tensor<f16>, kv: &Qkv8, nq: usize, nkv: usize, qk_scale: f32) -> Result<()> {
-    let tl = tiles(kv.q8.shape()[0] as usize);
+    let tl = tiles(kv.t);
     launch_fmha_fp8_tiles(ctx, out, kv, nq, nkv, qk_scale, tl)
 }
 
 /// [`launch_fmha_fp8`] with an explicit tile (`bm` <= [`BM`]).
 pub fn launch_fmha_fp8_tiles(ctx: &ExecutionContext, out: &Tensor<f16>, kv: &Qkv8, nq: usize, nkv: usize, qk_scale: f32, tl: Fp8Tiles) -> Result<()> {
-    let t = kv.q8.shape()[0] as usize;
+    let t = kv.t;
     let (bm, bn) = (tl.bm, tl.bn);
     let tp = t.next_multiple_of(BM);
     ensure!(out.shape() == [tp as i32, nq as i32, D as i32], "fmha fp8: out shape {:?}", out.shape());
@@ -646,6 +709,10 @@ pub fn launch_fmha_fp8_tiles(ctx: &ExecutionContext, out: &Tensor<f16>, kv: &Qkv
     let ntb = (tp.div_ceil(bm) * nq) as u32;
     let o = unsafe { super::fmha_masked::alias(out) };
     let part = o.partition([bm, 1, D]).map([1, 1, 1], ntb);
+    // Two variants by length (`t % bn`), not one: the masked-tail variant
+    // (`EVEN_K = 0`) at aligned lengths measured +1-1.6% end to end at
+    // T = 65536 / 131072 (ABBA, zw attn4), so aligned reads keep the mask-free
+    // loop. The server prewarms both (`PREWARM_FP8_OFFSETS`).
     let even_k = (t % bn == 0) as i32;
     let opts = super::tuned::with_occ(CompileOptions::default(), tl.occ);
     let gens = vec![
@@ -661,7 +728,7 @@ pub fn launch_fmha_fp8_tiles(ctx: &ExecutionContext, out: &Tensor<f16>, kv: &Qkv
         "1".into(),
     ];
     let _ = unsafe {
-        nemo_fmha_fp8(value(part), value(kv.q8), value(kv.qs), value(kv.k8), value(kv.ks), value(kv.v8), value(kv.vs), value(eff_scale(kv, qk_scale)), value((nq / nkv) as i32), value(t as i32))
+        nemo_fmha_fp8(value(part), value(kv.q8), value(kv.qs), value(kv.k8), value(kv.ks), value(kv.v8), value(kv.vs), value(eff_scale(kv, qk_scale)), value((nq / nkv) as i32), value(super::fmha_masked::hint_free(t)))
             .generics(gens)
             .compile_options(opts)
             .execute(ctx)
@@ -701,7 +768,7 @@ pub fn launch_fmha_fp8_masked_lat_occ(
 ) -> Result<()> {
     use super::fmha_masked::TILE;
     const _: () = assert!(TILE == BM && TILE == BN);
-    ensure!(kv.q8.shape()[0] as usize == mask.t, "q rows {} != plan t {}", kv.q8.shape()[0], mask.t);
+    ensure!(kv.t == mask.t, "fp8 operands of {} tokens, plan t {}", kv.t, mask.t);
     ensure!(out.shape() == [mask.t_pad as i32, nq as i32, D as i32], "fmha fp8 masked: out shape {:?}", out.shape());
     // The running-max floor (-1e20) must sit above the masked score.
     ensure!(qk_scale.is_finite() && qk_scale > 1e-9, "qk_scale {qk_scale} out of range");

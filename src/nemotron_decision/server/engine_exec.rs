@@ -36,14 +36,20 @@ pub struct EngineExecConfig {
 /// hardcoded here), not on the length's divisibility; and a regime's first read captures its graph, so every later
 /// read of any length in it replays. Before (2026-12-17) this was 18 fixed lengths covering every divisibility class:
 /// `[120, 122, 124, 127, 129, 130, 132, 136, 144, 160, 192, 256, 513, 514, 516, 520, 1024, 4096]`.
-/// Packed reads add the masked attention and row gathers; measured 2026-12-17 (RTX 5090, warm disk cache), only the odd,
-/// 2, 4, 8 and 16 classes compile new variants (~0.4-0.5 s each, first packed request 390-470 ms -> 25 ms; the 32 /
-/// 64+ classes and longer lengths cost nothing extra), so those five are prewarmed (+~2 s startup).
-const PREWARM_PACKED: [usize; 5] = [127, 130, 132, 136, 144];
+///
+/// One packed read (raised to ~270 tokens by the two-question template): the block-masked attention, the rope-table
+/// gather and its zero fill take capacity views and an f32 length (zw attn4), one variant for every packed / batch
+/// length, so the odd/2/4/8/16 lengths the base prewarmed (127, 130, 132, 136, 144) collapse to one. Checked
+/// 2026-12-17 with `GROUT_JIT_PREWARM=0`: no JIT on 13 packed lengths 209..1701 and 5 multi-read batches.
+const PREWARM_PACKED: [usize; 1] = [144];
 /// Offsets from the FP8-attention threshold (`--attn auto`, or 0 with `--attn fp8`) of the default FP8 prewarm
-/// reads: the odd, 2, 4, 8, 16 and 64+ classes of the FP8 attention kernels and of the long-read chunk shapes,
-/// which otherwise cost 0.7-2.6 s on the first read of each class (measured 2026-12-17 at 8K, warm disk cache).
-const PREWARM_FP8_OFFSETS: [usize; 6] = [1, 2, 4, 8, 16, 0];
+/// reads. The FP8 attention kernels and their Q/K/V quantizers take capacity views and an f32 length (zw attn4), so
+/// the base's six reads (odd, 2, 4, 8, 16, 64+ classes) collapse to two: +0 for the mask-free (`EVEN_K`) attention
+/// variant of 64-aligned lengths, +1 for the masked-tail one. +1 also compiles the long-read chunk remainder's odd
+/// class: a read of `8192 k + r` tokens runs an `r`-row QKV / MLP chunk, whose `dense_fp4` GEMMs for r <= 64 rows
+/// are still per divisibility class (accuracy prewarm lengths start at 120); the 2/4/8/16 classes of such a
+/// remainder compile 2-4 GEMM variants (~30-85 ms from the disk cache) on first use.
+const PREWARM_FP8_OFFSETS: [usize; 2] = [0, 1];
 
 impl EngineExecConfig {
     /// `--mode` values; the first is the default.
@@ -197,6 +203,8 @@ pub struct EngineExecutor {
     mode: ArithMode,
     // Keeps the CUDA context alive for the stream and allocations above.
     _ctx: Arc<cutile::cuda_core::Context>,
+    // Records this process's cuTile specializations into the JIT manifest on drop (see `jit_prewarm`).
+    _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
 impl EngineExecutor {
@@ -204,6 +212,10 @@ impl EngineExecutor {
     /// thread (the CUDA context is created here).
     pub fn load(cfg: &EngineExecConfig) -> Result<Self> {
         crate::model::enable_jit_disk_cache();
+        // Compile the recorded cuTile specializations (`jit_prewarm`, per source tree) on a background pool while
+        // the weights load. `start` retains the primary context on this thread before its pool starts, so the
+        // `Context::new` below cannot race it (the 2026-11-30 grout-server startup deadlock).
+        crate::jit_prewarm::start(crate::jit_prewarm::Model::NemotronDecision);
         let ctx = cutile::cuda_core::Context::new(0).map_err(|e| anyhow!("CUDA init: {e:?}"))?;
         let stream = ctx.new_stream().map_err(|e| anyhow!("stream: {e:?}"))?;
         let t0 = Instant::now();
@@ -221,7 +233,15 @@ impl EngineExecutor {
             cfg.attn.describe(),
             engine.arena_bytes() as f64 / (1u64 << 30) as f64
         );
-        Ok(Self { engine, weights: w, final_norm, prewarm_reads: cfg.prewarm_reads.clone(), mode: cfg.mode, _ctx: ctx })
+        Ok(Self {
+            engine,
+            weights: w,
+            final_norm,
+            prewarm_reads: cfg.prewarm_reads.clone(),
+            mode: cfg.mode,
+            _ctx: ctx,
+            _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
+        })
     }
 
     fn run(&mut self, read: &PreparedRead, cancel: &dyn Fn() -> bool) -> Result<Vec<Vec<f32>>> {
@@ -238,6 +258,10 @@ impl ReadExecutor for EngineExecutor {
     }
 
     fn prewarm(&mut self) -> Result<()> {
+        let t_jit = Instant::now();
+        if let Some(r) = crate::jit_prewarm::wait() {
+            eprintln!("grout-decision: jit prewarm: {r} (waited {:.2} s)", t_jit.elapsed().as_secs_f64());
+        }
         let reads = std::mem::take(&mut self.prewarm_reads);
         let t0 = Instant::now();
         for r in &reads {
@@ -253,6 +277,10 @@ impl ReadExecutor for EngineExecutor {
         let graphs = self.engine.capture_graphs()?;
         eprintln!("grout-decision: prewarm captured {graphs} CUDA graph regimes in {:.2} s", tg.elapsed().as_secs_f64());
         eprintln!("grout-decision: prewarm of {} reads: {:.2} s", reads.len(), t0.elapsed().as_secs_f64());
+        // The next start compiles everything this prewarm needed on the pool (a no-op when nothing is new).
+        if let Err(e) = crate::jit_prewarm::record() {
+            eprintln!("grout-decision: jit manifest not written: {e:#}");
+        }
         Ok(())
     }
 

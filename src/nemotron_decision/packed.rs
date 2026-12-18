@@ -181,13 +181,20 @@ impl PackedBatch {
     }
 }
 
+/// Row alignment of a packed forward's gathered rope tables (`T` rounded up;
+/// the padding rows hold position 0's values and are never used). 128 = the
+/// short-read capacity alignment of `PLAN_ZERO_WARMUP_GRAPHS.md`, so a
+/// capacity view of the tables stays in bounds.
+pub const TABLE_ALIGN: usize = 128;
+
 /// Device state of one packed forward: per-token rope tables (gathered at the
 /// batch's positions) and the block mask, passed to the engine's forward
 /// for one call.
 pub struct PackedForward {
+    /// `[T_cap, 64]` (`T_cap` = `T` rounded up to [`TABLE_ALIGN`]).
     pub cos: Tensor<f32>,
     pub sin: Tensor<f32>,
-    /// `[T, 1]` (read by the engine as a flat `[T]`).
+    /// `[T_cap, 1]` (read by the engine as a flat `[T_cap]`).
     pub qs: Tensor<f32>,
     pub mask: DeviceMask,
     /// [`PackedBatch::max_read_len`].
@@ -199,11 +206,16 @@ impl Engine {
     fn prepare_packed(&self, b: &PackedBatch) -> Result<PackedForward> {
         use cutile::api;
         use std::sync::Arc;
-        let t = b.len();
         ensure!(b.max_position() < self.cfg.max_seq, "position {} beyond the rope tables ({})", b.max_position(), self.cfg.max_seq);
         let s = &self.stream;
         let ctx = ExecutionContext::new(s.clone());
-        let pos = api::copy_host_vec_to_device(&Arc::new(b.positions.clone())).sync_on(s).map_err(|e| anyhow!("{e:?}"))?;
+        // Tables of `TABLE_ALIGN`-multiple rows (padding rows gather position
+        // 0, unused): the zero fill and gather kernels then see the same
+        // shapes' divisibility for every batch length (one JIT variant).
+        let t = b.len().next_multiple_of(TABLE_ALIGN);
+        let mut positions = b.positions.clone();
+        positions.resize(t, 0);
+        let pos = api::copy_host_vec_to_device(&Arc::new(positions)).sync_on(s).map_err(|e| anyhow!("{e:?}"))?;
         let z = |w: usize| api::zeros::<f32>(&[t, w]).sync_on(s).map_err(|e| anyhow!("{e:?}"));
         let (cos, sin, qs) = (z(rope::HALF)?, z(rope::HALF)?, z(1)?);
         let n = self.cfg.max_seq;

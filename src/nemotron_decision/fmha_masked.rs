@@ -516,10 +516,13 @@ impl DeviceMask {
     }
 }
 
-/// Launches the block-masked attention. `q` `[t, nq, 128]`, `k`/`v`
-/// `[nkv, t, 128]` (views of exactly `t` rows), `out` `[t_pad, nq, 128]`
-/// (padded rows receive unused values: 0 where all their walked tiles are
-/// masked, else a mean of V).
+/// Launches the block-masked attention. `q` `[rq, nq, 128]`, `k`/`v`
+/// `[nkv, rk, 128]` with `rq`, `rk` >= `t` (`mask.t`): exact-length views,
+/// or capacity views ([`CAP_ALIGN`]-row multiples, rows past `t` may hold
+/// stale data) so one kernel variant serves every length; `out`
+/// `[t_pad, nq, 128]` (padded rows receive unused values: 0 where all their
+/// walked tiles are masked, else a mean of V). Query rows `t..` must be
+/// finite (the engine zeroes them).
 pub fn launch_fmha_block_masked(
     ctx: &ExecutionContext,
     out: &Tensor<f16>,
@@ -551,7 +554,8 @@ pub fn launch_fmha_block_masked_lat_occ(
     occ: usize,
 ) -> Result<()> {
     const D: usize = 128;
-    ensure!(q.shape()[0] as usize == mask.t, "q rows {} != plan t {}", q.shape()[0], mask.t);
+    ensure!(q.shape()[0] as usize >= mask.t, "q rows {} < plan t {}", q.shape()[0], mask.t);
+    ensure!(k.shape()[1] as usize >= mask.t && v.shape()[1] as usize >= mask.t, "k/v rows {} < plan t {}", k.shape()[1], mask.t);
     ensure!(out.shape()[0] as usize == mask.t_pad, "out rows {} != t_pad {}", out.shape()[0], mask.t_pad);
     // The kernel's running-max floor (-1e20) must sit above the masked score
     // (-1e30 · qk_scale / ln 2).
@@ -578,6 +582,83 @@ pub fn launch_fmha_block_masked_lat_occ(
             .execute(ctx)
             .map_err(|e| anyhow!("fmha_block_masked_desc failed: {e:?}"))?
         };
+    }
+    Ok(())
+}
+
+/// Row alignment of the capacity views the engine passes to the long /
+/// packed attention kernels (and their FP8 operands): every length-derived
+/// shape is then a multiple of 16 rows, cuTile's largest divisibility hint,
+/// so the JIT key no longer depends on the read length.
+pub const CAP_ALIGN: usize = TILE;
+
+/// A length as an f32 kernel scalar (exact below 2^24): cuTile gives every
+/// integer scalar a divisibility hint that is part of the JIT key, f32
+/// scalars get none, so a length passed this way compiles one variant.
+pub fn hint_free(x: usize) -> f32 {
+    debug_assert!(x < 1 << 24, "{x} is not exact in f32");
+    x as f32
+}
+
+/// Rows of [`kv_cap_view`]: `t` rounded up to [`CAP_ALIGN`] when the head
+/// stride leaves room for them (a disjoint view: the engine's K/V head stride
+/// is `t` rounded up whenever the arena has room); else a multiple of
+/// [`CAP_ALIGN`] above the head stride (consecutive heads then always overlap
+/// in the view: cuTile's `elements_disjoint` bit is part of the JIT key, so a
+/// view that is disjoint for aligned `t` only would split the key in two);
+/// else exactly `t` (a read within a few tokens of the arena capacity).
+/// Overlapping input views measured 1-2.5% slower end to end at T = 8192..131072
+/// (the FP8 K/V quantizer), so the engine keeps them disjoint.
+fn cap_rows(len: usize, nkv: usize, t: usize, head_stride: usize) -> usize {
+    const D: usize = 128;
+    assert!(head_stride >= t * D && head_stride % D == 0, "kv capacity view: head stride {head_stride} for {t} rows");
+    let fits = |rows: usize| (nkv - 1) * head_stride + rows * D <= len;
+    let cap = t.next_multiple_of(CAP_ALIGN);
+    let over = (head_stride / D / CAP_ALIGN + 1) * CAP_ALIGN;
+    if head_stride >= cap * D && fits(cap) {
+        cap
+    } else if fits(over) {
+        over
+    } else {
+        t
+    }
+}
+
+/// The `[nkv, rows, 128]` K or V view of `buf` (head stride `head_stride`
+/// elements, at least `t` rows) for a read of `t` tokens, shaped so that its
+/// JIT key does not depend on `t` (rows: see `cap_rows`). The kernels never
+/// use rows past `t`, but the block-masked f16 kernel multiplies them by
+/// zero probabilities: [`zero_kv_tails`] must have made them finite.
+///
+/// # Safety
+/// The caller keeps `buf` alive while the view is used.
+pub unsafe fn kv_cap_view(buf: &Tensor<f16>, nkv: usize, t: usize, head_stride: usize) -> Tensor<f16> {
+    const D: usize = 128;
+    let len: usize = buf.shape().iter().map(|&d| d as usize).product();
+    let rows = cap_rows(len, nkv, t, head_stride);
+    unsafe { super::engine::view_strided(buf, 0, &[nkv, rows, D], &[head_stride, D, 1]) }
+}
+
+/// Zeroes the rows of `buf`'s [`kv_cap_view`] past `t` that hold no live
+/// K/V row (rows inside another head's live range are left alone: they are
+/// finite). The block-masked f16 kernel masks those keys' scores (pad keys
+/// belong to no group) but multiplies their V rows by `p = 0`, so a stale
+/// NaN / Inf there would leak into the output; an exact-length view read
+/// zeros (out-of-bounds load). The rope pack writes rows `< t` only, so once
+/// per forward is enough: at most `nkv` small memsets (the FP8 quantizer
+/// masks these rows itself).
+pub fn zero_kv_tails(buf: &Tensor<f16>, nkv: usize, t: usize, head_stride: usize, s: &std::sync::Arc<cutile::cuda_core::Stream>) -> Result<()> {
+    const D: usize = 128;
+    let len: usize = buf.shape().iter().map(|&d| d as usize).product();
+    let rows = cap_rows(len, nkv, t, head_stride);
+    let base = buf.device_pointer().cu_deviceptr();
+    for h in 0..nkv {
+        let a = h * head_stride + t * D;
+        let b = if h + 1 < nkv { (h * head_stride + rows * D).min((h + 1) * head_stride) } else { h * head_stride + rows * D };
+        if b > a {
+            unsafe { cutile::cuda_core::memset_d8_async(base + (a * 2) as u64, 0, (b - a) * 2, s) }
+                .map_err(|e| anyhow!("zero_kv_tails: {e:?}"))?;
+        }
     }
     Ok(())
 }

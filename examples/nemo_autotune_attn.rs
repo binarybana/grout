@@ -296,7 +296,7 @@ impl Fixture {
                     let ctx = ExecutionContext::new(s.clone());
                     let (q, k, v) = f.qkv();
                     let (q8, qs, k8, ks, v8, vs) = f.ops8();
-                    let ops = Qkv8 { q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: f.had.as_ref().unwrap(), rotate: true };
+                    let ops = Qkv8 { t: f.t, q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: f.had.as_ref().unwrap(), rotate: true };
                     fmha_fp8::launch_quant_blocks(&ctx, &ops, &q, &k, &v, NH, NKV, 64, 64)?;
                     s.synchronize()?;
                 }
@@ -381,7 +381,7 @@ impl Fixture {
             }
             Site::AttnFp8 | Site::AttnFp8Masked | Site::AttnFp8Quant => {
                 let (q8, qs, k8, ks, v8, vs) = self.ops8();
-                let ops = Qkv8 { q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: self.had.as_ref().unwrap(), rotate: true };
+                let ops = Qkv8 { t: self.t, q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: self.had.as_ref().unwrap(), rotate: true };
                 match self.site {
                     Site::AttnFp8Quant => {
                         let (q, k, v) = self.qkv();

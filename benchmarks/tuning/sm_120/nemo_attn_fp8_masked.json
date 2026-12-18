@@ -1,12 +1,12 @@
 {
   "schema": 1,
   "kernel": "nemo_attn_fp8_masked",
-  "source_hash": "41337c31edba4d760c2d40e58b8bf5a8242c020663b8361d305e1c0b30da91e9",
+  "source_hash": "75dfb096035bf95535b9d9c7964c367db22347753e1e3dcad7d3c5352ee32171",
   "cutile_version": "0.5.0",
   "tileiras_fingerprint": "tileiras: NVIDIA (R) Cuda Tile IR optimizing assembler\nCopyright (c) 2005-2026 NVIDIA Corporation\nBuilt on Mon_Oct_12_19:27:40_PDT_2026\nCuda compilation tools, release 13.5, V13.5.37\nBuild local.local.39125733_",
   "arch": "sm_120",
   "machine": "hamiltower",
-  "created_unix_secs": 1797579965,
+  "created_unix_secs": 1797593977,
   "space_hash": "1d3c6b690670e93d",
   "gate": "bit-identical-to-builtin-v1",
   "entries": [
@@ -19,7 +19,7 @@
           "occ": 2
         }
       },
-      "median_ms": 3.4700613,
+      "median_ms": 3.5956173,
       "samples": 7,
       "l2_key": null
     }

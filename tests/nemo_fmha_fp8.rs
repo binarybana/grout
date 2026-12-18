@@ -165,7 +165,7 @@ fn run(s: &Arc<Stream>, c: &Case, layout: Option<&MaskLayout>, rotate: bool) -> 
     let ks: Tensor<f8e8m0fnu> = as_t(&bufs[3], &[nkv, t, DS]);
     let v8: Tensor<f8e4m3fn> = as_t(&bufs[4], &[nkv, t, D]);
     let vs: Tensor<f8e8m0fnu> = as_t(&bufs[5], &[nkv, t.div_ceil(32), D]);
-    let ops = Qkv8 { q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: &had, rotate };
+    let ops = Qkv8 { t, q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: &had, rotate };
     let tp = t.next_multiple_of(fmha_fp8::BM);
     let o1 = api::zeros::<f16>(&[tp, nq, D]).sync_on(s)?;
     let o2 = api::zeros::<f16>(&[tp, nq, D]).sync_on(s)?;
@@ -398,4 +398,78 @@ fn fp8_attention_packed_all_questions() -> Result<()> {
     let m = layout(200, &[65, 3, 100], true);
     check(368, 8, 2, 6, Some(&m), false)?;
     check(368, 8, 2, 6, Some(&m), true)
+}
+
+/// The engine's capacity views (`qkv8_shapes`, `fmha_masked::kv_cap_view`:
+/// rows rounded up so the JIT key does not depend on the length) give the
+/// exact-length launch's outputs bit for bit, with NaN in every K/V row past
+/// `t` (stale arena data) and in the unwritten operand bytes.
+fn check_capacity(t: usize, nq: usize, nkv: usize, seed: u64, layout: Option<&MaskLayout>, gap: usize) -> Result<()> {
+    let s = Context::new(0)?.new_stream()?;
+    let c = make(t, nq, nkv, seed);
+    let (exact, _) = run(&s, &c, layout, true)?;
+    let had = up(&s, &fmha_fp8::hadamard(), &[D, D])?;
+    let tp = t.next_multiple_of(fmha_fp8::BM);
+    // Q: zero padding rows (as the engine); K/V: head stride t + gap rows, NaN
+    // between heads and after the last one.
+    let mut q = c.q.clone();
+    q.resize(tp * nq * D, f16::from_f32(0.0));
+    let q = up(&s, &q, &[tp, nq, D])?;
+    let hs = (t + gap) * D;
+    let nan = f16::from_bits(0xffff);
+    let lay = |x: &[f16]| -> Vec<f16> {
+        let mut o = vec![nan; nkv * hs + tp * D];
+        for h in 0..nkv {
+            o[h * hs..h * hs + t * D].copy_from_slice(&x[h * t * D..(h + 1) * t * D]);
+        }
+        o
+    };
+    let (kb, vb) = (lay(&c.k), lay(&c.v));
+    let kb = up(&s, &kb, &[kb.len()])?;
+    let vb = up(&s, &vb, &[vb.len()])?;
+    let k = unsafe { grout::nemotron_decision::fmha_masked::kv_cap_view(&kb, nkv, t, hs) };
+    let v = unsafe { grout::nemotron_decision::fmha_masked::kv_cap_view(&vb, nkv, t, hs) };
+    assert!(k.shape()[1] as usize >= tp && k.shape()[1] as usize % fmha_fp8::BM == 0, "capacity view rows");
+    let sh = fmha_fp8::qkv8_shapes(t, nq, nkv);
+    let sz = fmha_fp8::qkv8_bytes(t, nq, nkv);
+    let bufs: Vec<Tensor<u8>> = sz.iter().map(|&n| Ok(api::full(0xffu8, &[n]).sync_on(&s)?)).collect::<Result<_>>()?;
+    let q8: Tensor<f8e4m3fn> = as_t(&bufs[0], &sh[0]);
+    let qs: Tensor<f8e8m0fnu> = as_t(&bufs[1], &sh[1]);
+    let k8: Tensor<f8e4m3fn> = as_t(&bufs[2], &sh[2]);
+    let ks: Tensor<f8e8m0fnu> = as_t(&bufs[3], &sh[3]);
+    let v8: Tensor<f8e4m3fn> = as_t(&bufs[4], &sh[4]);
+    let vs: Tensor<f8e8m0fnu> = as_t(&bufs[5], &sh[5]);
+    let ops = Qkv8 { t, q8: &q8, qs: &qs, k8: &k8, ks: &ks, v8: &v8, vs: &vs, had: &had, rotate: true };
+    let o1 = api::zeros::<f16>(&[tp, nq, D]).sync_on(&s)?;
+    let o2 = api::zeros::<f16>(&[tp, nq, D]).sync_on(&s)?;
+    let scale = 1.0 / (D as f32).sqrt();
+    let plan = MaskPlan::single(t, layout)?;
+    {
+        let ctx = ExecutionContext::new(s.clone());
+        let mask = DeviceMask::upload(&ctx, &plan)?;
+        launch_quant(&ctx, &ops, &q, &k, &v, nq, nkv)?;
+        launch_fmha_fp8(&ctx, &o1, &ops, nq, nkv, scale)?;
+        launch_fmha_fp8_masked(&ctx, &o2, &ops, &mask, nq, nkv, scale)?;
+        s.synchronize()?;
+    }
+    let plain = api::copy_device_to_host_vec(&Arc::new(o1)).sync_on(&s)?;
+    let masked = api::copy_device_to_host_vec(&Arc::new(o2)).sync_on(&s)?;
+    let n = t * nq * D;
+    for (name, got, want) in [("plain", &plain, &exact.plain), ("masked", &masked, &exact.masked)] {
+        let diff = (0..n).filter(|&i| got[i].to_bits() != want[i].to_bits()).count();
+        assert_eq!(diff, 0, "t={t} gap={gap} {name}: capacity views differ from exact views in {diff} of {n} values");
+    }
+    Ok(())
+}
+
+#[test]
+fn fp8_attention_capacity_views_are_bit_identical() -> Result<()> {
+    // gap = t rounded up to 64 - t: the engine's K/V layout (disjoint capacity views).
+    for (t, gap) in [(64, 0), (200, 0), (200, 77), (200, 56), (1031, 0), (1031, 13), (1031, 57)] {
+        check_capacity(t, 8, 2, 7, None, gap)?;
+    }
+    let m = layout(150, &[40, 70, 9, 64], false);
+    check_capacity(333, 8, 2, 8, Some(&m), 0)?;
+    check_capacity(333, 8, 2, 8, Some(&m), 40)?;
+    check_capacity(333, 8, 2, 8, Some(&m), 51)
 }
