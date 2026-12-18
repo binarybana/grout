@@ -94,12 +94,12 @@ Conventions: as `src/qwen4/PLAN.md` §3. In short:
 - jj workspaces per agent, changes described `qwen35 P<n> <area>: …`, no bookmarks.
 - Build outside the GPU lock; run under `gpu-run -m … -M …`.
 - Python under `systemd-run --user --scope -q -p MemoryMax=<N>G -p MemorySwapMax=0`.
-- Big outputs go under `/home/jason/src/hf_models/`, never `/tmp`.
+- Big outputs go under `../hf_models/`, never `/tmp`.
 - cuTile rules: f32 length scalars, ping-pong read+written tensors, fresh `ExecutionContext` per chunk.
 - Kill poll loops before finishing. Tell subagents the memory-guard rule.
 
 ### Phase 0: references and inventory (~0.5 day, no engine code)
-1. Copy the checkpoint into `/home/jason/src/hf_models/qwen3_5_0_8b/` (or point `--model` at the HF cache).
+1. Copy the checkpoint into `../hf_models/qwen3_5_0_8b/` (or point `--model` at the HF cache).
 2. `scripts/qwen35_reference.py` (uv, PEP 723, transformers `Qwen3_5ForConditionalGeneration`, fp32). It dumps ids,
    per-layer hidden states, GDN state after the prompt, and logits for the reference prompts. The fp32 model is
    ~3.2 GB, so `MemoryMax=12G` and a CPU run is fine; `--device cuda` is optional under `gpu-run`.

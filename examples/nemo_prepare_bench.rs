@@ -50,7 +50,7 @@ fn calibrate(p: &Preparer, target: usize, max_n: usize, make: &dyn Fn(usize) -> 
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let dir = PathBuf::from(args.get(1).map_or("/home/jason/src/hf_models/nemotron_decision_8b_nvfp4", |s| s.as_str()));
+    let dir = PathBuf::from(args.get(1).map_or("../hf_models/nemotron_decision_8b_nvfp4", |s| s.as_str()));
     let reps: usize = args.get(2).map_or(2000, |s| s.parse().unwrap());
     let t0 = Instant::now();
     let p = Preparer::load(&dir).unwrap();

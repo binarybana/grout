@@ -2,7 +2,7 @@
  "created": "2026-12-16T22:29:34-0800",
  "checkpoints": {
   "bf16": {
-   "path": "/home/jason/src/hf_models/nemotron_decision_8b_bf16",
+   "path": "../hf_models/nemotron_decision_8b_bf16",
    "revisions": [
     "23d5cfcfa6df559b92b1d4be81c7d980055f829e"
    ],
@@ -130,7 +130,7 @@
    }
   },
   "nvfp4": {
-   "path": "/home/jason/src/hf_models/nemotron_decision_8b_nvfp4",
+   "path": "../hf_models/nemotron_decision_8b_nvfp4",
    "revisions": [
     "ef1a265d1bb1cf78685ef48cf249a9e3e0b28535"
    ],

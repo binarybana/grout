@@ -203,7 +203,7 @@ Overall, the implementation is remarkably thorough, well-tested against upstream
 - **Issue:** Only accepts `emulated: bool`, so `GROUT_MEMLOG=1` and `plan_table` cannot report accurate memory plans for `Arith::Native`.
 - **Suggested fix:** Accept `ArithMode` in `Sizes::new`, `plan`, and `plan_table`.
 
-### 4.6 Strip hardcoded `/home/jason` paths and minor dead code
+### 4.6 Strip hardcoded home-directory paths and minor dead code
 - **Where:** `src/nemotron_decision/config.rs` (line 262), `tests/nemo_{dequant,fp4_gemm,packed,prompt,quant_emu,reference,server,server_e2e}.rs`, `examples/nemo_{kld,load,packed_bench,run}.rs`, `scripts/nemotron_decision_*.py`, `scripts/decision_prompt_reference.py`
-- **Issue:** Hardcoded `/home/jason/src/hf_models/...` and `/home/jason/src/grout-nemo-...` paths break portability for other machines / public repos. Also `weights.rs` line 521 has a dead `let _ = (n, k);` statement, and `config.rs` checks `hidden % 64 == 0` while `dequant.rs` requires `K % 128 == 0` and `dense_fp4.rs` requires `K % 256 == 0`.
+- **Issue:** Hardcoded absolute `<home>/src/hf_models/...` and `<home>/src/grout-nemo-...` paths break portability for other machines / public repos. Also `weights.rs` line 521 has a dead `let _ = (n, k);` statement, and `config.rs` checks `hidden % 64 == 0` while `dequant.rs` requires `K % 128 == 0` and `dense_fp4.rs` requires `K % 256 == 0`.
 - **Suggested fix:** Default paths relative to the repo root (`../hf_models/...`, matching `decision_main.rs` and `run_decision.sh`) with `GROUT_NEMO_MODEL` / `GROUT_NEMO_REF` env var overrides, and remove the dead statement in `weights.rs`.

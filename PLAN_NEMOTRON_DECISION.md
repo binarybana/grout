@@ -7,8 +7,8 @@ History 2026-12-16: CHECKPOINT 0 approved by the user ("implement the plan", una
 (a)–(e) taken as written. The orchestrator makes later checkpoint calls from the gate data and records them in
 `src/nemotron_decision/TODO.md`.
 
-Checkpoints: NVFP4 at `/home/jason/src/hf_models/nemotron_decision_8b_nvfp4` (rev ef1a265d1bb1), BF16 reference at
-`/home/jason/src/hf_models/nemotron_decision_8b_bf16` (repo `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`).
+Checkpoints: NVFP4 at `../hf_models/nemotron_decision_8b_nvfp4` (rev ef1a265d1bb1), BF16 reference at
+`../hf_models/nemotron_decision_8b_bf16` (repo `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`).
 
 Inputs:
 - The 2026-12-16 survey of `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`:
@@ -181,12 +181,12 @@ Conventions: as `src/qwen4/PLAN.md` §3. In short:
 - jj workspaces per agent, changes described `nemo P<n> <area>: …`, no bookmarks.
 - Build outside the GPU lock; run under `gpu-run -m … -M …`.
 - Python under `systemd-run --user --scope -q -p MemoryMax=<N>G -p MemorySwapMax=0`.
-- Big outputs go under `/home/jason/src/hf_models/`, never `/tmp`.
+- Big outputs go under `../hf_models/`, never `/tmp`.
 - cuTile rules: f32 length scalars, ping-pong read+written tensors, fresh `ExecutionContext` per chunk.
 - Kill poll loops before finishing. Tell subagents the memory-guard rule.
 
 ### Phase 0: references, numerical contracts and golden data (~2–3 days, no engine code)
-1. Download both checkpoints to `/home/jason/src/hf_models/`:
+1. Download both checkpoints to `../hf_models/`:
    - NVFP4 (7.1 GB);
    - BF16 (~17 GB).
    Use `grout-download`. Record immutable checkpoint/tokenizer revisions, file hashes, Python dependency versions,

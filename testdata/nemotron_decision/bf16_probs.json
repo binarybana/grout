@@ -1,5 +1,5 @@
 {
-"note": "BF16 reference (scripts/nemotron_decision_reference.py dump) option probabilities per case/read/question: probs = upstream (bf16 logits), probs_f32 = f32 readout of the bf16 final-norm row (compare grout to this). Big per-layer dumps: /home/jason/src/hf_models/nemotron_decision_ref/bf16/.",
+"note": "BF16 reference (scripts/nemotron_decision_reference.py dump) option probabilities per case/read/question: probs = upstream (bf16 logits), probs_f32 = f32 readout of the bf16 final-norm row (compare grout to this). Big per-layer dumps: ../hf_models/nemotron_decision_ref/bf16/.",
 "cases": {
 "assets_empty": {
 "layout": "accuracy",
