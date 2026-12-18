@@ -38,12 +38,12 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::api;
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext, value};
-use cutile::cuda_core::Stream;
+use cutile::cuda_core::{PinnedHostBuffer, Stream};
 use cutile::tensor::{IntoPartition, Tensor};
 use cutile::tile_kernel::{CompileOptions, TileKernel};
 use std::any::Any;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const HEAD_DIM: usize = 128;
 /// Reads of at least this many tokens synchronize after every layer
@@ -378,6 +378,146 @@ pub struct ForwardDump {
     pub layers: Vec<Vec<f32>>,
 }
 
+/// Pinned host staging of a forward's small copies (short-read latency C1):
+/// the token ids (H2D) and the readout rows (D2H). From pinned memory both
+/// copies are truly asynchronous, so ids -> embed -> layers -> readout rows
+/// is one stream submission with one synchronization (pageable copies sync
+/// the stream; a pageable D2H blocks the host per copy).
+#[derive(Default)]
+struct Staging {
+    ids: Option<PinnedHostBuffer<u32>>,
+    rows: Option<PinnedHostBuffer<f32>>,
+    /// An enqueued copy may still read / write the buffers (set when one is
+    /// enqueued, cleared once the stream is synchronized after it).
+    inflight: bool,
+    /// Residual rows the last forward copied out after its last layer
+    /// (`readout_rows` of [`Engine::forward_full`]): served by
+    /// [`Engine::read_rows`] without touching the device.
+    prefetched: Option<(Vec<usize>, Vec<f32>)>,
+}
+
+/// Grows `buf` (pinned) to at least `n` elements (power-of-two sizes from `min`).
+fn pinned_at_least<T: cutile::cuda_core::DeviceCopy>(
+    buf: &mut Option<PinnedHostBuffer<T>>,
+    stream: &Stream,
+    n: usize,
+    min: usize,
+) -> Result<()> {
+    if buf.as_ref().is_none_or(|b| b.len() < n) {
+        *buf = None;
+        let len = n.max(min).next_power_of_two();
+        *buf = Some(PinnedHostBuffer::zeroed(stream.context(), len).map_err(|e| anyhow!("pinned host alloc of {len}: {e:?}"))?);
+    }
+    Ok(())
+}
+
+/// Drops finished forwards' [`ExecutionContext`]s on a background thread
+/// (short-read latency C1). Dropping a forward's context releases the access
+/// leases of its ~340 launches: 0.2-0.45 ms of host work (more under CPU
+/// load) that would otherwise sit between the final synchronization and the
+/// result, with the GPU idle. Contexts are only handed over after their
+/// stream work completed (the drop then never synchronizes), so this is pure
+/// host bookkeeping; every forward still gets a fresh context (no lease
+/// build-up). The engine's drop joins the thread, so no context outlives it.
+struct CtxReaper {
+    tx: Option<std::sync::mpsc::Sender<ExecutionContext>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CtxReaper {
+    fn new() -> Self {
+        // `GROUT_NEMO_CTX_REAPER=0` drops contexts inline (as before).
+        if std::env::var("GROUT_NEMO_CTX_REAPER").as_deref() == Ok("0") {
+            return Self { tx: None, thread: None };
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<ExecutionContext>();
+        let thread = std::thread::Builder::new().name("nemo-ctx-reaper".into()).spawn(move || {
+            for ctx in rx {
+                drop(ctx);
+            }
+        });
+        match thread {
+            Ok(t) => Self { tx: Some(tx), thread: Some(t) },
+            Err(_) => Self { tx: None, thread: None },
+        }
+    }
+
+    /// Drops `ctx` (whose stream work has completed) off the caller's thread.
+    fn reap(&self, ctx: ExecutionContext) {
+        if let Some(tx) = &self.tx
+            && let Err(e) = tx.send(ctx)
+        {
+            drop(e.0);
+        }
+    }
+}
+
+impl CtxReaper {
+    /// Drops the queued contexts and stops the thread.
+    fn shutdown(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for CtxReaper {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Release the last forwards' leases before the arena and weights go.
+        self.reaper.shutdown();
+    }
+}
+
+/// Short reads up to this many tokens can replay a CUDA graph (C2).
+pub const GRAPH_MAX_T: usize = 2048;
+
+/// Exact-length CUDA graphs of short single reads (short-read latency C2):
+/// embedding + all layers for one read length `T`, captured once and replayed
+/// through the driver (`RawGraph`, no per-replay lease tracking). Exact
+/// lengths keep the same kernels and arguments as the eager forward, so a
+/// replay is bit-identical; there is no padding (a padded row block costs a
+/// whole extra GEMM m-tile). A length is captured on its second read (the
+/// first runs eagerly, which also JIT-compiles its kernel variants), so
+/// one-off lengths never pay the capture. At most `cap` graphs are kept
+/// (least recently used dropped). Graphs reference the arena's buffers: the
+/// cache is cleared whenever the arena is reallocated or released.
+/// `GROUT_NEMO_GRAPH=0` turns graphs off (`=always` captures on a length's
+/// first read: tests); `GROUT_NEMO_GRAPH_CACHE` (default 32) sets `cap`;
+/// `GROUT_NEMO_GRAPH_LOG=1` logs captures.
+struct GraphCache {
+    on: bool,
+    always: bool,
+    cap: usize,
+    log: bool,
+    /// (T, graph, last use).
+    graphs: Vec<(usize, crate::inkling::engine::RawGraph, u64)>,
+    /// Lengths read eagerly at least once since the last clear.
+    seen: std::collections::HashSet<usize>,
+    tick: u64,
+}
+
+impl GraphCache {
+    fn from_env() -> Self {
+        let v = std::env::var("GROUT_NEMO_GRAPH");
+        let (on, always) = (v.as_deref() != Ok("0"), v.as_deref() == Ok("always"));
+        let cap = std::env::var("GROUT_NEMO_GRAPH_CACHE").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+        let log = std::env::var("GROUT_NEMO_GRAPH_LOG").as_deref() == Ok("1");
+        Self { on: on && cap > 0, always, cap, log, graphs: Vec::new(), seen: Default::default(), tick: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.graphs.clear();
+        self.seen.clear();
+    }
+}
+
 /// The engine: weights, rope tables, activation arena.
 pub struct Engine {
     pub stream: Arc<Stream>,
@@ -401,6 +541,15 @@ pub struct Engine {
     /// n f32 ulps (a 1e-7 perturbation: the noise control for comparing
     /// native-mode variants, whose W4A4 activation rounding is chaotic).
     qk_scale: f32,
+    /// See [`Staging`].
+    staging: Mutex<Staging>,
+    /// `GROUT_NEMO_HOST_TIMING=1`: print each short forward's host enqueue
+    /// time (start to final synchronization) and wall time to stderr.
+    host_timing: bool,
+    /// See [`CtxReaper`].
+    reaper: CtxReaper,
+    /// See [`GraphCache`].
+    graphs: Mutex<GraphCache>,
 }
 
 impl Engine {
@@ -457,7 +606,7 @@ impl Engine {
         };
         memplan::memlog("rope tables");
         let fused_swiglu = cfg.mode == ArithMode::Native && cfg.native_fuse && w.layers.iter().all(|l| l.down.parts.len() == 1);
-        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, fused_swiglu, hadamard, attn_rotate: fmha_fp8::rotate_from_env(), qk_scale: qk_scale_from_env() };
+        let mut e = Self { stream: stream.clone(), dims: d, cfg, w, quant, arena: None, cos, sin, qs, last_t: 0, fused_swiglu, hadamard, attn_rotate: fmha_fp8::rotate_from_env(), qk_scale: qk_scale_from_env(), staging: Mutex::default(), host_timing: std::env::var("GROUT_NEMO_HOST_TIMING").as_deref() == Ok("1"), reaper: CtxReaper::new(), graphs: Mutex::new(GraphCache::from_env()) };
         if cfg.prealloc {
             e.ensure_arena(cfg.max_seq)?;
         }
@@ -483,7 +632,9 @@ impl Engine {
 
     /// Frees the activation arena (it is rebuilt on the next read).
     pub fn release_arena(&mut self) {
+        self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.arena = None;
+        self.staging.get_mut().unwrap_or_else(|e| e.into_inner()).prefetched = None;
     }
 
     fn ensure_arena(&mut self, t: usize) -> Result<()> {
@@ -491,7 +642,9 @@ impl Engine {
             return Ok(());
         }
         let cap = if self.cfg.prealloc { self.cfg.max_seq } else { t.next_multiple_of(4096).min(self.cfg.max_seq) }.max(t);
-        // Free the old buffers before allocating the new ones.
+        // Free the old buffers before allocating the new ones (graphs
+        // reference them).
+        self.graphs.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.arena = None;
         self.stream.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
         // Native mode uses the `xq` scratch as bytes for the packed
@@ -536,6 +689,22 @@ impl Engine {
         cancel: &dyn Fn() -> bool,
         packed: Option<&super::packed::PackedForward>,
     ) -> Result<Option<ForwardDump>> {
+        self.forward_full(ids, dump_rows, cancel, packed, None)
+    }
+
+    /// [`Engine::forward_with`] that also copies the residual rows
+    /// `readout_rows` to the host behind the last layer, inside the forward's
+    /// final synchronization; [`Engine::read_rows`] of the same rows then
+    /// returns them without another device round trip.
+    pub(crate) fn forward_full(
+        &mut self,
+        ids: &[u32],
+        dump_rows: Option<&[usize]>,
+        cancel: &dyn Fn() -> bool,
+        packed: Option<&super::packed::PackedForward>,
+        readout_rows: Option<&[usize]>,
+    ) -> Result<Option<ForwardDump>> {
+        let t0 = std::time::Instant::now();
         let t = ids.len();
         let d = self.dims;
         ensure!(t > 0, "empty read");
@@ -546,13 +715,29 @@ impl Engine {
         if let Some(rows) = dump_rows {
             ensure!(rows.iter().all(|&r| r < t), "dump row out of range");
         }
+        if let Some(rows) = readout_rows {
+            ensure!(rows.iter().all(|&r| r < t), "readout row out of range");
+        }
         self.ensure_arena(t)?;
         self.last_t = 0;
         let a = self.arena.as_ref().unwrap();
         let s = &self.stream;
         let tp = t.next_multiple_of(FMHA_BM);
-        // ids → device (pageable copy; synchronized before `ids` can go away).
-        unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&a.ids), ids.as_ptr(), t, s) }.map_err(|e| anyhow!("ids H2D: {e:?}"))?;
+        let mut st = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        st.prefetched = None;
+        if st.inflight {
+            // A failed forward may have left a copy from / to the staging buffers queued.
+            s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
+            st.inflight = false;
+        }
+        // ids → device from pinned staging (asynchronous; the forward's final
+        // synchronization orders the next overwrite).
+        pinned_at_least(&mut st.ids, s, t, 4096)?;
+        let pin = st.ids.as_mut().unwrap();
+        pin[..t].copy_from_slice(ids);
+        unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&a.ids), pin.as_ptr(), t, s) }.map_err(|e| anyhow!("ids H2D: {e:?}"))?;
+        st.inflight = true;
+        let per_layer = dump_rows.is_some() || t >= SYNC_LAYERS_FROM;
         // Q padding rows feed only attention rows >= T (never read); zero
         // them anyway so stale data cannot hold NaNs.
         if tp > t {
@@ -561,21 +746,24 @@ impl Engine {
                 .map_err(|e| anyhow!("memset: {e:?}"))?;
         }
         let mut dump = dump_rows.map(|r| ForwardDump { rows: r.to_vec(), ..Default::default() });
+        // Short single reads replay an exact-length CUDA graph (C2).
+        // Native mode only: dequant-f16 / emulated forwards allocate inside
+        // the forward (cuBLAS, fake-quant temporaries), which a graph cannot
+        // replay.
+        let graphable = !per_layer
+            && packed.is_none()
+            && t <= GRAPH_MAX_T
+            && self.cfg.mode == ArithMode::Native
+            && matches!(self.w.embed, EmbedRef::Device(_));
+        if graphable && self.forward_graph(t, readout_rows, cancel, &mut st, t0)? {
+            self.last_t = t;
+            return Ok(None);
+        }
+        // One context for the embedding and all layers of a short read (no
+        // synchronization between them); per-layer reads get one per layer.
+        let mut ctx = Some(ExecutionContext::new(s.clone()));
         match &self.w.embed {
-            EmbedRef::Device(table) => {
-                let ctx = ExecutionContext::new(s.clone());
-                let out = unsafe { view(&a.resid, 0, &[t, d.hidden]) };
-                let idv = unsafe { view(&a.ids, 0, &[t]) };
-                let table = unsafe { raw_view::<cutile::core::bf16>(&a.resid, *table, &[d.vocab, d.hidden]) };
-                unsafe {
-                    nemo_embed_bf16(&out, &idv, &table)
-                        .generics(vec![EW_BC.to_string()])
-                        .grid((t as u32, (d.hidden / EW_BC) as u32, 1))
-                        .execute(&ctx)
-                }
-                .map_err(kerr("nemo_embed_bf16"))?;
-                s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
-            }
+            EmbedRef::Device(_) => self.embed(ctx.as_ref().unwrap(), t)?,
             EmbedRef::Host(fill) => {
                 // Gather in slabs of 4096 rows (bounded host memory).
                 let h = d.hidden;
@@ -593,25 +781,37 @@ impl Engine {
                 }
             }
         }
-        if let Some(dm) = dump.as_mut() {
-            dm.embed = self.read_rows_t(&dm.rows, t)?;
+        if per_layer {
+            // The embedding's context is dropped with an idle stream.
+            s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
+            st.inflight = false;
+            ctx = None;
+            if let Some(dm) = dump.as_mut() {
+                dm.embed = self.read_rows_t(&mut st, &dm.rows, t)?;
+            }
         }
-        self.last_t = 0;
         if cancel() {
             return Err(Cancelled.into());
         }
-        let per_layer = dump.is_some() || t >= SYNC_LAYERS_FROM;
+        let rows_out = readout_rows.map(|r| (r.to_vec(), vec![0f32; r.len() * d.hidden]));
         if per_layer {
             for l in 0..d.layers {
                 {
                     let ctx = ExecutionContext::new(s.clone());
                     self.layer(&ctx, l, t, packed)?;
-                    // Drop the context with an idle stream (releases leases);
-                    // the sync is also the cancellation point.
+                    if l + 1 == d.layers
+                        && let Some((r, _)) = &rows_out
+                    {
+                        self.enqueue_rows(&mut st, r)?;
+                    }
+                    // Drop the context with an idle stream (releases leases;
+                    // off this thread); the sync is also the cancellation point.
                     s.synchronize().map_err(|e| anyhow!("layer {l} sync failed: {e:?}"))?;
+                    st.inflight = false;
+                    self.reaper.reap(ctx);
                 }
                 if let Some(dm) = dump.as_mut() {
-                    let r = self.read_rows_t(&dm.rows, t)?;
+                    let r = self.read_rows_t(&mut st, &dm.rows, t)?;
                     dm.layers.push(r);
                 }
                 if l + 1 < d.layers && cancel() {
@@ -619,14 +819,147 @@ impl Engine {
                 }
             }
         } else {
-            let ctx = ExecutionContext::new(s.clone());
             for l in 0..d.layers {
-                self.layer(&ctx, l, t, packed)?;
+                self.layer(ctx.as_ref().unwrap(), l, t, packed)?;
             }
+            if let Some((r, _)) = &rows_out {
+                self.enqueue_rows(&mut st, r)?;
+            }
+            let enq = t0.elapsed();
             s.synchronize().map_err(|e| anyhow!("forward sync failed: {e:?}"))?;
+            st.inflight = false;
+            if let Some(c) = ctx.take() {
+                self.reaper.reap(c);
+            }
+            if self.host_timing {
+                eprintln!("nemo host: T={t} enqueue {:.0} us wall {:.0} us", enq.as_secs_f64() * 1e6, t0.elapsed().as_secs_f64() * 1e6);
+            }
+            if graphable {
+                self.graphs.lock().unwrap_or_else(|e| e.into_inner()).seen.insert(t);
+            }
+        }
+        if let Some((r, mut v)) = rows_out {
+            v.copy_from_slice(&st.rows.as_ref().unwrap()[..r.len() * d.hidden]);
+            st.prefetched = Some((r, v));
         }
         self.last_t = t;
         Ok(dump)
+    }
+
+    /// The device embedding gather of `t` tokens (ids already in the arena).
+    fn embed(&self, ctx: &ExecutionContext, t: usize) -> Result<()> {
+        let EmbedRef::Device(table) = &self.w.embed else { bail!("host embedding") };
+        let (a, d) = (self.arena.as_ref().unwrap(), self.dims);
+        let out = unsafe { view(&a.resid, 0, &[t, d.hidden]) };
+        let idv = unsafe { view(&a.ids, 0, &[t]) };
+        let table = unsafe { raw_view::<cutile::core::bf16>(&a.resid, *table, &[d.vocab, d.hidden]) };
+        unsafe {
+            nemo_embed_bf16(&out, &idv, &table)
+                .generics(vec![EW_BC.to_string()])
+                .grid((t as u32, (d.hidden / EW_BC) as u32, 1))
+                .execute(ctx)
+        }
+        .map_err(kerr("nemo_embed_bf16"))?;
+        Ok(())
+    }
+
+    /// The graph path of [`Engine::forward_full`] (ids already queued H2D):
+    /// replays (capturing first if the length was read before) the graph of
+    /// length `t`, copies the readout rows and synchronizes once. False when
+    /// graphs are off or `t` has no graph yet (the caller runs eagerly).
+    fn forward_graph(
+        &self,
+        t: usize,
+        readout_rows: Option<&[usize]>,
+        cancel: &dyn Fn() -> bool,
+        st: &mut Staging,
+        t0: std::time::Instant,
+    ) -> Result<bool> {
+        use crate::inkling::engine::RawGraph;
+        let mut gc = self.graphs.lock().unwrap_or_else(|e| e.into_inner());
+        if !gc.on {
+            return Ok(false);
+        }
+        gc.tick += 1;
+        let tick = gc.tick;
+        let i = match gc.graphs.iter().position(|g| g.0 == t) {
+            Some(i) => i,
+            None => {
+                if !gc.always && !gc.seen.contains(&t) {
+                    return Ok(false);
+                }
+                let tc = std::time::Instant::now();
+                let free0 = if gc.log { memplan::device_free() } else { None };
+                let g = RawGraph::capture(&self.stream, |ctx| {
+                    self.embed(ctx, t)?;
+                    for l in 0..self.dims.layers {
+                        self.layer(ctx, l, t, None)?;
+                    }
+                    Ok(())
+                })
+                .with_context(|| format!("nemo graph capture (T = {t})"))?;
+                if gc.log {
+                    let used = free0.zip(memplan::device_free()).map_or(0.0, |(a, b)| (a as f64 - b as f64) / (1u64 << 20) as f64);
+                    eprintln!(
+                        "nemo graph: captured T={t} ({} nodes) in {:.2} ms, device +{used:.1} MiB, {} cached",
+                        g.node_count(),
+                        tc.elapsed().as_secs_f64() * 1e3,
+                        gc.graphs.len() + 1
+                    );
+                }
+                if gc.graphs.len() >= gc.cap {
+                    let lru = (0..gc.graphs.len()).min_by_key(|&j| gc.graphs[j].2).unwrap();
+                    gc.graphs.swap_remove(lru);
+                }
+                gc.graphs.push((t, g, tick));
+                gc.graphs.len() - 1
+            }
+        };
+        gc.graphs[i].2 = tick;
+        if cancel() {
+            return Err(Cancelled.into());
+        }
+        let s = &self.stream;
+        // SAFETY: the graph references the arena (alive; the cache is cleared
+        // whenever it is reallocated), the weights and the rope tables (owned).
+        if let Err(e) = unsafe { gc.graphs[i].1.launch(s) } {
+            // Not replayable (e.g. a kernel path that allocates): run this and
+            // every later read eagerly.
+            eprintln!("nemo graph: replay of T={t} failed ({e:#}); CUDA graphs disabled for this engine");
+            gc.clear();
+            gc.on = false;
+            return Ok(false);
+        }
+        drop(gc);
+        let h = self.dims.hidden;
+        if let Some(r) = readout_rows {
+            self.enqueue_rows(st, r)?;
+        }
+        let enq = t0.elapsed();
+        s.synchronize().map_err(|e| anyhow!("forward sync failed: {e:?}"))?;
+        st.inflight = false;
+        if self.host_timing {
+            eprintln!("nemo host: T={t} graph enqueue {:.0} us wall {:.0} us", enq.as_secs_f64() * 1e6, t0.elapsed().as_secs_f64() * 1e6);
+        }
+        if let Some(r) = readout_rows {
+            st.prefetched = Some((r.to_vec(), st.rows.as_ref().unwrap()[..r.len() * h].to_vec()));
+        }
+        Ok(true)
+    }
+
+    /// Enqueues the D2H copies of residual rows `rows` into the pinned row
+    /// staging (row i at `i * hidden`); the caller synchronizes.
+    fn enqueue_rows(&self, st: &mut Staging, rows: &[usize]) -> Result<()> {
+        let a = self.arena.as_ref().ok_or_else(|| anyhow!("no forward has run"))?;
+        let h = self.dims.hidden;
+        pinned_at_least(&mut st.rows, &self.stream, rows.len() * h, 16 * h)?;
+        let pin = st.rows.as_mut().unwrap();
+        st.inflight = true;
+        for (i, &r) in rows.iter().enumerate() {
+            unsafe { cutile::cuda_core::memcpy_dtoh_async(pin[i * h..].as_mut_ptr(), dptr(&a.resid) + (r * h * 4) as u64, h, &self.stream) }
+                .map_err(|e| anyhow!("D2H failed: {e:?}"))?;
+        }
+        Ok(())
     }
 
     /// One accuracy-mode read for a server: forward over `ids` (positions
@@ -640,7 +973,8 @@ impl Engine {
         head: &dyn super::readout::LmHead,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<Vec<f32>>> {
-        self.forward_cancellable(ids, None, cancel)?;
+        let rows: Vec<usize> = questions.iter().map(|q| q.row).collect();
+        self.forward_full(ids, None, cancel, None, Some(&rows))?;
         let s = super::readout::readout(self, ids, questions, final_norm_w, head)?;
         Ok(s.into_iter().map(|q| q.logits).collect())
     }
@@ -649,28 +983,25 @@ impl Engine {
     /// last forward.
     pub fn read_rows(&self, rows: &[usize]) -> Result<Vec<f32>> {
         ensure!(self.last_t > 0, "no completed forward");
-        self.read_rows_t(rows, self.last_t)
+        let mut st = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((r, v)) = &st.prefetched
+            && r == rows
+        {
+            return Ok(v.clone());
+        }
+        self.read_rows_t(&mut st, rows, self.last_t)
     }
 
-    fn read_rows_t(&self, rows: &[usize], t: usize) -> Result<Vec<f32>> {
+    /// D2H of residual rows through the pinned staging (stream-ordered after
+    /// the work already queued; one synchronization).
+    fn read_rows_t(&self, st: &mut Staging, rows: &[usize], t: usize) -> Result<Vec<f32>> {
         let a = self.arena.as_ref().ok_or_else(|| anyhow!("no forward has run"))?;
         let h = self.dims.hidden;
         ensure!(rows.iter().all(|&r| r < t && r < a.cap), "row out of range");
-        let mut out = vec![0f32; rows.len() * h];
+        self.enqueue_rows(st, rows)?;
         self.stream.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
-        for (i, &r) in rows.iter().enumerate() {
-            unsafe {
-                cutile::cuda_core::memcpy_dtoh_async(
-                    out[i * h..].as_mut_ptr(),
-                    dptr(&a.resid) + (r * h * 4) as u64,
-                    h,
-                    &self.stream,
-                )
-            }
-            .map_err(|e| anyhow!("D2H failed: {e:?}"))?;
-        }
-        self.stream.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
-        Ok(out)
+        st.inflight = false;
+        Ok(st.rows.as_ref().unwrap()[..rows.len() * h].to_vec())
     }
 
     /// `out[rows, lin.n] (ldc) (+)= x[rows, lin.k] · Wᵀ`, fake-quantizing `x`
@@ -849,6 +1180,7 @@ impl Engine {
             s.synchronize().map_err(|e| anyhow!("sync failed: {e:?}"))?;
         }
         self.last_t = t;
+        self.staging.get_mut().unwrap_or_else(|e| e.into_inner()).prefetched = None;
         self.read_rows(&(0..t).collect::<Vec<_>>())
     }
 

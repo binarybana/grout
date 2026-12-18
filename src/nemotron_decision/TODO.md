@@ -756,3 +756,89 @@ Track G of `PLAN_SHORT_READ_LATENCY.md`, base pzxxnklm. Changes: ylqosuyn (G1 GE
   split (T = 128): down NVFP4 1028 -> 1296 (S=2) / 1360 (S=4) us, o NVFP4 153 -> 237 / 269, qkv FP8 465 -> 657 /
   632; busy 5.66 -> 6.97 / 7.40 ms. With 64-row tiles the K loop is no longer the limit; the partial store + reduce
   pass cost more than the extra CTAs gain. Not kept (code in `g3_snapshot/`), so no KL gate was needed.
+
+## Short-read latency (C1: syncs, pinned staging, context drop) (agent C, 2026-12-17)
+
+Change `nemo short-read C1` (engine.rs; 3 lines in packed.rs `run_packed`; nemo_run bench loop):
+- Token ids go H2D from a persistent pinned staging buffer (grown to a power of two >= 4096 ids), the embedding runs
+  in the same `ExecutionContext` as the layers (no sync after the embedding), and `Engine::forward_full(..,
+  readout_rows)` enqueues the readout rows' D2H (pinned) behind the last layer, inside the forward's final sync.
+  `read_rows` returns those prefetched rows; other rows go through the pinned buffer with one sync (the redundant
+  pre-copy sync is gone). `run_read` (server accuracy reads) and `run_packed` (packed / batched) prefetch.
+- A per-engine reaper thread (`CtxReaper`) drops each finished forward's (idle) `ExecutionContext` off the critical
+  path (Stage 0: 0.2-0.45 ms of lease release per read, 0.6-0.8 ms under CPU load). Still one fresh context per
+  forward / per layer (no lease build-up); the engine's drop joins the thread. `GROUT_NEMO_CTX_REAPER=0` = inline.
+- `GROUT_NEMO_HOST_TIMING=1` prints each short forward's host enqueue and wall time.
+- Syncs (nsys, `cuStreamSynchronize`): 4 per read before (after the embedding, end of the layers, before and after
+  the readout D2H) plus a pageable H2D and a pageable D2H; now 1 per `run_read` / `run_packed` read, 2 for
+  `forward()` + `readout()`. `prepare_packed` (packed.rs / fmha_masked.rs) still syncs ~7 times per packed forward
+  (H2D of positions / mask via `sync_on`, 3 `zeros` allocations): not changed (not this track's files).
+- Bit-identical option logits vs the base change on 14 fixtures / 49 questions (63, 127, 128, 129, 193 tokens,
+  multi_question, syn_choice_1k, packed card_pipeline_throughput / tp_20_questions / tp_long_state_4q,
+  choice_256_options 6632, len_08193 (FP8 attention), len_16385 and syn_choice_20k (per-layer path)).
+- Tests: nemo_fp4_gemm 10/10, nemo_engine 4/4, nemo_packed 3/3 + ignored 2/2 (Gate 5, batch == single reads),
+  nemo_server 25/25, nemo_server_e2e 4/4 (--ignored).
+- ABBA (`nemo_run --mode native --prealloc --max-seq 131072 --bench ... --repeat 7`, bench loop = `run_read`, 2
+  rounds, mean of 4 medians per arm): T=128 9.572 -> 9.235 ms (-3.5%), 256 11.585 -> 11.088 (-4.3%), 512 16.947 ->
+  16.515 (-2.5%), 1024 33.335 -> 32.725 (-1.8%), 8192 308.5 -> 306.7 (-0.6%); 65536 (1 round, `--bench 65536`)
+  7964 -> 8035 ms (+0.9%, inside the A-arm spread 7809-8118).
+- Server ABBA (`srv_bench.sh`, c1 wall p50 ms, A1/A4 vs B2/B3): 128: 11.4/11.4 vs 11.1/10.9; 256: 13.5/13.5 vs
+  13.3/13.2; 512: 20.5/20.3 vs 19.8/20.0; 1024: 34.6/34.4 vs 34.4/34.1. c32 req/s: 256: 117.4/116.2 vs 116.9/116.9;
+  1024: 33.6/33.8 vs 33.4/33.8 (no regression).
+- C3 (pre-formatting per-launch generic strings): only the f16 FMHA launch (9 strings x 34 layers) formats generics
+  in this track's files; the native layer's other launches live in dense_fp4.rs / rope.rs. Stage 0: the host
+  enqueues 340 launches in ~1.5 ms while the GPU needs >= 9 ms, so this cannot move wall time. Not done.
+
+## Short-read latency (C2: CUDA graphs) (agent C, 2026-12-17)
+
+Change `nemo short-read C2` (engine.rs only). Done on the user's request although Stage 0's gate (>= 1 ms host
+overhead at T=128) failed.
+- Exact-length graphs, no buckets: native-mode single reads with T <= 2048 (`GRAPH_MAX_T`), no dump, not packed /
+  batched (those stay eager). The graph holds the embedding + 34 layers (341 nodes); the pinned ids H2D, the Q-pad
+  memset and the readout D2H stay eager on the same stream (one sync). Replayed with `inkling::engine::RawGraph`
+  (driver API, no per-replay lease tracking). Same kernels and arguments as the eager forward, so bit-identical
+  without any kernel change, and whatever tile dispatch `dense_fp4` picks for that M is captured (G1/G2 included).
+  Buckets were rejected: padding to 64-row buckets costs real GPU time (Stage 0: 140 tokens +1.9 ms over 128) and
+  needs a device-side kv_len in fmha whose cuTile variant depends on the length's divisibility.
+- Policy: a length is captured on its second read (the first runs eagerly and JIT-compiles its variants, and
+  `dense_fp4::sm_count()` is initialized before any capture); LRU of 32 graphs (`GROUT_NEMO_GRAPH_CACHE`); the cache
+  is cleared when the arena is reallocated or released. Capture + instantiate + upload: 2.7-3.7 ms host per length
+  (T=300..2000, warm JIT), ~0-2 MiB device per graph. `GROUT_NEMO_GRAPH=0` = off, `=always` = capture on the first
+  read (tests; a cold-JIT capture takes ~1.2 s but works), `GROUT_NEMO_GRAPH_LOG=1` logs captures.
+- Dequant-f16 / emulated forwards are excluded: they allocate inside the forward (cuBLAS / fake-quant temporaries)
+  and their graphs failed to relaunch (`cuGraphLaunch` invalid argument). As a guard, a failed replay disables
+  graphs for the engine and falls back to eager. If a future native kernel path allocates inside the forward (e.g.
+  split-K scratch from `api::zeros`), this guard turns graphs off; keep scratch in the arena.
+- Server prewarm unchanged (`PREWARM_ACCURACY` incl. G's lengths): exact-length graphs gain nothing from prewarm
+  lengths that real requests do not repeat. Risk: traffic with > 32 recurring lengths thrashes the LRU (each
+  recapture ~3 ms host, GPU idle meanwhile).
+- Bit-identical (`GROUT_NEMO_GRAPH=always`, every short read through a graph) on the 14 C1 fixtures, both on top of
+  C1 and on C1 + G1 + G2. Tests: nemo_fp4_gemm 12/12, nemo_engine 4/4, nemo_packed 5/5, nemo_server 26/26,
+  nemo_server_e2e 4/4, also with `GROUT_NEMO_GRAPH=always`.
+- ABBA on C1 + G1 + G2 (scratch merge; `nemo_run ... --bench --repeat 7`, 2 rounds; median / mean of the 4 per-run
+  medians, ms): quiet: T=128 5.74 -> 5.535 (mean 5.857 -> 5.613, -4%), 256 8.39 -> 8.40 (8.402 -> 8.390), 512
+  15.535 -> 15.39 (15.808 -> 15.723), 1024 31.03 -> 30.755 (31.06 -> 31.55, one 33.95 outlier), 8192 301.1 -> 301.2
+  (301.2 -> 302.2). With 8 busy-loop CPU burners: 128 5.855 -> 5.555 (-5%), 256 8.425 -> 8.225, 512 15.535 ->
+  15.31, 1024 31.0 -> 30.67. On top of C1 alone (no G), quiet: 128 9.93 -> 9.66, 256 11.83 -> 11.50, 512/1024 flat.
+- Server ABBA on C1 + G (`srv_bench.sh`, c1 wall p50 ms, A1/A4 vs B2/B3): 128: 8.1/8.0 vs 7.8/7.7; 256: 10.9/10.8
+  vs 10.6/10.6; 512: 18.1/18.1 vs 17.6/18.7; 1024: 32.5/32.6 vs 31.8/31.9. c32 req/s: 256: 120.0/119.9 vs
+  120.1/119.9; 1024: 35.1/34.4 vs 34.5/34.7 (flat; batches stay eager).
+- Net: ~0.2-0.3 ms per short read (3-5% at T=128 after G), nothing measurable at T >= 8192.
+
+## Short-read latency: integration (orchestrator, 2026-12-17)
+
+Merged: Stage 0 record (tssroyqn), S (ytsvlkqr, bench columns), T (kmvtmtnr tokenizers 1.0, porunmmy mimalloc),
+G (ylqosuyn G1 + kuovlont G2; G3 split-K rejected), C (kqxtlxsq C1 + pknvllzm C2). TODO.md conflicts were pure
+appends (union). Not done: A (fmha 2-6% of GPU time) and C3 (host already ahead of the GPU).
+
+- Bit-identity: `~/.cache/grout-nemo/sr/C/bitid.sh` (14 fixtures, 63..20000 tokens, packed, FP8-attention and
+  per-layer paths) on the merge, default and `GROUT_NEMO_GRAPH=always`: identical to the base build.
+- Tests: lib 102, nemo_fp4_gemm 12, nemo_engine 4, nemo_packed 3, nemo_server 25, nemo_prompt 9,
+  nemo_server_e2e 4 (--ignored); nemo_engine + nemo_packed also with `GROUT_NEMO_GRAPH=always`. All pass.
+- Server ABBA (`srv_bench.sh`, 20 requests per length, order base / merge / merge-no-mimalloc x2 / merge / base),
+  concurrency 1 wall p50 ms, base -> merge: 140 tokens 11.2 -> 7.6 (-32%), 263 13.35 -> 10.35 (-22%),
+  513 19.95 -> 17.45 (-13%), 1022 34.2 -> 31.5 (-8%). Concurrency 32: 117-120 -> 119 req/s at T=256,
+  33.8-34.6 -> 34.5 at T=1024 (flat).
+- mimalloc on top of C1: the 0.5-0.7 ms service gain T measured on the base build is gone (merge vs
+  merge-no-mimalloc within noise, 0-0.3 ms); C1's context reaper removed the same frees from the critical path.
+  It still shortens startup (ready ~13.5 s vs ~20 s with no-mimalloc, prewarm), so it stays on by default.
