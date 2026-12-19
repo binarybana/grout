@@ -1,0 +1,379 @@
+"""Shared pieces of the Muse-Glimmer-1.5 reference scripts (no CLI; see glimmer_reference.py, glimmer_kld_reference.py).
+
+The forward is upstream `transformers` code (`MuseGlimmerTextDecoderLayer`, 5.27.1). This file only adds checkpoint
+reading, NVFP4 / MXFP8 dequantization, activation and KV fake-quantization through hooks and the `cache` argument,
+explicit masks, and layer streaming. `glimmer_reference.py selftest` checks the assembly (masks, KV cache, chunking)
+against the stock `MuseGlimmerTextModel.forward` on a tiny random config.
+
+Numerics: every op runs in f32. "W4A16" weights are rounded once to f16, `f16(f32(code * scale) * weight_scale_2)`, the
+order of grout's `nemotron_decision::dequant::nvfp4_to_f16`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parent.parent
+HF = Path(os.environ.get("GROUT_HF_MODELS", ROOT.parent / "hf_models"))
+NVFP4_DIR = HF / "muse_glimmer_1_5_nvfp4"
+DRAFT_DIR = HF / "muse_glimmer_1_5_nvfp4_assistant"
+BF16_DIR = HF / "muse_glimmer_1_5_bf16"
+REF_DIR = HF / "muse_glimmer_ref"
+DEV = "cuda"
+TEXT = "model.language_model."
+OUT_MULT = 0.19611613513818404
+SOFTCAP = 20.0
+
+_DT = {
+    "F32": torch.float32, "BF16": torch.bfloat16, "F16": torch.float16, "U8": torch.uint8,
+    "F8_E4M3": torch.float8_e4m3fn, "I64": torch.int64, "I32": torch.int32,
+}
+
+
+class Ckpt:
+    """Sharded safetensors reader using plain reads (no mmap, so the memory cgroup stays small)."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        index = self.path / "model.safetensors.index.json"
+        self.map = json.loads(index.read_text())["weight_map"] if index.exists() else None
+        self.files: dict[str, tuple] = {}
+        if self.map is None:
+            h, _, _ = self._open("model.safetensors")
+            self.map = {k: "model.safetensors" for k in h if k != "__metadata__"}
+
+    def _open(self, f: str):
+        if f not in self.files:
+            fh = open(self.path / f, "rb", buffering=0)
+            n = struct.unpack("<Q", fh.read(8))[0]
+            self.files[f] = (json.loads(fh.read(n)), 8 + n, fh)
+        return self.files[f]
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.map
+
+    def get(self, name: str, device: str = "cpu") -> torch.Tensor:
+        h, off, fh = self._open(self.map[name])
+        m = h[name]
+        a, b = m["data_offsets"]
+        buf = bytearray(b - a)
+        view, done = memoryview(buf), 0
+        while done < b - a:
+            done += os.preadv(fh.fileno(), [view[done:done + (1 << 30)]], off + a + done)
+        return torch.frombuffer(buf, dtype=_DT[m["dtype"]]).reshape(m["shape"]).to(device)
+
+
+E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float32)
+
+
+def unpack_nvfp4(codes: torch.Tensor) -> torch.Tensor:
+    """U8 [N, K/2] -> f32 E2M1 values [N, K]; low nibble first."""
+    lut = E2M1.to(codes.device)
+    c = torch.stack((codes & 15, codes >> 4), dim=-1).reshape(codes.shape[0], -1)
+    return lut[c.int()]
+
+
+def dequant_nvfp4(codes, scale, ws2, round_f16: bool = True) -> torch.Tensor:
+    w = unpack_nvfp4(codes)
+    n, k = w.shape
+    w = (w.view(n, k // 16, 16) * scale.float()[..., None]).view(n, k) * ws2.float().reshape(())
+    return w.half().float() if round_f16 else w
+
+
+def dequant_mxfp8(w, scale_inv, round_f16: bool = True) -> torch.Tensor:
+    """F8_E4M3 [N, K] with one E8M0 exponent byte per 32 columns: value = w * 2^(byte - 127)."""
+    n, k = w.shape
+    s = torch.exp2(scale_inv.float() - 127.0)
+    out = (w.float().view(n, k // 32, 32) * s[..., None]).view(n, k)
+    return out.half().float() if round_f16 else out
+
+
+class PackedLinear:
+    """One checkpoint linear kept in its stored format on the GPU; `dense()` gives the f32 weight."""
+
+    def __init__(self, ck: Ckpt, name: str, device=DEV, round_f16=True):
+        self.round_f16 = round_f16
+        self.w = ck.get(name + ".weight", device)
+        self.kind = "plain"
+        if name + ".weight_scale_2" in ck:
+            self.kind = "nvfp4"
+            self.s, self.g = ck.get(name + ".weight_scale", device), ck.get(name + ".weight_scale_2", device)
+        elif name + ".weight_scale_inv" in ck:
+            self.kind = "mxfp8"
+            self.s = ck.get(name + ".weight_scale_inv", device)
+        self.input_scale = float(ck.get(name + ".input_scale")) if name + ".input_scale" in ck else None
+
+    def dense(self, rows: slice | torch.Tensor = slice(None)) -> torch.Tensor:
+        if self.kind == "nvfp4":
+            return dequant_nvfp4(self.w[rows], self.s[rows], self.g, self.round_f16)
+        if self.kind == "mxfp8":
+            return dequant_mxfp8(self.w[rows], self.s[rows], self.round_f16)
+        return self.w[rows].float()
+
+
+# ---- fake quantization -------------------------------------------------------------------------------------------
+
+
+def e2m1_rne(x: torch.Tensor) -> torch.Tensor:
+    """Round to the E2M1 grid, ties to even mantissa, saturating at 6."""
+    a = x.abs()
+    step = torch.where(a < 2, 0.5, torch.where(a < 4, 1.0, 2.0))
+    return torch.copysign((torch.round(a / step) * step).clamp_max(6.0), x)
+
+
+def e4m3_rne(x: torch.Tensor) -> torch.Tensor:
+    """Round non-negative x (<= 448) to e4m3, ties to even (2^-9 is the smallest subnormal)."""
+    return x.to(torch.float8_e4m3fn).float()
+
+
+def nvfp4_fake_quant(x: torch.Tensor, s, floor: bool = True, stats: dict | None = None) -> torch.Tensor:
+    """Quantize-dequantize x over blocks of 16 along the last axis. `s` = global scale as a multiplier (float, or a
+    tensor broadcastable to x[..., :1]). `floor`: clamp the block scale at 2^-9 (QAT spec) instead of letting it be 0."""
+    shape = x.shape
+    b = x.reshape(*shape[:-1], shape[-1] // 16, 16)
+    s = s[..., None] if isinstance(s, torch.Tensor) else torch.tensor(s, dtype=torch.float32, device=x.device)
+    raw = b.abs().amax(-1, keepdim=True) / (6.0 * s)
+    sc = e4m3_rne(raw.clamp(2.0 ** -9 if floor else 0.0, 448.0))
+    step = sc * s
+    q = torch.where(step > 0, e2m1_rne(b / torch.where(step > 0, step, 1.0)), 0.0)
+    if stats is not None:
+        stats["blocks"] = stats.get("blocks", 0) + raw.numel()
+        stats["saturated_blocks"] = stats.get("saturated_blocks", 0) + int((raw > 448).sum())
+        stats["floor_blocks"] = stats.get("floor_blocks", 0) + int(((raw < 2.0 ** -10) & (raw > 0)).sum())
+        stats["zeroed"] = stats.get("zeroed", 0) + int(((q == 0) & (b != 0)).sum())
+        stats["sq_err"] = stats.get("sq_err", 0.0) + float(((q * step - b).double() ** 2).sum())
+        stats["sq"] = stats.get("sq", 0.0) + float((b.double() ** 2).sum())
+    return (q * step).reshape(shape)
+
+
+def act_quant(x: torch.Tensor, mode: str, input_scale: float | None, stats=None) -> torch.Tensor:
+    if mode == "a16":
+        return x
+    if mode == "static":
+        return nvfp4_fake_quant(x, input_scale, stats=stats)
+    if mode == "dynamic":
+        return nvfp4_fake_quant(x, x.abs().amax(-1, keepdim=True).clamp_min(1e-12) / 2688.0, stats=stats)
+    raise ValueError(mode)
+
+
+# ---- model -------------------------------------------------------------------------------------------------------
+
+
+def text_config(path: Path = NVFP4_DIR, attn: str = "sdpa"):
+    from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
+
+    d = json.loads((Path(path) / "config.json").read_text())["text_config"]
+    d.pop("model_type", None)
+    cfg = MuseGlimmerTextConfig(**d)
+    cfg._attn_implementation = attn
+    return cfg
+
+
+def make_mask(q_pos: torch.Tensor, kv_pos: torch.Tensor, window: int | None) -> torch.Tensor:
+    """Boolean [1, 1, Q, KV], True = visible. Local layers see q - kv < window."""
+    d = q_pos[:, None] - kv_pos[None, :]
+    m = d >= 0
+    if window is not None:
+        m &= d < window
+    return m[None, None]
+
+
+class LayerCache:
+    """Passed as `cache` to one decoder layer. `kv` in {"full", "nvfp4", "nvfp4_own"}: "nvfp4" lets the current chunk
+    see its own quantized K/V (independent of chunking); "nvfp4_own" keeps the current chunk unquantized."""
+
+    def __init__(self, kv: str = "full", keep: bool = True):
+        self.kv, self.keep, self.k, self.v, self.last = kv, keep, None, None, None
+
+    def update(self, k, v, layer_idx, kwargs=None, **_):
+        self.last = (k, v)
+        sk, sv = (k, v) if self.kv == "full" else (nvfp4_fake_quant(k, 1.0), nvfp4_fake_quant(v, 1.0))
+        uk, uv = (k, v) if self.kv == "nvfp4_own" else (sk, sv)
+        out = (uk, uv) if self.k is None else (torch.cat((self.k, uk), 2), torch.cat((self.v, uv), 2))
+        if self.keep:
+            self.k = sk if self.k is None else torch.cat((self.k, sk), 2)
+            self.v = sv if self.v is None else torch.cat((self.v, sv), 2)
+        return out
+
+    @property
+    def length(self) -> int:
+        return 0 if self.k is None else self.k.shape[2]
+
+
+class F16Casts:
+    """Rounds to f16 where the engine stores f16: the input of every projection (which includes the gated attention output
+    and silu(gate) * up), Q at unit RMS (before the 3.87), and the K/V cache. The residual stream, projection outputs,
+    norms and softmax stay f32, as in the engine; the engine also rounds the softmax weights to f16, which is NOT modelled.
+    `seed` > 0 first jitters each value by up to half an f16 ulp (relative 2^-11), for independent roundings."""
+
+    def __init__(self, seed: int = 0):
+        self.g = torch.Generator(DEV).manual_seed(seed) if seed else None
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        if self.g is not None:
+            x = x * (1 + (torch.rand(x.shape, generator=self.g, device=x.device) * 2 - 1) * 2.0 ** -11)
+        return x.half().float()
+
+    def install(self, mod) -> list:
+        memo = {}
+
+        def shared(m, a):  # q, k, v, gate (and mlp gate, up) read the same rounded tensor
+            if memo.get("x") is not a[0]:
+                memo.update(x=a[0], y=self(a[0]))
+            return (memo["y"],)
+
+        return [mod.get_submodule(n).register_forward_pre_hook(shared) for n in LINEARS]
+
+
+class F16Cache(LayerCache):
+    def __init__(self, cast: F16Casts):
+        super().__init__()
+        self.cast = cast
+
+    def update(self, k, v, layer_idx, kwargs=None, **_):
+        return super().update(self.cast(k), self.cast(v), layer_idx)
+
+
+LINEARS = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj", "self_attn.o_proj",
+           "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]
+NORMS = ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"]
+
+
+class TextOracle:
+    """Upstream decoder layers over a checkpoint. `resident=True` keeps the packed weights on the GPU (NVFP4:
+    ~15 GiB); otherwise each layer is read from disk when it is needed."""
+
+    def __init__(self, path: Path = NVFP4_DIR, resident: bool = True, round_f16: bool = True, attn: str = "sdpa"):
+        from transformers.models.muse_glimmer import modeling_muse_glimmer as mg
+
+        self.mg, self.ck = mg, Ckpt(path)
+        self.cfg = text_config(path, attn)
+        self.round_f16, self.resident = round_f16, resident
+        self.layers: dict[int, dict] = {}
+        self.act_mode = "a16"
+        self.act_stats: dict | None = None
+        with torch.device("meta"):
+            self.shell = [mg.MuseGlimmerTextDecoderLayer(self.cfg, i) for i in range(self.cfg.num_hidden_layers)]
+        self.rotary = mg.MuseGlimmerTextRotaryEmbedding(self.cfg).to(DEV)
+        self.embed = PackedLinear(self.ck, TEXT + "embed_tokens", "cpu", round_f16)
+        self.norm = mg.MuseGlimmerRMSNorm(self.cfg.hidden_size, eps=self.cfg.rms_norm_eps).to(DEV)
+        self.norm.weight.data = self.ck.get(TEXT + "norm.weight", DEV).float()
+        self.embed_norm = mg.MuseGlimmerRMSNorm(eps=self.cfg.rms_norm_eps, with_scale=False)
+        self._head = None
+        if resident:
+            for i in range(self.cfg.num_hidden_layers):
+                self.layers[i] = self._read(i)
+
+    @property
+    def head(self) -> PackedLinear:
+        if self._head is None:
+            self._head = PackedLinear(self.ck, "lm_head", DEV, self.round_f16)
+        return self._head
+
+    def _read(self, i: int) -> dict:
+        p = f"{TEXT}layers.{i}."
+        out = {n: PackedLinear(self.ck, p + n, DEV, self.round_f16) for n in LINEARS}
+        out |= {n: self.ck.get(p + n + ".weight", DEV).float() for n in NORMS}
+        return out
+
+    def layer(self, i: int):
+        """The upstream layer with its f32 weights on the GPU. Call `release(i)` when done."""
+        src = self.layers.get(i) or self._read(i)
+        sd = {n + ".weight": (src[n].dense() if n in LINEARS else src[n]) for n in LINEARS + NORMS}
+        mod = self.shell[i]
+        mod.load_state_dict(sd, strict=True, assign=True)
+        mod.eval()
+        mod._input_scales = {n: src[n].input_scale for n in LINEARS if n.startswith("mlp")}
+        return mod
+
+    def release(self, i: int) -> None:
+        self.shell[i].to("meta")
+
+    def run_layer(self, mod, i: int, h, pos, cache: LayerCache, act_mode: str = "a16", stats: dict | None = None):
+        """h [T, H] at absolute positions pos [T]. Returns the new h."""
+        local = self.cfg.layer_types[i] == "sliding_attention"
+        kv_pos = torch.arange(cache.length + h.shape[0], device=h.device)
+        mask = make_mask(pos, kv_pos, self.cfg.sliding_window if local else None)
+        pe = self.rotary(h, pos[None]) if self.cfg.layer_rope_theta[i] else None
+        hooks = []
+        if act_mode != "a16":
+            # gate_proj and up_proj share the input and input_scale, so quantize once
+            memo = {}
+
+            def pre(name):
+                def f(m, args):
+                    x = args[0]
+                    if name == "mlp.up_proj" and memo.get("x") is x:
+                        return (memo["q"],)
+                    st = stats.setdefault(name, {}) if stats is not None else None
+                    q = act_quant(x, act_mode, mod._input_scales[name], st)
+                    if name == "mlp.gate_proj":
+                        memo.update(x=x, q=q)
+                    return (q,)
+                return f
+
+            for n in ("mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"):
+                hooks.append(mod.get_submodule(n).register_forward_pre_hook(pre(n)))
+        try:
+            return mod(h[None], position_embeddings=pe, attention_mask=mask, cache=cache)[0]
+        finally:
+            for x in hooks:
+                x.remove()
+
+    def embed_ids(self, ids: torch.Tensor, normed: bool = True) -> torch.Tensor:
+        ids = ids.cpu().long()
+        u, inv = torch.unique(ids, return_inverse=True)
+        e = self.embed.dense(u)[inv].to(DEV)
+        return self.embed_norm(e) if normed else e
+
+    def final(self, h: torch.Tensor) -> torch.Tensor:
+        return self.norm(h)
+
+    def raw_logits(self, hn: torch.Tensor, block: int = 25256) -> torch.Tensor:
+        v = self.cfg.vocab_size
+        return torch.cat([hn @ self.head.dense(slice(a, min(a + block, v))).T for a in range(0, v, block)], -1)
+
+    @staticmethod
+    def softcap(x: torch.Tensor) -> torch.Tensor:
+        return torch.tanh(x * OUT_MULT / SOFTCAP) * SOFTCAP
+
+    def logits(self, hn: torch.Tensor) -> torch.Tensor:
+        return self.softcap(self.raw_logits(hn))
+
+    def forward(self, h, pos, caches: list[LayerCache], act_mode="a16", on_layer=None):
+        for i in range(self.cfg.num_hidden_layers):
+            mod = self.layer(i)
+            h = self.run_layer(mod, i, h, pos, caches[i], act_mode)
+            if on_layer:
+                on_layer(i, h)
+            self.release(i)
+        return h
+
+    def generate(self, ids: list[int], n: int, act_mode="a16", kv="full", embeds=None, stop=(200001, 200008)):
+        """Greedy continuation; returns (tokens, top-2 logit gaps)."""
+        caches = [LayerCache(kv if t == "full_attention" else "full") for t in self.cfg.layer_types]
+        h = self.embed_ids(torch.tensor(ids)) if embeds is None else embeds
+        pos = torch.arange(len(ids), device=DEV)
+        out, gaps = [], []
+        for _ in range(n):
+            h = self.forward(h, pos, caches, act_mode)
+            t = self.logits(self.final(h[-1:]))[0].topk(2)
+            out.append(int(t.indices[0]))
+            gaps.append(float(t.values[0] - t.values[1]))
+            if out[-1] in stop:
+                break
+            pos = pos[-1:] + 1
+            h = self.embed_ids(torch.tensor(out[-1:]))
+        return out, gaps
+
+
+def tokenizer(path: Path = NVFP4_DIR):
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(path)
