@@ -12,7 +12,7 @@ use cutile::cuda_core::{Stream, memcpy_dtoh_async};
 use grout::glimmer::config::VOCAB;
 use grout::glimmer::dflash;
 use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, GlimmerModel, Policy as Arith};
-use grout::glimmer::kv::{KV_BLOCKS, KvFormat, LayerKind};
+use grout::glimmer::kv::{KV_BLOCKS, KvFormat, LayerKind, Place, Scope};
 use grout::glimmer::sample::{SampleParams, Sampler, filtered, sample_host};
 use grout::glimmer::spec::*;
 use grout::glimmer::weights::test_checkpoint;
@@ -542,6 +542,99 @@ fn round_costs() -> Result<()> {
                 println!("costs p0 {p0} {kind} rows {rows}: verify {:.2} ms, draft {draft} ms", med(&mut tv));
             }
         }
+    }
+    Ok(())
+}
+
+/// A server's session with the real drafter: a long prompt, then appends (as short step blocks and as a prefill chunk),
+/// cuts inside the ring, and a cut behind it through a KV snapshot. Every turn's text must equal that of plain decoding
+/// taken through the same engine calls, with f16 and with NVFP4 KV.
+#[test]
+fn resumed_context_with_drafter() -> Result<()> {
+    let Some(ck) = test_checkpoint() else {
+        skip("no checkpoint");
+        return Ok(());
+    };
+    const CUT: usize = 2900;
+    for kv in ["f16", "nvfp4,own"] {
+        let opts = EngineOptions { max_seq: 8192, chunk: 2048, policy: Arith::parse("fast")?, kv: Some(kv.into()), ..Default::default() };
+        let mut m = GlimmerModel::load(&ck, &opts)?;
+        let Some(dir) = dflash::default_dir(&m.dir).filter(|_| dflash::available()) else {
+            skip("no DFlash checkpoint or no cuda-oxide kernels");
+            return Ok(());
+        };
+        ensure!(m.engine.rows_independent(), "{kv}: rows depend on the block");
+        let text = PROMPTS.iter().cycle().take(220).enumerate().map(|(i, p)| format!("{i}. {p}\n")).collect::<String>();
+        let ids = m.encode(&format!("<|begin_of_text|>{text}"))?;
+        ensure!(ids.len() > 5600, "text of {} tokens", ids.len());
+        let stream = m.engine.stream().clone();
+        let mut d = dflash::Drafter::load(&dir, &stream, m.engine.weights.clone(), dflash::DEFAULT_RING)?;
+        let mut smp = Sampler::new(&stream)?;
+        let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: None };
+        for sp in [None, Some(&sampled)] {
+            let mut turns: Vec<Vec<Vec<u32>>> = Vec::new();
+            for (arm, mode) in [("plain", Mode::Plain), ("M16", Mode::Fixed(DRAFTS_MAX)), ("adaptive", Mode::Adaptive)] {
+                m.engine.reset();
+                d.reset();
+                let e = &mut m.engine;
+                let mut policy = Policy::new(mode, true);
+                let mut hist: Vec<u32> = Vec::new();
+                let mut out = Vec::new();
+                let mut line = format!("{kv} {} {arm}:", if sp.is_some() { "sampled" } else { "greedy" });
+                // One turn: feed, first token, 48 tokens in all.
+                let mut turn = |e: &mut Engine, d: &mut dflash::Drafter, hist: &mut Vec<u32>, new: &[u32], short: bool, seed: u64| -> Result<()> {
+                    let mut a = DflashDrafter::new(d);
+                    let rows = feed(e, &mut a, new, None, short, &dflash::TAPS, 0)?;
+                    hist.extend_from_slice(new);
+                    smp.set(&stream, sp, seed)?;
+                    let first = first_token(e, &smp, rows)?;
+                    let lim = Limits { max_new: 48, stop: &[], vocab: VOCAB };
+                    let mut t = EngineTarget::new(&mut *e, &smp, &dflash::TAPS);
+                    let o = run(&mut t, &mut a, &mut policy, hist, first, lim, &mut |_| true)?;
+                    hist.truncate(e.len());
+                    ensure!(d.len() == e.len() && hist.len() == e.len(), "drafter {}, text {}, cache {}", d.len(), hist.len(), e.len());
+                    line += &format!(" {:.2}", o.stats.tokens_per_round());
+                    out.push(o.tokens);
+                    Ok(())
+                };
+                turn(e, &mut d, &mut hist, &ids[..CUT], false, 1)?;
+                e.kv_mut().truncate(CUT)?;
+                d.truncate(CUT)?;
+                hist.truncate(CUT);
+                let (snap, dsnap) = (e.kv().snapshot(&stream, Place::Device, Scope::Local)?, d.snapshot()?);
+                // Appends: 5 and 37 tokens as step blocks (the second: 16 + 16 + 5), 300 as a prefill chunk.
+                turn(e, &mut d, &mut hist, &ids[CUT..CUT + 5], true, 2)?;
+                turn(e, &mut d, &mut hist, &ids[100..137], true, 3)?;
+                turn(e, &mut d, &mut hist, &ids[200..500], false, 4)?;
+                // A cut the rings still hold.
+                ensure!(e.kv().can_truncate(CUT + 3), "{kv}: cut inside the ring");
+                e.kv_mut().truncate(CUT + 3)?;
+                d.truncate(CUT + 3)?;
+                hist.truncate(CUT + 3);
+                turn(e, &mut d, &mut hist, &ids[40..60], true, 5)?;
+                // One they do not: both come back from their snapshots, then the target only, with an empty drafter.
+                turn(e, &mut d, &mut hist, &ids[..2600], false, 6)?;
+                ensure!(!e.kv().can_truncate(CUT), "{kv}: the ring should have moved on");
+                e.kv_mut().restore(&stream, &snap)?;
+                d.restore(&dsnap)?;
+                ensure!(d.visible() == 2047, "{} drafter keys after the restore", d.visible());
+                hist.truncate(CUT);
+                turn(e, &mut d, &mut hist, &ids[CUT..CUT + 9], true, 7)?;
+                e.kv_mut().restore(&stream, &snap)?;
+                d.reset();
+                d.skip(CUT)?;
+                hist.truncate(CUT);
+                turn(e, &mut d, &mut hist, &ids[CUT..CUT + 9], true, 7)?;
+                println!("{line} tok/round per turn (last two: drafter restored, drafter empty)");
+                turns.push(out);
+            }
+            for (k, arm) in ["M16", "adaptive"].iter().enumerate() {
+                for (t, (a, b)) in turns[0].iter().zip(&turns[k + 1]).enumerate() {
+                    ensure!(a == b, "{kv} {arm}: turn {t} differs from plain");
+                }
+            }
+        }
+        println!("{kv}: 8 turns x 2 arms x (greedy, sampled) equal plain decoding");
     }
     Ok(())
 }

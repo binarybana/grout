@@ -213,9 +213,8 @@ fn every_ending_matches_plain_decoding() -> Result<()> {
                     assert_eq!(t.kv, kv, "cache: {what}");
                     assert!(t.open.is_empty());
                     assert_eq!(hist, [&prompt[..], &want].concat(), "{what}");
-                    // A stop token is not passed on as text, everything else is.
-                    let shown = want.len() - usize::from(end == End::Stop);
-                    assert_eq!(got, want[..shown], "{what}");
+                    // Every emitted token reaches the callback, the stop token too (the server's parser needs it).
+                    assert_eq!(got, want, "{what}");
                     assert_eq!(o.stats.tokens, want.len() - 1, "{what}");
                     if which == 0 && matches!(mode, Mode::Fixed(_)) {
                         cut_inside += usize::from(o.stats.tokens < o.stats.total_rounds() + o.stats.accepted.iter().enumerate().map(|(k, n)| k * n).sum::<usize>());

@@ -22,7 +22,7 @@
 //! [`Policy`] decides per round whether to draft and how many drafts to verify. Anything it does changes speed only.
 
 use super::dflash;
-use super::engine::{BlockKind, BlockOpts, Engine};
+use super::engine::{BlockKind, BlockOpts, EmbedOverride, Engine};
 use super::sample::Sampler;
 use crate::inkling::engine::SamplingParams;
 use anyhow::{Context as _, Result, ensure};
@@ -112,8 +112,9 @@ pub struct Limits<'a> {
 }
 
 /// Decodes after a prefill. `hist` is the context including the prompt, all of it committed in `target`, and `first`
-/// the token selected after its last row. Emitted tokens are appended to `hist` and passed to `on_token`, which returns
-/// false to cancel (the token it was given still counts as emitted).
+/// the token selected after its last row. Every emitted token, a stop token too, is appended to `hist` and passed to
+/// `on_token`, which returns false to cancel (the token it was given still counts as emitted). Afterwards `hist` is one
+/// token longer than the cache: the last one was not fed.
 pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
     target: &mut T,
     drafter: &mut D,
@@ -133,9 +134,10 @@ pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
     let mut emit = |y: u32, tokens: &mut Vec<u32>, hist: &mut Vec<u32>| -> Option<End> {
         tokens.push(y);
         hist.push(y);
+        let go = on_token(y);
         if lim.stop.contains(&y) {
             Some(End::Stop)
-        } else if !on_token(y) {
+        } else if !go {
             Some(End::Cancelled)
         } else if tokens.len() == lim.max_new {
             Some(End::MaxNew)
@@ -268,6 +270,43 @@ pub struct Request<'a> {
     pub taps: &'a [usize],
 }
 
+/// Feeds `ids` on top of the engine's context, with the drafter's context following; `rest` tokens of the prompt come in
+/// later calls. `short`: as step blocks instead of prefill chunks (no embeddings then). Returns the rows of the last
+/// block, for [`first_token`].
+pub fn feed<D: Drafter<Engine> + ?Sized>(
+    engine: &mut Engine,
+    drafter: &mut D,
+    ids: &[u32],
+    embeds: Option<&EmbedOverride>,
+    short: bool,
+    taps: &[usize],
+    rest: usize,
+) -> Result<usize> {
+    let (total, mut last) = (engine.len() + ids.len(), 0);
+    if short {
+        ensure!(embeds.is_none() && !ids.is_empty(), "step blocks take at least one token and no embeddings");
+        ensure!(total <= engine.max_seq(), "context overflow: {total} > {}", engine.max_seq());
+        for c in ids.chunks(ROWS_MAX) {
+            let pos0 = engine.forward_block(c, BlockKind::Step, &mut BlockOpts { taps, ..Default::default() })?;
+            engine.commit(c.len())?;
+            last = c.len();
+            drafter.prefilled(engine, last, rest + total - pos0 - last)?;
+        }
+    } else {
+        engine.prefill_with(ids, embeds, taps, &mut |e, pos0, t| {
+            last = t;
+            drafter.prefilled(e, t, rest + total - pos0 - t)
+        })?;
+    }
+    Ok(last)
+}
+
+/// The token after the context, whose last block had `rows` rows ([`feed`]). Nothing may have run since.
+pub fn first_token(engine: &mut Engine, sampler: &Sampler, rows: usize) -> Result<u32> {
+    let pos0 = engine.len() - rows;
+    Ok(EngineTarget::new(engine, sampler, &[]).select(pos0, rows - 1, 1)?[0])
+}
+
 /// Prefill, first token, then [`run`].
 pub fn generate<D: Drafter<Engine> + ?Sized>(
     engine: &mut Engine,
@@ -279,13 +318,9 @@ pub fn generate<D: Drafter<Engine> + ?Sized>(
 ) -> Result<Output> {
     ensure!(rq.cached.len() == engine.len(), "{} cached tokens, {} in the cache", rq.cached.len(), engine.len());
     sampler.set(engine.stream(), rq.sampling, rq.seed)?;
-    let (total, mut last) = (engine.len() + rq.prompt.len(), (0, 0));
-    engine.prefill_with(rq.prompt, None, rq.taps, &mut |e, pos0, t| {
-        last = (pos0, t);
-        drafter.prefilled(e, t, total - pos0 - t)
-    })?;
+    let rows = feed(engine, drafter, rq.prompt, None, false, rq.taps, 0)?;
+    let first = first_token(engine, sampler, rows)?;
     let mut target = EngineTarget::new(engine, sampler, rq.taps);
-    let first = target.select(last.0, last.1 - 1, 1)?[0];
     let mut hist = [rq.cached, rq.prompt].concat();
     let lim = Limits { max_new: rq.max_new, stop: rq.stop, vocab: super::config::VOCAB };
     run(&mut target, drafter, policy, &mut hist, first, lim, on_token)
