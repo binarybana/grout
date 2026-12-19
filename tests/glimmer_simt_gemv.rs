@@ -3,7 +3,9 @@
 //! identity of every activation row across block sizes 1..16, positions in
 //! the block, and eager / graph execution. SIMT tests skip (with a message)
 //! without the cuda-oxide PTX; the real-weight test skips without the
-//! checkpoint (`GLIMMER_NVFP4_DIR`, default `../hf_models/muse_glimmer_1_5_nvfp4`).
+//! checkpoint (`GLIMMER_NVFP4_DIR`, default `../hf_models/muse_glimmer_1_5_nvfp4`);
+//! `GLIMMER_REQUIRE=1` makes a skip a failure. The PDL cases launch with PDL
+//! only under `GROUT_GLIMMER_SIMT_PDL=1`: run the file both ways.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,11 +36,17 @@ fn e<E: std::fmt::Debug>(e: E) -> anyhow::Error {
     anyhow!("{e:?}")
 }
 
+/// Reports a skipped test; a failure with `GLIMMER_REQUIRE=1`.
+fn skip(why: &str) {
+    assert!(std::env::var("GLIMMER_REQUIRE").map_or(true, |v| v != "1"), "GLIMMER_REQUIRE=1, but {why}");
+    eprintln!("skipping: {why}");
+}
+
 fn gpu() -> Option<Arc<Stream>> {
     match Context::device_count() {
         Ok(n) if n > 0 => Some(Context::new(0).ok()?.new_stream().ok()?),
         _ => {
-            eprintln!("skipping: no CUDA device");
+            skip("no CUDA device");
             None
         }
     }
@@ -46,7 +54,7 @@ fn gpu() -> Option<Arc<Stream>> {
 
 fn simt_gpu() -> Option<Arc<Stream>> {
     if grout::inkling::simt::ptx().is_none() {
-        eprintln!("skipping: no cuda-oxide PTX");
+        skip("no cuda-oxide PTX");
         return None;
     }
     gpu()
@@ -72,7 +80,9 @@ fn down<E: cutile::DType + Default + Clone>(s: &Arc<Stream>, t: &Tensor<E>) -> R
 /// Every byte 0xff: NaN in f16 and f32, so unwritten outputs show.
 fn poison<E: cutile::DType>(s: &Arc<Stream>, t: &Tensor<E>) -> Result<()> {
     s.synchronize().map_err(e)?;
-    unsafe { cu::cuMemsetD8_v2(dptr(t), 0xff, t.size() * size_of::<E>()).result() }.map_err(e)
+    unsafe { cu::cuMemsetD8_v2(dptr(t), 0xff, t.size() * size_of::<E>()).result() }.map_err(e)?;
+    // The memset is not ordered with `s` and may return before it is done.
+    unsafe { cu::cuCtxSynchronize().result() }.map_err(e)
 }
 
 fn rng(seed: u64, n: usize) -> impl Iterator<Item = u32> {
@@ -282,6 +292,43 @@ fn tile_fallback_matches_host_and_is_bit_identical() -> Result<()> {
 
 const HID: usize = sg::GLUE_HID;
 
+/// The comparison above is sensitive: another split of K (`W = 8` for `W = 4`)
+/// changes some bits, but only within the tolerance.
+#[test]
+fn another_k_split_changes_bits() -> Result<()> {
+    let Some(s) = simt_gpu() else { return Ok(()) };
+    let (m, k) = (8704usize, 6656usize);
+    let w = Weight::random(&s, m, k)?;
+    let xh: Vec<f16> = normal(5, k, 1.0).into_iter().map(f16::from_f32).collect();
+    let a = run(&s, &w, &xh, 1, 0, true, true)?;
+    let x = up(&s, xh.clone(), &[1, k])?;
+    let o = Arc::new(api::zeros::<f32>(&[1, m]).sync_on(&s)?);
+    let ctx = ExecutionContext::new(s.clone());
+    let (op, xp, cp, sp) = (dptr(&o), dptr(&x), dptr(&w.dc), dptr(&w.ds));
+    unsafe { sg::launch_raw(&ctx, "glm_w4_plain_w8_n1_b2", op, xp, cp, sp, w.g2, m, k, 1, (0.0, 0.0), m / 16, 8, true)? };
+    let b: Vec<u32> = down(&s, &o)?.iter().map(|v| v.to_bits()).collect();
+    let diff = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+    println!("W = 8 against W = 4: {diff} of {m} outputs differ");
+    assert!(diff > 0 && host_error(&w, &xh, 1, 0, &b) < TOL);
+    Ok(())
+}
+
+/// Fails with what differs: output, positions, values.
+fn same_glue(what: &str, got: &(Vec<u32>, Vec<u16>), h: &[u32], u: &[u16]) -> Result<()> {
+    let dh: Vec<usize> = (0..h.len()).filter(|&i| got.0[i] != h[i]).collect();
+    let du: Vec<usize> = (0..u.len()).filter(|&i| got.1[i] != u[i]).collect();
+    if dh.is_empty() && du.is_empty() {
+        return Ok(());
+    }
+    let poison = du.iter().filter(|&&i| got.1[i] == 0xffff).count();
+    let hv: Vec<_> = dh.iter().take(4).map(|&i| (i, f32::from_bits(got.0[i]), f32::from_bits(h[i]))).collect();
+    let uv: Vec<_> = du.iter().take(4).map(|&i| (i, f16::from_bits(got.1[i]), f16::from_bits(u[i]))).collect();
+    Err(anyhow!(
+        "{what}: h differs at {} (last {:?}), u at {} (last {:?}; {poison} still poisoned); (index, got, want) h {hv:?} u {uv:?}",
+        dh.len(), dh.last(), du.len(), du.last()
+    ))
+}
+
 /// Runs the glue on `nr` rows; returns the bits of `(h, u)`.
 fn run_glue(s: &Arc<Stream>, h: &[f32], y: Option<&[f32]>, wp: &[f32], wn: &[f32], nr: usize) -> Result<(Vec<u32>, Vec<u16>)> {
     let hd = up(s, h[..nr * HID].to_vec(), &[nr, HID])?;
@@ -327,43 +374,110 @@ fn glue_matches_host_and_is_bit_identical() -> Result<()> {
         println!("glue residual {with_y}: h err {eh:.2e}, u err past f16 rounding {eu:.2e}");
         assert!(eh < 1e-6 && eu < 2e-6);
         for nr in 1..=16 {
-            let (h1, u1) = run_glue(&s, &h, yo, &wp, &wn, nr)?;
-            assert!(h1[..] == hb[..nr * HID] && u1[..] == ub[..nr * HID], "glue differs at nr {nr}");
+            let got = run_glue(&s, &h, yo, &wp, &wn, nr)?;
+            same_glue(&format!("residual {with_y}, {nr} rows"), &got, &hb[..nr * HID], &ub[..nr * HID])?;
         }
         for q in 0..16 {
             let r = q * HID..(q + 1) * HID;
-            let (h1, u1) = run_glue(&s, &h[r.clone()], yo.map(|y| &y[r.clone()]), &wp, &wn, 1)?;
-            assert!(h1[..] == hb[r.clone()] && u1[..] == ub[r], "glue row {q} differs alone");
+            let got = run_glue(&s, &h[r.clone()], yo.map(|y| &y[r.clone()]), &wp, &wn, 1)?;
+            same_glue(&format!("residual {with_y}, row {q} alone"), &got, &hb[r.clone()], &ub[r])?;
         }
     }
     Ok(())
 }
 
-// ---- A decode-like chain, eager against graph --------------------------------
-
+/// The sequence of the test above, 200 times over: 3400 glue launches.
 #[test]
-fn chain_eager_equals_graph_with_pdl() -> Result<()> {
+fn glue_repeats_exactly() -> Result<()> {
+    let Some(s) = simt_gpu() else { return Ok(()) };
+    let (h, y) = (normal(11, 16 * HID, 3.0), normal(12, 16 * HID, 0.02));
+    let (wp, wn) = (normal(13, HID, 1.0), normal(14, HID, 1.0));
+    let (hb, ub) = run_glue(&s, &h, Some(&y), &wp, &wn, 16)?;
+    for i in 0..200 {
+        for (q, nr) in (0..16).map(|q| (q, 1)).chain([(0, 16)]) {
+            let r = q * HID..(q + nr) * HID;
+            let got = run_glue(&s, &h[r.clone()], Some(&y[r.clone()]), &wp, &wn, nr)?;
+            same_glue(&format!("round {i}, row {q} of {nr}"), &got, &hb[r.clone()], &ub[r])?;
+        }
+    }
+    Ok(())
+}
+
+/// The glue right behind a projection that writes its `y`, 500 times with and
+/// without PDL: an ordering error would show as a run that differs.
+#[test]
+fn glue_behind_projection_is_stable() -> Result<()> {
     let Some(s) = simt_gpu() else { return Ok(()) };
     sg::preload()?;
-    // gate|up -> SwiGLU -> down -> glue, twice over, at a reduced gate_up.
-    let (gu, dn) = (Weight::random(&s, 39936, 6656)?, Weight::random(&s, 6656, 19968)?);
+    let dn = Weight::random(&s, HID, 4096)?;
+    let w = up(&s, normal(13, HID, 0.3).iter().map(|v| 1.0 + v).collect::<Vec<f32>>(), &[HID])?;
+    for nr in [1usize, 16] {
+        let h0 = normal(11, nr * HID, 3.0);
+        let x = up(&s, normal(12, nr * 4096, 1.0).into_iter().map(f16::from_f32).collect::<Vec<_>>(), &[nr, 4096])?;
+        let mut base: Option<(Vec<u32>, Vec<u16>)> = None;
+        for pdl in [false, true] {
+            let mut differ = 0;
+            for _ in 0..500 {
+                let h = up(&s, h0.clone(), &[nr, HID])?;
+                let y = api::zeros::<f32>(&[nr, HID]).sync_on(&s)?;
+                let u = api::zeros::<f16>(&[nr, HID]).sync_on(&s)?;
+                poison(&s, &y)?;
+                poison(&s, &u)?;
+                let ctx = ExecutionContext::new(s.clone());
+                sg::project(&ctx, dn.w4(), &x, nr, Out::Plain(&y), pdl)?;
+                sg::glue(&ctx, &h, &u, Some((&y, &w, 1e-8)), &w, 1e-5, nr, pdl)?;
+                let got = (
+                    down(&s, &h)?.iter().map(|v| v.to_bits()).collect::<Vec<u32>>(),
+                    down(&s, &u)?.iter().map(|v| v.to_bits()).collect::<Vec<u16>>(),
+                );
+                differ += (*base.get_or_insert_with(|| got.clone()) != got) as usize;
+            }
+            println!("projection + glue, nr {nr}, pdl {}: {differ} of 500 runs differ", pdl && sg::pdl_on());
+            assert_eq!(differ, 0);
+        }
+    }
+    Ok(())
+}
+
+// ---- A decode step's launches, eager against graph -----------------------------
+
+/// Layer 0's input norm, two layers (no attention: `o` reads a fixed
+/// input) and the softcapped head: every kernel `project` / `glue` launches in a step.
+#[test]
+fn step_eager_equals_graph_with_pdl() -> Result<()> {
+    let Some(s) = simt_gpu() else { return Ok(()) };
+    sg::preload()?;
+    let qw = Weight::random(&s, 8704, 6656)?;
+    let ow = Weight::random(&s, 6656, 4096)?;
+    let gu = Weight::random(&s, 39936, 6656)?;
+    let dn = Weight::random(&s, 6656, 19968)?;
+    let hw = Weight::random(&s, 3136, 6656)?;
     let (wp, wn) = (up(&s, vec![0.9f32; HID], &[HID])?, up(&s, vec![1.1f32; HID], &[HID])?);
-    for nr in [1usize, 5, 16] {
+    for nr in [1usize, 5, 8, 9, 16] {
         let h0 = normal(21, nr * HID, 1.0);
-        let u0: Vec<f16> = normal(22, nr * HID, 1.0).into_iter().map(f16::from_f32).collect();
-        let go = |pdl: bool, graph: bool| -> Result<(Vec<u32>, Vec<u32>)> {
-            let (h, u) = (up(&s, h0.clone(), &[nr, HID])?, up(&s, u0.clone(), &[nr, HID])?);
+        let a0: Vec<f16> = normal(22, nr * 4096, 1.0).into_iter().map(f16::from_f32).collect();
+        let go = |pdl: bool, graph: bool| -> Result<Vec<Vec<u32>>> {
+            let h = up(&s, h0.clone(), &[nr, HID])?;
+            let a = up(&s, a0.clone(), &[nr, 4096])?;
+            let u = api::zeros::<f16>(&[nr, HID]).sync_on(&s)?;
+            let q = api::zeros::<f32>(&[nr, 8704]).sync_on(&s)?;
             let act = api::zeros::<f16>(&[nr, 19968]).sync_on(&s)?;
             let y = api::zeros::<f32>(&[nr, HID]).sync_on(&s)?;
+            let lg = api::zeros::<f32>(&[nr, 3136]).sync_on(&s)?;
             let ctx = ExecutionContext::new(s.clone());
             if graph {
                 unsafe { s.begin_capture(cu::CUstreamCaptureMode_enum_CU_STREAM_CAPTURE_MODE_RELAXED) }.map_err(e)?;
             }
+            sg::glue(&ctx, &h, &u, None, &wn, 1e-5, nr, pdl)?;
             for _ in 0..2 {
+                sg::project(&ctx, qw.w4(), &u, nr, Out::Plain(&q), pdl)?;
+                sg::project(&ctx, ow.w4(), &a, nr, Out::Plain(&y), pdl)?;
+                sg::glue(&ctx, &h, &u, Some((&y, &wp, 1e-8)), &wn, 1e-5, nr, pdl)?;
                 sg::project(&ctx, gu.w4(), &u, nr, Out::SwiGlu(&act), pdl)?;
                 sg::project(&ctx, dn.w4(), &act, nr, Out::Plain(&y), pdl)?;
                 sg::glue(&ctx, &h, &u, Some((&y, &wp, 1e-8)), &wn, 1e-5, nr, pdl)?;
             }
+            sg::project(&ctx, hw.w4(), &u, nr, Out::Logits { out: &lg, mult: MULT, cap: CAP }, pdl)?;
             if graph {
                 let g = unsafe { s.end_capture() }.map_err(e)?;
                 let mut ex = std::mem::MaybeUninit::<cu::CUgraphExec>::uninit();
@@ -375,11 +489,12 @@ fn chain_eager_equals_graph_with_pdl() -> Result<()> {
                     cu::cuGraphDestroy(g).result().map_err(e)?;
                 }
             }
-            let hv = down(&s, &h)?.iter().map(|v| v.to_bits()).collect();
+            let bits = |v: Vec<f32>| v.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
             let uv = down(&s, &u)?.iter().map(|v| v.to_bits() as u32).collect();
-            Ok((hv, uv))
+            Ok(vec![bits(down(&s, &h)?), uv, bits(down(&s, &q)?), bits(down(&s, &lg)?)])
         };
         let base = go(false, false)?;
+        assert!(base.iter().all(|b| b.iter().any(|&v| v != 0)), "nr {nr}: an output stayed zero");
         for (pdl, graph) in [(true, false), (false, true), (true, true)] {
             assert!(go(pdl, graph)? == base, "nr {nr} pdl {pdl} graph {graph} differs from plain eager");
         }
@@ -413,7 +528,7 @@ fn real_weights_match_host_and_staged_cublas() -> Result<()> {
     let Some(s) = simt_gpu() else { return Ok(()) };
     let dir = PathBuf::from(std::env::var("GLIMMER_NVFP4_DIR").unwrap_or("../hf_models/muse_glimmer_1_5_nvfp4".into()));
     if !dir.join("model.safetensors.index.json").is_file() {
-        eprintln!("skipping: no checkpoint at {}", dir.display());
+        skip(&format!("no checkpoint at {}", dir.display()));
         return Ok(());
     }
     for layer in [0usize, 30, 51] {
@@ -435,9 +550,13 @@ fn real_weights_match_host_and_staged_cublas() -> Result<()> {
             let err = host_error(&w, &xh, 16, kind, &b16);
             assert!(err < TOL, "layer {layer} {name}: {err:e}");
             let cols = b16.len() / 16;
-            for q in [0usize, 5, 15] {
+            for q in 0..16 {
                 let b1 = run(&s, &w, &xh[q * k..(q + 1) * k], 1, kind, true, true)?;
                 assert!(b1[..] == b16[q * cols..][..cols], "layer {layer} {name}: row {q} of 16 differs from decode");
+            }
+            for nr in 2..16 {
+                let b = run(&s, &w, &xh, nr, kind, true, true)?;
+                assert!(b[..] == b16[..nr * cols], "layer {layer} {name}: {nr} rows differ from decode");
             }
             // Staged f16 dequant + cuBLAS: each weight rounded to f16 first.
             let mut staged = String::new();

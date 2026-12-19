@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use grout::glimmer::engine::{Engine, EngineOptions, MlpPrefill, Policy};
+use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, MlpPrefill, Policy};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -32,6 +32,9 @@ struct Args {
     chunk: usize,
     #[arg(long)]
     kv_dtype: Option<String>,
+    /// Step block sizes (1..=16) to time at each depth: a whole block with attention and the logits of all its rows.
+    #[arg(long, value_delimiter = ',')]
+    blocks: Vec<usize>,
     #[arg(long, default_value_t = 5)]
     reps: usize,
 }
@@ -63,7 +66,7 @@ fn main() -> Result<()> {
     let longest = a.prompt.iter().max().copied().unwrap_or(0).max(a.n + 1);
     // The arena has the W4A4 buffers if any policy needs them.
     let load_policy = policies.iter().map(|p| p.1).find(|p| p.mlp_prefill != MlpPrefill::W4A16).unwrap_or(policies[0].1);
-    let opts = EngineOptions { max_seq: deepest + longest, chunk: a.chunk, policy: load_policy, kv: a.kv_dtype.clone(), ..Default::default() };
+    let opts = EngineOptions { max_seq: deepest + longest.max(16), chunk: a.chunk, policy: load_policy, kv: a.kv_dtype.clone(), ..Default::default() };
     let mut e = Engine::load(&a.model, &opts)?;
     println!("{}", e.weights.stats.summary());
     for &d in &a.depth {
@@ -105,6 +108,25 @@ fn main() -> Result<()> {
             for (i, (name, _)) in policies.iter().enumerate() {
                 println!("pp{p:<6} depth {d:<7} {name:<10} {}", summary(&mut t[i]));
             }
+        }
+        for &m in &a.blocks {
+            // The block is rolled back each time, so every one runs at the same depth. The first two build the graph.
+            let x = ids(m, 5);
+            let mut t = Vec::new();
+            for i in 0..2 + 32 * a.reps {
+                let t0 = Instant::now();
+                e.forward_block(&x, BlockKind::Step, &mut BlockOpts::default())?;
+                e.logits(0, m)?;
+                e.stream().synchronize().map_err(|x| anyhow::anyhow!("sync: {x:?}"))?;
+                let dt = t0.elapsed().as_secs_f64() * 1e3;
+                e.rollback()?;
+                if i >= 2 {
+                    t.push(dt);
+                }
+            }
+            t.sort_by(f64::total_cmp);
+            let q = |f: f64| t[((t.len() - 1) as f64 * f) as usize];
+            println!("block M={m:<3} depth {d:<7} {:7.3} ms (p10 {:.3}, p90 {:.3})", q(0.5), q(0.1), q(0.9));
         }
         if a.n > 0 {
             let mut t = Vec::new();
