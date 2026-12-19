@@ -146,12 +146,12 @@ struct Args {
     #[arg(long)]
     reasoning_effort: Option<String>,
 
-    /// Muse Glimmer only: `fast` (W4A16 everywhere), `reference` (W4A16
-    /// through the slow reference kernels), `w4a4x2` (opt-in: prefill with
-    /// two-term FP4 activations, about twice as fast and within the quality
-    /// gate) or `w4a4` (opt-in: NVFP4 activations in the prefill MLPs,
+    /// Muse Glimmer only: `w4a4x2` (default: prefill with two-term FP4
+    /// activations and MXFP8 attention over NVFP4 KV, 2-3x as fast as W4A16
+    /// and within the quality gate), `fast` (W4A16 and f16 attention),
+    /// `reference` (W4A16 through the slow reference kernels) or `w4a4` (opt-in: NVFP4 activations in the prefill MLPs,
     /// no faster and measurably worse).
-    #[arg(long, default_value = "fast")]
+    #[arg(long, default_value = grout::glimmer::engine::ARITH_DEFAULT)]
     arith: String,
 
     /// Re-prefill the whole prompt on every request.
@@ -314,7 +314,7 @@ async fn run_glimmer(args: Args) -> Result<()> {
             n => n,
         },
         chunk: args.prefill_chunk,
-        kv: grout::glimmer::memplan::kv_choice(args.kv_dtype.as_deref())?,
+        kv: grout::glimmer::memplan::kv_choice(args.kv_dtype.as_deref(), &policy)?,
         policy,
         snapshots: if args.no_prefix_cache { 0 } else { grout::server::glimmer_worker::snapshot_budget_from_env()? },
         deterministic: args.deterministic,

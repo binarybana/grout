@@ -29,7 +29,7 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
 - 2026-12-18 22:25 Local KV: one ring of R >= 2047 + t_max rows with the current block staged in the spare rows (no separate buffer).
 - 2026-12-18 22:30 Final norm uncentered (measured loss + both checkpoints).
 - 2026-12-18 ~23:20 G2 result (33,429 positions, full-vocab KL vs BF16): W4A16 0.0630; W4A4 static 1.28x / NLL +0.0079 FAIL; W4A4 dynamic 1.23x / +0.0051 FAIL; NVFP4 global KV 1.10x (own chunk quantized) and 1.01x (own chunk exact) PASS.
-  - **MLP: W4A16 is the default everywhere**, prefill included. W4A4 prefill is an explicit opt-in (`--arith w4a4`), help text quotes these numbers. Limits were fixed before measuring and are not being moved. The plan's >= 7000 tok/s prefill target assumed W4A4; report W4A16 and W4A4 prefill speeds separately.
+  - **MLP: W4A16 is the default everywhere**, prefill included (replaced on 2026-12-19, below). W4A4 prefill is an explicit opt-in (`--arith w4a4`), help text quotes these numbers. Limits were fixed before measuring and are not being moved. The plan's >= 7000 tok/s prefill target assumed W4A4; report W4A16 and W4A4 prefill speeds separately.
   - **KV: `--kv-dtype auto` (default)** = f16 while the requested context fits next to the enabled components, else NVFP4 with own chunk exact; explicit `f16` / `nvfp4` override. Log which one was chosen.
   - W4A4 + NVFP4 KV together (1.31-1.34x): allowed only when both are requested explicitly, with a warning.
   - Caveats: the checkpoint was QAT-trained with quantized MLP activations, so KL vs BF16 is not a direct quality measure; nothing beyond 12K tokens or on generated text was tested.
@@ -52,10 +52,37 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
 - 2026-12-19 **USER DECISION: NVFP4 global KV is the default.** It replaces three rulings above: `auto` = f16 while it fits, `--max-seq-len auto` = the largest f16 context, and W4A4 + NVFP4 KV only when both are asked for. `--kv-dtype auto` or no flag is now `nvfp4,own` (own prefill chunk exact) whatever the free memory; `--kv-dtype f16` is the opt-out; a format is never replaced by another (f16 that does not fit is refused, with a tip); plain nvfp4 stays behind `GROUT_GLIMMER_KV_PLAIN=1`. W4A4 stays opt-in and now meets NVFP4 KV by default, so the warning fires for it and names `--kv-dtype f16`.
   - **The cost was known when this was decided and is still a missed limit:** +0.006 to +0.009 nats/token on long decodes against f16, over the +0.005 fixed before the measurement. Missed, accepted by the user.
   - **Split gate (`nvfp4_splits`): top-1 limit 98% -> 97.9%, relaxed after the measurement** (plain nvfp4: 236 of 241 = 97.93%, which failed the original limit). `nvfp4,own`, the default, met the original limit (98.76%). The KL condition is unchanged.
-  - **Open: with the expanded KV `nvfp4,own` fails this gate at its default chunk 2048** (split KL 2.27e-2 > 2.20e-2 against f16; top-1 99.17%;
-    the old path 1.96e-2 <= 2.12e-2). The limit was not touched. Old and new path at chunks 1600, 2048, 2560, 3072, 4096, 6144, 8192:
-    same verdict for `nvfp4,own` except at 2048, both fail at 2560, 4096, 6144, 8192; split KL new/old 0.71, 1.16, 1.07, 1.09, 1.04, 1.07,
-    1.03 (all against the same 1500-token split), KL to f16 KV 0.93, 1.04, 0.77, 0.95, 0.90, 1.00, 0.36. Single rows with KL 1-4 carry the mean.
+  - **USER DECISION, split gate KL limit** (the top-1 limit stays 97.9%): the split KL may be at most the KL that quantizing *every* row of the cache
+    costs (plain `nvfp4` against f16 KV, same rows and split, ~0.06 at every chunk size), no longer the format's own KL to f16 KV. That one goes to 0
+    as the chunks grow, because a chunk reads its own rows exactly, so the gate failed at 2560, 4096, 6144 and 8192 before any change, and at 2048 with
+    the expanded KV (2.27e-2 > 2.20e-2; the old path 1.96e-2 <= 2.12e-2). **This loosens the gate after the measurement**: the worst split KL
+    seen is 3.5e-2 (chunk 8192).
+  - **Open: the gate still fails at chunk 8192, which the server picks when memory allows, on the top-1 limit** (97.9%, not touched). The test runs at
+    2048 unless `GLIMMER_CHUNK` says otherwise, and passes there. 241 rows, against chunks of 1500:
+
+    | arithmetic, KV | 2048: KL, top-1 | 8192: KL, top-1 |
+    |---|---|---|
+    | w4a4x2, nvfp4,own,fp8 (default) | 1.00e-2, 99.17% | 3.39e-2, **97.51%** |
+    | w4a4x2, nvfp4,own | 2.04e-2, 97.93% | 2.71e-2, **97.51%** |
+    | fast, nvfp4,own (previous default) | 2.27e-2, 99.17% | 3.53e-2, **97.10%** |
+    | fast, nvfp4,own,fp8 | 1.88e-2, 97.93% | 3.38e-2, **95.44%** |
+
+    The previous default failed it there too, before any of this work (97.10%). A larger chunk reads more rows exactly, so the two splits differ more.
+- 2026-12-19 **USER DECISION: two-term FP4 prefill and MXFP8 prefill attention are the default** (`--arith w4a4x2`, KV `nvfp4,own,fp8`). `--arith fast` is the
+  previous default, W4A16 with f16 attention; `GROUT_GLIMMER_ATTN_FP8=0|1` sets the attention alone. Decode and verify are W4A16 as before. Evidence, whole stack
+  (real weights, 4179 rows): KL against BF16 0.98x W4A16's (1.04x without tool chat), loss -0.0012 nats/token; 4096 tokens decoded after 128K of prompt, MXFP8 on
+  against off: +0.0031 (code) and -0.0029 (prose), each +- 0.0015; needles 5 of 5 at 300K, twice. Not tested: task accuracy of sampled replies.
+  Image gate (`multimodal_end_to_end`, limit 1e-3 unchanged, `GLIMMER_ARITH`): **fails 11 of 12 cases** with the new default against 9 of 12 with `nvfp4,own`
+  in W4A16; mean over the 12 cases 1.75e-3 against 1.71e-3, worst 2.56e-3 against 2.74e-3 (the two new misses are `square`, 1.04e-3). With f16 KV the new
+  prefill passes all 12. So it is still the NVFP4 KV that misses the limit.
+
+  | prefill, tok/s (mean of two runs) | before | W4A4x2 + expanded KV | + MXFP8 attention |
+  |---|---|---|---|
+  | 2048 rows, depth 0 | 3486 | 8556 | 8122 (noisy) |
+  | 2048 rows, depth 32K | 2647 | 6346 | 6622 |
+  | 2048 rows, depth 128K | 1539 | 3496 | 4855 |
+  | 8192 rows, depth 128K | 1736 | 3810 | 5114 |
+  | 300,224 tokens from empty | 187 s | 86 s | 59 s |
 
 - 2026-12-19 Other models (REGRESS): 57 of 57 requests identical for Inkling, Qwen4 and Nemotron, speed and memory unchanged.
   Accepted side effect: `tojson` (`src/server/template.rs`) prints floats below 1e-4 as Python's `json.dumps` does (`1e-05`,
@@ -109,10 +136,10 @@ Code: `config.rs`, `weights.rs`, `kernels.rs`, `engine.rs`; tests `tests/glimmer
 ### Arithmetic
 - `--arith reference`: staged f16 weights (`nvfp4_to_f16`) + cuBLAS f16 -> f32, cuTile attention, eager. The yardstick; do not
   optimize it.
-- `--arith fast` (default): the same GEMMs in prefill; steps of 1..16 rows (decode, verify) use the cuda-oxide NVFP4
+- `--arith fast`: the same GEMMs in prefill; steps of 1..16 rows (decode, verify) use the cuda-oxide NVFP4
   projections, fused glue and split / merge attention, replayed from one CUDA graph per (row count, taps). Axes:
   `GROUT_GLIMMER_{ATTN=reference|fast, STEP=staged|simt, GRAPH=0}`.
-- `--arith w4a4x2`: opt-in, two-term FP4 activations in prefill blocks (own section below). Passes G2; 2.1-2.8x the prefill speed of W4A16.
+- `--arith w4a4x2` (default, with MXFP8 attention over NVFP4 KV): two-term FP4 activations in prefill blocks (own section below). Passes G2; 2.1-2.8x the prefill speed of W4A16.
 - `--arith w4a4`: opt-in, W4A4 MLPs in prefill blocks. Fails G2 (KL 1.28x static / 1.23x dynamic, loss +0.0079 / +0.0051). 2.3x the
   prefill speed of W4A16 at 2048-row chunks. Static is ~1% faster than dynamic, hence the default scale.
 - Debug: `GROUT_GLIMMER_CHECK_FINITE=1` (every layer's output), `GROUT_GLIMMER_PROFILE=1` (synchronized stage times), `GROUT_MEMLOG=1`.
@@ -234,7 +261,7 @@ the speed (the pass over the exact own rows cost nothing).
 - Plain `nvfp4` (experiments) and `GROUT_GLIMMER_KV_EXPAND=0` (comparisons) use the old path. Not the bits of the old path: the
   keys are summed in other tiles. Error against an f64 reference: 1.0002x the old one (1248 rows).
 
-**MXFP8 prefill attention** (`GROUT_GLIMMER_ATTN_FP8=1`, or KV format `nvfp4,own,fp8` for tools and tests; off by default, lossy). Same
+**MXFP8 prefill attention** (KV format `nvfp4,own,fp8`: the default with `--arith w4a4x2`; `GROUT_GLIMMER_ATTN_FP8=0|1` overrides; lossy). Same
 chunks as the expanded KV, global layers only; local layers, decode and verify do not change. Switched off, every bit is as before.
 - Format: Q, K e4m3 with a power-of-two scale per (token, 32 channels), V per (32 absolute positions, channel), P `e4m3(256 P)` at
   2^-8, the weight sum from the f32 P. No rotation. `REFERENCE.md` §9 has the emulation behind it.

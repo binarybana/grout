@@ -402,12 +402,12 @@ fn last_block() -> Result<()> {
     Ok(())
 }
 
-/// Full multimodal prompts through the text engine (reference arithmetic), teacher-forced along the oracle's greedy
+/// Full multimodal prompts through the text engine (reference arithmetic, or `GLIMMER_ARITH`), teacher-forced along the oracle's greedy
 /// continuation: once with the oracle's own image embeddings (isolates the text engine) and once from the image files.
 /// G1's rule, for both KV formats (`GLIMMER_KV`: only one): mean KL <= 1e-3 nats, and the top-1 token differs only where the oracle's top-2 gap is below 0.1.
 #[test]
 fn multimodal_end_to_end() -> Result<()> {
-    use grout::glimmer::engine::{EmbedOverride, Engine, EngineOptions, KV_DEFAULT, argmax, user_kv_format};
+    use grout::glimmer::engine::{EmbedOverride, Engine, EngineOptions, Policy, argmax, kv_default, user_kv_format};
     use grout::glimmer::kv::KvConfig;
     let dir = models().join("muse_glimmer_1_5_nvfp4");
     let cases: Vec<(&str, Dump)> =
@@ -419,11 +419,12 @@ fn multimodal_end_to_end() -> Result<()> {
     let grids = ["tall", "wide", "max"].map(|n| Dump::open(n).map(|d| d.i64s("grid"))).into_iter().flatten();
     let grids: Vec<_> = grids.map(|g| ImageGrid { gh: g[0], gw: g[1], hash: 0 }).collect();
     let reserve = VisionEncoder::total_bytes(&grids);
+    let policy = Policy::parse(std::env::var("GLIMMER_ARITH").as_deref().unwrap_or("reference"))?;
     let formats = match std::env::var("GLIMMER_KV") {
-        Ok(k) => vec![user_kv_format(&k)?],
-        Err(_) => vec!["f16".into(), KV_DEFAULT.into()],
+        Ok(k) => vec![user_kv_format(&k, &policy)?],
+        Err(_) => vec!["f16".into(), kv_default(&policy).into()],
     };
-    let opts = |kv: &String| EngineOptions { max_seq: 8192, reserve, kv: Some(kv.clone()), ..Default::default() };
+    let opts = |kv: &String| EngineOptions { max_seq: 8192, reserve, policy, kv: Some(kv.clone()), ..Default::default() };
     let mut eng = Engine::load(&dir, &opts(&formats[0]))?;
     let enc = VisionEncoder::load(&dir, eng.stream())?;
     let mut failed = vec![];

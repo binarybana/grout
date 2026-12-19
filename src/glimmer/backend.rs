@@ -92,7 +92,7 @@ pub fn draft_choice(target: &Path, mtp: Option<bool>, model: Option<PathBuf>, po
         Some(d) if named && !d.join("config.json").is_file() => Some(format!("no drafter checkpoint in {}", d.display())),
         Some(_) if !dflash::available() => Some("the drafter's kernels are not in this build (cuda-oxide), or are switched off".into()),
         Some(_) if policy.step != engine::StepPath::Simt || policy.attn != super::attn::AttnPath::Fast => {
-            Some("drafts need --arith fast: without it a verified token can differ from a decoded one".into())
+            Some("drafts do not work with --arith reference: there a verified token can differ from a decoded one".into())
         }
         Some(_) => None,
     };
@@ -188,7 +188,7 @@ impl Backend {
             weights: memplan::weight_bytes(),
             max_seq: opts.max_seq,
             chunk: opts.chunk,
-            kv: opts.kv,
+            kv: Some(opts.kv.unwrap_or_else(|| engine::kv_default(&opts.policy).into())),
             w4a4: opts.policy.mlp_prefill.one_term(),
             snapshots: opts.snapshots,
             runtime: (RUNTIME_MIB << 20) + Sampler::bytes(),

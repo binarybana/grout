@@ -758,7 +758,10 @@ fn nvfp4_splits() -> Result<()> {
     let f16_rows: Vec<_> = ids.iter().map(|i| run(&mut e, i, test_chunk())).collect::<Result<_>>()?;
     drop(e);
     let mut bad = Vec::new();
-    for kv in ["nvfp4", "nvfp4,own"] {
+    // KL to f16 KV when every row is quantized: plain `nvfp4`, the first format. The limit for all (user decision of
+    // 2026-12-19). It was each format's own KL to f16 KV, which for exact own rows goes to 0 as the chunks grow.
+    let mut limit = None;
+    for kv in ["nvfp4", "nvfp4,own", "nvfp4,own,fp8"] {
         let mut e = Engine::new(stream.clone(), weights.clone(), &opts(kv))?;
         let (mut split, mut floor) = (LogitStats::default(), LogitStats::default());
         for (i, f) in ids.iter().zip(&f16_rows) {
@@ -772,8 +775,9 @@ fn nvfp4_splits() -> Result<()> {
         ensure!(split.kl.len() >= 200, "only {} rows", split.kl.len());
         // The limit was 0.98, fixed before the measurement. Plain `nvfp4` then measured 236 of 241 = 0.9793 and failed; the
         // user relaxed the limit to 0.979 after that, on 2026-12-19. `nvfp4,own`, the default, met the original (0.9876).
-        if !(split.mean() <= floor.mean()) || agree < 0.979 {
-            bad.push(format!("{kv}: split KL {:.2e} (NVFP4 vs f16 {:.2e}), top-1 agreement {agree:.4}", split.mean(), floor.mean()));
+        let limit = *limit.get_or_insert(floor.mean());
+        if !(split.mean() <= limit) || agree < 0.979 {
+            bad.push(format!("{kv}: split KL {:.2e} (plain NVFP4 vs f16 {limit:.2e}), top-1 agreement {agree:.4}", split.mean()));
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));

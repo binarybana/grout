@@ -20,7 +20,7 @@ commits after that are mine and add:
   GDN / QSA sparse attention, hyper-connections, engram/PLE, MTP drafting,
   NVFP4 KV, prefix snapshots and the vision tower.
 - **Muse-Glimmer-1.5-30B** (`src/glimmer/`): the dense NVFP4 checkpoint with
-  W4A16 arithmetic, DFlash-2 speculative decoding, prefix resume and image input.
+  FP4 / FP8 prefill, W4A16 decode, DFlash-2 speculative decoding, prefix resume and image input.
 - **`grout-server`** (`src/server/`): OpenAI-compatible chat completions
   (streaming, tool calls, reasoning) for these models, tested with coding
   agents.

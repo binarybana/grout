@@ -8,7 +8,7 @@
 //!   (`nvfp4_to_f16`, at most [`STAGE_ELEMS`] elements at a time, always cut the same way) and multiplied by cuBLAS
 //!   (f16 x f16, f32 accumulate). The lm_head is tiled through the same staging.
 //! - `Fast`: also W4A16 everywhere, through the faster kernels.
-//! - `W4a4x2` (opt-in): `Fast` with all four projections of *prefill* blocks in two-term FP4 ([`super::fp4x2`]): exact weights,
+//! - `W4a4x2` (the default): `Fast` with all four projections of *prefill* blocks in two-term FP4 ([`super::fp4x2`]): exact weights,
 //!   inputs as a sum of two NVFP4 terms. Passes the quality gate; no weight staging.
 //! - `W4a4` (opt-in): `Fast` with the MLP projections of *prefill* blocks in W4A4 ([`MlpPrefill`]). Not a default: it
 //!   fails the quality gate with both activation scales ([`W4A4_HELP`]). Which arithmetic a token gets depends on the
@@ -142,11 +142,20 @@ pub const W4A4_SCALE: MlpPrefill = MlpPrefill::W4A4Static;
 pub const W4A4_HELP: &str = "W4A4 MLP activations in prefill raise the KL against BF16 to 1.28x (static scale) / 1.23x (dynamic) \
 of W4A16's and the loss by 0.0079 / 0.0051 nats/token; the limits for a default are 1.15x and 0.005";
 
-/// `--kv-dtype auto` and no flag: [`KV_DEFAULT`].
+/// `--arith` without a flag: two-term FP4 prefill. The user's decision of 2026-12-19, see TODO.md; `fast` is W4A16.
+pub const ARITH_DEFAULT: &str = "w4a4x2";
+
+/// `--kv-dtype auto` and no flag: [`kv_default`].
 pub const KV_AUTO: &str = "auto";
 /// NVFP4 global layers with the prefill chunk's own rows exact, whatever the free memory. The user's decision of
 /// 2026-12-19, knowing the cost in [`NVFP4_NOTE`], which is over the +0.005 the gates allowed.
 pub const KV_DEFAULT: &str = "nvfp4,own";
+
+/// [`KV_DEFAULT`], read by prefill chunks in MXFP8 where the prefill arithmetic is [`ARITH_DEFAULT`]: so `--arith fast` alone
+/// gives W4A16 with f16 attention. `GROUT_GLIMMER_ATTN_FP8` overrides it ([`KvConfig::fp8`]).
+pub fn kv_default(p: &Policy) -> &'static str {
+    if p.mlp_prefill == MlpPrefill::W4A4x2 { "nvfp4,own,fp8" } else { KV_DEFAULT }
+}
 const NVFP4_NOTE: &str = "NVFP4 global KV (the default) costs some quality on long decodes: +0.006 to +0.009 nats/token against \
 f16 KV, measured at 16K-27K tokens; --kv-dtype f16 avoids it and takes 3.6x the memory per token";
 const W4A4_KV_WARNING: &str = "warning: --arith w4a4 on top of NVFP4 KV combines two lossy modes: the KL against BF16 is 1.31-1.34x \
@@ -410,9 +419,13 @@ impl Engine {
             kc = kc.with_format(f)?;
         }
         kc.kinds.truncate(weights.layers.len());
-        if kc.fp8 {
-            let what = if kc.fp8_prefill() { "on: prefill chunks read the global layers in MXFP8" } else { "has no effect: it needs the nvfp4 KV format" };
-            eprintln!("glimmer engine: GROUT_GLIMMER_ATTN_FP8 {what}");
+        if let Some(on) = super::kv::fp8_env() {
+            let what = match (on, kc.fp8_prefill()) {
+                (true, true) => "=1: prefill chunks read the global layers in MXFP8",
+                (true, false) => "=1 has no effect: it needs the nvfp4 KV format",
+                (false, _) => "=0: prefill attention in f16",
+            };
+            eprintln!("glimmer engine: GROUT_GLIMMER_ATTN_FP8{what}");
         }
         let (kv_bytes, w4a4) = (kc.bytes(), opts.policy.mlp_prefill.one_term());
         let kv = GlimmerKv::new(&stream, kc)?;
@@ -1065,16 +1078,17 @@ pub fn activation_bytes(chunk: usize, w4a4: bool) -> usize {
     Arena::bytes(chunk, w4a4)
 }
 
-/// `EngineOptions::kv` for a user's `--kv-dtype`: `auto`, `f16`, or `nvfp4` = `nvfp4,own` (prefill chunks read their own rows
+/// `EngineOptions::kv` for a user's `--kv-dtype`: `auto`, `f16`, or `nvfp4` = [`kv_default`] (prefill chunks read their own rows
 /// exactly). The variant that quantizes those too (`KvConfig`'s plain `nvfp4`) missed the chunk-split gate: it is for
 /// experiments, with `GROUT_GLIMMER_KV_PLAIN=1`.
-pub fn user_kv_format(s: &str) -> Result<String> {
+pub fn user_kv_format(s: &str, p: &Policy) -> Result<String> {
     let plain = std::env::var("GROUT_GLIMMER_KV_PLAIN").is_ok_and(|v| v == "1");
     Ok(match s.trim().to_ascii_lowercase().as_str() {
         KV_AUTO => KV_AUTO,
         "f16" => "f16",
         "nvfp4" if plain => "nvfp4",
-        "nvfp4" | KV_DEFAULT => KV_DEFAULT,
+        "nvfp4" => kv_default(p),
+        KV_DEFAULT => KV_DEFAULT,
         o => bail!("KV format `{o}` (expected auto, f16 or nvfp4)"),
     }
     .into())
@@ -1088,7 +1102,7 @@ fn kv_bytes(opts: &EngineOptions, max_seq: usize, format: &str, layers: usize) -
 
 /// Resolves the automatic ones of chunk, KV format and context length against the free device memory, less
 /// `opts.reserve` and a margin (`GROUT_GLIMMER_RESERVE_MB`, default 1024: cuBLAS workspaces, JIT modules, the desktop).
-/// Under memory pressure the chunk shrinks; the KV format is [`KV_DEFAULT`] or the one given and never changes. An automatic
+/// Under memory pressure the chunk shrinks; the KV format is [`kv_default`] or the one given and never changes. An automatic
 /// context is the largest multiple of 1024 that fits with 2048-row chunks.
 fn resolve_memory(opts: &EngineOptions, layers: usize) -> Result<EngineOptions> {
     let margin = super::memplan::env_mib("GROUT_GLIMMER_RESERVE_MB")?.unwrap_or(1024) as f64;
@@ -1101,7 +1115,7 @@ fn resolve_in(opts: &EngineOptions, layers: usize, margin: f64, free: &dyn Fn() 
     let auto_ctx = o.max_seq == crate::qwen4::engine::MAX_SEQ_AUTO;
     let auto_kv = o.kv.as_deref().is_none_or(|k| k.trim().eq_ignore_ascii_case(KV_AUTO));
     let auto_chunk = o.chunk == CHUNK_AUTO;
-    let f = if auto_kv { KV_DEFAULT.to_string() } else { o.kv.clone().unwrap_or_default() };
+    let f = if auto_kv { kv_default(&o.policy).to_string() } else { o.kv.clone().unwrap_or_default() };
     if !auto_ctx && !auto_chunk {
         o.kv = Some(f);
         return Ok(o);
@@ -1300,6 +1314,11 @@ mod tests {
         // Passes the gate with this KV format, and takes no memory of its own.
         assert_eq!(quality_notes(KV_DEFAULT, MlpPrefill::W4A4x2).len(), 1);
         assert!(!Policy::parse("w4a4x2").unwrap().mlp_prefill.one_term());
+        // The default prefill brings MXFP8 attention along, W4A16 does not.
+        for (arith, kv) in [(ARITH_DEFAULT, "nvfp4,own,fp8"), ("fast", KV_DEFAULT), ("reference", KV_DEFAULT)] {
+            let p = Policy::parse(arith).unwrap();
+            assert_eq!((kv_default(&p), user_kv_format("nvfp4", &p).unwrap().as_str(), user_kv_format("f16", &p).unwrap().as_str()), (kv, kv, "f16"));
+        }
         for m in [MlpPrefill::W4A4Static, MlpPrefill::W4A4Dynamic] {
             let v = quality_notes(KV_DEFAULT, m);
             assert!(v.len() == 2 && v[1].starts_with("warning") && v[1].contains("--kv-dtype f16"), "{v:?}");

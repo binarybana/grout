@@ -15,7 +15,7 @@
 //! used instead, at 0.43x the speed. A context longer than that scratch takes several passes over the keys, with the
 //! softmax state saved in between; its output has the bits of a single pass.
 //!
-//! Opt-in (`GROUT_GLIMMER_ATTN_FP8=1`), the same chunks attend in MXFP8 (`attend_fp8`, 2.4x as fast, lossy): `gl_kv_fp8` turns the
+//! By default with `--arith w4a4x2` (`engine::kv_default`), the same chunks attend in MXFP8 (`attend_fp8`, 2.4x as fast, lossy): `gl_kv_fp8` turns the
 //! committed NVFP4 rows and the chunk's exact ones into [`Fp8`], `gl_prep_q8` the queries, `gl_attend_fp8` runs both products on
 //! the block-scaled MMA. A V scale covers 32 positions, so there a row's bits depend on up to 31 later rows of its chunk.
 //!

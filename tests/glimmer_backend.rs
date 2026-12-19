@@ -51,7 +51,7 @@ fn arith() -> Result<Policy> {
 /// show that they did differ between the modes.
 /// The default global KV format, or the one in `GLIMMER_KV`, spelled as for `--kv-dtype`.
 fn kv() -> Option<String> {
-    let kv = kv_choice(std::env::var("GLIMMER_KV").ok().as_deref()).expect("GLIMMER_KV");
+    let kv = kv_choice(std::env::var("GLIMMER_KV").ok().as_deref(), &arith().expect("GLIMMER_ARITH")).expect("GLIMMER_KV");
     println!("global KV {}", kv.as_deref().unwrap_or("default"));
     kv
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and launch the OpenAI-compatible server for Muse-Glimmer-1.5-30B
 # (meta-models NVFP4). grout-server picks the Glimmer path from config.json's
-# model_type. Defaults: W4A16 arithmetic, CUDA-graph decode, speculative
+# model_type. Defaults: FP4 / FP8 prefill, W4A16 decode in CUDA graphs, speculative
 # decoding with the DFlash-2 drafter in ${MODEL}_assistant if it is there and
 # fits (it changes the speed, not the text), image input, prefix reuse with
 # snapshots, NVFP4 KV, the largest prefill chunk that fits. The server prints
@@ -9,13 +9,17 @@
 #
 # KV format: NVFP4 is the default. It costs +0.006 to +0.009 nats/token on long
 # decodes (measured at 16K-27K tokens) against f16, over the +0.005 its quality
-# gate allowed. KV_DTYPE=f16 avoids that and takes 3.6x the memory per token. Both
-# read prompts equally fast (300K tokens in 125 s).
+# gate allowed. KV_DTYPE=f16 avoids that and takes 3.6x the memory per token.
+#
+# Prompts are read with two-term FP4 activations and, over NVFP4 KV, MXFP8
+# attention: 300K tokens in 59 s, within the quality gate (KL against BF16 at most
+# 1.04x that of W4A16). --arith fast reads them in W4A16 with f16 attention (123 s).
 #
 # Usage: ./run_glimmer.sh [extra grout-server args...]
 #   ./run_glimmer.sh                          # 127.0.0.1:8080, 131072-token context
 #   MAX_SEQ_LEN=auto ./run_glimmer.sh         # largest context that fits
 #   KV_DTYPE=f16 ./run_glimmer.sh             # f16 KV: more exact, shorter contexts
+#   ./run_glimmer.sh --arith fast             # W4A16 prefill: slower, closer to the checkpoint
 #   ./run_glimmer.sh --no-image               # text only: 2.4 GiB less memory planned
 #   ./run_glimmer.sh --no-mtp                 # plain decoding: same text, slower, 3 GiB less memory
 #   ./run_glimmer.sh --reasoning-effort low   # default effort (low, medium, high, xhigh)
@@ -37,9 +41,9 @@
 #      KV_DTYPE (nvfp4, the default, or f16), PREFILL_CHUNK (default: the
 #      largest of 8192 .. 1024 that fits), GROUT_GLIMMER_SNAPSHOT_MIB
 #      (prefix snapshots, default 320), GROUT_GLIMMER_RESERVE_MB (device memory
-#      left to other programs, default 512), GROUT_GLIMMER_ATTN_FP8=1 (lossy,
-#      off by default: faster prefill of long prompts by MXFP8 attention; NVFP4
-#      KV only).
+#      left to other programs, default 512), GROUT_GLIMMER_ATTN_FP8 (0:
+#      prefill attention in f16, 1: in MXFP8; default: MXFP8 unless --arith
+#      asks for something else; NVFP4 KV only).
 # Reasoning: the model's default effort is xhigh, which can spend 1500+ tokens on
 # a simple question, and max_tokens counts them: a client that allows ~1000 may
 # get finish_reason "length" and no content. Lower it for all requests with

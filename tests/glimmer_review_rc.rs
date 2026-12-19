@@ -83,7 +83,7 @@ fn rig() -> Result<Rig> {
     let opts = BackendOptions {
         policy,
         // `REVIEW_KV=nvfp4`: the server's `nvfp4,own`.
-        kv: grout::glimmer::memplan::kv_choice(std::env::var("REVIEW_KV").ok().as_deref())?,
+        kv: grout::glimmer::memplan::kv_choice(std::env::var("REVIEW_KV").ok().as_deref(), &policy)?,
         // `REVIEW_MAX_SEQ`: a number, or `auto` (the longest that fits).
         max_seq: match std::env::var("REVIEW_MAX_SEQ").as_deref() {
             Err(_) => BackendOptions::default().max_seq,
