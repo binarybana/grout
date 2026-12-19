@@ -9,7 +9,7 @@
 use anyhow::{Context as _, Result, ensure};
 use grout::glimmer::config::*;
 use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, Policy, ProbeT, argmax, read_into};
-use grout::glimmer::weights::test_checkpoint;
+use grout::glimmer::weights::{skip, test_checkpoint};
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use std::path::PathBuf;
@@ -36,7 +36,7 @@ impl Dump {
     fn open(name: &str) -> Option<Self> {
         let p = ref_dir().join(format!("{name}.safetensors"));
         let Ok(f) = std::fs::File::open(&p) else {
-            eprintln!("SKIP: no reference dump {}", p.display());
+            skip(&format!("no reference dump {}", p.display()));
             return None;
         };
         Some(Self { map: unsafe { Mmap::map(&f) }.ok()? })

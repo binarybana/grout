@@ -298,6 +298,8 @@ pub struct Engine {
     check_finite: bool,
     /// Stage timer (`GROUT_GLIMMER_PROFILE=1`): the stream is synchronized after every stage, which adds its own cost.
     prof: Option<std::cell::RefCell<Prof>>,
+    /// Records this process's cuTile specializations for the next start, on drop.
+    _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
 
 struct Prof {
@@ -308,6 +310,10 @@ struct Prof {
 impl Engine {
     pub fn load(dir: &Path, opts: &EngineOptions) -> Result<Self> {
         memlog::mark_start();
+        crate::model::enable_jit_disk_cache();
+        // Compiles the cuTile specializations recorded by earlier runs while the weights load. Before `Context::new`:
+        // `start` retains the primary context first, the two must not race.
+        crate::jit_prewarm::start(crate::jit_prewarm::Model::MuseGlimmer);
         let stream = Context::new(0)
             .and_then(|c| c.new_stream())
             .map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
@@ -356,6 +362,7 @@ impl Engine {
             prof: std::env::var("GROUT_GLIMMER_PROFILE")
                 .is_ok_and(|v| v == "1")
                 .then(|| std::cell::RefCell::new(Prof { last: Instant::now(), stages: Default::default() })),
+            _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         })
     }
 
@@ -856,6 +863,11 @@ impl Engine {
         }
         Ok(Generated { prompt_tokens: prompt.len(), tokens, prompt: prompt_s, decode: t1.elapsed() })
     }
+}
+
+/// Device bytes of the engine's activation arena (memory planning; attention scratch and KV come on top).
+pub fn activation_bytes(chunk: usize, w4a4: bool) -> usize {
+    Arena::bytes(chunk, w4a4)
 }
 
 fn kv_bytes(opts: &EngineOptions, max_seq: usize, format: &str, layers: usize) -> Result<usize> {

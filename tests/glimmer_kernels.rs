@@ -19,7 +19,7 @@ fn setup() -> Option<Arc<Stream>> {
     match Context::device_count() {
         Ok(n) if n > 0 => Some(Context::new(0).ok()?.new_stream().ok()?),
         _ => {
-            eprintln!("SKIP: no CUDA device");
+            grout::glimmer::weights::skip("no CUDA device");
             None
         }
     }

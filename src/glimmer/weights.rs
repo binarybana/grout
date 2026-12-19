@@ -334,12 +334,18 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
     Ok(GlimmerWeights { cfg, embed, layers, final_norm, lm_head, stats })
 }
 
+/// Reports a test that cannot run. With `GLIMMER_REQUIRE=1` it panics instead, so that a gate run cannot pass by skipping.
+pub fn skip(why: &str) {
+    assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: {why}");
+    eprintln!("SKIP: {why}");
+}
+
 /// Checkpoint directory for tests and examples: `$GROUT_GLIMMER_DIR` or `../hf_models/muse_glimmer_1_5_nvfp4`.
 /// `None` (with a message) unless every shard is there and parses (a truncated shard does not).
 pub fn test_checkpoint() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var("GROUT_GLIMMER_DIR").unwrap_or_else(|_| "../hf_models/muse_glimmer_1_5_nvfp4".into()));
     if let Err(e) = Checkpoint::open(&dir) {
-        eprintln!("SKIP: no usable Muse Glimmer checkpoint at {}: {e:#}", dir.display());
+        skip(&format!("no usable Muse Glimmer checkpoint at {}: {e:#}", dir.display()));
         return None;
     }
     Some(dir)

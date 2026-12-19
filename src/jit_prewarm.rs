@@ -68,7 +68,7 @@ use std::time::Instant;
 /// so each kernel module needs its own unique name — e.g. the vision encoder's
 /// module must not share a name with the root `kernels` module or the manifest
 /// entries for one would record/prewarm against the other.
-fn modules() -> [(&'static str, ModuleAstFn, &'static str); 27] {
+fn modules() -> [(&'static str, ModuleAstFn, &'static str); 30] {
     use crate::inkling::dspark_kernels::dspark_kernels as dk;
     use crate::inkling::kernels::inkling_kernels as ik;
     use crate::inkling::vision_kernels::vision_kernels as vk;
@@ -95,6 +95,9 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 27] {
     use crate::nemotron_decision::packed::nemo_packed_kernels as np;
     use crate::nemotron_decision::quant_emu::nemo_quant_emu_kernels as nq;
     use crate::nemotron_decision::rope::nemo_rope_kernels as nr;
+    use crate::glimmer::attn::glimmer_attn_kernels as ga;
+    use crate::glimmer::kernels::glimmer_core_kernels as gc;
+    use crate::glimmer::simt_gemv::glimmer_gemv_kernels as gg;
     use cutile::kernels::creation as ck;
     [
         ("inkling_kernels", ik::__module_ast_self, ik::_SOURCE_HASH),
@@ -124,6 +127,9 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 27] {
         ("nemo_packed_kernels", np::__module_ast_self, np::_SOURCE_HASH),
         ("nemo_dequant_kernels", nd::__module_ast_self, nd::_SOURCE_HASH),
         ("nemo_quant_emu_kernels", nq::__module_ast_self, nq::_SOURCE_HASH),
+        ("glimmer_attn_kernels", ga::__module_ast_self, ga::_SOURCE_HASH),
+        ("glimmer_core_kernels", gc::__module_ast_self, gc::_SOURCE_HASH),
+        ("glimmer_gemv_kernels", gg::__module_ast_self, gg::_SOURCE_HASH),
     ]
 }
 
@@ -134,6 +140,8 @@ pub enum Model {
     Qwen4,
     /// Nemotron-Decision (`grout-decision`; `dense_fp4` + `nemo_*` modules).
     NemotronDecision,
+    /// Muse Glimmer (`glimmer_*` modules, `dense_fp4`, `nemo_dequant_kernels`).
+    MuseGlimmer,
 }
 
 impl Model {
@@ -142,6 +150,7 @@ impl Model {
             Model::Inkling => "inkling",
             Model::Qwen4 => "qwen4",
             Model::NemotronDecision => "nemotron_decision",
+            Model::MuseGlimmer => "muse_glimmer",
         }
     }
 }
@@ -371,7 +380,7 @@ fn fallback(model: Model) -> Option<Manifest> {
             Some(m)
         }
         // No seed: the first start compiles serially and records.
-        Model::NemotronDecision => None,
+        Model::NemotronDecision | Model::MuseGlimmer => None,
     }
 }
 
