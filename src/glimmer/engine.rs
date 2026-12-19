@@ -7,8 +7,10 @@
 //! - `Reference`: every projection W4A16. A projection's weight rows are dequantized to f16 in a shared staging buffer
 //!   (`nvfp4_to_f16`, at most [`STAGE_ELEMS`] elements at a time, always cut the same way) and multiplied by cuBLAS
 //!   (f16 x f16, f32 accumulate). The lm_head is tiled through the same staging.
-//! - `Fast`: the same, with MLP projections of *prefill* blocks in W4A4 ([`MlpPrefill`]). Which arithmetic a token gets
-//!   depends on the block kind, never on the block's row count, so a short last chunk is computed like a long one.
+//! - `Fast`: also W4A16 everywhere, through the faster kernels.
+//! - `W4a4` (opt-in): `Fast` with the MLP projections of *prefill* blocks in W4A4 ([`MlpPrefill`]). Not a default: it
+//!   fails the quality gate with both activation scales ([`W4A4_HELP`]). Which arithmetic a token gets depends on the
+//!   block kind, never on the block's row count, so a short last chunk is computed like a long one.
 //!
 //! Activations live in one arena of `chunk` rows (rounded up to 64); kernels get fixed-capacity views, so their JIT
 //! variants do not depend on the block length. The residual stream ping-pongs between two buffers.
@@ -73,21 +75,31 @@ impl Policy {
         Self { mlp_prefill: MlpPrefill::W4A16, attn: AttnPath::Reference }
     }
 
-    /// `--arith` (`reference` | `fast`); `GROUT_GLIMMER_MLP_PREFILL=w4a16|static|dynamic` overrides one axis of `fast`.
+    /// `--arith`: `reference`, `fast` or `w4a4`. `GROUT_GLIMMER_W4A4_SCALE=static|dynamic` picks the latter's scale.
     pub fn parse(arith: &str) -> Result<Self> {
         match arith {
             "reference" => Ok(Self::reference()),
-            "fast" => {
-                let mlp = std::env::var("GROUT_GLIMMER_MLP_PREFILL").ok();
-                Ok(Self { mlp_prefill: MlpPrefill::parse(mlp.as_deref().unwrap_or(FAST_MLP_PREFILL))?, attn: AttnPath::Fast })
+            "fast" => Ok(Self { mlp_prefill: MlpPrefill::W4A16, attn: AttnPath::Fast }),
+            "w4a4" => {
+                let scale = std::env::var("GROUT_GLIMMER_W4A4_SCALE").ok();
+                let mlp_prefill = scale.as_deref().map_or(Ok(W4A4_SCALE), MlpPrefill::parse)?;
+                ensure!(mlp_prefill != MlpPrefill::W4A16, "GROUT_GLIMMER_W4A4_SCALE: expected static or dynamic");
+                Ok(Self { mlp_prefill, attn: AttnPath::Fast })
             }
-            o => bail!("--arith `{o}` (expected reference or fast)"),
+            o => bail!("--arith `{o}` (expected reference, fast or w4a4)"),
         }
     }
 }
 
-/// Default MLP prefill arithmetic of `--arith fast` (see TODO.md for the KL numbers behind it).
-pub const FAST_MLP_PREFILL: &str = "w4a16";
+/// Activation scale of `--arith w4a4` (both fail the gate; the choice is by speed, see TODO.md).
+pub const W4A4_SCALE: MlpPrefill = MlpPrefill::W4A4Static;
+/// Measured on 33,429 positions against the BF16 model.
+pub const W4A4_HELP: &str = "W4A4 MLP activations in prefill raise the KL against BF16 to 1.28x (static scale) / 1.23x (dynamic) \
+of W4A16's and the loss by 0.0079 / 0.0051 nats/token; the limits for a default are 1.15x and 0.005";
+
+/// `--kv-dtype auto`: f16 if the requested context fits, else NVFP4 global layers with the block's own rows exact.
+pub const KV_AUTO: &str = "auto";
+const KV_COMPACT: &str = "nvfp4,own";
 
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
@@ -97,7 +109,7 @@ pub struct EngineOptions {
     pub chunk: usize,
     pub policy: Policy,
     pub layers: Option<std::ops::Range<usize>>,
-    /// KV format string of `KvConfig::with_format` (`None`: f16).
+    /// Global layers' KV: a `KvConfig::with_format` string, or `None` / [`KV_AUTO`].
     pub kv: Option<String>,
 }
 
@@ -244,6 +256,13 @@ pub struct Engine {
     /// `GROUT_GLIMMER_CHECK_FINITE=1`: every layer's output residual and next norm output must be finite (slow: host
     /// readback). The f16 activation range was audited on a sample of text (largest value 1459), which is no bound.
     check_finite: bool,
+    /// Stage timer (`GROUT_GLIMMER_PROFILE=1`): the stream is synchronized after every stage, which adds its own cost.
+    prof: Option<std::cell::RefCell<Prof>>,
+}
+
+struct Prof {
+    last: Instant,
+    stages: std::collections::BTreeMap<&'static str, (f64, usize)>,
 }
 
 impl Engine {
@@ -257,10 +276,7 @@ impl Engine {
     }
 
     pub fn new(stream: Arc<Stream>, weights: Arc<GlimmerWeights>, opts: &EngineOptions) -> Result<Self> {
-        let mut opts = opts.clone();
-        if opts.max_seq == crate::qwen4::engine::MAX_SEQ_AUTO {
-            opts.max_seq = auto_max_seq(&opts, weights.layers.len())?;
-        }
+        let opts = &resolve_memory(opts, weights.layers.len())?;
         ensure!(opts.chunk >= 1 && opts.max_seq >= 1, "chunk {} / max_seq {}", opts.chunk, opts.max_seq);
         ensure!(opts.max_seq <= MAX_POSITIONS, "max_seq {} exceeds the model's {MAX_POSITIONS}", opts.max_seq);
         ensure!(
@@ -289,7 +305,11 @@ impl Engine {
                 m(AttnScratch::bytes(chunk))
             );
         }
-        Ok(Self { weights, policy: opts.policy, stream, kv, step, attn, a, chunk, max_seq: opts.max_seq, last_t: 0, taps: Vec::new(), check_finite: std::env::var("GROUT_GLIMMER_CHECK_FINITE").is_ok_and(|v| v == "1") })
+        Ok(Self { weights, policy: opts.policy, stream, kv, step, attn, a, chunk, max_seq: opts.max_seq, last_t: 0, taps: Vec::new(), check_finite: std::env::var("GROUT_GLIMMER_CHECK_FINITE").is_ok_and(|v| v == "1"),
+            prof: std::env::var("GROUT_GLIMMER_PROFILE")
+                .is_ok_and(|v| v == "1")
+                .then(|| std::cell::RefCell::new(Prof { last: Instant::now(), stages: Default::default() })),
+        })
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
@@ -339,6 +359,27 @@ impl Engine {
         self.stream.synchronize().map_err(|e| anyhow!("stream sync: {e:?}"))
     }
 
+    /// Ends a profiled stage (nothing without `GROUT_GLIMMER_PROFILE`).
+    fn tick(&self, stage: &'static str) -> Result<()> {
+        if let Some(p) = &self.prof {
+            self.sync()?;
+            let mut p = p.borrow_mut();
+            let dt = p.last.elapsed().as_secs_f64();
+            let e = p.stages.entry(stage).or_default();
+            *e = (e.0 + dt, e.1 + 1);
+            p.last = Instant::now();
+        }
+        Ok(())
+    }
+
+    /// Stage times since the last call: `(stage, seconds, count)`, longest first.
+    pub fn take_profile(&self) -> Vec<(&'static str, f64, usize)> {
+        let Some(p) = &self.prof else { return Vec::new() };
+        let mut v: Vec<_> = std::mem::take(&mut p.borrow_mut().stages).into_iter().map(|(k, (s, n))| (k, s, n)).collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v
+    }
+
     fn copy_f32(&self, dst: u64, src: u64, elems: usize) -> Result<()> {
         unsafe { cutile::cuda_core::memcpy_dtod_async::<f32>(dst, src, elems, &self.stream) }.map_err(|e| anyhow!("D2D copy: {e:?}"))
     }
@@ -356,7 +397,9 @@ impl Engine {
                     let wv = w.rows(r0..r0 + n);
                     let st = view::<f16, f16>(&self.a.stage, 0, &[n, w.k], &[w.k, 1]);
                     nvfp4_to_f16(ctx, &st, &wv.codes, &wv.scales, g2)?;
+                    self.tick("dequant")?;
                     gemm_f16_f32out_ldbc_raw(ctx, dptr(&st), x, out + (r0 * 4) as u64, n, t, w.k, w.k, ldc)?;
+                    self.tick("gemm")?;
                 }
                 r0 += n;
             }
@@ -379,6 +422,7 @@ impl Engine {
             )
         };
         k::quantize_rows(ctx, &qc, &qs, &a.rs, x, input_scale, t)?;
+        self.tick("quantize")?;
         let d_t = unbounded_d_t(ctx, out)?;
         for (run, g2) in w.scale_runs() {
             let alpha = g2 * input_scale.unwrap_or(1.0);
@@ -387,6 +431,7 @@ impl Engine {
                 unsafe { (w.rows(run.clone()), view(out, run.start * 4, &[a.cap, run.len()], &[w.n, 1])) };
             gemm_nvfp4_lim(ctx, &o, &qc, &qs, &wv, alpha, false, Some(RowLimit { d_t: &d_t, m: t, grid_m: t }))?;
         }
+        self.tick("gemm w4a4")?;
         Ok(())
     }
 
@@ -425,6 +470,7 @@ impl Engine {
         // One context per block: access leases pile up in a long-lived one.
         let ctx = ExecutionContext::new(self.stream.clone());
         let this = &*self;
+        this.tick("between blocks")?;
         let (w, a) = (&*this.weights, &this.a);
         let mut probe = |l: usize, name: &str, p: ProbeT| -> Result<()> {
             if let Some(f) = opts.probe.as_mut() {
@@ -434,6 +480,7 @@ impl Engine {
             Ok(())
         };
         k::embed(&ctx, &a.resid[0], &a.ids, &w.embed, t, true)?;
+            this.tick("embed")?;
         if let Some(o) = opts.embeds {
             this.apply_override(o, pos0, t)?;
         }
@@ -447,16 +494,19 @@ impl Engine {
         };
         let w4a4 = kind == BlockKind::Prefill && this.policy.mlp_prefill != MlpPrefill::W4A16;
         k::rms_f16(&ctx, &a.x, &a.resid[0], &w.layers[0].pre_attn, RMS_EPS, t)?;
+            this.tick("norms")?;
         let mut cur = 0;
         for (i, l) in w.layers.iter().enumerate() {
             probe(i, "input_norm", ProbeT::F16(&a.x))?;
             this.linear_staged(&ctx, &l.qkvg, dptr(&a.x), t, dptr(&qkvg), QKVG_ROWS)?;
             probe(i, "qkvg", ProbeT::F32(&qkvg))?;
             attn::attention(&ctx, &this.step.dev, t, &this.kv, i, &qkvg, &this.attn, &a.attn, this.policy.attn)?;
+            this.tick("attention")?;
             probe(i, "attn_gated", ProbeT::F16(&a.attn))?;
             this.linear_staged(&ctx, &l.o, dptr(&a.attn), t, dptr(&a.y), HIDDEN)?;
             probe(i, "o", ProbeT::F32(&a.y))?;
             k::post_add_pre(&ctx, &a.resid[cur ^ 1], &a.x, &a.resid[cur], &a.y, &a.ones, &l.post_attn, &l.pre_ff, t)?;
+            this.tick("norms")?;
             cur ^= 1;
             probe(i, "resid_mid", ProbeT::F32(&a.resid[cur]))?;
             probe(i, "pre_ff_norm", ProbeT::F16(&a.x))?;
@@ -468,6 +518,7 @@ impl Engine {
             }
             probe(i, "mlp_gate_up", ProbeT::F32(&gate_up))?;
             k::silu_mul(&ctx, &a.swiglu, &gate_up, rs, t)?;
+            this.tick("swiglu")?;
             probe(i, "down_in", ProbeT::F16(&a.swiglu))?;
             if w4a4 {
                 this.linear_w4a4(&ctx, &l.down, &a.swiglu, t, &a.y)?;
@@ -477,6 +528,7 @@ impl Engine {
             probe(i, "down", ProbeT::F32(&a.y))?;
             let next = w.layers.get(i + 1).map_or(&w.final_norm, |n| &n.pre_attn);
             k::post_add_pre(&ctx, &a.resid[cur ^ 1], &a.x, &a.resid[cur], &a.y, rs, &l.post_ff, next, t)?;
+            this.tick("norms")?;
             cur ^= 1;
             probe(i, "hidden", ProbeT::F32(&a.resid[cur]))?;
             if this.check_finite {
@@ -622,28 +674,51 @@ impl Engine {
     }
 }
 
-/// The largest context (multiple of 1024, at most 1M) whose KV cache fits in the free device memory next to the
-/// activations and a reserve (`GROUT_GLIMMER_RESERVE_MB`, default 1024: cuBLAS workspaces, JIT modules, the desktop).
-fn auto_max_seq(opts: &EngineOptions, layers: usize) -> Result<usize> {
-    let free = memlog::free_mib().context("device memory query failed")? * (1 << 20) as f64;
-    let reserve = std::env::var("GROUT_GLIMMER_RESERVE_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1024.0) * (1 << 20) as f64;
-    let fixed = (Arena::bytes(opts.chunk, opts.policy.mlp_prefill != MlpPrefill::W4A16) + AttnScratch::bytes(opts.chunk)) as f64;
-    let room = free - reserve - fixed;
-    let fits = |n: usize| -> Result<bool> {
-        let mut kc = KvConfig::glimmer(n, opts.chunk.min(n));
-        if let Some(f) = &opts.kv {
-            kc = kc.with_format(f)?;
-        }
-        kc.kinds.truncate(layers);
-        Ok(kc.bytes() as f64 <= room)
-    };
-    let (mut lo, mut hi) = (0, MAX_POSITIONS / 1024);
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if fits(mid * 1024)? { lo = mid } else { hi = mid - 1 }
+fn kv_bytes(opts: &EngineOptions, max_seq: usize, format: &str, layers: usize) -> Result<usize> {
+    let mut kc = KvConfig::glimmer(max_seq, opts.chunk.min(max_seq)).with_format(format)?;
+    kc.kinds.truncate(layers);
+    Ok(kc.bytes())
+}
+
+/// Resolves `--kv-dtype auto` and `--max-seq-len auto` against the free device memory, less the activations and a
+/// reserve (`GROUT_GLIMMER_RESERVE_MB`, default 1024: cuBLAS workspaces, JIT modules, the desktop). The result has both
+/// set. `auto` context means the largest (multiple of 1024) that fits: with `auto` format too, the compact one wins.
+fn resolve_memory(opts: &EngineOptions, layers: usize) -> Result<EngineOptions> {
+    let mut o = opts.clone();
+    let auto_ctx = o.max_seq == crate::qwen4::engine::MAX_SEQ_AUTO;
+    let auto_kv = o.kv.as_deref().is_none_or(|k| k.trim().eq_ignore_ascii_case(KV_AUTO));
+    if !auto_ctx && !auto_kv {
+        return Ok(o);
     }
-    ensure!(lo > 0, "no room for a KV cache: {:.0} MiB free", free / (1 << 20) as f64);
-    Ok(lo * 1024)
+    let mib = (1 << 20) as f64;
+    let free = memlog::free_mib().context("device memory query failed")?;
+    let reserve = std::env::var("GROUT_GLIMMER_RESERVE_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1024.0);
+    let fixed = (Arena::bytes(o.chunk, o.policy.mlp_prefill != MlpPrefill::W4A16) + AttnScratch::bytes(o.chunk)) as f64 / mib;
+    let room = free - reserve - fixed;
+    let need = |n: usize, f: &str| -> Result<f64> { Ok(kv_bytes(opts, n, f, layers)? as f64 / mib) };
+    let format: String = match (auto_kv, auto_ctx) {
+        (false, _) => o.kv.clone().unwrap_or_default(),
+        (true, true) => KV_COMPACT.into(),
+        (true, false) => {
+            let (full, compact) = (need(o.max_seq, "f16")?, need(o.max_seq, KV_COMPACT)?);
+            let f = if full <= room { "f16" } else { KV_COMPACT };
+            eprintln!("glimmer: KV cache {f} (auto): {} tokens take {full:.0} MiB in f16, {compact:.0} MiB in {KV_COMPACT}; {room:.0} MiB available", o.max_seq);
+            ensure!(compact <= room || full <= room, "a context of {} tokens does not fit: {compact:.0} MiB of KV, {room:.0} MiB available", o.max_seq);
+            f.into()
+        }
+    };
+    if auto_ctx {
+        let (mut lo, mut hi) = (0, MAX_POSITIONS / 1024);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if need(mid * 1024, &format)? <= room { lo = mid } else { hi = mid - 1 }
+        }
+        ensure!(lo > 0, "no room for a KV cache: {free:.0} MiB free");
+        eprintln!("glimmer: context {} tokens (auto), KV cache {format}, {room:.0} MiB available", lo * 1024);
+        o.max_seq = lo * 1024;
+    }
+    o.kv = Some(format);
+    Ok(o)
 }
 
 pub struct Generated {

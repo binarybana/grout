@@ -138,6 +138,66 @@ fn grab(e: &std::sync::Arc<cutile::cuda_core::Stream>, p: &ProbeT, w: usize, c0:
     Ok(v)
 }
 
+/// Per cast-oracle sample, each row's largest relative L2 over the layers against the f32 oracle (`hidden`). The cast
+/// oracle rounds activations to f16 where the engine does, with no chunks and no KV ring. `None` unless all three
+/// samples are there.
+fn cast_errors(name: &str, ids: &[u32], rows: &[usize], hidden: &[Vec<f32>]) -> Result<Option<Vec<Vec<f64>>>> {
+    let mut out = Vec::new();
+    for s in 0..3 {
+        let Some(c) = Dump::open(&format!("../text_f16_s{s}/{name}")) else { return Ok(None) };
+        ensure!(c.ids("input_ids")? == ids, "cast dump {s} of {name} has other tokens");
+        ensure!(c.ids("rows")?.iter().map(|&r| r as usize).eq(rows.iter().copied()), "cast dump {s} of {name} has other rows");
+        let mut e = vec![0f64; rows.len()];
+        for (l, want) in hidden.iter().enumerate() {
+            let h = c.f32(&format!("hidden.{l}"))?;
+            for (i, e) in e.iter_mut().enumerate() {
+                *e = e.max(rel(&h[i * HIDDEN..(i + 1) * HIDDEN], &want[i * HIDDEN..(i + 1) * HIDDEN]));
+            }
+        }
+        out.push(e);
+    }
+    Ok(Some(out))
+}
+
+/// `q` quantile (nearest rank).
+fn quantile(v: &[f64], q: f64) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(f64::total_cmp);
+    v[((v.len() as f64 * q).ceil() as usize).max(1) - 1]
+}
+
+/// The per-layer gate that replaced "every row <= 2e-2", which the cast oracle itself does not meet (some rows amplify
+/// f16 rounding up to 100x). Rule fixed before samples 1 and 2 existed: over rows, the engine's median, p90 and maximum
+/// are each <= 1.5x the largest of the samples' same statistic; and the median engine / cast ratio (cast = the row's
+/// largest sample) of rows within 8 of a chunk / ring edge (2048, 4096, ...) is <= 1.5x that of the others. Single rows
+/// above 1.5x are listed, not gated.
+fn compare_with_casts(name: &str, rows: &[usize], ours: &[f64], cast: &[Vec<f64>]) -> Vec<String> {
+    const F: f64 = 1.5;
+    let mut bad = Vec::new();
+    for (what, q) in [("median", 0.5), ("p90", 0.9), ("max", 1.0)] {
+        let (a, c) = (quantile(ours, q), cast.iter().map(|c| quantile(c, q)).collect::<Vec<_>>());
+        let lim = F * c.iter().fold(0f64, |a, &b| a.max(b));
+        println!("{name}: row error {what}: engine {a:.2e}, cast oracle {}, limit {lim:.2e}", c.iter().map(|x| format!("{x:.2e}")).collect::<Vec<_>>().join(" / "));
+        if !(a <= lim) {
+            bad.push(format!("{name}: {what} row error {a:.2e} > {lim:.2e}"));
+        }
+    }
+    let ratio: Vec<f64> = (0..rows.len()).map(|i| ours[i] / cast.iter().map(|c| c[i]).fold(1e-12, f64::max)).collect();
+    let near = |r: usize| r >= WINDOW / 2 && r.abs_diff((r + WINDOW / 2) / WINDOW * WINDOW) <= 8;
+    let (edge, rest): (Vec<usize>, Vec<usize>) = (0..rows.len()).partition(|&i| near(rows[i]));
+    let med = |v: &[usize]| quantile(&v.iter().map(|&i| ratio[i]).collect::<Vec<_>>(), 0.5);
+    if !edge.is_empty() && !rest.is_empty() {
+        let (e, r) = (med(&edge), med(&rest));
+        println!("{name}: median engine / cast ratio: {e:.2} at {} rows near an edge, {r:.2} at {} others", edge.len(), rest.len());
+        if !(e <= F * r) {
+            bad.push(format!("{name}: rows near an edge are worse: ratio {e:.2} vs {r:.2}"));
+        }
+    }
+    let miss: Vec<String> = (0..rows.len()).filter(|&i| ratio[i] > F).map(|i| format!("{} ({:.1e}, {:.1}x)", rows[i], ours[i], ratio[i])).collect();
+    println!("{name}: rows above {F}x their largest cast sample (not gated): {}", if miss.is_empty() { "none".into() } else { miss.join(", ") });
+    bad
+}
+
 /// Prefill of one dump: per-layer residuals and logits at the sampled rows. Returns failures.
 fn check_prompt(e: &mut Engine, name: &str, d: &Dump) -> Result<Vec<String>> {
     let (ids, rows) = (d.ids("input_ids")?, d.ids("rows")?);
@@ -172,6 +232,7 @@ fn check_prompt(e: &mut Engine, name: &str, d: &Dump) -> Result<Vec<String>> {
     // Worst and summed relative L2 per layer (index 0 = embedding).
     let mut worst = vec![(0f64, 0usize); layers + 1];
     let mut sum = vec![0f64; layers + 1];
+    let mut row_err = vec![0f64; rows.len()];
     let mut stats = LogitStats::default();
     e.reset();
     let stream = e.stream().clone();
@@ -191,6 +252,9 @@ fn check_prompt(e: &mut Engine, name: &str, d: &Dump) -> Result<Vec<String>> {
                         let g = grab(&stream, &p, HIDDEN, 0, HIDDEN, r - pos0)?;
                         let x = rel(&g, &want[i * HIDDEN..(i + 1) * HIDDEN]);
                         sum[li] += x;
+                        if li > 0 {
+                            row_err[i] = if x.is_nan() { f64::INFINITY } else { row_err[i].max(x) };
+                        }
                         if x > worst[li].0 || x.is_nan() {
                             worst[li] = (x, r);
                         }
@@ -227,10 +291,19 @@ fn check_prompt(e: &mut Engine, name: &str, d: &Dump) -> Result<Vec<String>> {
         }
     }
     println!("(mean / worst @ row)");
-    for (l, w) in worst.iter().enumerate() {
-        if !(w.0 <= LAYER_REL) {
-            bad.push(format!("{name}: layer {} relative L2 {:.3e} at row {} (mean {:.3e})", l as i64 - 1, w.0, w.1, sum[l] / rows.len() as f64));
+    let over: Vec<String> = worst
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| !(w.0 <= LAYER_REL))
+        .map(|(l, w)| format!("{name}: layer {} relative L2 {:.3e} at row {} (mean {:.3e})", l as i64 - 1, w.0, w.1, sum[l] / rows.len() as f64))
+        .collect();
+    match cast_errors(name, &ids, &rows, &hidden)? {
+        Some(cast) => {
+            println!("original limit (every row, every layer <= {LAYER_REL:.0e}): {}", if over.is_empty() { "met" } else { "NOT met" });
+            over.iter().for_each(|o| println!("  {o}"));
+            bad.extend(compare_with_casts(name, &rows, &row_err, &cast));
         }
+        None => bad.extend(over),
     }
     bad.extend(stats.report(&format!("{name} prefill")));
     // Greedy continuation, teacher-forced with the oracle's tokens.

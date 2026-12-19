@@ -32,7 +32,8 @@ struct Args {
     /// Qwen4 QSA K/V cache: f16, int8 or nvfp4, optionally `:own` (the
     /// chunk's own rows also read back quantized). Default:
     /// `GROUT_QWEN4_KV`, else nvfp4. Muse Glimmer: format of the global
-    /// layers' KV cache: f16 (default), nvfp4, or `nvfp4,own`.
+    /// layers' KV cache: auto (default: f16 if the context fits, else
+    /// `nvfp4,own`), f16, nvfp4, or `nvfp4,own` (a block's own rows exact).
     #[arg(long)]
     kv_dtype: Option<String>,
 
@@ -115,8 +116,11 @@ struct Args {
     #[arg(long)]
     deterministic: bool,
 
-    /// Muse Glimmer: `fast` (default) or `reference` (every projection
-    /// W4A16 through plain kernels; the arithmetic correctness is judged on).
+    /// Muse Glimmer: `fast` (default, W4A16), `reference` (W4A16 through
+    /// plain kernels; what correctness is judged on), or `w4a4` (opt-in:
+    /// W4A4 MLPs in prefill, which fails the quality gate: KL against BF16
+    /// 1.28x / 1.23x W4A16's with static / dynamic activation scales, loss
+    /// +0.0079 / +0.0051 nats/token; the limits are 1.15x and 0.005).
     #[arg(long, default_value = "fast")]
     arith: String,
 
@@ -306,6 +310,9 @@ fn run_glimmer(args: &Args) -> Result<()> {
         kv: args.kv_dtype.clone(),
         ..Default::default()
     };
+    if opts.policy.mlp_prefill != grout::glimmer::engine::MlpPrefill::W4A16 {
+        eprintln!("warning: {}", grout::glimmer::engine::W4A4_HELP);
+    }
     let mut m = GlimmerModel::load(&args.model, &opts)?;
     let prompt = if args.raw_prompt { args.prompt.clone() } else { m.render_user_prompt(&args.prompt, &args.reasoning_effort)? };
     let ids = m.encode(&prompt)?;

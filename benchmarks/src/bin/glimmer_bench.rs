@@ -82,10 +82,18 @@ fn main() -> Result<()> {
                     e.policy = policies[i].1;
                     let s = e.stream().clone();
                     e.kv_mut().restore(&s, &snap)?;
+                    e.take_profile();
                     let x = ids(p, 2 + rep);
                     let t0 = Instant::now();
                     e.prefill(&x)?;
                     e.logits((p - 1) % e.chunk(), 1)?;
+                    let prof = e.take_profile();
+                    if rep == a.reps && !prof.is_empty() {
+                        // Synchronized stages (GROUT_GLIMMER_PROFILE=1): shares, not throughput.
+                        let total: f64 = prof.iter().map(|x| x.1).sum();
+                        let line: Vec<String> = prof.iter().map(|(k, s, n)| format!("{k} {:.1} ms {:.1}% ({n})", s * 1e3, 100.0 * s / total)).collect();
+                        println!("  stages pp{p} {}: {}", policies[i].0, line.join(", "));
+                    }
                     if rep > 0 {
                         t[i].push(p as f64 / t0.elapsed().as_secs_f64());
                     }
