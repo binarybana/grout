@@ -1,7 +1,7 @@
 //! Attention microbenchmark for Muse Glimmer (no checkpoint): `glimmer::attn::attention` over all 39 local and 13
 //! global layers' caches (so the L2 holds none of them at long context).
 //!
-//! `gpu-run -m "glimmer attn bench" -M 8 -- glimmer_attn_bench [--fmt f16|nvfp4] [--ctx 2048,32768,..] [--t 1,16,2048]
+//! `gpu-run -m "glimmer attn bench" -M 8 -- glimmer_attn_bench [--fmt f16|nvfp4|nvfp4,own|nvfp4,own,fp8] [--ctx 2048,32768,..] [--t 1,16,2048]
 //! [--path fast|reference] [--pass rows (nvfp4,own: keys per attention pass)] [--expand 1 (gl_expand only)] [--reps N] [--graph 1] [--prep 1 (QK norm + cache write only)]`
 //!
 //! Prints us per layer (wall time of a stream-ordered run of every layer of the kind / layers), for prefill blocks the
@@ -45,7 +45,7 @@ fn main() -> Result<()> {
     let sc = AttnScratch::new(&stream, t_max)?;
     // One pass, or --pass rows.
     let pass = arg("--pass", "0").parse::<usize>()?;
-    let x = if kv.config().expands() { Some(KvExpand::new(&stream, if pass > 0 { pass } else { max_seq }, t_max)?) } else { None };
+    let x = if kv.config().expands() { Some(KvExpand::new(&stream, if pass > 0 { pass } else { max_seq }, t_max, kv.config().fp8_prefill())?) } else { None };
     let step = StepBuf::new(&stream)?;
     let mut a = Alloc::new(&stream);
     let proj = a.zeros::<f32>(&[t_max, QKVG_ROWS])?;
@@ -66,7 +66,10 @@ fn main() -> Result<()> {
                 let mut best = f64::MAX;
                 let record = |kv: &GlimmerKv, ctx: &ExecutionContext| -> Result<()> {
                     if let (true, Some(x), Some((pos0, _))) = (expand_only, &x, kv.block()) {
-                        return layers.iter().filter(|_| kind == LayerKind::Global).try_for_each(|&l| expand(ctx, kv, l, x, 0, pos0));
+                        return layers.iter().filter(|_| kind == LayerKind::Global).try_for_each(|&l| match x.fp8() {
+                            Some(f) => quant_fp8(ctx, kv, l, f, 0, pos0 / KV_TILE * KV_TILE),
+                            None => expand(ctx, kv, l, x, 0, pos0),
+                        });
                     }
                     layers.iter().try_for_each(|&l| if prep_only { prep(ctx, &step.dev, t, kv, l, &proj, &sc, x.as_ref()) } else { attention(ctx, &step.dev, t, kv, l, &proj, &sc, x.as_ref(), &out, path) })
                 };

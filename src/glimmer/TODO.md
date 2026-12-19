@@ -160,6 +160,39 @@ the speed (the pass over the exact own rows cost nothing).
 - Plain `nvfp4` (experiments) and `GROUT_GLIMMER_KV_EXPAND=0` (comparisons) use the old path. Not the bits of the old path: the
   keys are summed in other tiles. Error against an f64 reference: 1.0002x the old one (1248 rows).
 
+**MXFP8 prefill attention** (`GROUT_GLIMMER_ATTN_FP8=1`, or KV format `nvfp4,own,fp8` for tools and tests; off by default, lossy). Same
+chunks as the expanded KV, global layers only; local layers, decode and verify do not change. Switched off, every bit is as before.
+- Format: Q, K e4m3 with a power-of-two scale per (token, 32 channels), V per (32 absolute positions, channel), P `e4m3(256 P)` at
+  2^-8, the weight sum from the f32 P. No rotation. `REFERENCE.md` §9 has the emulation behind it.
+- `gl_kv_fp8` quantizes whole committed tiles straight from NVFP4. The tile that holds `pos0` and the chunk's rows are first merged
+  in f16 (`Fp8::stage`), rows past the chunk count as zeros. So a V scale depends on up to 31 later rows of the chunk, never on stale ones.
+- No memory of its own: 528 bytes per position in the region of the f16 copy, Q in the memory of the f16 Q. One pass holds about
+  803K positions at chunk 2048, more than the model has from 4096 on. Several passes give the bits of one.
+- Tiles: 64 queries x 128 keys, occupancy 2. 64 keys cost 7-9%, no occupancy hint 1.3-2x, 128 queries 3x.
+- Attention with its preparation, K / V zero-filled, us/layer, same session: 2048 rows at 32K / 128K keys 2529 / 9722 against 5964 / 23268 (456 against 190
+  TFLOP/s), 8192 rows 9355 / 33870 against 22806 / 83428 (536 against 217). Faster at every size from 64 rows at depth 0 on, so there is no length threshold.
+  Several passes: 336 / 399 TFLOP/s.
+- Whole prefill, tok/s of one more chunk at that depth (ABBA against the build without it, both runs):
+
+| chunk, depth | off | on |
+|---|---|---|
+| 2048, 0 | 3500, 3512 | 3352, 3550 |
+| 2048, 32K | 3030, 3079 | 3250, 3301 |
+| 2048, 128K | 2252, 2277 | 2787, 2784 |
+| 8192, 0 | 3935, 3903 | 3968, 4008 |
+| 8192, 128K | 2508, 2537 | 3085, 3100 |
+| 8192, 300,224 tokens from empty | 123.6, 123.1 s | 100.3, 101.3 s |
+
+- KL of prefill against bf16, 4179 rows, same session, as a ratio to f16 KV (W4A16): 1.011 (1.041 without `tools`), with the switch off 1.020 (1.048);
+  loss 1.2674, 1.2676, f16 KV 1.2679. Emulated: 1.023 (1.045). Against w4a16: 1.31e-2, off 7.49e-3.
+- Operands equal a host quantizer bit for bit, outputs an f64 model of the same arithmetic to 2.4e-4 (`tests/glimmer_expand.rs`). On real Q / K / V
+  of layers 3, 15, 27, 39, 51 at 8K-295K keys the errors are the emulated ones (0.0598 / 0.0461 / 0.0430 pooled at 32K / 131K / 287K).
+- Decode after a long prefill (4096 tokens of text through step blocks, two texts, 32K and 128K deep, chunk 8192): loss on minus off -0.0009, +0.0000,
+  -0.0001, -0.0001 nats/token, each +- 0.0011 to 0.0017; KL(off || on) 1.9e-3 to 2.5e-3. Not tested: sampled generations, task accuracy.
+- Five facts in 300K tokens all found. Chunk-split gate (`nvfp4_splits`) with the switch on: passes, split KL 1.88e-2, top-1 97.93% against the limit of 97.9%
+  (off: fails at 2.27e-2, see the open item above; both numbers hang on a few rows).
+- The warmup compiles all of it, the several-pass variant included where the context needs one: no compile in the first multi-chunk requests.
+
 **Tuning notes**
 - A `select` on the V tile that merges back into the common path costs every tile (f16 global 165 -> 192 TFLOP/s by
   moving V's load + MMA into each branch). Building the mask tiles inside the branch: no effect.
