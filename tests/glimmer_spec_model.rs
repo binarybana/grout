@@ -10,9 +10,10 @@
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cutile::cuda_core::{Stream, memcpy_dtoh_async};
 use grout::glimmer::config::VOCAB;
+use grout::glimmer::dflash;
 use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, GlimmerModel, Policy as Arith};
 use grout::glimmer::kv::{KV_BLOCKS, KvFormat, LayerKind};
-use grout::glimmer::sample::{SampleParams, Sampler, sample_host};
+use grout::glimmer::sample::{SampleParams, Sampler, filtered, sample_host};
 use grout::glimmer::spec::*;
 use grout::glimmer::weights::test_checkpoint;
 use grout::inkling::engine::SamplingParams;
@@ -33,8 +34,17 @@ const PROMPTS: [&str; 10] = [
     "Compare the arguments for and against daylight saving time in a balanced way.",
 ];
 
+/// A missing prerequisite: fails with `GLIMMER_REQUIRE=1`, so a skipped gate cannot look like a pass.
+fn skip(why: &str) {
+    assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: {why}");
+    eprintln!("SKIP: {why}");
+}
+
 fn model(max_seq: usize, chunk: usize) -> Result<Option<GlimmerModel>> {
-    let Some(dir) = test_checkpoint() else { return Ok(None) };
+    let Some(dir) = test_checkpoint() else {
+        skip("no checkpoint");
+        return Ok(None);
+    };
     let arith = std::env::var("GLIMMER_ARITH").unwrap_or_else(|_| "reference".into());
     Ok(Some(GlimmerModel::load(&dir, &EngineOptions { max_seq, chunk, policy: Arith::parse(&arith)?, ..Default::default() })?))
 }
@@ -296,17 +306,18 @@ fn speculative_text_is_plain_text() -> Result<()> {
 }
 
 /// Two-sample gate on the real model: independent seeds, plain against speculative, with the drafts taken from the
-/// greedy text (a fixed point mass). Fixed size, set before looking: 3 prompts x 400 draws x 4 tokens per arm.
+/// greedy text (a fixed point mass). Fixed size, set before looking: 3 prompts x 1000 draws x 4 tokens per arm
+/// (a rule that is wrong one time in four moves a 1/2 by 1/8, which is 5.6 sigma at this size).
 /// `GLIMMER_SPEC_DIST=a` (0, 1 or 2) runs one prompt, so that a GPU hold stays short; each gets a third of alpha.
 #[test]
 fn speculative_distribution() -> Result<()> {
     let Ok(which) = std::env::var("GLIMMER_SPEC_DIST") else {
-        eprintln!("SKIP: set GLIMMER_SPEC_DIST=0, 1 or 2 (about 4000 blocks each)");
+        skip("set GLIMMER_SPEC_DIST=0, 1 or 2 (about 10000 blocks each)");
         return Ok(());
     };
     let which: usize = which.parse()?;
     let Some(mut m) = model(4096, 2048)? else { return Ok(()) };
-    const N: u64 = 400;
+    const N: u64 = 1000;
     const LEN: usize = 4;
     let mut smp = Sampler::new(m.engine.stream())?;
     let sp = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: None };
@@ -314,21 +325,45 @@ fn speculative_distribution() -> Result<()> {
     {
         let i = [1usize, 2, 9][which];
         let mut ids = m.encode(&m.render_user_prompt(PROMPTS[i], "low")?)?;
-        // Into the answer, where the next tokens are open.
+        // Into the answer, to where the next tokens are open: of the starts in the greedy text, the one whose next LEN
+        // top probabilities are closest to 1/2, so that drafts are both taken and refused. Depends on the plain model's
+        // probabilities only, not on any draw that is tested.
+        const SCAN: usize = 200;
         m.engine.reset();
-        ids.extend(m.engine.generate(&ids, 24, None, &[], &mut |_| true)?.tokens);
+        let text = m.engine.generate(&ids, SCAN, None, &[200001, 200008], &mut |_| true)?.tokens;
+        m.engine.reset();
+        m.engine.prefill(&ids)?;
+        let p = SampleParams::new(Some(&sp), 0);
+        let mut top = Vec::new();
+        for &t in &text {
+            let c = filtered(&m.engine.last_logits()?, &p);
+            let w: Vec<f64> = c.iter().map(|x| (x.1 as f64).exp()).collect();
+            top.push(w[0] / w.iter().sum::<f64>());
+            m.engine.decode(t)?;
+        }
+        let off = |k: usize| top[k..k + LEN].iter().map(|p| (p - 0.5).abs()).sum::<f64>();
+        let k = (16..top.len().saturating_sub(LEN)).min_by(|&a, &b| off(a).total_cmp(&off(b))).context("a short answer")?;
+        println!("prompt {i}: from answer token {k} of {}, top probabilities {:.2?}", top.len(), &top[k..k + LEN]);
+        ids.extend(&text[..k]);
         m.engine.reset();
         let greedy = m.engine.generate(&ids, LEN + 1, None, &[], &mut |_| true)?.tokens;
         let full = [&ids[..], &greedy].concat();
         let p0 = ids.len();
+        m.engine.reset();
+        m.engine.prefill(&ids)?;
+        let l0 = m.engine.last_logits()?;
         let mut arm = |spec: bool, base: u64, always_accept: bool| -> Result<[BTreeMap<Vec<u32>, u64>; LEN + 1]> {
             let mut c: [BTreeMap<Vec<u32>, u64>; LEN + 1] = Default::default();
             for k in 0..N {
-                m.engine.kv_mut().truncate(p0 - 1)?;
-                let rq = Request { cached: &ids[..p0 - 1], prompt: &ids[p0 - 1..], sampling: Some(&sp), seed: base + k, max_new: LEN, stop: &[], taps: &[] };
+                m.engine.kv_mut().truncate(p0)?;
+                let seed = base + k;
+                let first = sample_host(&l0, &SampleParams::new(Some(&sp), seed), p0).token;
+                smp.set(m.engine.stream(), Some(&sp), seed)?;
                 let mut d = ReplayDrafter { text: full.clone(), wrong: |_| false, vocab: VOCAB as u32 };
                 let mode = if spec { Mode::Fixed(LEN - 1) } else { Mode::Plain };
-                let mut t = generate(&mut m.engine, &mut smp, &mut d, &mut Policy::new(mode, true), &rq, &mut |_| true)?.tokens;
+                let lim = Limits { max_new: LEN, stop: &[], vocab: VOCAB };
+                let mut target = EngineTarget::new(&mut m.engine, &smp, &[]);
+                let mut t = run(&mut target, &mut d, &mut Policy::new(mode, true), &mut ids.clone(), first, lim, &mut |_| true)?.tokens;
                 if always_accept && k % 4 == 0 {
                     // A rule that takes the second token's draft unseen one time in four.
                     t[1] = full[p0 + 1];
@@ -348,5 +383,165 @@ fn speculative_distribution() -> Result<()> {
     tests.iter().chain(&broken).for_each(|t| println!("{t}"));
     gate::verdict(&tests, gate::ALPHA / 3.0)?;
     ensure!(gate::verdict(&broken, gate::ALPHA / 3.0).is_err(), "the gate did not notice a broken acceptance rule");
+    Ok(())
+}
+
+/// (set, rendered prompt) of the real-drafter test: the selected [`PROMPTS`], or every line of the JSONL file
+/// `GLIMMER_SPEC_PROMPT_FILE`, `{"set": "code", "user": "..."}` or `{"set": "tools", "rendered": "<|begin_of_text|>..."}`.
+fn dflash_prompts(m: &GlimmerModel) -> Result<Vec<(String, String)>> {
+    let Ok(path) = std::env::var("GLIMMER_SPEC_PROMPT_FILE") else {
+        return selected()?.into_iter().map(|i| Ok(("builtin".into(), m.render_user_prompt(PROMPTS[i], "low")?))).collect();
+    };
+    let mut out = Vec::new();
+    for l in std::fs::read_to_string(&path).with_context(|| path.clone())?.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(l)?;
+        let get = |k: &str| v[k].as_str().map(str::to_owned);
+        let text = match (get("rendered"), get("user")) {
+            (Some(t), _) => t,
+            (None, Some(u)) => m.render_user_prompt(&u, "low")?,
+            _ => anyhow::bail!("{path}: a line without \"user\" or \"rendered\""),
+        };
+        out.push((get("set").unwrap_or_else(|| "file".into()), text));
+    }
+    ensure!(!out.is_empty(), "{path}: no prompts");
+    Ok(out)
+}
+
+/// The real drafter: speculative text == plain text at full blocks and with the adaptive policy, with the acceptance and
+/// times of each arm. Needs the assistant checkpoint and the cuda-oxide kernels.
+#[test]
+fn dflash_text_is_plain_text() -> Result<()> {
+    let Some(mut m) = model(4096, 2048)? else { return Ok(()) };
+    let Some(dir) = dflash::default_dir(&m.dir).filter(|_| dflash::available()) else {
+        skip("no DFlash checkpoint or no cuda-oxide kernels");
+        return Ok(());
+    };
+    let (stream, weights) = (m.engine.stream().clone(), m.engine.weights.clone());
+    let mut d = dflash::Drafter::load(&dir, &stream, weights, dflash::DEFAULT_RING)?;
+    let mut smp = Sampler::new(&stream)?;
+    let strict = strict(&m.engine);
+    let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: None };
+    let n_new: usize = std::env::var("GLIMMER_SPEC_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+    let mut bad = Vec::new();
+    let mut totals: BTreeMap<String, SpecStats> = BTreeMap::new();
+    // The first block of a size compiles and captures its graph: keep that out of the times.
+    let warm = m.encode("<|begin_of_text|>One, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve, thirteen.")?;
+    ensure!(warm.len() > ROWS_MAX, "warm-up text");
+    for (taps, sp) in [(&[][..], None), (&dflash::TAPS[..], None), (&dflash::TAPS[..], Some(&sampled))] {
+        smp.set(&stream, sp, 1)?;
+        for rows in 1..=ROWS_MAX {
+            m.engine.reset();
+            m.engine.prefill(&warm)?;
+            for _ in 0..2 {
+                let mut t = EngineTarget::new(&mut m.engine, &smp, taps);
+                t.verify(&warm[..rows])?;
+                t.commit(rows)?;
+            }
+        }
+    }
+    println!("greedy; sampled = T 1.0, top-p 0.95, top-k 64; {n_new} tokens; strict {strict}");
+    let mut worst = (f64::INFINITY, String::new());
+    for (i, (set, text)) in dflash_prompts(&m)?.into_iter().enumerate() {
+        let ids = m.encode(&text)?;
+        for (kind, sp) in [("greedy", None), ("sampled", Some(&sampled))] {
+            let seed = 7000 + i as u64;
+            let rq = Request { cached: &[], prompt: &ids, sampling: sp, seed, max_new: n_new, stop: &[200001, 200008], taps: &[] };
+            m.engine.reset();
+            let plain = generate(&mut m.engine, &mut smp, &mut NgramDrafter::default(), &mut Policy::new(Mode::Plain, true), &rq, &mut |_| true)?;
+            totals.entry(format!("{set} {kind} plain")).or_default().add(&plain.stats);
+            println!("{set} {i} ({} prompt tokens) {kind} plain: {}", ids.len(), plain.stats.line());
+            let rq = Request { taps: &dflash::TAPS, ..rq };
+            for (name, mode, fixed) in [("M16", Mode::Fixed(DRAFTS_MAX), true), ("adaptive", Mode::Adaptive, false)] {
+                m.engine.reset();
+                d.reset();
+                let o = generate(&mut m.engine, &mut smp, &mut DflashDrafter::new(&mut d), &mut Policy::new(mode, fixed), &rq, &mut |_| true)?;
+                ensure!(d.len() == m.engine.len(), "drafter context {}, target {}", d.len(), m.engine.len());
+                println!("{set} {i} ({} prompt tokens) {kind} {name}: {}", ids.len(), o.stats.line());
+                totals.entry(format!("{set} {kind} dflash {name}")).or_default().add(&o.stats);
+                let ratio = o.stats.tps() / plain.stats.tps();
+                println!(
+                    "RESULT {set} {i} {kind} {name}: {:.1} tok/s, plain {:.1}, ratio {ratio:.3}, {:.2} tok/round, {}",
+                    o.stats.tps(), plain.stats.tps(), o.stats.tokens_per_round(),
+                    if o.tokens == plain.tokens { "identical" } else { "DIFFERS" }
+                );
+                if ratio < worst.0 {
+                    worst = (ratio, format!("{set} {i} {kind} {name}"));
+                }
+                if let Some(k) = (0..plain.tokens.len().max(o.tokens.len())).find(|&k| plain.tokens.get(k) != o.tokens.get(k)) {
+                    let hist = [&ids[..], &plain.tokens[..k]].concat();
+                    let g = gap_after(&mut m.engine, &hist, ids.len(), &SampleParams::new(sp, seed))?;
+                    println!("prompt {i} {kind} {name}: differs from plain at token {k} of {}, score gap {g:.2e}", plain.tokens.len());
+                    if strict || !(g < 0.1) {
+                        bad.push(format!("prompt {i} {kind} {name}: token {k}, gap {g:.2e}"));
+                    }
+                }
+            }
+        }
+    }
+    totals.iter().for_each(|(k, s)| println!("{k:34} {}", s.line()));
+    println!("lowest ratio to plain: {:.3} ({})", worst.0, worst.1);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    Ok(())
+}
+
+/// Seconds per block length (target with taps and selection; drafter with the append of that many rows), the source of
+/// [`FIXED_COSTS`]. Prints medians; asserts nothing about them.
+#[test]
+fn round_costs() -> Result<()> {
+    let Some(mut m) = model(8192, 2048)? else { return Ok(()) };
+    let text = PROMPTS.iter().cycle().take(220).enumerate().map(|(i, p)| format!("{i}. {p}\n")).collect::<String>();
+    let ids = m.encode(&format!("<|begin_of_text|>{text}"))?;
+    let stream = m.engine.stream().clone();
+    let mut d = match dflash::default_dir(&m.dir).filter(|_| dflash::available()) {
+        Some(dir) => Some(dflash::Drafter::load(&dir, &stream, m.engine.weights.clone(), dflash::DEFAULT_RING)?),
+        None => None,
+    };
+    let med = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2] * 1e3
+    };
+    let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: None };
+    for p0 in [500usize, 4000] {
+        for (kind, sp) in [("greedy", None), ("sampled", Some(&sampled))] {
+            m.engine.reset();
+            d.iter_mut().for_each(|d| d.reset());
+            let mut smp = Sampler::new(&stream)?;
+            smp.set(&stream, sp, 1)?;
+            let e = &mut m.engine;
+            {
+                let mut a = d.as_mut().map(DflashDrafter::new);
+                e.prefill_with(&ids[..p0], None, &dflash::TAPS, &mut |e, pos0, t| a.as_mut().map_or(Ok(()), |a| a.prefilled(e, t, p0 - pos0 - t)))?;
+            }
+            for rows in 1..=ROWS_MAX {
+                let (mut tv, mut td) = (Vec::new(), Vec::new());
+                for rep in 0..24 {
+                    e.kv_mut().truncate(p0)?;
+                    if let Some(d) = d.as_mut() {
+                        d.truncate(p0)?;
+                    }
+                    let mut tg = EngineTarget::new(&mut *e, &smp, &dflash::TAPS);
+                    let t0 = std::time::Instant::now();
+                    tg.verify(&ids[p0..p0 + rows])?;
+                    let t1 = std::time::Instant::now();
+                    tg.commit(rows)?;
+                    // The first blocks of a size compile and capture.
+                    if rep >= 4 {
+                        tv.push((t1 - t0).as_secs_f64());
+                    }
+                    if let Some(d) = d.as_mut() {
+                        let mut a = DflashDrafter::new(d);
+                        a.committed(e, rows)?;
+                        let t0 = std::time::Instant::now();
+                        a.draft(e, &ids[..p0 + rows + 1], DRAFTS_MAX)?;
+                        if rep >= 4 {
+                            td.push(t0.elapsed().as_secs_f64());
+                        }
+                    }
+                }
+                let draft = if td.is_empty() { "-".into() } else { format!("{:.2}", med(&mut td)) };
+                println!("costs p0 {p0} {kind} rows {rows}: verify {:.2} ms, draft {draft} ms", med(&mut tv));
+            }
+        }
+    }
     Ok(())
 }

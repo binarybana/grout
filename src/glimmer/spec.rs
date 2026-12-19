@@ -21,10 +21,11 @@
 //! # Block length
 //! [`Policy`] decides per round whether to draft and how many drafts to verify. Anything it does changes speed only.
 
+use super::dflash;
 use super::engine::{BlockKind, BlockOpts, Engine};
 use super::sample::Sampler;
 use crate::inkling::engine::SamplingParams;
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use std::time::Instant;
 
 /// Most rows in a verify block (15 drafts).
@@ -69,7 +70,7 @@ pub trait Drafter<C: ?Sized> {
         Ok(())
     }
 
-    /// The next block runs without asking for a draft.
+    /// The next block runs without asking for a draft, or the request is over.
     fn idle(&mut self, _ctx: &C) -> Result<()> {
         Ok(())
     }
@@ -191,6 +192,8 @@ pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
         st.verify_s += verify_s - target.times().1;
         st.commit_s += commit_s;
     }
+    // The last block's rows too: the next request may continue this context.
+    drafter.idle(target.ctx())?;
     st.total_s = t_run.elapsed().as_secs_f64();
     Ok(Output { tokens, end: end.unwrap_or(End::ContextFull), stats: st })
 }
@@ -408,10 +411,10 @@ impl Costs {
     }
 }
 
-/// The table deterministic mode uses and adaptive mode starts from. Only ratios matter to the decisions. PLACEHOLDER
-/// estimates for the fast path, not measurements: replace them once the SIMT verify kernels and the drafter are in the
-/// engine.
-pub const FIXED_COSTS: (f64, [(usize, f64); 4]) = (2.0e-3, [(1, 11.0e-3), (2, 12.0e-3), (8, 14.0e-3), (16, 18.0e-3)]);
+/// The table deterministic mode uses and adaptive mode starts from: draft, then (rows, verify) in seconds. Measured with
+/// `round_costs` in `tests/glimmer_spec_model.rs` on an RTX 5090 (f16 KV, taps, top-k 64 + top-p sampling, mean of the
+/// medians at depths 500 and 4000). Nine rows take a second 8-row kernel tile, hence the step.
+pub const FIXED_COSTS: (f64, [(usize, f64); 5]) = (2.38e-3, [(1, 10.72e-3), (2, 11.00e-3), (8, 11.38e-3), (9, 12.39e-3), (16, 13.37e-3)]);
 
 const BINS: usize = 10;
 /// Weight (pseudo-observations) of the prior "a confidence is right", and the decay of the counts per observation.
@@ -707,6 +710,59 @@ impl<C: ?Sized, F: FnMut(usize) -> bool> Drafter<C> for ReplayDrafter<F> {
         let to = (from + max).min(self.text.len());
         let tokens = (from..to).map(|p| if (self.wrong)(p) { (self.text[p] + 1) % self.vocab } else { self.text[p] }).collect();
         Ok(Draft { tokens, conf: Vec::new() })
+    }
+}
+
+/// DFlash-2 as a [`Drafter`]: requests must tap [`dflash::TAPS`]. The target's taps are read when the next draft is
+/// launched (append and draft in one graph) or before a block without a draft.
+pub struct DflashDrafter<'a> {
+    pub d: &'a mut dflash::Drafter,
+    /// Committed rows of the last block that are not in the drafter's context yet.
+    pending: usize,
+}
+
+impl<'a> DflashDrafter<'a> {
+    /// `d` must hold the context the engine has (both empty, or restored to the same prefix).
+    pub fn new(d: &'a mut dflash::Drafter) -> Self {
+        Self { d, pending: 0 }
+    }
+
+    fn rows(e: &Engine, n: usize) -> Result<dflash::TapRows<'_>> {
+        let mut taps = Vec::new();
+        for l in dflash::TAPS {
+            taps.push(e.tap(l).with_context(|| format!("layer {l} is not tapped"))?);
+        }
+        Ok(dflash::TapRows { taps: taps.try_into().ok().context("taps")?, row0: 0, n })
+    }
+}
+
+impl Drafter<Engine> for DflashDrafter<'_> {
+    fn draft(&mut self, e: &Engine, hist: &[u32], max: usize) -> Result<Draft> {
+        ensure!(self.d.len() + self.pending == e.len(), "drafter context {} + {}, target {}", self.d.len(), self.pending, e.len());
+        let t = if self.pending > 0 { Some(Self::rows(e, self.pending)?) } else { None };
+        // Always a full block, the size the drafter was trained on: a shorter one drafts worse.
+        self.d.launch_draft(t, hist[hist.len() - 1], ROWS_MAX)?;
+        self.pending = 0;
+        let mut r = self.d.read()?;
+        r.tokens.truncate(max);
+        r.conf.truncate(max);
+        Ok(Draft { tokens: r.tokens, conf: r.conf })
+    }
+
+    fn committed(&mut self, _: &Engine, n: usize) -> Result<()> {
+        ensure!(self.pending == 0, "{} tap rows were never read", self.pending);
+        self.pending = n;
+        Ok(())
+    }
+
+    fn idle(&mut self, e: &Engine) -> Result<()> {
+        let n = std::mem::take(&mut self.pending);
+        if n > 0 { self.d.append_context(Self::rows(e, n)?) } else { Ok(()) }
+    }
+
+    fn prefilled(&mut self, e: &Engine, n: usize, rest: usize) -> Result<()> {
+        // Keys further back than the drafter's window are never read.
+        if rest >= super::config::WINDOW - 1 { self.d.skip(n) } else { self.d.append_context(Self::rows(e, n)?) }
     }
 }
 

@@ -15,11 +15,17 @@ use grout::inkling::engine::SamplingParams;
 use grout::qwen4::{StepBuf, dptr};
 use std::sync::Arc;
 
+/// A missing prerequisite: fails with `GLIMMER_REQUIRE=1`, so a skipped gate cannot look like a pass.
+fn skip(why: &str) {
+    assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: {why}");
+    eprintln!("SKIP: {why}");
+}
+
 fn gpu() -> Option<Arc<Stream>> {
     match Context::device_count() {
         Ok(n) if n > 0 => Some(Context::new(0).ok()?.new_stream().ok()?),
         _ => {
-            eprintln!("skipping: no CUDA device");
+            skip("no CUDA device");
             None
         }
     }

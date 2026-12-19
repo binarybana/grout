@@ -14,6 +14,7 @@ mod attn;
 mod attn_mt;
 mod far;
 mod draft;
+mod glimmer_dflash;
 mod gemv;
 mod glimmer;
 mod glimmer_attn;

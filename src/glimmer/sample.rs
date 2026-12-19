@@ -587,7 +587,8 @@ mod tests {
     #[test]
     fn graph_replay_matches_eager() -> Result<()> {
         if !matches!(Context::device_count(), Ok(n) if n > 0) {
-            eprintln!("skipping: no CUDA device");
+            assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: no CUDA device");
+            eprintln!("SKIP: no CUDA device");
             return Ok(());
         }
         let s = Context::new(0).and_then(|c| c.new_stream()).map_err(|e| anyhow!("{e:?}"))?;
@@ -624,6 +625,59 @@ mod tests {
                 assert_eq!(got, want, "{rows} rows, replay {i}");
             }
         }
+        Ok(())
+    }
+
+    /// Every specialization [`Sampler::launch`] uses gets through the JIT compiler, on the CPU (no CUDA context, so no
+    /// GPU lock). `cargo check` does not see these errors.
+    #[test]
+    fn kernels_compile() -> Result<()> {
+        use cutile::cutile_compiler::compiler::{CUDATileFunctionCompiler, CUDATileModules};
+        use cutile::cutile_compiler::cuda_tile_runtime_utils::{
+            TileirasOptions, ToolkitCapabilities, compile_bytecode_cached_with_toolkit, serialize_tile_ir_bytecode_for_version,
+        };
+        use cutile::cutile_compiler::specialization::{SpecializationBits, compute_spec};
+        use cutile::tile_kernel::CompileOptions;
+        let caps = ToolkitCapabilities::for_device(0).map_err(|e| anyhow!("{e:?}"))?;
+        let compile = |name: &str, generics: &[usize], tensors: &[(&str, Vec<i32>)]| -> Result<()> {
+            let modules = CUDATileModules::from_kernel(glimmer_sample_kernels::__module_ast_self()).map_err(|e| anyhow!("{e:?}"))?;
+            let generics: Vec<String> = generics.iter().map(|g| g.to_string()).collect();
+            let strides: Vec<Vec<i32>> = tensors.iter().map(|(_, s)| (0..s.len()).map(|i| s[i + 1..].iter().product()).collect()).collect();
+            let stride_args: Vec<(&str, &[i32])> = tensors.iter().zip(&strides).map(|((n, _), st)| (*n, st.as_slice())).collect();
+            // All elements have four bytes.
+            let specs: Vec<SpecializationBits> = tensors.iter().zip(&strides).map(|((_, s), st)| compute_spec(1 << 20, s, st, 4)).collect();
+            let spec_args: Vec<(&str, &SpecializationBits)> = tensors.iter().zip(&specs).map(|((n, _), b)| (*n, b)).collect();
+            let opts = CompileOptions::default();
+            let c = CUDATileFunctionCompiler::new(
+                &modules, "glimmer_sample_kernels", name, &generics, &stride_args, &spec_args, &[], None,
+                caps.target.architecture.clone(), &opts,
+            )
+            .and_then(|c| c.with_target_capabilities(caps.target.clone()))
+            .map_err(|e| anyhow!("{name}: {e}"))?;
+            let m = c.compile().map_err(|e| anyhow!("{name}: {e}"))?;
+            let (bc, _) = serialize_tile_ir_bytecode_for_version(&m, caps.target.bytecode_version).map_err(|e| anyhow!("{e:?}"))?;
+            compile_bytecode_cached_with_toolkit(&bc, &TileirasOptions::from_compile_options(&opts), &caps).map_err(|e| anyhow!("{name}: {e:?}"))?;
+            Ok(())
+        };
+        let k = K_MAX as i32;
+        let c1 = vec![(ROWS_MAX * N2 * FAN) as i32, k];
+        let c2 = vec![(ROWS_MAX * FAN) as i32, k];
+        let (par, step, rows) = (vec![PAR_WORDS as i32], vec![8], vec![ROWS_MAX as i32]);
+        let mut failed = vec![];
+        let mut add = |r: Result<()>| failed.extend(r.err().map(|e| format!("{e:#}")));
+        // The engine's logits hold 16 rows, tests and prefill may pass one.
+        for n in [1, ROWS_MAX as i32] {
+            add(compile("glm_cands", &[BLOCK, K_MAX], &[
+                ("cand_v", c1.clone()), ("cand_i", c1.clone()), ("logits", vec![n, VOCAB as i32]), ("par", par.clone()), ("step", step.clone()),
+            ]));
+        }
+        add(compile("glm_merge", &[BLOCK, FAN, K_MAX], &[
+            ("out_v", c2.clone()), ("out_i", c2.clone()), ("cand_v", c1.clone()), ("cand_i", c1.clone()), ("par", par.clone()),
+        ]));
+        add(compile("glm_pick", &[BLOCK, FAN, K_MAX], &[
+            ("out", rows.clone()), ("host", rows.clone()), ("cand_v", c2.clone()), ("cand_i", c2.clone()), ("par", par.clone()), ("step", step.clone()),
+        ]));
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
         Ok(())
     }
 }
