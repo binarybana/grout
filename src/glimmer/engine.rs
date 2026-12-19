@@ -1039,9 +1039,22 @@ impl GlimmerModel {
 
     /// The checkpoint's chat template around one user message, ending in the generation prompt.
     pub fn render_user_prompt(&self, text: &str, effort: &str) -> Result<String> {
+        self.render_image_prompt(0, text, effort)
+    }
+
+    /// The same with `images` images before the text: the template writes one `<|patch|>` for each
+    /// (see `vision::expand_images`).
+    pub fn render_image_prompt(&self, images: usize, text: &str, effort: &str) -> Result<String> {
+        let content = if images == 0 {
+            serde_json::json!(text)
+        } else {
+            let mut parts = vec![serde_json::json!({"type": "image"}); images];
+            parts.push(serde_json::json!({"type": "text", "text": text}));
+            serde_json::json!(parts)
+        };
         let t = crate::server::template::ChatTemplate::from_model_dir(&self.dir)?;
         let ctx = serde_json::json!({
-            "messages": [{"role": "user", "content": text}],
+            "messages": [{"role": "user", "content": content}],
             "add_generation_prompt": true,
             "reasoning_effort": effort,
             "bos_token": "<|begin_of_text|>",

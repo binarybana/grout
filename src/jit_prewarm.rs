@@ -68,7 +68,7 @@ use std::time::Instant;
 /// so each kernel module needs its own unique name — e.g. the vision encoder's
 /// module must not share a name with the root `kernels` module or the manifest
 /// entries for one would record/prewarm against the other.
-fn modules() -> [(&'static str, ModuleAstFn, &'static str); 30] {
+fn modules() -> [(&'static str, ModuleAstFn, &'static str); 31] {
     use crate::inkling::dspark_kernels::dspark_kernels as dk;
     use crate::inkling::kernels::inkling_kernels as ik;
     use crate::inkling::vision_kernels::vision_kernels as vk;
@@ -98,6 +98,7 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 30] {
     use crate::glimmer::attn::glimmer_attn_kernels as ga;
     use crate::glimmer::kernels::glimmer_core_kernels as gc;
     use crate::glimmer::simt_gemv::glimmer_gemv_kernels as gg;
+    use crate::glimmer::vision_encoder::glimmer_vision_kernels as gv;
     use cutile::kernels::creation as ck;
     [
         ("inkling_kernels", ik::__module_ast_self, ik::_SOURCE_HASH),
@@ -130,6 +131,7 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 30] {
         ("glimmer_attn_kernels", ga::__module_ast_self, ga::_SOURCE_HASH),
         ("glimmer_core_kernels", gc::__module_ast_self, gc::_SOURCE_HASH),
         ("glimmer_gemv_kernels", gg::__module_ast_self, gg::_SOURCE_HASH),
+        ("glimmer_vision_kernels", gv::__module_ast_self, gv::_SOURCE_HASH),
     ]
 }
 

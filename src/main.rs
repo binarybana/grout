@@ -298,24 +298,46 @@ fn run_qwen4(args: &Args) -> Result<()> {
 
 fn run_glimmer(args: &Args) -> Result<()> {
     use grout::glimmer::engine::{CHUNK_AUTO, DEFAULT_MAX_SEQ, EngineOptions, GlimmerModel, Policy};
-    for (on, flag) in [(args.device_argmax, "--device-argmax"), (args.profile, "--profile"), (args.mtp, "--mtp"), (!args.image.is_empty(), "--image")] {
+    for (on, flag) in [(args.device_argmax, "--device-argmax"), (args.profile, "--profile"), (args.mtp, "--mtp")] {
         if on {
             eprintln!("note: {flag} is not supported for Muse Glimmer here; ignored");
         }
     }
+    let images = args
+        .image
+        .iter()
+        .map(|p| {
+            let bytes = std::fs::read(p).with_context(|| format!("failed to read image {}", p.display()))?;
+            let cap = args.image_max_tokens.unwrap_or(grout::glimmer::vision::MAX_IMAGE_TOKENS);
+            grout::glimmer::vision::prepare_image(&bytes, cap).with_context(|| format!("image {}", p.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let grids: Vec<_> = images.iter().map(|i| i.grid).collect();
     let opts = EngineOptions {
         max_seq: args.max_seq_len.unwrap_or(DEFAULT_MAX_SEQ),
         chunk: args.prefill_chunk.unwrap_or(CHUNK_AUTO),
         policy: Policy::parse(&args.arith)?,
         kv: args.kv_dtype.as_deref().map(grout::glimmer::engine::user_kv_format).transpose()?,
+        reserve: grout::glimmer::vision_encoder::VisionEncoder::total_bytes(&grids),
         ..Default::default()
     };
     if opts.policy.mlp_prefill != grout::glimmer::engine::MlpPrefill::W4A16 {
         eprintln!("warning: {}", grout::glimmer::engine::W4A4_HELP);
     }
     let mut m = GlimmerModel::load(&args.model, &opts)?;
-    let prompt = if args.raw_prompt { args.prompt.clone() } else { m.render_user_prompt(&args.prompt, &args.reasoning_effort)? };
-    let ids = m.encode(&prompt)?;
+    // Images go before the text, one `<|patch|>` each (written by the template; --raw-prompt places its own).
+    let prompt = if args.raw_prompt { args.prompt.clone() } else { m.render_image_prompt(images.len(), &args.prompt, &args.reasoning_effort)? };
+    let mut ids = m.encode(&prompt)?;
+    let mut embeds = None;
+    if !images.is_empty() {
+        let (expanded, positions) = grout::glimmer::vision::expand_images(&ids, &grids)?;
+        ids = expanded;
+        // The tower's memory is freed before generation.
+        let t = std::time::Instant::now();
+        let rows = grout::glimmer::vision_encoder::VisionEncoder::load(&args.model, m.engine.stream())?.encode_all(&images)?;
+        println!("Encoded {} image(s), {} tokens in {:.2} s (tower load included)", images.len(), positions.len(), t.elapsed().as_secs_f64());
+        embeds = Some(grout::glimmer::engine::EmbedOverride { positions, rows });
+    }
     // With --sample: the CLI's values, where the checkpoint's generation_config.json fills in unset cutoffs.
     let sampling = args.sample.then(|| SamplingParams {
         temperature: args.temperature,
@@ -333,7 +355,18 @@ fn run_glimmer(args: &Args) -> Result<()> {
         m.engine.generate(&ids, args.max_new_tokens.min(8), sampling.as_ref(), &stop, &mut |_| true)?;
     }
     m.engine.reset();
-    let out = m.engine.generate(&ids, args.max_new_tokens, sampling.as_ref(), &stop, &mut |_| true)?;
+    let (mut rest, mut head_s) = (&ids[..], std::time::Duration::ZERO);
+    if embeds.is_some() {
+        let t = std::time::Instant::now();
+        // `generate` feeds plain tokens: run everything but the last token (always text) with the image rows first.
+        let (head, last) = ids.split_at(ids.len() - 1);
+        m.engine.prefill_with(head, embeds.as_ref(), &[], &mut |_, _, _| Ok(()))?;
+        rest = last;
+        head_s = t.elapsed();
+    }
+    let mut out = m.engine.generate(rest, args.max_new_tokens, sampling.as_ref(), &stop, &mut |_| true)?;
+    out.prompt_tokens = ids.len();
+    out.prompt += head_s;
     println!();
     // Special tokens stay visible: they carry the recipient headers (`to=self`, `to=user`).
     println!("{}", m.decode_text(&out.tokens, false)?);
