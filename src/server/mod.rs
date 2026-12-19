@@ -17,6 +17,10 @@
 
 pub mod api;
 pub mod encoder;
+pub mod glimmer_chat;
+pub mod glimmer_http;
+pub mod glimmer_parse;
+pub mod glimmer_worker;
 pub mod http;
 pub mod image;
 pub mod parse;
