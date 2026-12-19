@@ -96,10 +96,18 @@ pub trait GlimmerBackend {
     /// for cancellation in between.
     fn prefill_chunk(&self) -> usize;
 
+    /// Called before a job changes anything, with every image it is going
+    /// to prefill: decode and check them here, so that a bad one (a
+    /// [`BadInput`] error) leaves the KV state and its snapshots alone.
+    fn prepare_images(&mut self, _images: &[PromptImage]) -> Result<()> {
+        Ok(())
+    }
+
     /// Appends `ids` and leaves the last token's logits for `generate`.
-    /// `images` are the runs inside `ids`, `start` relative to `ids`. One
-    /// that doesn't decode is a [`BadInput`] error.
-    fn prefill(&mut self, ids: &[u32], images: &[PromptImage]) -> Result<()>;
+    /// `images` are the runs inside `ids`, `start` relative to `ids`; they
+    /// were passed to `prepare_images`. `rest` prompt tokens follow in
+    /// later calls.
+    fn prefill(&mut self, ids: &[u32], images: &[PromptImage], rest: usize) -> Result<()>;
 
     /// Samples up to `max_new` tokens, starting from the last `prefill`'s
     /// logits, and passes each to `emit` as soon as it is final (accepted,
@@ -314,6 +322,9 @@ pub struct Worker {
     snaps: Vec<Snap>,
     clock: u64,
     last: Option<LastReply>,
+    /// Whether the running job has changed the KV state (or what is known
+    /// about it) yet. A job that fails before leaves it all usable.
+    touched: bool,
     /// What the last job did (tests, logs).
     pub last_resume: Resume,
     pub last_spliced: bool,
@@ -330,6 +341,7 @@ impl Worker {
             snaps: Vec::new(),
             clock: 0,
             last: None,
+            touched: false,
             last_resume: Resume::Reset,
             last_spliced: false,
         }
@@ -360,7 +372,9 @@ impl Worker {
             Err(e) => {
                 eprintln!("grout-server: generation failed: {e:#}");
                 // Leave no half-written state behind for the next prompt.
-                self.clear(engine);
+                if self.touched {
+                    self.clear(engine);
+                }
                 bad_input.store(e.downcast_ref::<BadInput>().is_some(), Ordering::Release);
                 let _ = events.send(Event::Error(format!("{e:#}")));
             }
@@ -412,8 +426,11 @@ impl Worker {
             let i = (0..self.snaps.len()).min_by_key(|&i| (self.snaps[i].pinned, self.snaps[i].used)).unwrap();
             engine.free_snapshot(self.snaps.remove(i).id);
         }
-        let id = engine.snapshot()?;
-        self.snaps.push(Snap { pos, id, pinned, used: self.clock });
+        // Only a later prompt would miss it.
+        match engine.snapshot() {
+            Ok(id) => self.snaps.push(Snap { pos, id, pinned, used: self.clock }),
+            Err(e) => eprintln!("grout-server: no snapshot at {pos}: {e:#}"),
+        }
         Ok(())
     }
 
@@ -432,7 +449,7 @@ impl Worker {
             }
             let inside: Vec<PromptImage> = images.iter().filter(|i| i.start >= from && i.end() <= end).cloned().collect();
             let relative: Vec<PromptImage> = inside.iter().cloned().map(|i| PromptImage { start: i.start - from, ..i }).collect();
-            engine.prefill(&ids[from..end], &relative)?;
+            engine.prefill(&ids[from..end], &relative, ids.len() - end)?;
             self.history.extend_from_slice(&ids[from..end]);
             self.images.extend(inside);
             ensure!(engine.pos() == end, "engine holds {} tokens after prefilling {end}", engine.pos());
@@ -443,11 +460,10 @@ impl Worker {
     fn generate(&mut self, engine: &mut dyn GlimmerBackend, job: GlimmerJob) -> Result<Stats> {
         let queue_elapsed = job.queued.elapsed();
         let GlimmerJob { mut ids, forced, mut images, events, .. } = job;
-        let last = self.last.take();
+        self.touched = false;
         self.last_spliced = false;
-        if !self.opts.prefix_cache {
-            self.clear(engine);
-        } else if let Some(last) = &last
+        if self.opts.prefix_cache
+            && let Some(last) = &self.last
             && shared_prefix((&self.history, &self.images), (&ids, &images)) < self.history.len()
         {
             let same = |a: &[u32], b: &[u32]| {
@@ -464,15 +480,22 @@ impl Worker {
         ensure!(ids.len() < engine.max_seq(), "prompt of {} tokens does not fit the context of {}", ids.len(), engine.max_seq());
 
         let t0 = Instant::now();
-        let shared = shared_prefix((&self.history, &self.images), (&ids, &images));
+        let hist = self.history.len();
+        let shared = if self.opts.prefix_cache { shared_prefix((&self.history, &self.images), (&ids, &images)) } else { 0 };
         // Never resume inside an image of the new prompt.
         let usable = images.iter().find(|i| i.start < shared && i.end() >= ids.len()).map_or(shared, |i| i.start);
         let snaps: Vec<usize> = self.snaps.iter().filter(|s| engine.can_restore(s.id)).map(|s| s.pos).collect();
-        let hist = self.history.len();
         let resume = plan_resume(hist, usable, ids.len(), |n| engine.can_truncate(n), &snaps);
+        let fresh: Vec<PromptImage> = images.iter().filter(|i| i.end() > resume.cached()).cloned().collect();
+        if !fresh.is_empty() {
+            engine.prepare_images(&fresh)?;
+        }
         if hist > 0 && self.opts.prefix_cache && !matches!(resume, Resume::Append(_)) {
             self.log_divergence(&ids, shared, resume);
         }
+        // From here on the KV state changes.
+        self.touched = true;
+        self.last = None;
         match resume {
             Resume::Append(_) => {}
             Resume::Truncate(n) => {
@@ -659,6 +682,7 @@ pub(crate) mod fake {
         ring: Vec<Option<(usize, u32)>>,
         snaps: HashMap<SnapshotId, Saved>,
         next: SnapshotId,
+        prepared: Vec<Arc<Vec<u8>>>,
         pub truncates: bool,
         pub snap_bytes: usize,
     }
@@ -674,6 +698,7 @@ pub(crate) mod fake {
                 ring: vec![None; RING],
                 snaps: HashMap::new(),
                 next: 0,
+                prepared: Vec::new(),
                 truncates: true,
                 snap_bytes: 1 << 20,
             }
@@ -721,14 +746,22 @@ pub(crate) mod fake {
         fn prefill_chunk(&self) -> usize {
             self.chunk
         }
-        fn prefill(&mut self, ids: &[u32], images: &[PromptImage]) -> Result<()> {
+        fn prepare_images(&mut self, images: &[PromptImage]) -> Result<()> {
+            self.prepared.clear();
+            for i in images {
+                if i.bytes.starts_with(b"corrupt") {
+                    return Err(anyhow!("decoder detail").context(BadInput("image could not be decoded".into())));
+                }
+                self.prepared.push(i.bytes.clone());
+            }
+            Ok(())
+        }
+        fn prefill(&mut self, ids: &[u32], images: &[PromptImage], _rest: usize) -> Result<()> {
             ensure!(!ids.is_empty() && self.pos + ids.len() <= self.max_seq, "bad prefill");
             self.op(Op::Prefill(ids.len()));
             for i in images {
                 ensure!(i.start + i.tokens <= ids.len(), "image outside the block");
-                if i.bytes.starts_with(b"corrupt") {
-                    return Err(anyhow!("decoder detail").context(BadInput("image could not be decoded".into())));
-                }
+                ensure!(self.prepared.contains(&i.bytes), "image was never prepared");
                 self.script.lock().unwrap().image_bytes.push(i.bytes.to_vec());
             }
             let d = self.script.lock().unwrap().prefill_delay;
@@ -1031,6 +1064,38 @@ mod tests {
         let cut = ids[..340].to_vec();
         assert!(r.turn_ids(cut, vec![img(90, 250, 2)], end).0 <= 90);
         assert_eq!(r.script.lock().unwrap().image_bytes, [[1], [2], [2]]);
+    }
+
+    /// An image that does not decode fails its own request only: the cached
+    /// conversation, its snapshots and the reply splice stay as they were.
+    #[test]
+    fn glimmer_worker_bad_image_keeps_cache() {
+        let Some(mut r) = Rig::new(4) else { return };
+        let p = r.sp.patch;
+        let end = vec![r.sp.eot];
+        let good = [vec![1; 90], vec![p; 50], vec![2; 600]].concat();
+        r.turn_ids(good.clone(), vec![img(90, 50, 1)], end.clone());
+        let (hist, snaps) = (r.worker.history().to_vec(), r.worker.snapshot_positions());
+        assert!(!snaps.is_empty());
+        r.ops();
+        let corrupt = |start, tokens| PromptImage { start, tokens, bytes: Arc::new(b"corrupt".to_vec()) };
+        // The next turn, an edit further back, and another conversation.
+        for (ids, images) in [
+            ([good.clone(), vec![3; 4], vec![p; 7], vec![4; 2]].concat(), vec![img(90, 50, 1), corrupt(744, 7)]),
+            ([vec![1; 90], vec![p; 50], vec![p; 7], vec![4; 2]].concat(), vec![img(90, 50, 1), corrupt(140, 7)]),
+            ([vec![9; 5], vec![p; 7], vec![4; 2]].concat(), vec![corrupt(5, 7)]),
+        ] {
+            let (job, mut rx) = r.job(ids, images);
+            let bad = job.bad_input.clone();
+            r.worker.run(&mut r.engine, job);
+            assert!(matches!(rx.try_recv(), Ok(Event::Error(_))) && bad.load(Ordering::Acquire));
+            assert_eq!((r.worker.history(), r.worker.snapshot_positions()), (&hist[..], snaps.clone()));
+            assert_eq!((r.ops(), r.engine.pos()), (vec![], hist.len()));
+        }
+        // The conversation goes on from the cache; the image is not prepared again.
+        let next = [good, vec![3; 4]].concat();
+        assert_eq!(r.turn_ids(next, vec![img(90, 50, 1)], end), (740, Resume::Append(740)));
+        assert_eq!(r.script.lock().unwrap().image_bytes, [[1]]);
     }
 
     /// Cancelled in prefill, while queued and during decoding; failures.

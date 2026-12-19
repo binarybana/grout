@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Live end-to-end test of grout-server with Muse-Glimmer-1.5.
 
-Start the server yourself, then:
+scripts/glimmer_server_test.sh starts a server, runs this and stops it. With a server of your own:
 
   scripts/glimmer_server_e2e.py --url http://127.0.0.1:8080 [--only NAME ...]
 
-Tests: routes, chat (streaming = non-streaming at temperature 0), reasoning
+Tests: latency (time to first token of the server's first requests: run it
+first), routes, chat (streaming = non-streaming at temperature 0), reasoning
 split, multi-turn tool call, prefix resume (append, edited history, shared
 system prompt), cancellation (while decoding and during prefill), concurrent
 requests, long prompt (needle), stop strings, max_tokens, response_format's
@@ -103,6 +104,7 @@ def stream(messages, stop_after=None, **kw):
         if stop_after and out["deltas"] >= stop_after:
             break
     c.close()
+    out["total"] = time.time() - t0
     msg = {"role": "assistant", "content": text["content"]}
     if text["reasoning_content"]:
         msg["reasoning_content"] = text["reasoning_content"]
@@ -169,6 +171,20 @@ TOOLS = [
         },
     },
 ]
+
+
+def t_latency():
+    """Prints times; fails only on errors."""
+    for what, q in [
+        ("first request", [user("Name three rivers in Europe.")]),
+        ("second request", [user("Name three mountains in Asia.")]),
+        ("about 2000 new tokens", [user(nonce() + filler(2000) + "\nHow many records are listed?")]),
+    ]:
+        s = stream(q, max_tokens=200, reasoning_effort="low")
+        u = s["usage"]
+        dt = s["total"] - s["ttft"]
+        print(f"  {what}: {u['prompt_tokens']} prompt tokens, TTFT {s['ttft'] * 1e3:.0f} ms, then {(u['completion_tokens'] - 1) / max(dt, 1e-9):.1f} tok/s over {u['completion_tokens']}")
+        check(s["ttft"] is not None and s["done"], what, s)
 
 
 def t_routes():
@@ -377,6 +393,7 @@ def t_errors():
 
 
 TESTS = {
+    "latency": t_latency,
     "routes": t_routes,
     "chat": t_chat,
     "reasoning": t_reasoning,

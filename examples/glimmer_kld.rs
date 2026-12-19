@@ -140,6 +140,13 @@ impl Stats {
     }
 }
 
+fn mean_se(x: &[f64]) -> String {
+    let n = x.len() as f64;
+    let m = x.iter().sum::<f64>() / n;
+    let var = x.iter().map(|v| (v - m).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+    format!("{m:+.5} +- {:.5} (standard error)", (var / n).sqrt())
+}
+
 /// See `Args::text`.
 fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
     let path = args.text.as_ref().context("--mode kv needs --text")?;
@@ -164,6 +171,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
         Ok(out)
     };
     println!("mode kv: KL(f16 || {other}) of {} decoded rows per depth, prefill chunk {}, policy {policy:?}", args.decode_n, args.chunk);
+    let mut all = Vec::new();
     // One depth at a time: the logits of all rows are kept on the host.
     for &d in &args.depths {
         let f = run(&mut e, d)?;
@@ -191,8 +199,13 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
         let mut st = Stats::default();
         part.iter().for_each(|s| st.merge(s));
         println!("{}", st.line(&format!("depth {d}")));
+        // Paired per token, as if tokens were independent (they are not quite: read it as a lower bound).
+        let diff: Vec<f64> = part.iter().map(|s| s.loss - s.ref_loss).collect();
+        println!("  loss delta {}", mean_se(&diff));
+        all.extend(diff);
         e = Engine::new(stream.clone(), weights.clone(), &opts("f16"))?;
     }
+    println!("all depths: {} tokens, loss delta {}", all.len(), mean_se(&all));
     Ok(())
 }
 

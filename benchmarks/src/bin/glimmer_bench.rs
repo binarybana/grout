@@ -113,6 +113,8 @@ fn main() -> Result<()> {
             // The block is rolled back each time, so every one runs at the same depth. The first two build the graph.
             let x = ids(m, 5);
             let mut t = Vec::new();
+            let st = e.stream().clone();
+            e.kv_mut().restore(&st, &snap)?;
             for i in 0..2 + 32 * a.reps {
                 let t0 = Instant::now();
                 e.forward_block(&x, BlockKind::Step, &mut BlockOpts::default())?;
