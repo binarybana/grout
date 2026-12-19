@@ -105,3 +105,10 @@ Microbenchmark (`glimmer_gemv_bench --pdl`, synthetic weights, launches in a CUD
 - `tanh.approx` is only good to 2^-11; the softcap goes through `exp`.
 - Wrong turn worth remembering: the first sweep showed 2.9-3.7 TB/s for W = 8, above the DRAM limit: the bench launched half the CTAs. It
   now poisons the output and checks it against the host.
+
+## SPEC: sampler and speculative loop
+- Passed on the GPU with real weights, on a pre-final SIMT base (repeat on the final one): blocks of 1..16 rows with every rejection position equal serial decoding bit for bit (logits and KV, starts 200, 2040, 4090); speculative text equals plain text for all ten prompts (66 of 66 runs, greedy and sampled).
+- Passed on the GPU with synthetic logits: `glimmer_sample` (6 tests), `graph_replay_matches_eager`. Passed on the CPU: loop vs an independent plain decoder (16,320 runs), statistical gate, policy, `kernels_compile` (JIT of every sampler kernel, no GPU lock; run it before queueing GPU time).
+- Not yet passed: the distribution gate on real weights (its first version had nothing to test: the start was deterministic; the rewrite has not run), the loop with the DFlash drafter.
+- `FIXED_COSTS` in `spec.rs` is a placeholder, not a measurement: deterministic mode uses it. `round_costs` in `glimmer_spec_model` prints the numbers to put there.
+- The sampler runs outside the step graph, with a second sync per round; no presence penalty.
