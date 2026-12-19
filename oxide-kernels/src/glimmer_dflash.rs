@@ -431,10 +431,12 @@ pub unsafe fn dfl_qkv_k(
     let pos = unsafe { ldg_i32(step.add(pos_word as usize)) } as usize + t;
     let live = cnt_word < 0 || (t as i32) < unsafe { ldg_i32(step.add(cnt_word as usize)) };
     let mut cs = [[0.0f32; 2]; 2];
+    // Dead rows of an append at the end of the context lie past the table.
+    let hi = if pos >> 10 < 1023 { pos >> 10 } else { 1023 };
     #[unroll]
     for j in 0..2usize {
         let f = 2 * lane + j;
-        let a = unsafe { rope_hi.add(((pos >> 10) * 64 + f) * 2) };
+        let a = unsafe { rope_hi.add((hi * 64 + f) * 2) };
         let b = unsafe { rope_lo.add(((pos & 1023) * 64 + f) * 2) };
         let (ca, sa, cb, sb) = unsafe { (*a, *a.add(1), *b, *b.add(1)) };
         cs[j] = [ca * cb - sa * sb, sa * cb + ca * sb];
@@ -512,7 +514,9 @@ unsafe fn load_v(vc: *const u8, row0: usize, g: usize, c: usize) -> [[[u32; 4]; 
     v
 }
 
-const AW: usize = 16;
+/// Warps per CTA. 16 would leave 128 registers a thread; the loop keeps ~160
+/// alive (partial, Q, next K and V) and spills cost more than the warps gain.
+const AW: usize = 8;
 
 /// Block attention of one layer: row `t` (position `P + t`, `P = step[LEN]`)
 /// sees every ring key in `[max(lo, P + t - 2047), P + rows)`: the committed
@@ -520,17 +524,17 @@ const AW: usize = 16;
 /// `out` f16 `[rows, 4096]`, head-major.
 ///
 /// One CTA per (16 query rows, KV head): query row `i` is token `i / 4`, head
-/// `4 kvh + i % 4`. Its 16 warps take the 16-key tiles round robin, each with
+/// `4 kvh + i % 4`. Its 8 warps take the 16-key tiles round robin, each with
 /// its own online softmax (`attn.rs`'s MMA layouts); then the maxima and sums
 /// are shared, every warp rescales its partial, and all lanes add them up.
-/// Grid: (ceil(4 rows / 16), 8), 512 threads; dynamic shared memory of
+/// Grid: (ceil(4 rows / 16), 8), 256 threads; dynamic shared memory of
 /// `ATTN_SMEM` bytes in `dflash.rs` (static arrays stop at 48 KiB).
 #[kernel]
-#[launch_bounds(512, 1)]
+#[launch_bounds(256, 1)]
 pub unsafe fn dfl_attn_k(out: *mut u16, q: *const u8, ring: *const u8, step: *const i32, r_rows: u32, rows: u32) {
-    // Partials `[warp / 2][16 rows][128]`, then `[warp][16 rows][m, l]`.
+    // Partials `[warp][16 rows][128]`, then `[warp][16 rows][m, l]`.
     let red = unsafe { DynamicSharedArray::<u8, 16>::get_raw() }.cast::<f32>();
-    let ml = unsafe { red.add(AW / 2 * 16 * 128) };
+    let ml = unsafe { red.add(AW * 16 * 128) };
     let tid = thread::threadIdx_x() as usize;
     let (wi, lane) = (tid / 32, tid % 32);
     let (g, c) = (lane / 4, lane % 4);
@@ -695,36 +699,18 @@ pub unsafe fn dfl_attn_k(out: *mut u16, q: *const u8, ring: *const u8, step: *co
         for t in 0..16usize {
             #[unroll]
             for e in 0..2usize {
-                o[t][2 * h + e] *= f;
-                if wi % 2 == 1 {
-                    unsafe { *red.add((wi / 2 * 16 + row) * 128 + 16 * (2 * c + e) + t) = o[t][2 * h + e] };
-                }
-            }
-        }
-    }
-    // All 16 partials at once would take 128 KiB, more than a CTA may have on this GPU (~99): even warps add theirs to
-    // the stored ones of their odd neighbours.
-    thread::sync_threads();
-    if wi % 2 == 0 {
-        #[unroll]
-        for h in 0..2usize {
-            #[unroll]
-            for t in 0..16usize {
-                #[unroll]
-                for e in 0..2usize {
-                    unsafe { *red.add((wi / 2 * 16 + g + 8 * h) * 128 + 16 * (2 * c + e) + t) += o[t][2 * h + e] };
-                }
+                unsafe { *red.add((wi * 16 + row) * 128 + 16 * (2 * c + e) + t) = o[t][2 * h + e] * f };
             }
         }
     }
     thread::sync_threads();
-    // 2048 outputs over 512 threads.
+    // 2048 outputs over 256 threads.
     #[unroll]
-    for i in 0..4usize {
-        let idx = i * 512 + tid;
+    for i in 0..8usize {
+        let idx = i * 256 + tid;
         let mut v = 0.0f32;
         let mut k = 0usize;
-        while k < AW / 2 {
+        while k < AW {
             v += unsafe { *red.add(k * 2048 + idx) };
             k += 1;
         }

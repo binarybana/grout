@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build and launch the OpenAI-compatible server for Muse-Glimmer-1.5-30B
 # (meta-models NVFP4). grout-server picks the Glimmer path from config.json's
-# model_type. Defaults: W4A16 arithmetic, CUDA-graph decode, prefix reuse with
+# model_type. Defaults: W4A16 arithmetic, CUDA-graph decode, speculative
+# decoding with the DFlash-2 drafter in ${MODEL}_assistant if it is there and
+# fits (it changes the speed, not the text), image input, prefix reuse with
 # snapshots, f16 KV while the context fits with it (else NVFP4, with a note: it
 # costs +0.006-0.009 nats/token on long decodes), the largest prefill chunk
 # that fits. The server prints its memory plan at startup and
@@ -11,7 +13,18 @@
 #   ./run_glimmer.sh                          # 127.0.0.1:8080, 131072-token context
 #   MAX_SEQ_LEN=auto ./run_glimmer.sh         # largest context that fits with f16 KV
 #   KV_DTYPE=f16 ./run_glimmer.sh             # insist on f16 KV
+#   ./run_glimmer.sh --no-image               # text only: 2.4 GiB less memory planned
+#   ./run_glimmer.sh --no-mtp                 # plain decoding: same text, slower, 3 GiB less memory
 #   ./run_glimmer.sh --reasoning-effort low   # default effort (low, medium, high, xhigh)
+#   ./run_glimmer.sh --help                   # this text and the server's options
+#
+#   curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+#     "messages": [{"role": "user", "content": "Why is the sky blue?"}], "reasoning_effort": "low"}'
+#
+# Images: "image_url" parts with data: URLs (PNG, JPEG, ..), up to 4096 tokens
+# each. The encoder loads with the first one. They are on by default unless
+# MAX_SEQ_LEN is above 524288, where the context needs the memory (--image
+# insists).
 # Env: MODEL (default ../hf_models/muse_glimmer_1_5_nvfp4), PORT (default 8080),
 #      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 131072, or auto),
 #      KV_DTYPE (default auto; f16, nvfp4), PREFILL_CHUNK (default: the
@@ -32,6 +45,19 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+ARGS=() IMAGE=auto
+for a in "$@"; do
+    case $a in
+        -h | --help)
+            sed -n '2,/^set -/{/^set -/d;s/^# \{0,1\}//;p}' "$0"
+            [ ! -x target/release/grout-server ] || exec ./target/release/grout-server --help
+            exit 0 ;;
+        --image) IMAGE=on ;;
+        --no-image) IMAGE=off ;;
+        *) ARGS+=("$a") ;;
+    esac
+done
+
 MODEL=${MODEL:-../hf_models/muse_glimmer_1_5_nvfp4}
 PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}
@@ -43,16 +69,20 @@ if [ ! -f "$MODEL/config.json" ]; then
     echo "  cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir $MODEL" >&2
     exit 1
 fi
-# TODO(integration): speculative decoding (--mtp / --no-mtp) and image input (--image) are not connected to the
-# server yet. With the drafter, check for "${MODEL}_assistant" here and print:
-#   cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ${MODEL}_assistant
+if [ ! -f "${MODEL}_assistant/config.json" ] && [[ " ${ARGS[*]} " != *" --no-mtp "* ]] && [[ " ${ARGS[*]} " != *" --draft-model"* ]]; then
+    echo "note: no drafter in ${MODEL}_assistant, decoding will be slower; get it with:" >&2
+    echo "  cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ${MODEL}_assistant" >&2
+fi
 
 cargo build --release --bin grout-server
 
-ARGS=(--model "$MODEL" --host "$HOST" --port "$PORT" --max-seq-len "$MAX_SEQ_LEN" --kv-dtype "$KV_DTYPE")
-if [ -n "${PREFILL_CHUNK:-}" ]; then
-    ARGS+=(--prefill-chunk "$PREFILL_CHUNK")
+if [ "$IMAGE" = auto ] && [ "$MAX_SEQ_LEN" != auto ] && [ "$MAX_SEQ_LEN" -gt 524288 ]; then
+    echo "note: image input is off at this context length (--image turns it on)" >&2
+    IMAGE=off
 fi
+BASE=(--model "$MODEL" --host "$HOST" --port "$PORT" --max-seq-len "$MAX_SEQ_LEN" --kv-dtype "$KV_DTYPE")
+[ "$IMAGE" = off ] || BASE+=(--image)
+[ -z "${PREFILL_CHUNK:-}" ] || BASE+=(--prefill-chunk "$PREFILL_CHUNK")
 
 # Take the shared GPU lock if it exists (other agents/benchmarks use it).
 LOCK=()
@@ -60,4 +90,4 @@ if command -v flock >/dev/null && [ -e /tmp/gpu.lock ]; then
     LOCK=(flock /tmp/gpu.lock)
 fi
 
-exec "${LOCK[@]}" ./target/release/grout-server "${ARGS[@]}" "$@"
+exec "${LOCK[@]}" ./target/release/grout-server "${BASE[@]}" "${ARGS[@]}"

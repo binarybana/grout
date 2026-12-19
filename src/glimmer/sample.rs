@@ -171,6 +171,7 @@ pub mod glimmer_sample_kernels {
         let x: Tile<f32, { [BS] }> = x.reshape(const_shape![BS]);
         let lane: Tile<i32, { [BS] }> = iota(const_shape![BS]);
         let idx: Tile<i32, { [BS] }> = lane + broadcast_scalar(b * BS, const_shape![BS]);
+        let valid: Tile<bool, { [BS] }> = lt_tile(idx, broadcast_scalar(vocab, const_shape![BS]));
         let mut score: Tile<f32, { [BS] }> = x;
         let mut k: i32 = 1i32;
         if sample == 1i32 {
@@ -183,9 +184,13 @@ pub mod glimmer_sample_kernels {
                 score = x * broadcast_scalar(inv_t, const_shape![BS]) + g;
             }
         }
-        let valid: Tile<bool, { [BS] }> = lt_tile(idx, broadcast_scalar(vocab, const_shape![BS]));
         let neg: Tile<f32, { [BS] }> = constant(-3.0e38f32, const_shape![BS]);
-        let cur: Tile<f32, { [BS] }> = select(valid, score, neg);
+        // A NaN (or infinite) logit wins its row with an id that is no token, which `Sampler::token` reports.
+        let top: Tile<f32, { [BS] }> = constant(3.0e38f32, const_shape![BS]);
+        let finite: Tile<bool, { [BS] }> = lt_tile(absf(x), top);
+        let bad: Tile<i32, { [BS] }> = constant(1073741824i32, const_shape![BS]);
+        let idx: Tile<i32, { [BS] }> = select(finite, idx, bad);
+        let cur: Tile<f32, { [BS] }> = select(valid, select(finite, score, top), neg);
         let r: (Tile<f32, { [KS] }>, Tile<i32, { [KS] }>) = best::<BS, KS>(cur, idx, k);
         let mut vp = unsafe { cand_v.partition_full_mut(const_shape![1, KS]) };
         vp.store(r.0.reshape(const_shape![1, KS]), [j * lists + b, 0i32]);
@@ -551,7 +556,7 @@ impl Sampler {
         &self.out
     }
 
-    /// Row `j`'s token of the last launch, after a sync. An error means the row held NaN.
+    /// Row `j`'s token of the last launch, after a sync. An error means the row held a NaN or an infinity.
     pub fn token(&self, j: usize) -> Result<u32> {
         ensure!(j < ROWS_MAX, "row {j}");
         // SAFETY: written by the device, read after a sync.
@@ -587,8 +592,7 @@ mod tests {
     #[test]
     fn graph_replay_matches_eager() -> Result<()> {
         if !matches!(Context::device_count(), Ok(n) if n > 0) {
-            assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: no CUDA device");
-            eprintln!("SKIP: no CUDA device");
+            crate::glimmer::weights::skip("no CUDA device");
             return Ok(());
         }
         let s = Context::new(0).and_then(|c| c.new_stream()).map_err(|e| anyhow!("{e:?}"))?;

@@ -14,6 +14,7 @@
 use super::attn::AttnScratch;
 use super::config::*;
 use super::engine::{CHUNKS, LOGIT_ROWS, activation_bytes, user_kv_format};
+use super::dflash::ring_for;
 use super::kv::{KvConfig, LayerKind};
 use crate::qwen4::nbytes;
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -38,6 +39,8 @@ pub struct VisionBytes {
 pub struct DrafterBytes {
     /// Weights, context rings, buffers.
     pub fixed: usize,
+    /// Of one row of its context ring, which is as long as `dflash::ring_for` the target's.
+    pub ring_row: usize,
     /// Residual taps the engine keeps for it, each `[chunk, HIDDEN]` f32.
     pub taps: usize,
     /// Asked for by name: never dropped.
@@ -134,7 +137,9 @@ fn items(n: &Needs, max_seq: usize, chunk: usize, kv: &str, drafter: bool) -> Re
     let chunk = chunk.min(max_seq);
     let c = KvConfig::glimmer(max_seq, chunk).with_format(kv)?;
     let global = c.bytes_per_token() * c.global_rows();
-    let d = n.drafter.filter(|_| drafter).map_or(0, |d| d.fixed + d.taps * nbytes::<f32>(chunk.next_multiple_of(64) * HIDDEN));
+    let d = n.drafter.filter(|_| drafter).map_or(0, |d| {
+        d.fixed + d.ring_row * ring_for(c.ring_rows()) + d.taps * nbytes::<f32>(chunk.next_multiple_of(64) * HIDDEN)
+    });
     Ok(vec![
         ("weights", n.weights),
         ("global KV", global),
@@ -315,7 +320,7 @@ mod tests {
     #[test]
     fn order_of_concessions() {
         let full = Needs {
-            drafter: Some(DrafterBytes { fixed: 2000 * M, taps: 5, required: false }),
+            drafter: Some(DrafterBytes { fixed: 2000 * M, ring_row: 20480, taps: 5, required: false }),
             vision: Some(VisionBytes { resident: 1654 * M, peak: 900 * M }),
             ..needs(0)
         };
@@ -351,7 +356,7 @@ mod tests {
             Needs { kv: Some("f16".into()), ..n.clone() },
             Needs { chunk: Some(4096), ..n.clone() },
             Needs { max_seq: Some(140 * 1024), ..n.clone() },
-            Needs { drafter: Some(DrafterBytes { fixed: 1, taps: 0, required: true }), ..n.clone() },
+            Needs { drafter: Some(DrafterBytes { fixed: 1, ring_row: 20480, taps: 0, required: true }), ..n.clone() },
             Needs { w4a4: true, ..n.clone() },
         ] {
             let e = plan(&Needs { free, ..bad }).unwrap_err().to_string();
@@ -381,7 +386,7 @@ mod tests {
         let big = plan(&Needs { free: 25000 * M, ..n.clone() }).unwrap();
         assert_eq!((big.max_seq, big.chunk), (MAX_POSITIONS, 8192));
         // A drafter that would leave next to no context goes.
-        let d = Some(DrafterBytes { fixed: 2000 * M, taps: 5, required: false });
+        let d = Some(DrafterBytes { fixed: 2000 * M, ring_row: 20480, taps: 5, required: false });
         let tight = cost(&Needs { drafter: d, ..n.clone() }, AUTO_MIN - 1024, AUTO_CHUNK, "f16", true);
         let t = plan(&Needs { free: tight, drafter: d, ..n }).unwrap();
         assert!(!t.drafter && t.max_seq > AUTO_MIN && t.changes[0].contains("drafter off"));

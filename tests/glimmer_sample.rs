@@ -8,18 +8,13 @@ use cutile::api;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cutile::cuda_core::{Context, Stream, memcpy_htod_async};
 use cutile::tensor::Tensor;
+use grout::glimmer::weights::skip;
 use grout::glimmer::config::VOCAB;
 use grout::glimmer::sample::*;
 use grout::glimmer::spec::gate;
 use grout::inkling::engine::SamplingParams;
 use grout::qwen4::{StepBuf, dptr};
 use std::sync::Arc;
-
-/// A missing prerequisite: fails with `GLIMMER_REQUIRE=1`, so a skipped gate cannot look like a pass.
-fn skip(why: &str) {
-    assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: {why}");
-    eprintln!("SKIP: {why}");
-}
 
 fn gpu() -> Option<Arc<Stream>> {
     match Context::device_count() {

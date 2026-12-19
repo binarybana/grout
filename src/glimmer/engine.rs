@@ -290,6 +290,8 @@ pub struct Engine {
     /// Rows of the last block (its final-normed rows are in `a.x`).
     last_t: usize,
     taps: Vec<(usize, Tensor<f32>)>,
+    /// Layers the last block tapped: the buffers of others hold an older block's rows.
+    tapped: Vec<usize>,
     /// Step graphs by (rows, taps); `None` with `GROUT_GLIMMER_GRAPH=0`. They hold raw pointers into `weights`, `a`,
     /// `kv`, `attn`, `step` and `taps`, none of which is ever reallocated while the engine lives.
     graphs: Option<std::collections::HashMap<(usize, Vec<usize>), RawGraph>>,
@@ -365,7 +367,7 @@ impl Engine {
                 m(AttnScratch::bytes(chunk))
             );
         }
-        Ok(Self { weights, policy: opts.policy, stream, kv, step, attn, a, chunk, max_seq: opts.max_seq, last_t: 0, taps: Vec::new(),
+        Ok(Self { weights, policy: opts.policy, stream, kv, step, attn, a, chunk, max_seq: opts.max_seq, last_t: 0, taps: Vec::new(), tapped: Vec::new(),
             graphs: (!std::env::var("GROUT_GLIMMER_GRAPH").is_ok_and(|v| v == "0")).then(Default::default),
             step_logits: Cell::new(false),
             check_finite: std::env::var("GROUT_GLIMMER_CHECK_FINITE").is_ok_and(|v| v == "1"),
@@ -508,6 +510,7 @@ impl Engine {
             bail!("token id {bad} outside the vocabulary ({VOCAB})");
         }
         self.last_t = 0;
+        self.tapped.clear();
         for &l in opts.taps {
             ensure!(l < self.weights.layers.len(), "tap of layer {l}");
             if !self.taps.iter().any(|(x, _)| *x == l) {
@@ -524,6 +527,7 @@ impl Engine {
             return Err(e);
         }
         self.last_t = t;
+        self.tapped.extend_from_slice(opts.taps);
         Ok(pos0)
     }
 
@@ -641,7 +645,7 @@ impl Engine {
             // No programmatic dependency on a copy node.
             pdl = !taps.contains(&i);
             if !pdl {
-                self.copy_f32(dptr(self.tap(i).context("tap buffer")?), dptr(h), t * HIDDEN)?;
+                self.copy_f32(dptr(self.tap_buffer(i).context("tap buffer")?), dptr(h), t * HIDDEN)?;
             }
         }
         simt_gemv::project(ctx, Self::w4(&w.lm_head)?, &a.x, t, self.logit_out(), pdl)?;
@@ -764,8 +768,12 @@ impl Engine {
         Ok(())
     }
 
-    /// Output residual of `layer` (`[cap, HIDDEN]`, rows of the last block), if it was tapped.
+    /// Output residual of `layer` (`[cap, HIDDEN]`, rows of the last block), if that block tapped it.
     pub fn tap(&self, layer: usize) -> Option<&Tensor<f32>> {
+        if self.tapped.contains(&layer) { self.tap_buffer(layer) } else { None }
+    }
+
+    fn tap_buffer(&self, layer: usize) -> Option<&Tensor<f32>> {
         self.taps.iter().find(|(l, _)| *l == layer).map(|(_, t)| t)
     }
 
@@ -1056,9 +1064,22 @@ impl GlimmerModel {
 
     /// The checkpoint's chat template around one user message, ending in the generation prompt.
     pub fn render_user_prompt(&self, text: &str, effort: &str) -> Result<String> {
+        self.render_image_prompt(0, text, effort)
+    }
+
+    /// The same with `images` images before the text: the template writes one `<|patch|>` for each
+    /// (see `vision::expand_images`).
+    pub fn render_image_prompt(&self, images: usize, text: &str, effort: &str) -> Result<String> {
+        let content = if images == 0 {
+            serde_json::json!(text)
+        } else {
+            let mut parts = vec![serde_json::json!({"type": "image"}); images];
+            parts.push(serde_json::json!({"type": "text", "text": text}));
+            serde_json::json!(parts)
+        };
         let t = crate::server::template::ChatTemplate::from_model_dir(&self.dir)?;
         let ctx = serde_json::json!({
-            "messages": [{"role": "user", "content": text}],
+            "messages": [{"role": "user", "content": content}],
             "add_generation_prompt": true,
             "reasoning_effort": effort,
             "bos_token": "<|begin_of_text|>",

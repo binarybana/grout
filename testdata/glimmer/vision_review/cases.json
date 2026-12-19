@@ -1,0 +1,157 @@
+{
+"cmyk.jpg": {
+"w": 90,
+"h": 60,
+"mode": "CMYK"
+},
+"progressive.jpg": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"gray.jpg": {
+"w": 90,
+"h": 60,
+"mode": "L"
+},
+"rgb444.jpg": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"bit1.png": {
+"w": 90,
+"h": 60,
+"mode": "1"
+},
+"gray16.png": {
+"w": 90,
+"h": 60,
+"mode": "I;16"
+},
+"pal4.png": {
+"w": 90,
+"h": 60,
+"mode": "P"
+},
+"gray_trns.png": {
+"w": 90,
+"h": 60,
+"mode": "L"
+},
+"rgb_trns.png": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"static.gif": {
+"w": 90,
+"h": 60,
+"mode": "P"
+},
+"anim.gif": {
+"w": 90,
+"h": 60,
+"mode": "P"
+},
+"trans.gif": {
+"w": 90,
+"h": 60,
+"mode": "P"
+},
+"lossless.webp": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"alpha.webp": {
+"w": 90,
+"h": 60,
+"mode": "RGBA"
+},
+"anim.webp": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"lossy.webp": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif0.jpg": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif1.jpg": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif2.jpg": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif3.jpg": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif4.jpg": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif5.jpg": {
+"w": 60,
+"h": 90,
+"mode": "RGB"
+},
+"exif6.jpg": {
+"w": 60,
+"h": 90,
+"mode": "RGB"
+},
+"exif7.jpg": {
+"w": 60,
+"h": 90,
+"mode": "RGB"
+},
+"exif8.jpg": {
+"w": 60,
+"h": 90,
+"mode": "RGB"
+},
+"exif9.jpg": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif3.png": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif3.webp": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+},
+"exif6.png": {
+"w": 60,
+"h": 90,
+"mode": "RGB"
+},
+"exif6.webp": {
+"w": 60,
+"h": 90,
+"mode": "RGB"
+},
+"rgb16.png": {
+"w": 90,
+"h": 60,
+"mode": "RGB"
+}
+}

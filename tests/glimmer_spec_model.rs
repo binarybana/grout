@@ -9,6 +9,7 @@
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cutile::cuda_core::{Stream, memcpy_dtoh_async};
+use grout::glimmer::weights::skip;
 use grout::glimmer::config::VOCAB;
 use grout::glimmer::dflash;
 use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, GlimmerModel, Policy as Arith};
@@ -33,12 +34,6 @@ const PROMPTS: [&str; 10] = [
     "Write a bash script that finds the ten largest files under a directory and prints their sizes in MiB.",
     "Compare the arguments for and against daylight saving time in a balanced way.",
 ];
-
-/// A missing prerequisite: fails with `GLIMMER_REQUIRE=1`, so a skipped gate cannot look like a pass.
-fn skip(why: &str) {
-    assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: {why}");
-    eprintln!("SKIP: {why}");
-}
 
 fn model(max_seq: usize, chunk: usize) -> Result<Option<GlimmerModel>> {
     let Some(dir) = test_checkpoint() else {
@@ -417,7 +412,7 @@ fn dflash_text_is_plain_text() -> Result<()> {
         return Ok(());
     };
     let (stream, weights) = (m.engine.stream().clone(), m.engine.weights.clone());
-    let mut d = dflash::Drafter::load(&dir, &stream, weights, dflash::DEFAULT_RING)?;
+    let mut d = dflash::Drafter::load(&dir, &stream, weights, dflash::ring_for(m.engine.kv().config().ring_rows()))?;
     let mut smp = Sampler::new(&stream)?;
     let strict = strict(&m.engine);
     let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: None };
@@ -493,7 +488,7 @@ fn round_costs() -> Result<()> {
     let ids = m.encode(&format!("<|begin_of_text|>{text}"))?;
     let stream = m.engine.stream().clone();
     let mut d = match dflash::default_dir(&m.dir).filter(|_| dflash::available()) {
-        Some(dir) => Some(dflash::Drafter::load(&dir, &stream, m.engine.weights.clone(), dflash::DEFAULT_RING)?),
+        Some(dir) => Some(dflash::Drafter::load(&dir, &stream, m.engine.weights.clone(), dflash::ring_for(m.engine.kv().config().ring_rows()))?),
         None => None,
     };
     let med = |v: &mut Vec<f64>| {
@@ -568,7 +563,7 @@ fn resumed_context_with_drafter() -> Result<()> {
         let ids = m.encode(&format!("<|begin_of_text|>{text}"))?;
         ensure!(ids.len() > 5600, "text of {} tokens", ids.len());
         let stream = m.engine.stream().clone();
-        let mut d = dflash::Drafter::load(&dir, &stream, m.engine.weights.clone(), dflash::DEFAULT_RING)?;
+        let mut d = dflash::Drafter::load(&dir, &stream, m.engine.weights.clone(), dflash::ring_for(m.engine.kv().config().ring_rows()))?;
         let mut smp = Sampler::new(&stream)?;
         let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: None };
         for sp in [None, Some(&sampled)] {
@@ -635,6 +630,77 @@ fn resumed_context_with_drafter() -> Result<()> {
             }
         }
         println!("{kv}: 8 turns x 2 arms x (greedy, sampled) equal plain decoding");
+    }
+    Ok(())
+}
+
+/// The drafter runs out of positions inside a reply: the loop goes on with plain steps, text as plain.
+#[test]
+fn drafter_out_of_positions() -> Result<()> {
+    let Some(mut m) = model(4096, 2048)? else { return Ok(()) };
+    let Some(dir) = dflash::default_dir(&m.dir).filter(|_| dflash::available()) else {
+        skip("no DFlash checkpoint or no cuda-oxide kernels");
+        return Ok(());
+    };
+    let stream = m.engine.stream().clone();
+    let mut d = dflash::Drafter::load(&dir, &stream, m.engine.weights.clone(), dflash::ring_for(m.engine.kv().config().ring_rows()))?;
+    let mut smp = Sampler::new(&stream)?;
+    smp.set(&stream, None, 1)?;
+    let ids = m.encode(&format!("<|begin_of_text|>{}", PROMPTS[1]))?;
+    let rq = Request { cached: &[], prompt: &ids, sampling: None, seed: 1, max_new: 80, stop: &[], taps: &[] };
+    m.engine.reset();
+    let plain = generate(&mut m.engine, &mut smp, &mut NgramDrafter::default(), &mut Policy::new(Mode::Plain, true), &rq, &mut |_| true)?;
+    let rq = Request { taps: &dflash::TAPS, ..rq };
+    for mode in [Mode::Fixed(DRAFTS_MAX), Mode::Adaptive] {
+        m.engine.reset();
+        d.reset();
+        d.set_max_positions(ids.len() + 80);
+        let o = generate(&mut m.engine, &mut smp, &mut DflashDrafter::new(&mut d), &mut Policy::new(mode, true), &rq, &mut |_| true)?;
+        let empty = o.stats.rounds[0] - o.stats.plain;
+        println!("{empty} rounds asked for a draft and got none or kept none; {}", o.stats.line());
+        ensure!(!matches!(mode, Mode::Fixed(_)) || empty > 0, "the reply never came near the last position");
+        ensure!(o.tokens == plain.tokens, "text differs from plain");
+        ensure!(d.len() == m.engine.len(), "drafter {}, engine {}", d.len(), m.engine.len());
+    }
+    Ok(())
+}
+
+/// 8192-row chunks: after a long prefill the target's rings still take a deep cut, and the drafter must follow it.
+#[test]
+fn drafter_follows_a_deep_cut() -> Result<()> {
+    let Some(mut m) = model(16384, 8192)? else { return Ok(()) };
+    let Some(dir) = dflash::default_dir(&m.dir).filter(|_| dflash::available()) else {
+        skip("no DFlash checkpoint or no cuda-oxide kernels");
+        return Ok(());
+    };
+    let stream = m.engine.stream().clone();
+    let ring = dflash::ring_for(m.engine.kv().config().ring_rows());
+    let mut d = dflash::Drafter::load(&dir, &stream, m.engine.weights.clone(), ring)?;
+    let text = PROMPTS.iter().cycle().take(600).enumerate().map(|(i, p)| format!("{i}. {p}\n")).collect::<String>();
+    let ids = m.encode(&format!("<|begin_of_text|>{text}"))?;
+    ensure!(ids.len() > 12000, "text of {} tokens", ids.len());
+    for (total, cut) in [(8000usize, 3000usize), (12000, 5000)] {
+        m.engine.reset();
+        d.reset();
+        let t = std::time::Instant::now();
+        feed(&mut m.engine, &mut DflashDrafter::new(&mut d), &ids[..total], None, false, &dflash::TAPS, 0)?;
+        stream.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let with = t.elapsed().as_secs_f64();
+        m.engine.kv_mut().truncate(cut)?;
+        ensure!(d.truncate(cut)? == 2047, "{total} -> {cut}: {} of 2047 drafter keys", d.visible());
+        let a = (d.context_rows(cut - 2047, cut)?, d.draft(ids[cut], ROWS_MAX)?);
+        // The same context from the same taps, never longer than the cut.
+        m.engine.reset();
+        let t = std::time::Instant::now();
+        feed(&mut m.engine, &mut NgramDrafter::default(), &ids[..total], None, false, &dflash::TAPS, 0)?;
+        stream.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        println!("prefill of {total} tokens: {with:.3} s with the drafter, {:.3} s without", t.elapsed().as_secs_f64());
+        m.engine.reset();
+        d.reset();
+        feed(&mut m.engine, &mut DflashDrafter::new(&mut d), &ids[..cut], None, false, &dflash::TAPS, 0)?;
+        let b = d.draft(ids[cut], ROWS_MAX)?;
+        println!("{total} -> {cut}: after the cut {:?}, prefilled to the cut {:?}", &a.1.tokens[..6], &b.tokens[..6]);
+        ensure!(!a.0.is_empty() && a.1.conf.iter().all(|c| c.is_finite()), "context after the cut");
     }
     Ok(())
 }

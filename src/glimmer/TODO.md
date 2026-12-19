@@ -24,6 +24,32 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
 | Speculation default (plan: auto-on; rev 4.5: opt-in) | Middle | Auto-on only if it fits and measured throughput is better on representative prompts; otherwise opt-in |
 | Milestones | All plan phases done, incl. vision and DFlash-2; video deferred | The user asked for the whole plan; server moved earlier (review) |
 
+### Rulings made during the run (failed gates included)
+- 2026-12-18 22:45 Text activations: f16, no BF16 path. Audit: max 1459 over 33,429 positions (45x margin), f16 rounding error 8x below bf16. Norm sums, residual and softcap in f32. Vision tower: separate audit (vendor reports overflow in the last fc2).
+- 2026-12-18 22:25 Local KV: one ring of R >= 2047 + t_max rows with the current block staged in the spare rows (no separate buffer).
+- 2026-12-18 22:30 Final norm uncentered (measured loss + both checkpoints).
+- 2026-12-18 ~23:20 G2 result (33,429 positions, full-vocab KL vs BF16): W4A16 0.0630; W4A4 static 1.28x / NLL +0.0079 FAIL; W4A4 dynamic 1.23x / +0.0051 FAIL; NVFP4 global KV 1.10x (own chunk quantized) and 1.01x (own chunk exact) PASS.
+  - **MLP: W4A16 is the default everywhere**, prefill included. W4A4 prefill is an explicit opt-in (`--arith w4a4`), help text quotes these numbers. Limits were fixed before measuring and are not being moved. The plan's >= 7000 tok/s prefill target assumed W4A4; report W4A16 and W4A4 prefill speeds separately.
+  - **KV: `--kv-dtype auto` (default)** = f16 while the requested context fits next to the enabled components, else NVFP4 with own chunk exact; explicit `f16` / `nvfp4` override. Log which one was chosen.
+  - W4A4 + NVFP4 KV together (1.31-1.34x): allowed only when both are requested explicitly, with a warning.
+  - Caveats: the checkpoint was QAT-trained with quantized MLP activations, so KL vs BF16 is not a direct quality measure; nothing beyond 12K tokens or on generated text was tested.
+- 2026-12-18 ~23:40 G1 per-layer misses (ad3423b9) are amplified f16 rounding, not an edge bug: present one-shot and with a never-wrapping ring; the f16-cast oracle shows 4.5e-2 at the same row and layer range (ours 5.2e-2). The original 2e-2 per-row limit FAILS and is reported as such; it ignored this noise floor.
+  Replacement criterion, fixed before cast samples s1/s2 (and all p5000/p9000 casts) were seen: per prompt, over all sampled rows of the per-row max-over-layers error, the engine's median, p90 and max are each <= 1.5x the largest of the 3 cast samples' same statistic; AND the median engine/cast ratio of rows within 8 of a multiple of 2048 is <= 1.5x that of the other rows (catches edge bugs). Single rows that miss are listed, not gated. Logits limits unchanged.
+- 2026-12-19 NVFP4 KV, chunk-split comparisons (fixed before the multi-row measurement): the f16 limit (1e-3) does not apply, because code flips and "own chunk exact" make results depend on the split by design. Criterion: over >= 200 rows from >= 3 prompts, mean KL(split A, split B) under NVFP4 KV <= mean KL(NVFP4 KV, f16 KV) on the same rows with the same split, and top-1 agreement between splits >= 98%. I.e. the split may not cost more than quantizing the cache does. Block-vs-serial and graph-vs-eager under NVFP4 stay bitwise requirements (own block exact applies to prefill only).
+- 2026-12-19 Default prefill chunk may go up to 8192 if G1/G3 pass at that size and the extra ring + scratch bytes are in the memory plan (auto shrinks the chunk before it shrinks context or drops a component).
+- 2026-12-19 PDL off by default for all projection/glue kernels (M=1 1.2% faster, M=16 ~1% slower). The intermittent glue bit-identity failure is EXPLAINED: the test filled its buffer with a memset not ordered with the stream (fails 11/25 PDL on, 21/25 PDL off; 0/25 with a sync). Not a kernel bug. SIMT frozen at 13804604 (zmpuowzx).
+- 2026-12-19 `--kv-dtype nvfp4` and auto both mean own-chunk-exact; plain nvfp4 is env-only (failed the split gate by one row of 241; not rerun).
+- 2026-12-19 Vision gate 4: the plan's limits (rel L2 2e-2, min cosine 0.999) FAIL on 9 of 12 images; f16 rounding alone also misses the cosine limit. Replacement: rel L2 <= 1.5x the worst of 4 f16-floor variants (same factor as the text gate) + end-to-end mean KL <= 1e-3 on identical pixels.
+- 2026-12-19 Image position order: ij, from the config flag and three upstream implementations; our own test on 32 tables does not distinguish the orders.
+- 2026-12-19 G1 replacement criterion: PASS on all 3 prompts (worst ratio 0.65 of 1.5 allowed; 0.76-1.17 against s0 = plain rounding alone, since s1/s2 carry extra jitter). Edge check passes (no excess near multiples of 2048). Measured on an older attention kernel: CORE reconfirms on the final base. Open, low priority: p5000 row 2825 above all cast samples (2.2e-2 vs max 1.7e-2; the engine itself varies 2.4x there between chunk sizes).
+- 2026-12-19 Final engine base: wwulompr c8aceef5 (integrated as xwpkvrnq).
+- 2026-12-19 Speculation default, criterion fixed before the sweep: at T=1.0 / top_p 0.95 / top_k 64, adaptive must beat plain on the mean of each of the 6 categories and never fall below 0.95x plain on any prompt. Otherwise opt-in. Evidence so far (2 prompts, final base): greedy 94 -> 241 tok/s, sampled 94 -> 212, text identical.
+- 2026-12-19 NVFP4 global KV: decoding at 16K-27K costs +0.0061 +- 0.0013 (code) / +0.0088 +- 0.0018 (prose) nats/token vs f16 KV, over the G2 limit of +0.005 (10 of 10 stretches worse); on the G2 sets it passes (1.12x, +0.0029). Ruling: `--max-seq-len auto` = largest context that fits with **f16**. NVFP4 is used only when (a) `--kv-dtype nvfp4`, or (b) an explicit --max-seq-len does not fit with f16 and --kv-dtype is auto; both log a quality note. Needles: 5/5 at 33K and 131K for both formats.
+- 2026-12-19 Vision last-block gate: limit stays 1.5x the worst of the 4 original floor variants. The 16-sample floors were added after failures and only for failing images, so they are explanation only. Recorded as FAILED: small fc2 max (4.88e-4 vs floor 1.36e-4), white layer.49 (3.63e-2 vs 1.50e-2), checker fc2 max (1.02e-3 vs 6.02e-4). Usability of images is decided by the end-to-end KL gate (<= 1e-3 from files).
+- 2026-12-19 Speculation sweep, 20/24 prompts (reasoning pending): all identical, lowest sampled adaptive ratio 1.389 (prose 3).
+- 2026-12-19 Speculation ON by default (criterion fixed before the sweep, passed): 24 prompts, 96/96 drafted runs identical; sampled adaptive category means code 3.07x, long code 2.93x, chat 2.00x, prose 1.63x, tools 5.79x (short formulaic outputs, flattering), reasoning 3.22x; lowest prompt 1.39x. Limits: harness not server, prompts < 4096 tokens, 4 prompts per category.
+- 2026-12-19 VISION frozen: tower qpquvuno 02e122c0, wiring twkxmnlu 38c472fb. Position order ij settled by element-wise match with the vendor's code (statistics lean the other way by ~2 SE on tall images; documented). JPEG end-to-end gate FAILED (6.0e-3 vs 1e-3; zune-jpeg vs libjpeg-turbo, max 4 levels; a bf16 tower has 6.6e-3 on the same image): accepted and documented, no C decoder. White layer-49 miss unexplained; given to REVIEW.
+
 ## Server (SRV): `src/server/glimmer_{chat,parse,worker,http}.rs`
 
 Status: connected to the engine (next section) and tested live. The HTTP, chat and parser tests also run without a GPU
@@ -165,19 +191,23 @@ Microbenchmark (`glimmer_gemv_bench --pdl`, synthetic weights, launches in a CUD
 - `tanh.approx` is only good to 2^-11; the softcap goes through `exp`.
 - Wrong turn worth remembering: the first sweep showed 2.9-3.7 TB/s for W = 8, above the DRAM limit: the bench launched half the CTAs. It
   now poisons the output and checks it against the host.
-
 ## Engine behind the server (BACKEND): `backend.rs`, `memplan.rs`, `run_glimmer` in `src/server_main.rs`
 
-Plain decoding, text only. Not connected yet: the device sampler and speculation, the drafter, images (`--mtp` and
-`--image` are refused at startup). Where they go in: module docs of `backend.rs`; their bytes: `BackendOptions::{drafter,
-images}`, already part of the plan.
+Connected: text, the device sampler, the DFlash-2 drafter (`--mtp` / `--no-mtp` / `--draft-model`), images (`--image`,
+`images.rs`; the tower loads with the first image, into memory planned for it). One sampler, drafter and policy per server;
+every block feeds the drafter, so a request without speculation leaves it ready. Cut, snapshot, restore and reset act on
+the cache and the drafter together, and any error resets both.
 
 ### Memory plan
 - On what CUDA reports as free, before the weights are read (fail early) and again after them. Order of concessions: prefill
   chunk, f16 -> NVFP4 KV (`nvfp4,own`, with the largest chunk again), optional drafter; never the requested context or
   anything set by a flag. One log line says what was chosen and why; a refusal names the shortfall and what would fit.
-- Default 131072 tokens: f16 KV, chunk 8192. Planned buffers 4622 MiB, allocated 4610. Everything else (cuBLAS, modules,
-  graphs) took 54-126 MiB; 512 are reserved for it and 512 stay unplanned (`GROUT_GLIMMER_RESERVE_MB`).
+- Default 131072 tokens with drafter and images: planned 11372 of 14571 MiB (global KV 1664, rings 390, activations 2568,
+  snapshots 320, drafter 2968 of which 1 GiB are the five taps at chunk 8192, image encoder 2437, runtime 514, spare 512).
+  Everything that is not a planned buffer (cuBLAS, modules, step graphs of 1..16 rows with the taps) took 25-126 MiB of the
+  512 reserved; 512 more stay unplanned (`GROUT_GLIMMER_RESERVE_MB`).
+- `--max-seq-len auto --image` with the drafter: 605184 tokens, f16, chunk 2048. An automatic drafter is dropped last, so
+  memory pressure costs the prefill chunk first.
 - Snapshots: at most 78 MiB each, `GROUT_GLIMMER_SNAPSHOT_MIB` (320) in the plan.
 
 ### Resume (G3), `tests/glimmer_backend.rs`, real weights, f16 and NVFP4 KV, engine base c8aceef5
@@ -186,6 +216,21 @@ images}`, already part of the plan.
 - Against one-shot prefill (other partition): f16 mean KL 2.5e-6, top-1 equal on 16 of 16. NVFP4: 8.8e-4, 3 of 16 top-1
   differ (gaps 0.23, 0.007, 0.007): decoded tokens read their own keys quantized, prefill chunks exactly. Not gated here.
 - Image rows: "images" made of text embeddings give the text's bits, with runs across chunk edges.
+
+### Speculation through the server (`scripts/glimmer_spec_abba.py`, ABBA, default sampling, one prompt per row, equal texts)
+| request | prompt | plain, tok/s | drafter, tok/s | ratio | first token, s, plain | drafter |
+|---|---|---|---|---|---|---|
+| chat | 169 | 94.7 | 175.0 | 1.85 | 0.15 | 0.14 |
+| code | 165 | 94.7 | 238.4 | 2.52 | 0.05 | 0.03 |
+| tool conversation (106 tokens) | 3274 | 94.8 | 450.4 | 4.75 | 0.98 | 1.01 |
+| source code, explain | 30144 | 90.6 | 208.7 | 2.30 | 8.07 | 8.17 |
+| source code, explain | 98000 | 86.4 | 215.0 | 2.49 | 21.67 | 21.77 |
+
+### Images
+100 images and 64 MiB of files per request. Every new one is decoded before the context changes, so a bad one is a 400 and the
+cache survives; at most 256 MiB of decoded images wait for their turn on the host, the rest is decoded again. The plan holds
+the scratch of the largest image and the rows of a full chunk and one image more. Text with the drafter equals text without
+it on four image prompts (greedy, sampled, next turn after a cut and after a restore).
 
 ### Latency
 - A remainder of up to 48 tokens runs as step blocks instead of a prefill block (which dequantizes all weights first): time
@@ -209,4 +254,111 @@ Real weights, f16 KV, base c8aceef5 + drafter 0c3ac662 (tests in `tests/glimmer_
 
 Server: `Sampler::set` per request, `spec::feed` for every part of a prompt, `spec::first_token`, `spec::run`; after `run` cut the token list to `engine.len()`. The drafter's length must follow the cache: `Drafter::truncate(n)` with every KV truncate and restore, `reset` with reset. Keep a drafter snapshot (`Drafter::snapshot`, 40 MiB of pinned host memory at most) next to each KV snapshot: cutting it instead is correct but leaves it without context when the ring has moved on, and drafts fail until it refills (15.7 against 2 tokens per round in `resumed_context_with_drafter`).
 
-Open: top-k above 64, or top-p / min-p without top-k, sample on the host (slow); costs above 4K of context come from the running measurement only; no presence penalty; the sampler stays outside the step graph (gain below 0.5% of a round, estimated).
+Open: top-k above 64, or top-p / min-p without top-k, sample on the host (through the server, one prompt, 60 tokens: 126 tok/s
+with top-k 200, 45-54 with top-p or min-p over the whole vocabulary, 176 on the device; logged once); costs above 4K of context come from the running measurement only; no presence penalty; the sampler stays outside the step graph (gain below 0.5% of a round, estimated).
+
+## Images (`vision.rs`, `vision_encoder.rs`, `scripts/glimmer_vision_reference.py`, `tests/glimmer_vision.rs`)
+Preprocessing equals Pillow for every fixture except JPEG. The tower runs f16 GEMMs on weights dequantized layer by layer; fc2 output
+and the residual stream stay f32. `grout --image` and `VisionEncoder::total_bytes` (for `EngineOptions::reserve`) are in place; video is not
+implemented.
+
+| tokens | pixels | encode, median | transient | output |
+|---|---|---|---|---|
+| 1 | 28x28 | 6.6 ms | 57 MiB | 0.0 MiB |
+| 64 | 224x224 | 11.2 ms | 72 MiB | 1.6 MiB |
+| 256 | 448x448 | 29.3 ms | 131 MiB | 6.5 MiB |
+| 1024 | 896x896 | 113 ms | 198 MiB | 26 MiB |
+| 2025 | 1260x1260 | 226 ms | 287 MiB | 51 MiB |
+| 4096 | 1792x1792 | 514 ms | 469 MiB | 104 MiB |
+
+Weights: 1655.8 MiB while loaded, load 0.4-1.5 s.
+
+### Gates (real weights, against the f32 reference tower and text oracle)
+- **End to end, mean KL <= 1e-3 from image files: passes for the PNG prompts, FAILS for JPEG.** Four PNG prompts of 48 tokens: 2.5e-6 to
+  2.2e-4, top-1 differs once at an oracle gap of 0.054. `photo.jpg`: 6.0e-3 (96 tokens, measured before the patch-weight fix below; its
+  embedding error from file did not change with the fix, 0.31). Cause: see JPEG. KL was never measured on the solid-colour, checker, noise,
+  tiny and small images.
+- **Plan's Gate 4 (relative L2 <= 2e-2 and every token's cosine >= 0.999): FAILED on 9 of 12** (only tiny, small and black pass). f16 GEMM
+  inputs cannot meet it: the f32 reference with only those casts emulated ("floor", four rounding realisations) misses the
+  cosine limit on 10 of 12 itself.
+- Replacement, relative L2 <= 1.5x the worst of the four floor realisations: passes on 12 of 12 with identical pixels (0.25x to 1.23x) and from
+  PNG files; `photo.jpg` from file is exempt in the test (it fails, 51x). 1 - min cosine, not gated: 0.01x to 1.16x.
+- `f16_range` passes: the largest value cast to f16 is 7664; the last fc2 output reaches 1.97e5 on 11 of 12 images and is never cast.
+- **`last_block` (same 1.5x rule) FAILS 3 of 36 comparisons**, listed as `KNOWN_MISSES` in the test with the measured value as upper bound:
+
+| miss | measured | worst of 4 (limit is 1.5x) | 16 more floor samples, added later as an explanation, not a pass |
+|---|---|---|---|
+| small, fc2 peak | 4.88e-4 | 1.36e-4 | 4.1e-5 to 4.4e-4: just outside |
+| white, layer 49 | 3.63e-2 | 1.50e-2 | 5.3e-3 to 1.5e-2: far outside; explained below, still FAILED |
+| checker, fc2 peak | 1.02e-3 | 6.02e-4 | 3.3e-5 to 3.9e-3: inside |
+
+  Extra samples were also drawn for noise, wide and max (which missed before the fix), not for square, tall, tiny, photo, black and red. White's
+  final LayerNorm and embeddings are within the limit.
+- White, layer 49 (found by the review): one patch (row 22, col 37) carries 95% of the squared error; without it the relative L2 is 7.8e-3.
+  The engine's error after block 48 at that patch is about 1.9 standard deviations out. Where that error comes from is not shown, so the
+  miss stays FAILED.
+- A listed miss that is back within the limit fails the test until its entry is removed. `GLIMMER_REQUIRE=1` turns skips into failures.
+- Found on the way: the folded patch-embedding weight was rounded to f16 a second time (error before block 0: 4.6e-4, now 1.6e-6).
+
+### Position order (`use_ij_pos_encoding`)
+From the config flag and the code of the vendor, transformers PR #52262 and SGLang. `glimmer_vision_reference.py positions` compares our table
+lookup, rotary angles, windows and token order with the vendor's on wide, tall and large grids: equal up to 5e-7, whereas 1.0's `xy` order
+differs by a relative L2 of 1. The vendor interpolates in the table's bf16, 4-5% (relative L2) away from f32; we use f32 as transformers does.
+Measurements do NOT support `ij`: transcription loss of `xy` minus `ij` is -0.0004 +- 0.0021 nats/token on 32 tables and -0.0064 +- 0.0036 on 16
+harder ones; on tall images alone -0.0024 +- 0.0012 and -0.0125 +- 0.0055, i.e. about 2 standard errors in favour of `xy`.
+
+### Input limits and deviations from upstream
+- Images too elongated for any grid under the token cap are an error (upstream's fallback exceeds the cap: 35,714 tokens for a 4.7 KB PNG of
+  1,000,000 x 1). Decided from the header, before decoding.
+- Limits: 100 megapixels, and 400 MB decoded in the file's own pixel format (`MAX_INPUT_PIXELS`, `MAX_DECODED_BYTES`).
+- Truncated files are refused as by Pillow (`truncated_files_like_pillow`). Two deviations: a JPEG without an end marker but with other bytes
+  after its data is refused here, while Pillow accepts it; a GIF that lacks only the bytes after its last pixel is accepted here.
+- **16-bit gray PNGs differ from Pillow on purpose**: Pillow clips them at 255, so upstream sees a nearly white image; we scale to 8 bits.
+- The server never unloads the tower. Device memory of a dropped tower comes back later, on cuda-core's retirement thread, with no way to wait
+  for it (see `VisionEncoder::load`).
+
+### JPEG (open)
+zune-jpeg is at most 4 levels (mean 0.23, 17% of values) from libjpeg-turbo on `photo.jpg`, nearly all of it from chroma upsampling. The
+embeddings move by a relative L2 of 0.31. Exact chroma alone would leave 0.13 and the `jpeg-decoder` crate 0.30; only a bit-exact decoder helps.
+For scale, a bf16 tower (upstream's dtype) has a KL of 6.6e-3 on this image.
+
+## DFlash-2 drafter (`dflash.rs`, `oxide-kernels/src/glimmer_dflash.rs`)
+
+Code: 5-layer block drafter over taps of the target's layers 1, 13, 25, 37, 49. Context K / V in an f16 ring (`ring_for` the target's: 4160 rows at chunk 2048, 10304 at 8192); the
+block's own keys sit past the committed length, so a rejected draft needs no rollback. cuda-oxide kernels only (`available()`); no
+cuTile fallback. Tests `tests/glimmer_dflash.rs`; oracle dumps `scripts/glimmer_dflash_accept.py`; prompt set
+`scripts/glimmer_dflash_prompts.py`.
+
+**Gates** (real weights): 75 oracle sequences (contexts 40..4278, blocks 4..16) identical, worst relative L2 1.74e-3 (limit 2e-2); context
+in pieces = one shot and graph / eager x PDL on / off are bitwise equal; rings of 4160 and 10304 rows, wrap, rollback, snapshot, end of the positions.
+
+**Time** (RTX 5090, 16 rows + append of 5 tokens): 2.17 ms per round (1.99 without the append); the bandwidth floor is ~1.37 ms by
+arithmetic. Of it: lm_head 0.47, SwiGLU 0.51, other NVFP4 projections 0.64, conv projections 0.17, attention 0.13, conv + norm 0.14.
+8 rows save 0.1 ms, so always draft 16. Appending context costs 11 us per token. Memory 1.84 GiB at
+chunk 2048 (weights 1784 MiB, ring 81, buffers 18); the ring is 201 MiB at chunk 8192.
+
+**Speculative decode against plain**, `dflash_text` of `tests/glimmer_spec_model.rs`, 4 prompts x up to 512 tokens per set, drafter at 2.4 ms
+per round (before the attention fix), plain 92-95 tok/s. Mean ratio per set, and the lowest adaptive ratio of one prompt:
+
+| set | T=1 16 rows | T=1 adaptive | lowest | greedy 16 rows | greedy adaptive | lowest |
+| --- | --: | --: | --: | --: | --: | --: |
+| code | 2.82x | 3.07x | 1.93x | 3.07x | 3.34x | 3.10x |
+| long_code | 2.67x | 2.93x | 2.33x | 3.29x | 3.56x | 2.72x |
+| chat | 1.77x | 2.00x | 1.58x | 1.84x | 2.07x | 1.77x |
+| prose | 1.43x | 1.63x | 1.39x | 1.61x | 1.81x | 1.64x |
+| tools | 5.63x | 5.79x | 2.98x | 6.07x | 6.22x | 3.54x |
+| reasoning | 2.98x | 3.22x | 2.76x | 3.35x | 3.60x | 3.05x |
+
+T=1 is top-p 0.95, top-k 64. Text identical to plain in all 96 drafted runs. Tool calls are short (106-266 tokens) and formulaic: do not read
+their ratio as typical.
+
+**Notes**
+- 512 threads per CTA leave 128 registers each; the attention loop needs ~160 and spilled: 85 -> 26 us per layer with 256 threads.
+- Static shared memory stops at 48 KiB per CTA, and one kernel over it makes the driver reject the whole PTX module. Dynamic: 130 KiB was
+  refused on this GPU, 65 KiB works (after `cuFuncSetAttribute`).
+- The ring must start zeroed: unwritten rows in a 16-key tile have weight 0, but 0 x Inf = NaN.
+- A prefill computes the context of every row the target's rings still hold at its end, not just the last 2047: a cut the target takes
+  without a snapshot (next turn without the old reasoning) keeps the drafter's window. Costs 0.11-0.14 s in a prefill of 8000-12000.
+- With fewer than 16 positions left before 2^20 the draft is empty and the loop takes plain steps.
+- PDL is off: 2% slower at 16 rows. Drafting natively at 4..12 rows showed no clear gain over cutting a 16-row draft (2 prompts, oracle).
+- Open: engine tap buffers are f32 at full chunk capacity (~270 MiB at chunk 2048) although only the last 2047 positions matter.

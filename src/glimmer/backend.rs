@@ -153,6 +153,7 @@ pub struct Backend {
     /// Rows of the last block fed: its last row's logits start a reply.
     rows: usize,
     sampler: Sampler,
+    host_sampler_noted: bool,
     draft: Option<dflash::Drafter>,
     policy: spec::Policy,
     stats: Option<SpecStats>,
@@ -186,7 +187,8 @@ impl Backend {
             drafter: match &opts.drafter {
                 None => None,
                 Some(d) => Some(DrafterBytes {
-                    fixed: dflash::plan_bytes(&d.dir, dflash::DEFAULT_RING)?,
+                    fixed: dflash::plan_bytes(&d.dir, 0)?,
+                    ring_row: dflash::Drafter::ring_bytes(1),
                     taps: dflash::TAPS.len(),
                     required: d.required,
                 }),
@@ -209,7 +211,7 @@ impl Backend {
         let engine = Engine::new(stream.clone(), Arc::new(w), &o)?;
         let draft = match opts.drafter.filter(|_| plan.drafter) {
             None => None,
-            Some(d) => match dflash::Drafter::load(&d.dir, &stream, engine.weights.clone(), dflash::DEFAULT_RING) {
+            Some(d) => match dflash::Drafter::load(&d.dir, &stream, engine.weights.clone(), dflash::ring_for(engine.kv().config().ring_rows())) {
                 Ok(x) => Some(x),
                 Err(e) if d.required => return Err(e.context(format!("drafter {}", d.dir.display()))),
                 Err(e) => {
@@ -222,6 +224,7 @@ impl Backend {
         let mut b = Self {
             rows: 0,
             sampler: Sampler::new(&stream)?,
+            host_sampler_noted: false,
             draft,
             policy: spec::Policy::new(mode, opts.deterministic),
             stats: None,
@@ -419,6 +422,9 @@ impl GlimmerBackend for Backend {
         };
         self.stats = None;
         self.sampler.set(self.engine.stream(), sampling.as_ref(), seed)?;
+        if !self.sampler.on_device() && !std::mem::replace(&mut self.host_sampler_noted, true) {
+            eprintln!("grout-server: note: top_k above {} (or none with top_p / min_p) samples on the host, which is much slower", super::sample::K_MAX);
+        }
         let first = spec::first_token(&mut self.engine, &self.sampler, self.rows)?;
         let lim = Limits { max_new, stop: stops, vocab: VOCAB };
         let taps: &[usize] = if self.draft.is_some() { &dflash::TAPS } else { &[] };

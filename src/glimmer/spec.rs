@@ -449,7 +449,7 @@ impl Costs {
 /// The table deterministic mode uses and adaptive mode starts from: draft, then (rows, verify) in seconds. Measured with
 /// `round_costs` in `tests/glimmer_spec_model.rs` on an RTX 5090 (f16 KV, taps, top-k 64 + top-p sampling, mean of the
 /// medians at depths 500 and 4000). Nine rows take a second 8-row kernel tile, hence the step.
-pub const FIXED_COSTS: (f64, [(usize, f64); 5]) = (2.38e-3, [(1, 10.72e-3), (2, 11.00e-3), (8, 11.38e-3), (9, 12.39e-3), (16, 13.37e-3)]);
+pub const FIXED_COSTS: (f64, [(usize, f64); 5]) = (2.14e-3, [(1, 10.72e-3), (2, 11.00e-3), (8, 11.38e-3), (9, 12.39e-3), (16, 13.37e-3)]);
 
 const BINS: usize = 10;
 /// Weight (pseudo-observations) of the prior "a confidence is right", and the decay of the counts per observation.
@@ -796,8 +796,9 @@ impl Drafter<Engine> for DflashDrafter<'_> {
     }
 
     fn prefilled(&mut self, e: &Engine, n: usize, rest: usize) -> Result<()> {
-        // Keys further back than the drafter's window are never read.
-        if rest >= super::config::WINDOW - 1 { self.d.skip(n) } else { self.d.append_context(Self::rows(e, n)?) }
+        let ring = dflash::ring_for(e.kv().config().ring_rows());
+        ensure!(self.d.ring() >= ring, "drafter ring of {} rows, the target needs {ring} (dflash::ring_for)", self.d.ring());
+        self.d.prefill_context(Self::rows(e, n)?, rest)
     }
 }
 

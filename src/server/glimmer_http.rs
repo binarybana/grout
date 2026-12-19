@@ -107,6 +107,12 @@ impl GlimmerSampling {
     }
 }
 
+/// Images of one request, earlier turns included, and their encoded size.
+pub const MAX_IMAGES: usize = 100;
+pub const MAX_IMAGE_BYTES: usize = 64 << 20;
+/// Those as base64, and as much text again as any context holds.
+const MAX_BODY: usize = 128 << 20;
+
 /// Image tokens of an encoded image (from its header), for `--image`.
 pub type ImageProbe = Arc<dyn Fn(&[u8]) -> Result<usize> + Send + Sync>;
 
@@ -343,6 +349,11 @@ fn prepare(st: &GlimmerState, req: &GlimmerRequest) -> Result<Prepared, Response
     let mut images = Vec::new();
     if let Some(probe) = &st.image_probe {
         let files = crate::server::image::collect_images(&req.messages).map_err(|e| bad(e.0))?;
+        let total: usize = files.iter().map(Vec::len).sum();
+        if files.len() > MAX_IMAGES || total > MAX_IMAGE_BYTES {
+            let (n, mib) = (files.len(), total as f64 / (1 << 20) as f64);
+            return Err(bad(format!("{n} images of {mib:.1} MiB; a request may have {MAX_IMAGES} of {} MiB together", MAX_IMAGE_BYTES >> 20)));
+        }
         let mut files: Vec<Option<Vec<u8>>> = files.into_iter().map(Some).collect();
         let files: Vec<Vec<u8>> = image_order.iter().filter_map(|&i| files.get_mut(i)?.take()).collect();
         let tokens: Vec<usize> =
@@ -403,7 +414,7 @@ pub fn router(state: Arc<GlimmerState>) -> Router {
         .route("/models", get(models))
         .route("/health", get(|| async { "ok" }))
         // Long conversations with images pass axum's 2 MB default.
-        .layer(axum::extract::DefaultBodyLimit::max(256 << 20))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
 }
 
@@ -1258,6 +1269,17 @@ mod tests {
         let chunks = s.stream(body(b"corrupt"));
         assert_eq!(chunks.last().unwrap()["error"]["type"], "invalid_request_error");
         assert_eq!(s.post(body(b"fghij")).0, 200);
+        // Too many, or too large together: refused before the engine sees the request.
+        let prompts = || s.script.lock().unwrap().prompts.len();
+        let seen = prompts();
+        let many = |n: usize, b: &[u8]| json!({"messages": [{"role": "user", "content": vec![json!({"type": "image_url", "image_url": {"url": url(b)}}); n]}]});
+        for b in [many(MAX_IMAGES + 1, b"a"), many(2, &vec![7; MAX_IMAGE_BYTES / 2 + 1])] {
+            let (st, _, r) = s.post(b);
+            assert_eq!(st, 400, "{r}");
+            assert!(r["error"]["message"].as_str().unwrap().contains("a request may have 100 of 64 MiB"), "{r}");
+        }
+        assert_eq!(prompts(), seen);
+        assert_eq!(s.post(many(MAX_IMAGES, b"a")).0, 200);
     }
 
     #[test]
@@ -1272,6 +1294,25 @@ mod tests {
         assert_eq!(map_effort(&JsonValue::Null), Ok(None));
         // Null fields are unset ones.
         req(json!({"messages": [], "stream": null, "stop": null, "tools": null, "stream_options": null, "max_tokens": null}));
+    }
+
+    /// What the engine gets when the client sets nothing: the checkpoint's 1.0 / 0.95 / 64, on which the default for
+    /// speculation was decided.
+    #[test]
+    fn glimmer_requests_without_sampling_use_the_checkpoints() {
+        let Some(s) = Server::start(false) else { return };
+        s.replies(&[ANSWER]);
+        for (extra, want) in [
+            (json!({}), Some((1.0, 0.95, 64, 0.0, None))),
+            (json!({"temperature": null, "top_p": null, "top_k": null, "seed": 3}), Some((1.0, 0.95, 64, 0.0, Some(3)))),
+            (json!({"temperature": 0}), None),
+        ] {
+            let mut b = json!({"messages": msgs("hello"), "max_tokens": 4});
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert_eq!(s.post(b).0, 200);
+            let got = s.script.lock().unwrap().sampling.last().unwrap().clone().map(|p| (p.temperature, p.top_p, p.top_k, p.min_p, p.seed));
+            assert_eq!(got, want, "{extra}");
+        }
     }
 
     // ---- review repros (each asserts the CORRECT behaviour, so a failure confirms the finding) ----

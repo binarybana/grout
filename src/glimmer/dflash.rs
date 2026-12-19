@@ -37,7 +37,9 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::ExecutionContext;
 use cutile::cuda_async::launch::AsyncKernelLaunchBuilder;
-use cutile::cuda_core::{memset_d8_async, Function, LaunchConfig, PinnedHostBuffer, Stream, sys, memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async};
+use cutile::cuda_core::{
+    Function, LaunchConfig, PinnedHostBuffer, Stream, memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async, memset_d8_async, sys,
+};
 use cutile::tensor::Tensor;
 use safetensors::Dtype;
 use std::collections::HashMap;
@@ -62,12 +64,18 @@ const CONV_OUT: usize = 4 * HIDDEN / 16;
 const SPANS: usize = VOCAB.div_ceil(1024);
 /// Applied to the taps before they are cast to f16 (and undone in `hidden_norm`): keeps residuals up to 1e6 finite.
 const TAP_GAIN: f32 = 1.0 / 16.0;
-/// Default ring rows: what the target's local rings hold, so a cut the target can take without a snapshot costs the
-/// drafter nothing either.
-pub const DEFAULT_RING: usize = 4096;
+/// [`ring_for`] a target with prefill chunks of 2048 rows.
+pub const DEFAULT_RING: usize = 4160;
 const STEP_WORDS: usize = 8;
-/// Dynamic shared memory of `dfl_attn_k`: 16 rows x (8 warp pairs x 128 partial sums + 16 warps x (maximum, sum)), f32.
-const ATTN_SMEM: u32 = 16 * (8 * 128 + 16 * 2) * 4;
+/// Dynamic shared memory of `dfl_attn_k`: 8 warps x 16 rows x (128 partial sums, maximum, sum), f32.
+const ATTN_SMEM: u32 = 8 * 16 * (128 + 2) * 4;
+
+/// Ring rows for a target whose local rings have `target` rows ([`KvConfig::ring_rows`](super::kv::KvConfig::ring_rows)):
+/// the drafter then has the whole window after every cut the target takes without a snapshot. More than the target's by a
+/// block, because a rejected draft overwrites 16 old rows here.
+pub fn ring_for(target: usize) -> usize {
+    (target + BLOCK).next_multiple_of(64)
+}
 
 /// Whether the drafter can run: its kernels are cuda-oxide only. Looks at the PTX text, so it needs no CUDA context and
 /// hides no error; a module that does not load fails [`Drafter::load`].
@@ -555,7 +563,7 @@ impl Rec<'_> {
                     allow_smem(&f, ATTN_SMEM)?;
                     let mut k = AsyncKernelLaunchBuilder::new(f);
                     k.push_args((dptr(&b.attn), dptr(&b.q), ring, dptr(&b.step), self.r as u32, rows as u32));
-                    k.set_launch_config(LaunchConfig { grid_dim: grid, block_dim: (512, 1, 1), shared_mem_bytes: ATTN_SMEM });
+                    k.set_launch_config(LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: ATTN_SMEM });
                     if self.pdl() {
                         // SAFETY: the kernel reads only step words before its `griddepcontrol.wait`.
                         unsafe { k.programmatic_dependent_launch() };
@@ -618,7 +626,7 @@ pub type Probe<'a> = &'a mut dyn FnMut(&str, &Tensor<f32>) -> Result<()>;
 
 impl Drafter {
     /// Loads the assistant checkpoint. `target` supplies the embedding and the lm_head; `ring` (a multiple of 64, at
-    /// least 2112) is the context ring's length, [`DEFAULT_RING`] normally.
+    /// least 2112) is the context ring's length: `ring_for(engine.kv().config().ring_rows())`.
     pub fn load(dir: &Path, stream: &Arc<Stream>, target: Arc<GlimmerWeights>, ring: usize) -> Result<Self> {
         ensure!(available(), "the DFlash drafter needs the cuda-oxide kernels (build without them, or GROUT_GLIMMER_SIMT=0)");
         ensure!(ring % 64 == 0 && ring >= WINDOW + 64, "drafter ring of {ring} rows (a multiple of 64, >= {})", WINDOW + 64);
@@ -636,7 +644,8 @@ impl Drafter {
             s: Span { r: ring, len: 0, lo: 0 },
             graphs: HashMap::new(),
             use_graphs: !env_off("GROUT_GLIMMER_DFLASH_GRAPH"),
-            pdl: !env_off("GROUT_GLIMMER_DFLASH_PDL"),
+            // 2% slower at 16 rows: the launches are few and long.
+            pdl: std::env::var("GROUT_GLIMMER_DFLASH_PDL").is_ok_and(|v| v == "1"),
             host,
             max_pos: MAX_POSITIONS,
             last_rows: 0,
@@ -721,19 +730,29 @@ impl Drafter {
         Ok(t.taps.map(dptr))
     }
 
-    /// Appends committed target tokens at positions `len .. len + n`. Only the last 2047 can ever be seen, so earlier
-    /// rows of a long append are skipped (a prefill need not even collect them: see [`Drafter::skip`]). Asynchronous:
-    /// the tap rows must stay as they are until the stream has passed this, and at the same addresses as long as the
-    /// drafter lives or until [`Drafter::forget_graphs`].
-    pub fn append_context(&mut self, t: TapRows) -> Result<()> {
-        self.append_impl(t, 0)
+    /// Ring rows.
+    pub fn ring(&self) -> usize {
+        self.s.r
     }
 
-    /// Appends all but the last `<= keep` rows; returns nothing pending when `keep` is 0.
-    fn append_impl(&mut self, t: TapRows, keep: usize) -> Result<()> {
+    /// Appends committed target tokens at positions `len .. len + n`. Asynchronous: the tap rows must stay as they are
+    /// until the stream has passed this, and at the same addresses as long as the drafter lives or until
+    /// [`Drafter::forget_graphs`].
+    pub fn append_context(&mut self, t: TapRows) -> Result<()> {
+        self.append_impl(t, 0, 0).map(|_| ())
+    }
+
+    /// [`Drafter::append_context`] inside a prefill, `rest` tokens of which are still to come: rows the ring would drop
+    /// again before its end are not computed.
+    pub fn prefill_context(&mut self, t: TapRows, rest: usize) -> Result<()> {
+        self.append_impl(t, 0, rest).map(|_| ())
+    }
+
+    /// Appends all but the last `<= keep` rows and returns how many are left.
+    fn append_impl(&mut self, t: TapRows, keep: usize, rest: usize) -> Result<usize> {
         let taps = Self::tap_ptrs(&t)?;
         ensure!(self.s.len + t.n <= self.max_pos, "drafter context past {} positions", self.max_pos);
-        let drop = t.n.saturating_sub(WINDOW - 1);
+        let drop = (t.n + rest).saturating_sub(self.s.r).min(t.n);
         self.s.skip(drop);
         let mut done = drop;
         while t.n - done > keep {
@@ -743,7 +762,7 @@ impl Drafter {
             self.s.append(n);
             done += n;
         }
-        Ok(())
+        Ok(t.n - done)
     }
 
     /// `n` committed positions whose taps are not available or not worth collecting (the early part of a prefill): the
@@ -756,22 +775,28 @@ impl Drafter {
 
     /// Launches `append_context(t)` (if any) and the draft of `rows - 1` tokens after `anchor`, the token at position
     /// `len + t.n`, as one graph. Asynchronous; the tokens are then on the device ([`Drafter::ids`]) and, after
-    /// [`Drafter::read`], on the host.
+    /// [`Drafter::read`], on the host. With fewer than `rows` positions left before the last one the model has, the
+    /// context is appended but nothing is drafted: `read` returns an empty draft, and [`Drafter::ids`] is stale.
     pub fn launch_draft(&mut self, t: Option<TapRows>, anchor: u32, rows: usize) -> Result<()> {
         ensure!((2..=BLOCK).contains(&rows), "draft block of {rows} rows (2..={BLOCK})");
         ensure!((anchor as usize) < VOCAB, "anchor token {anchor}");
         let mut key = GraphKey { taps: [0; DRAFT_LAYERS], rows };
         let (mut pos0, mut n, mut row0) = (0, 0, 0);
         if let Some(t) = t.filter(|t| t.n > 0) {
-            self.append_impl(t, BLOCK)?;
-            // What is left: 1..=16 rows.
-            let left = (t.n - 1) % BLOCK + 1;
-            let left = if t.n > WINDOW - 1 { (WINDOW - 2) % BLOCK + 1 } else { left };
+            if self.s.len + t.n + rows > self.max_pos {
+                self.append_context(t)?;
+                self.last_rows = 1;
+                return Ok(());
+            }
+            let left = self.append_impl(t, BLOCK, 0)?;
             key.taps = Self::tap_ptrs(&t)?;
             (pos0, n, row0) = (self.s.len, left, t.row0 + t.n - left);
             self.s.append(left);
         }
-        ensure!(self.s.len + rows <= self.max_pos, "draft past {} positions", self.max_pos);
+        if self.s.len + rows > self.max_pos {
+            self.last_rows = 1;
+            return Ok(());
+        }
         self.s.write(rows);
         self.set_step(pos0, n, row0, self.s.len, self.s.lo, anchor)?;
         self.run(key)?;
@@ -787,13 +812,22 @@ impl Drafter {
     /// Waits for the last draft and returns it.
     pub fn read(&mut self) -> Result<Draft> {
         ensure!(self.last_rows > 0, "no draft was launched");
+        let n = self.last_rows - 1;
+        if n == 0 {
+            return Ok(Draft { tokens: Vec::new(), conf: Vec::new() });
+        }
         // SAFETY: both hold 2 * BLOCK words; drained before the read.
         unsafe { memcpy_dtoh_async(self.host.as_mut_ptr(), dptr(&self.b.out), 2 * BLOCK, &self.stream) }.map_err(|e| anyhow!("draft D2H: {e:?}"))?;
         sync(&self.stream)?;
         // SAFETY: the buffer holds 2 * BLOCK initialized words and the copy is done.
         let w = unsafe { std::slice::from_raw_parts(self.host.as_ptr(), 2 * BLOCK) };
-        let n = self.last_rows - 1;
         Ok(Draft { tokens: w[1..=n].to_vec(), conf: w[BLOCK..BLOCK + n].iter().map(|&b| f32::from_bits(b)).collect() })
+    }
+
+    /// Lowers the number of positions (tests of the end of the context).
+    #[doc(hidden)]
+    pub fn set_max_positions(&mut self, n: usize) {
+        self.max_pos = n.min(MAX_POSITIONS);
     }
 
     /// `launch_draft` without an append, then `read`.
@@ -988,12 +1022,45 @@ mod tests {
 
     #[test]
     fn ring_holds_the_window_at_every_length() {
-        for r in [2112usize, 4096] {
+        for r in [2112usize, DEFAULT_RING] {
             let mut s = Span { r, len: 0, lo: 0 };
             for i in 0..1000 {
                 s.append(i % 16 + 1);
                 s.write(BLOCK);
                 assert_eq!(s.visible(), s.len.min(WINDOW - 1));
+            }
+        }
+    }
+
+    /// Prompts of several lengths in chunks, replies in rounds, then every cut the target can take without a snapshot:
+    /// the drafter sees the whole window (the rule of `append_impl`, rows actually computed).
+    #[test]
+    fn ring_follows_every_cut_the_target_takes() {
+        use crate::glimmer::kv::{KvConfig, KvState};
+        for chunk in [256usize, 1024, 2048, 4096, 8192] {
+            let cfg = KvConfig::glimmer(131_072, chunk);
+            for (prompt, reply) in [(3000, 5000), (8000, 0), (8000, 100), (30_000, 7), (9000, 9000), (100, 2000)] {
+                let mut kv = KvState::new(&cfg);
+                let mut s = Span { r: ring_for(cfg.ring_rows()), len: 0, lo: 0 };
+                while kv.len() < prompt + reply {
+                    let t = if kv.len() < prompt { (prompt - kv.len()).min(chunk) } else { BLOCK };
+                    kv.begin(t).unwrap();
+                    let n = if kv.len() < prompt { t } else { (prompt + reply - kv.len()).min(5) };
+                    kv.commit(n).unwrap();
+                    let rest = prompt.saturating_sub(kv.len());
+                    let drop = (n + rest).saturating_sub(s.r).min(n);
+                    s.skip(drop);
+                    s.append(n - drop);
+                    if rest == 0 {
+                        s.write(BLOCK);
+                    }
+                }
+                let len = kv.len();
+                for cut in (1..=len).filter(|&c| kv.can_truncate(c)) {
+                    let mut x = Span { ..s };
+                    x.truncate(cut);
+                    assert_eq!(x.visible(), cut.min(WINDOW - 1), "chunk {chunk}, {prompt} + {reply} cut to {cut}");
+                }
             }
         }
     }

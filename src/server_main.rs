@@ -4,7 +4,7 @@
 //! `qwen4_moe` runs `server::qwen_http`, `muse_glimmer` runs
 //! `server::glimmer_http`, anything else Inkling's.
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use grout::inkling::dspark::MtpMode;
 use grout::inkling::engine::{KvDtype, SamplingParams};
@@ -169,7 +169,8 @@ struct Args {
     /// part (`image_url`, `input_image`, `image`), the server expands it
     /// into the image's LM tokens and encodes the image on the engine thread.
     /// Only `data:<mime>;base64,` URLs are supported. The vision encoder is
-    /// loaded before the language engine so its memory is accounted for.
+    /// loaded before the language engine so its memory is accounted for
+    /// (Muse Glimmer: with the first image, into memory planned for it).
     #[arg(long, default_value_t = false)]
     image: bool,
 }
@@ -292,14 +293,12 @@ async fn run_qwen4(args: Args) -> Result<()> {
 /// `glimmer::backend`).
 async fn run_glimmer(args: Args) -> Result<()> {
     use grout::glimmer::backend::{Backend, BackendOptions, DEFAULT_CONTEXT, draft_choice};
-    use grout::glimmer::engine::{MlpPrefill, Policy, W4A4_HELP};
+    use grout::glimmer::engine::{CHUNKS, MlpPrefill, Policy, W4A4_HELP};
+    use grout::glimmer::images;
     use grout::server::glimmer_http::{GlimmerServeConfig, SamplingOverrides, serve};
     if args.presence_penalty.is_some() {
         eprintln!("grout-server: --presence-penalty has no effect for Muse-Glimmer");
     }
-    // INTEGRATION: the image encoder (`BackendOptions::images`, and
-    // `image_probe` below).
-    ensure!(!args.image, "--image: image input is not connected for Muse-Glimmer yet");
     let policy = Policy::parse(&args.arith)?;
     if policy.mlp_prefill != MlpPrefill::W4A16 {
         eprintln!("grout-server: warning: {W4A4_HELP}");
@@ -318,7 +317,7 @@ async fn run_glimmer(args: Args) -> Result<()> {
         deterministic: args.deterministic,
         warmup: !args.skip_prefill_warmup,
         drafter: draft_choice(&args.model, args.mtp.then_some(true).or(args.no_mtp.then_some(false)), draft_model, policy)?,
-        images: None,
+        images: args.image.then(|| (Box::new(images::Tower::new(args.model.clone())) as _, images::bytes(args.prefill_chunk.unwrap_or(CHUNKS[0])))),
     };
     let cfg = GlimmerServeConfig {
         model_dir: args.model.clone(),
@@ -328,7 +327,7 @@ async fn run_glimmer(args: Args) -> Result<()> {
         verbose: args.verbose,
         default_effort: args.reasoning_effort.clone(),
         overrides: SamplingOverrides { temperature: args.temperature, top_p: args.top_p, top_k: args.top_k, min_p: args.min_p },
-        image_probe: None,
+        image_probe: args.image.then(|| std::sync::Arc::new(images::tokens) as _),
     };
     let dir = args.model;
     serve(cfg, move |_tok| Ok(Box::new(Backend::load(&dir, opts)?) as _)).await

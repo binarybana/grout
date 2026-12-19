@@ -6,7 +6,7 @@
 #   gpu-run -m "glimmer server e2e" -M 14 -- scripts/glimmer_server_test.sh [e2e arguments] [-- server arguments]
 #
 # Env: MODEL (default ../hf_models/muse_glimmer_1_5_nvfp4), SERVER (the binary), SERVER_LOG (default
-# target/glimmer_server_test.log).
+# target/glimmer_server_test.log), SOAK (seconds: runs scripts/glimmer_server_soak.py instead).
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -38,7 +38,11 @@ until python3 -c "import urllib.request as u; u.urlopen('http://127.0.0.1:$PORT/
     sleep 0.1
 done
 echo "server ready after $(echo "$(date +%s.%N) - $t0" | bc) s"
-python3 scripts/glimmer_server_e2e.py --url "http://127.0.0.1:$PORT" "${e2e[@]}"
+if [ -n "${SOAK:-}" ]; then
+    python3 scripts/glimmer_server_soak.py --url "http://127.0.0.1:$PORT" --pid "$server" --seconds "$SOAK" "${e2e[@]}"
+else
+    python3 scripts/glimmer_server_e2e.py --url "http://127.0.0.1:$PORT" "${e2e[@]}"
+fi
 rc=$?
 echo "--- server log"
 cat "$SERVER_LOG"

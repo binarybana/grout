@@ -15,6 +15,7 @@
 
 pub mod attn;
 pub mod backend;
+pub mod images;
 pub mod config;
 pub mod dflash;
 pub mod engine;

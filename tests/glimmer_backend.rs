@@ -19,12 +19,15 @@ use grout::inkling::engine::SamplingParams;
 use grout::glimmer::config::*;
 use grout::glimmer::engine::{Policy, argmax, read_into};
 use grout::glimmer::memplan::{VisionBytes, weight_bytes};
-use grout::glimmer::{kernels, weights};
-use grout::qwen4::Alloc;
+use grout::glimmer::{dflash, images, kernels, vision, weights};
+use grout::qwen4::{Alloc, memlog};
 use grout::server::glimmer_worker::{GlimmerBackend, PromptImage};
+use grout::server::template::ChatTemplate;
+use grout::tok::TokenizerExt as _;
 use safetensors::SafeTensors;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Checkpoint and prompt, or a skip.
 fn inputs() -> Result<Option<(PathBuf, Vec<u32>)>> {
@@ -37,6 +40,25 @@ fn inputs() -> Result<Option<(PathBuf, Vec<u32>)>> {
     let st = SafeTensors::deserialize(&map)?;
     let t = st.tensor("input_ids")?;
     Ok(Some((dir, t.data().chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u32).collect())))
+}
+
+/// Drafts verified per round of the last reply. The text must not depend on them, so a test that compares texts has to
+/// show that they did differ between the modes.
+fn verified(b: &Backend) -> f64 {
+    b.spec_stats().map_or(0.0, |s| s.rounds.iter().enumerate().map(|(k, n)| k * n).sum::<usize>() as f64 / s.total_rounds().max(1) as f64)
+}
+
+/// `Plain` verifies nothing, `Fixed(15)` nearly everything (the last rounds have less room), `Adaptive` something between.
+fn check_verified(mode: Mode, per_round: &[f64]) -> Result<()> {
+    let mean = per_round.iter().sum::<f64>() / per_round.len() as f64;
+    println!("{mode:?}: {mean:.1} drafts verified per round");
+    let want = match mode {
+        Mode::Plain => 0.0..=0.0,
+        Mode::Adaptive => 1.0..=12.0,
+        Mode::Fixed(_) => 13.0..=15.0,
+    };
+    ensure!(want.contains(&mean), "{mode:?} verified {mean:.1} drafts per round");
+    Ok(())
 }
 
 fn log_softmax(v: &[f32]) -> Vec<f64> {
@@ -88,11 +110,20 @@ fn feed(b: &mut Backend, ids: &[u32]) -> Result<()> {
     Ok(())
 }
 
-/// Drops the backend and drains its stream: only then does the pool give the memory back, for the next load to plan with.
+/// Drops the backend and waits until the device memory is back, for the next load to plan with: cuda-core frees it on a
+/// thread of its own, some time after the stream has passed the last use.
 fn unload(b: Backend) -> Result<()> {
     let stream = b.engine().stream().clone();
+    let free = || memlog::free_mib().context("free device memory");
+    let want = free()? + (weight_bytes() >> 20) as f64 * 0.98;
     drop(b);
-    stream.synchronize().map_err(|e| anyhow!("stream sync: {e:?}"))
+    stream.synchronize().map_err(|e| anyhow!("stream sync: {e:?}"))?;
+    let t = Instant::now();
+    while free()? < want {
+        ensure!(t.elapsed().as_secs() < 20, "{:.0} MiB free 20 s after the engine was dropped, expected {want:.0}", free()?);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 struct Cases {
@@ -218,15 +249,25 @@ fn resumed_prefix_equals_cold_prefill() -> Result<()> {
 /// server without a drafter, greedy and sampled, for fixed and adaptive block lengths.
 #[test]
 fn drafter_resumes_f16() -> Result<()> {
-    resumed_text_with_drafter("f16")
+    resumed_text_with_drafter("f16", &[Mode::Plain, Mode::Fixed(15)])
+}
+
+#[test]
+fn adaptive_drafter_resumes_f16() -> Result<()> {
+    resumed_text_with_drafter("f16", &[Mode::Adaptive])
 }
 
 #[test]
 fn drafter_resumes_nvfp4() -> Result<()> {
-    resumed_text_with_drafter("nvfp4,own")
+    resumed_text_with_drafter("nvfp4,own", &[Mode::Plain, Mode::Fixed(15)])
 }
 
-fn resumed_text_with_drafter(kv: &str) -> Result<()> {
+#[test]
+fn adaptive_drafter_resumes_nvfp4() -> Result<()> {
+    resumed_text_with_drafter("nvfp4,own", &[Mode::Adaptive])
+}
+
+fn resumed_text_with_drafter(kv: &str, drafted: &[Mode]) -> Result<()> {
     let Some((dir, ids)) = inputs()? else { return Ok(()) };
     let policy = Policy::parse("fast")?;
     let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: Some(11) };
@@ -239,9 +280,14 @@ fn resumed_text_with_drafter(kv: &str) -> Result<()> {
         let opts = BackendOptions { max_seq: Some(12288), chunk: Some(2048), kv: Some(kv.into()), policy, snapshots: 320 << 20, warmup: true, drafter, ..Default::default() };
         let mut b = Backend::load(&dir, opts)?;
         ensure!(b.drafter().is_some() == with, "drafter");
-        let modes: &[Mode] = if with { &[Mode::Plain, Mode::Fixed(15), Mode::Adaptive] } else { &[Mode::Plain] };
+        if let Some(d) = b.drafter() {
+            let (w, ring, rest) = d.bytes();
+            let taps = dflash::TAPS.len() * 2048 * HIDDEN * 4;
+            ensure!(w + ring + rest + taps <= b.plan().item("drafter"), "the drafter takes {w} + {ring} + {rest}, taps {taps}; planned {}", b.plan().item("drafter"));
+        }
+        let modes: &[Mode] = if with { drafted } else { &[Mode::Plain] };
         for &mode in modes {
-            let mut i = 0;
+            let (mut i, mut checked) = (0, Vec::new());
             for cut in CUTS {
                 // A prefill chunk after the cut, or short step blocks.
                 for (n, sp) in [(300, None), (9, Some(sampled.clone()))] {
@@ -270,6 +316,7 @@ fn resumed_text_with_drafter(kv: &str) -> Result<()> {
                     b.restore(id)?;
                     ensure!(text(&mut b)? == cold, "{kv} {mode:?} cut {cut}: restored");
                     b.free_snapshot(id);
+                    checked.push(verified(&b));
                     if !with {
                         plain.push(cold);
                     } else {
@@ -281,11 +328,62 @@ fn resumed_text_with_drafter(kv: &str) -> Result<()> {
                     }
                 }
             }
+            check_verified(mode, &checked)?;
             println!("{kv} drafter {with} {mode:?}: {i} cases x 2 resumes equal");
         }
         unload(b)?;
     }
     Ok(())
+}
+
+/// Replies that end inside a round (cancelled, a stop token, `max_new`) leave the cache, the token list and the drafter
+/// at the same length, and the next turn gives the text plain decoding gives there.
+#[test]
+fn replies_ending_inside_a_round() -> Result<()> {
+    let Some((dir, ids)) = inputs()? else { return Ok(()) };
+    let policy = Policy::parse("fast")?;
+    let drafter = draft_choice(&dir, Some(true), None, policy)?;
+    let opts = BackendOptions { max_seq: Some(4096), chunk: Some(1024), kv: Some("f16".into()), policy, warmup: true, drafter, ..Default::default() };
+    let mut b = Backend::load(&dir, opts)?;
+    const CUT: usize = 1000;
+    feed(&mut b, &ids[..CUT])?;
+    // The reply from CUT, ended as asked, then a second turn.
+    let turn = |b: &mut Backend, mode: Mode, max: usize, stops: &[u32], cancel: usize| -> Result<(Vec<u32>, Vec<u32>)> {
+        b.truncate(CUT)?;
+        b.set_policy(spec::Policy::new(mode, true));
+        b.prefill(&ids[CUT..CUT + 20], &[], 0)?;
+        let mut t = Vec::new();
+        b.generate(None, max, stops, &mut |x| {
+            t.push(x);
+            t.len() != cancel
+        })?;
+        let n = CUT + 20 + t.len() - 1;
+        let d = b.drafter().map(|d| d.len());
+        ensure!(b.pos() == n && b.tokens().len() == n && d == Some(n), "{} tokens: cache {}, list {}, drafter {d:?}", t.len(), b.pos(), b.tokens().len());
+        ensure!(b.tokens()[CUT + 20..] == t[..t.len() - 1], "context after the reply");
+        b.prefill(&ids[..5], &[], 0)?;
+        let mut next = Vec::new();
+        b.generate(None, 12, &[], &mut |x| {
+            next.push(x);
+            true
+        })?;
+        Ok((t, next))
+    };
+    let (full, _) = turn(&mut b, Mode::Plain, 40, &[], 0)?;
+    let mut inside = 0;
+    for n in 1..=24 {
+        let want = turn(&mut b, Mode::Plain, n, &[], 0)?;
+        ensure!(want.0 == full[..n], "plain {n}");
+        ensure!(turn(&mut b, Mode::Fixed(15), n, &[], 0)? == want, "max_new {n}");
+        ensure!(turn(&mut b, Mode::Fixed(15), 40, &[], n)? == want, "cancelled at {n}");
+        inside += b.spec_stats().is_some_and(|s| s.total_rounds() > 0) as usize;
+        // Stops at the token's first occurrence.
+        let stop = [full[n - 1]];
+        let want = turn(&mut b, Mode::Plain, 40, &stop, 0)?;
+        ensure!(turn(&mut b, Mode::Fixed(15), 40, &stop, 0)? == want && want.0.last() == Some(&stop[0]), "stop token at {n}");
+    }
+    println!("{inside} endings at 1..=24 tokens x (max_new, cancelled, stop token) equal plain decoding");
+    unload(b)
 }
 
 /// "Encodes" an image as the embeddings of given tokens.
@@ -300,6 +398,84 @@ impl ImageRows for Echo {
         let rows = self.0.lock().unwrap().drain(..n * HIDDEN).collect::<Vec<_>>();
         weights::upload_f32(stream, &rows, &[n, HIDDEN])
     }
+}
+
+/// Prompts with real pictures: speculation gives the text of plain decoding and of a server without a drafter, also
+/// when the turn after the picture is resumed by a cut or from a snapshot.
+#[test]
+fn drafter_on_image_prompts() -> Result<()> {
+    let Some((dir, _)) = inputs()? else { return Ok(()) };
+    let policy = Policy::parse("fast")?;
+    let (tok, template) = (grout::tok::load(&dir.join("tokenizer.json")).map_err(|e| anyhow!("tokenizer: {e}"))?, ChatTemplate::from_model_dir(&dir)?);
+    let encode = |t: &str| tok.encode_ids(t, false).map_err(|e| anyhow!("tokenizer: {e}"));
+    let next = encode("<|eot|><|start|>user<|message|>And what is at its left edge?<|eot|><|start|>assistant")?;
+    let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: Some(5) };
+    let mut prompts = Vec::new();
+    for names in [vec!["photo.jpg"], vec!["wide.png"], vec!["max.png"], vec!["red.png", "tall.png", "square.png"]] {
+        let mut parts = vec![serde_json::json!({"type": "image"}); names.len()];
+        parts.push(serde_json::json!({"type": "text", "text": "Describe everything you can see here."}));
+        let ctx = serde_json::json!({"messages": [{"role": "user", "content": parts}], "add_generation_prompt": true, "reasoning_effort": "low", "bos_token": "<|begin_of_text|>"});
+        let files = names.iter().map(|n| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/glimmer/vision").join(n))).collect::<std::io::Result<Vec<_>>>()?;
+        let grids = files.iter().map(|f| vision::probe_image(f, vision::MAX_IMAGE_TOKENS)).collect::<Result<Vec<_>>>()?;
+        let (ids, at) = vision::expand_images(&encode(&template.render(ctx.as_object().context("context")?)?)?, &grids)?;
+        let mut at = at.into_iter();
+        let images = files.into_iter().zip(&grids).map(|(f, g)| {
+            let start = at.next().context("position")?;
+            at.by_ref().take(g.tokens() - 1).for_each(drop);
+            Ok(PromptImage { start, tokens: g.tokens(), bytes: Arc::new(f) })
+        });
+        prompts.push((names, ids, images.collect::<Result<Vec<_>>>()?));
+    }
+    let mut plain: Vec<Vec<Vec<u32>>> = Vec::new();
+    for with in [false, true] {
+        let drafter = if with { draft_choice(&dir, Some(true), None, policy)? } else { None };
+        let images: Option<(Box<dyn ImageRows + Send>, _)> = Some((Box::new(images::Tower::new(dir.clone())), images::bytes(8192)));
+        let mut b = Backend::load(&dir, BackendOptions { max_seq: Some(16384), chunk: Some(8192), kv: Some("f16".into()), policy, snapshots: 320 << 20, drafter, images, ..Default::default() })?;
+        let modes: &[Mode] = if with { &[Mode::Plain, Mode::Fixed(15), Mode::Adaptive] } else { &[Mode::Plain] };
+        for &mode in modes {
+            let (mut i, mut checked) = (0, Vec::new());
+            for (names, ids, images) in &prompts {
+                for sp in [None, Some(sampled.clone())] {
+                    b.set_policy(spec::Policy::new(mode, true));
+                    let turn = |b: &mut Backend| -> Result<Vec<u32>> {
+                        let mut t = Vec::new();
+                        b.generate(sp.clone(), 96, &[], &mut |x| {
+                            t.push(x);
+                            true
+                        })?;
+                        Ok(t)
+                    };
+                    b.reset()?;
+                    b.prepare_images(images)?;
+                    b.prefill(ids, images, 0)?;
+                    let snap = b.snapshot()?;
+                    let first = turn(&mut b)?;
+                    let rate = b.spec_stats().map_or(0.0, |s| s.tokens_per_round());
+                    checked.push(verified(&b));
+                    b.truncate(ids.len())?;
+                    b.prefill(&next, &[], 0)?;
+                    let cut = turn(&mut b)?;
+                    b.restore(snap)?;
+                    b.prefill(&next, &[], 0)?;
+                    ensure!(turn(&mut b)? == cut, "{names:?} {mode:?}: cut and snapshot differ");
+                    b.free_snapshot(snap);
+                    let texts = vec![first, cut];
+                    if with {
+                        ensure!(plain[i] == texts, "{names:?} {mode:?}: differs from the server without a drafter");
+                        println!("{names:?} {mode:?} {}: {rate:.1} tok/round", if sp.is_some() { "sampled" } else { "greedy" });
+                    } else {
+                        println!("{names:?}: {:?}", tok.decode_ids(&texts[0], true).map_err(|e| anyhow!("{e}"))?);
+                        plain.push(texts);
+                    }
+                    i += 1;
+                }
+            }
+            check_verified(mode, &checked)?;
+            println!("images, drafter {with} {mode:?}: {i} cases x 3 turns equal");
+        }
+        unload(b)?;
+    }
+    Ok(())
 }
 
 /// Image rows land on their positions: "images" made of the embeddings of text tokens give the text's bits, with runs

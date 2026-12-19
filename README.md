@@ -4,7 +4,7 @@ Single-GPU LLM inference engine in Rust, with its GPU kernels written in
 [cuTile Rust](https://github.com/NVIDIA/cuda-rust/tree/main/cutile-rs) 0.5.0
 (now developed in NVIDIA's `cuda-rust` repository) and
 [cuda-oxide](https://github.com/NVIDIA/cuda-rust). It runs Qwen3,
-Inkling-2-Mini and Qwen4-35B-A3B, from a CLI or an OpenAI-compatible server.
+Inkling-2-Mini, Qwen4-35B-A3B and Muse-Glimmer-1.5-30B, from a CLI or an OpenAI-compatible server.
 
 ## About this fork
 
@@ -19,8 +19,10 @@ commits after that are mine and add:
 - **Qwen4-35B-A3B** (`src/qwen4/`): the RadixArk NVFP4 checkpoint, with hybrid
   GDN / QSA sparse attention, hyper-connections, engram/PLE, MTP drafting,
   NVFP4 KV, prefix snapshots and the vision tower.
+- **Muse-Glimmer-1.5-30B** (`src/glimmer/`): the dense NVFP4 checkpoint with
+  W4A16 arithmetic, DFlash-2 speculative decoding, prefix resume and image input.
 - **`grout-server`** (`src/server/`): OpenAI-compatible chat completions
-  (streaming, tool calls, reasoning) for both models, tested with coding
+  (streaming, tool calls, reasoning) for these models, tested with coding
   agents.
 - **`grout-download`**: a small Hugging Face downloader (works with Xet).
 - An upgrade to cuTile Rust 0.5.0.
@@ -55,7 +57,8 @@ Before you build on it, note:
 The license is Apache-2.0, as upstream (`LICENSE`).
 
 Quick start: [Inkling-2-Mini](#inkling-2-mini) (`./run.sh`) or
-[Qwen4-35B-A3B](#qwen4-35b-a3b) (`./run_qwen4.sh`). Both need the
+[Qwen4-35B-A3B](#qwen4-35b-a3b) (`./run_qwen4.sh`) or
+[Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b) (`./run_glimmer.sh`). All need the
 [requirements](#requirements) below, including cargo-oxide.
 
 ## Requirements
@@ -555,6 +558,28 @@ server keeps prefix snapshots, so an edited history resumes from the shared pref
 re-prefilling. Images are off unless `--image` is passed. Limits: tested only on an RTX 5090
 (32 GB); `tool_choice` values other than `"none"` are not enforced. Measurements and open
 items: `src/qwen4/TODO.md`.
+
+## Muse-Glimmer-1.5-30B
+
+Status, gates (also the failed ones) and numbers: `src/glimmer/TODO.md`.
+
+```bash
+cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --local-dir ../hf_models/muse_glimmer_1_5_nvfp4
+cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --local-dir ../hf_models/muse_glimmer_1_5_nvfp4_assistant   # the drafter, optional
+
+./run_glimmer.sh          # OpenAI-compatible server, 127.0.0.1:8080, 131072-token context
+./run_glimmer.sh --help   # environment variables, options, a curl example
+```
+
+Speculative decoding is on when the drafter is there and fits (`--mtp` / `--no-mtp`); it does not change the text. One
+prompt each through the server on an RTX 5090, default sampling, tok/s plain / with the drafter: chat 95 / 175, code
+95 / 238, after a 98K-token prompt 86 / 215. `--max-seq-len auto` picks the longest context that fits with f16 KV; NVFP4 KV
+(`--kv-dtype nvfp4`) goes further and costs some quality. The model reasons at effort xhigh unless told otherwise
+(`--reasoning-effort`, or `reasoning_effort` per request) and reasoning counts towards `max_tokens`. JPEG input is decoded
+slightly differently from libjpeg-turbo, which moves the model's output more than PNG input does; response schemas are
+prompted, not enforced.
 
 ## Architecture
 

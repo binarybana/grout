@@ -10,7 +10,8 @@ first), routes, chat (streaming = non-streaming at temperature 0), reasoning
 split, multi-turn tool call, prefix resume (append, edited history, shared
 system prompt), cancellation (while decoding and during prefill), concurrent
 requests, long prompt (needle), stop strings, max_tokens, response_format's
-not-enforced warning, errors.
+not-enforced warning, errors, images (with --images: pictures from
+testdata/glimmer/vision; without: they are refused).
 
 Checks of the server's behaviour are hard failures. Checks that also depend
 on what the model writes are marked [model]; they fail the run too, but read
@@ -19,12 +20,16 @@ status 1 if anything failed.
 """
 
 import argparse
+import base64
 import concurrent.futures
 import http.client
 import json
+import os
+import struct
 import sys
 import time
 import urllib.parse
+import zlib
 
 ARGS = None
 FAILS = []
@@ -392,6 +397,83 @@ def t_errors():
     print(f"  {m['content']!r}")
 
 
+def png(w, h):
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress((b"\0" + b"\x80" * 3 * w) * h)) + chunk(b"IEND", b"")
+
+
+def inline(mime, data):
+    return {"type": "image_url", "image_url": {"url": f"data:image/{mime};base64,{base64.b64encode(data).decode()}"}}
+
+
+def picture(name):
+    mime = "jpeg" if name.endswith("jpg") else "png"
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../testdata/glimmer/vision", name), "rb") as f:
+        return inline(mime, f.read())
+
+
+def look(text, *names):
+    return {"role": "user", "content": [picture(n) for n in names] + [{"type": "text", "text": text}]}
+
+
+def t_images():
+    low = {"reasoning_effort": "low", "max_tokens": 1500}
+    if not ARGS.images:
+        s, _, d = call("POST", "/v1/chat/completions", {"messages": [look("What is this?", "red.png")]})
+        check(s == 400 and "--image" in d, "images without --image are refused", d)
+        return
+    for names, question, wanted in [
+        (["red.png"], "Which single color fills this picture? One word.", ["red"]),
+        (["wide.png"], "Which label is under the triangle, and what color is the shape labelled Q4?", ["m9", "green"]),
+        (["max.png"], "Which shape, in which color, is above the label R3C2? And above R4C5?", ["purple", "square", "black", "triangle"]),
+        (["photo.jpg"], "Describe this picture in one sentence.", ["mountain"]),
+        (["red.png", "wide.png", "black.png"], "Three pictures. Give the color of the first, the rightmost label in the second, the color of the third.", ["red", "z1", "black"]),
+    ]:
+        m, _, u, _ = chat([look(question, *names)], **low)
+        print(f"  {'+'.join(names)}: {u['prompt_tokens']} tokens, {m['content']!r}")
+        check(all(w in (m["content"] or "").lower() for w in wanted), f"[model] {'+'.join(names)}", m)
+
+    # The next turn resumes after the picture; another picture of the same size does not.
+    first = look("What is the leftmost shape? A few words.", "wide.png")
+    m, _, u, _ = chat([first], **low)
+    chat_ = [first, m, user("And the one to its right?")]
+    m2, _, u2, _ = chat(chat_, **low)
+    print(f"  {m['content']!r} then {m2['content']!r}")
+    check(cached(u2) >= u["prompt_tokens"], f"next turn resumes after the picture ({cached(u2)} of {u2['prompt_tokens']})")
+    check("circle" in (m2["content"] or "").lower(), "[model] second turn still sees the picture", m2)
+    q = "Which single color fills this picture? One word."
+    _, _, u, _ = chat([look(q, "red.png")], **low)
+    m, _, v, _ = chat([look(q, "white.png")], **low)
+    check(u["prompt_tokens"] == v["prompt_tokens"] and cached(v) < 200, f"another picture is not taken from the cache ({cached(v)})")
+    check("white" in (m["content"] or "").lower(), "[model] the new picture is the one seen", m)
+
+    # A picture that cannot be decoded is the client's error and costs the next request nothing.
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../testdata/glimmer/vision/photo.jpg"), "rb") as f:
+        jpeg = f.read()
+    for what, part in [
+        ("corrupt.png", picture("corrupt.png")),
+        ("not_an_image.png", picture("not_an_image.png")),
+        ("a PNG of 1000000 x 1", inline("png", png(1000000, 1))),
+        ("a truncated JPEG", inline("jpeg", jpeg[: len(jpeg) * 3 // 5])),
+        ("101 pictures", None),
+    ]:
+        parts = [picture("tiny.png")] * 101 if part is None else [part]
+        s, _, d = call("POST", "/v1/chat/completions", {"messages": chat_ + [m2, {"role": "user", "content": parts + [{"type": "text", "text": "And this?"}]}]})
+        check(s == 400 and json.loads(d)["error"]["type"] == "invalid_request_error", f"{what} is refused", f"{s} {d}")
+        print(f"  {what}: {json.loads(d).get('error', {}).get('message', d)[:160]}")
+    _, _, u, _ = chat([look(q, "white.png")], **low)
+    check(cached(u) == u["prompt_tokens"] - 1, f"the cache survives them ({cached(u)} of {u['prompt_tokens']})")
+
+    # Tool results with pictures, out of call order.
+    tool = {"type": "function", "function": {"name": "screenshot", "description": "Takes a screenshot of a screen.", "parameters": {"type": "object", "properties": {"screen": {"type": "string"}}, "required": ["screen"]}}}
+    calls = [{"id": f"c{i}", "type": "function", "function": {"name": "screenshot", "arguments": json.dumps({"screen": s})}} for i, s in enumerate(["left", "right"])]
+    result = lambda i, name: {"role": "tool", "tool_call_id": f"c{i}", "content": [picture(name)]}
+    m, _, _, _ = chat([user("Take a screenshot of my left and of my right screen. Which color does each show?"), {"role": "assistant", "tool_calls": calls}, result(1, "black.png"), result(0, "red.png")], tools=[tool], **low)
+    c = (m["content"] or "").lower()
+    print(f"  {m['content']!r}")
+    check("red" in c and "black" in c and c.index("red") < c.index("black") and c.index("left") < c.index("right"), "[model] each result keeps its picture", m)
+
+
 TESTS = {
     "latency": t_latency,
     "routes": t_routes,
@@ -405,6 +487,7 @@ TESTS = {
     "stop": t_stop,
     "schema": t_schema,
     "errors": t_errors,
+    "images": t_images,
 }
 
 
@@ -414,6 +497,7 @@ def main():
     p.add_argument("--url", default="http://127.0.0.1:8080")
     p.add_argument("--only", nargs="+", choices=TESTS, help="run only these tests")
     p.add_argument("--long-tokens", type=int, default=20000, help="size of the long prompt")
+    p.add_argument("--images", action="store_true", help="the server runs with --image")
     p.add_argument("--timeout", type=float, default=600)
     p.add_argument("--cancel-limit", type=float, default=5, help="seconds a request may take after a cancelled one")
     ARGS = p.parse_args()
