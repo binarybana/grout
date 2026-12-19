@@ -24,5 +24,25 @@ Microbenchmark (`glimmer_gemv_bench --pdl`, synthetic weights, launches in a CUD
 - `mma.sync` accumulates with a small bias that grows with the length of the chain (max error relative to the largest output: down 3e-5 at
   W = 1, 7.5e-6 at W = 4, FMA 2e-7; staged f16 weights 1.5e-4).
 - `tanh.approx` is only good to 2^-11; the softcap goes through `exp`.
+- PDL is off by default (`GROUT_GLIMMER_SIMT_PDL=1` turns it on in `project` / `glue`): on every kernel it made the attention-free step
+  1.2% slower at 1 row and 0.9% faster at 16. PDL on the glue, SwiGLU and qkvg only was best (9.79 / 11.6 ms); retry with attention.
+
+Frozen version (change `zmpuowzx`), real epilogues, PDL off, us, mean of two runs (% of 1792 GB/s):
+
+| rows | qkvg | o | gate_up (SwiGLU) | down | lm_head (softcap) | step without attention, ms |
+| --: | --: | --: | --: | --: | --: | --: |
+| 1 | 21.0 (87) | 10.35 (83) | 91.7 (91) | 46.5 (90) | 454 (93) | 9.91 |
+| 2 | 21.2 (86) | 10.5 (82) | 92.5 (90) | 46.7 (90) | 458 (92) | 10.32 |
+| 4 | 21.4 (85) | 10.65 (80) | 93.4 (89) | 47.2 (88) | 462 (91) | 10.19 |
+| 8 | 21.9 (83) | 10.85 (79) | 94.4 (88) | 48.0 (87) | 467 (90) | 10.39 |
+| 16 | 25.1 (72) | 13.7 (63) | 110.3 (76) | 55.7 (75) | 498 (85) | 11.77 |
+
+- Bound: 14.9 GB of weights a step = 8.32 ms at 1792 GB/s; the attention-free step is at 84% of it with 1 row.
+- 16-row verify round, estimate: 11.77 + ~1.06 ms attention (ATTN's 18.8 / 25.0 us per local / global layer at 2K context) = ~12.8 ms,
+  before sampling and drafting; a sum of two separate measurements, not a measured round.
+- Open: 2 rows slower than 4 in the whole step (repeats, not explained).
+- Glue bit-identity flake (11 of 25 processes), explained: the test's `cuMemsetD8` poison was not ordered with the stream and landed on
+  the glue's output. Without a sync it failed in 11 / 25 (PDL on) and 21 / 25 (PDL off) processes, with one in 0 / 50; wrong values were
+  always the poison. A loop inside one process did not show it.
 - Wrong turn worth remembering: the first sweep showed 2.9-3.7 TB/s for W = 8, above the DRAM limit: the bench launched half the CTAs. It
   now poisons the output and checks it against the host.
