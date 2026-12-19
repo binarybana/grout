@@ -116,6 +116,12 @@ class PackedLinear:
             return dequant_mxfp8(self.w[rows], self.s[rows], self.round_f16)
         return self.w[rows].float()
 
+    def dense_mx8(self, stats: dict | None = None) -> torch.Tensor:
+        """NVFP4 weight re-blocked to MXFP8 along K. code * block scale is encoded; weight_scale_2 stays outside (it is a
+        per-tensor factor of the GEMM), so codes 0, .5, 1, 2, 4 stay exact and only 1.5, 3, 6 round."""
+        w = dequant_nvfp4(self.w, self.s, torch.ones((), device=self.w.device), False)
+        return mx8_fake_quant(w, stats=stats) * self.g.float().reshape(())
+
 
 # ---- fake quantization -------------------------------------------------------------------------------------------
 
@@ -150,6 +156,95 @@ def nvfp4_fake_quant(x: torch.Tensor, s, floor: bool = True, stats: dict | None 
         stats["sq_err"] = stats.get("sq_err", 0.0) + float(((q * step - b).double() ** 2).sum())
         stats["sq"] = stats.get("sq", 0.0) + float((b.double() ** 2).sum())
     return (q * step).reshape(shape)
+
+
+def add_stats(stats: dict | None, x: torch.Tensor, xq: torch.Tensor) -> None:
+    if stats is not None:
+        stats["sq_err"] = stats.get("sq_err", 0.0) + float((xq - x).double().pow(2).sum())
+        stats["sq"] = stats.get("sq", 0.0) + float(x.double().pow(2).sum())
+
+
+def e8m0_ceil(x: torch.Tensor) -> torch.Tensor:
+    """Smallest power of two >= x (x > 0), the f32 -> e8m0 conversion with rounding towards +inf."""
+    m, e = torch.frexp(x)
+    return torch.ldexp(torch.ones_like(x), e - (m == 0.5).to(e.dtype))
+
+
+def mx8_fake_quant(x: torch.Tensor, dim: int = -1, stats: dict | None = None) -> torch.Tensor:
+    """MXFP8 quantize-dequantize as `mx8_rows` (src/nemotron_decision/fmha_fp8.rs): per block of 32 along `dim`
+    (zero-padded at the end), scale = amax / 448 rounded UP to a power of two, codes = e4m3 nearest even."""
+    y = x.movedim(dim, -1)
+    n = y.shape[-1]
+    b = F.pad(y, (0, -n % 32)).unflatten(-1, (-1, 32))
+    s = e8m0_ceil(b.abs().amax(-1, keepdim=True).clamp_min(1e-30) * 0.002232142857)
+    q = (b * (1 / s)).clamp(-448, 448).to(torch.float8_e4m3fn).float() * s
+    q = q.flatten(-2)[..., :n].movedim(-1, dim)
+    add_stats(stats, x, q)
+    return q
+
+
+def fp4x2_fake_quant(x: torch.Tensor, stats: dict | None = None) -> torch.Tensor:
+    """Two-term FP4: a1 = NVFP4(x), a2 = NVFP4(x - a1), each with its own dynamic per-token global scale."""
+    a1 = act_quant(x, "dynamic", None)
+    q = a1 + act_quant(x - a1, "dynamic", None)
+    add_stats(stats, x, q)
+    return q
+
+
+def hadamard(n: int, device=DEV) -> torch.Tensor:
+    h = torch.ones(1, 1, device=device)
+    while h.shape[0] < n:
+        h = torch.cat((torch.cat((h, h), 1), torch.cat((h, -h), 1)))
+    return h
+
+
+def mx8_attention(q, k, v, mask, scale: float, rot: bool, stats: dict | None = None, quant: bool = True, tile: int = 64):
+    """MXFP8 attention as `nemo_fmha_fp8`, causal. q [Hq, Q, D] (before the 3.87), k, v [Hkv, T, D] with row = absolute
+    position, mask [Q, T]. K and Q scales per (token, 32 channels), V per (32 tokens, channel), P = e4m3(p * 256) / 256 with
+    p relative to the running maximum over key tiles of 64 (online softmax), the row sum from the f32 p."""
+    st = (lambda n: stats.setdefault(n, {})) if stats is not None else (lambda n: None)
+    mx = mx8_fake_quant if quant else (lambda x, dim=-1, stats=None: x)
+    if rot:
+        h = hadamard(q.shape[-1], q.device)
+        q, k, scale = q @ h, k @ h, scale / q.shape[-1]
+    q, k, v = mx(q, stats=st("attn_q")), mx(k, stats=st("attn_k")), mx(v, 1, st("attn_v"))
+    pad, g = -k.shape[1] % tile, q.shape[0] // k.shape[0]
+    out, hs = [], 4 if k.shape[1] <= 16384 else 1
+    for a in range(0, q.shape[0], hs):  # hs query heads at a time, all of one KV head
+        s = (q[a:a + hs] @ k[a // g].T * scale).masked_fill_(~mask, -1e30)
+        s = F.pad(s, (0, pad), value=-1e30).unflatten(-1, (-1, tile))
+        m = s.amax(-1, keepdim=True).cummax(2).values
+        p = s.sub_(m).exp_()
+        alpha = (m - m[:, :, -1:]).exp()
+        pq = (p * 256).to(torch.float8_e4m3fn).float() / 256 if quant else p
+        if stats is not None:  # probability mass, and the part of it whose e4m3 code is 0 (p < 2^-18 of the running max)
+            d, f = st("attn_p"), p * alpha
+            add_stats(d, f, pq * alpha)
+            d["mass"] = d.get("mass", 0.0) + f.shape[0] * f.shape[1]
+            w = torch.where(pq == 0, f, 0.0).flatten(-2).sum(-1) / f.flatten(-2).sum(-1)
+            d["lost"], d["lost_max"] = d.get("lost", 0.0) + float(w.sum()), max(d.get("lost_max", 0.0), float(w.max()))
+            del f, w
+        l = (p.sum(-1, keepdim=True) * alpha).sum(2)
+        out.append(((pq * alpha).flatten(-2)[..., :k.shape[1]] @ v[a // g]) / l)
+    return torch.cat(out)
+
+
+def install_mx8_attention():
+    """Registers `glimmer_mx8`: MXFP8 attention where `module.mx8_rot` is set (False / True), else upstream's sdpa."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    def attn(module, q, k, v, mask, **kw):
+        rot = getattr(module, "mx8_rot", None)
+        if rot is None:
+            return sdpa_attention_forward(module, q, k, v, mask, **kw)
+        f, st = module.qk_scale_factor, module.mx8_stats
+        out = mx8_attention(q[0] / f, k[0], v[0], mask[0, 0], module.scaling * f, rot, st).transpose(0, 1)[None]
+        if st is not None:
+            add_stats(st.setdefault("attn_out", {}), sdpa_attention_forward(module, q, k, v, mask, **kw)[0], out)
+        return out, None
+
+    ALL_ATTENTION_FUNCTIONS["glimmer_mx8"] = attn
 
 
 def act_quant(x: torch.Tensor, mode: str, input_scale: float | None, stats=None) -> torch.Tensor:
@@ -289,11 +384,13 @@ class TextOracle:
         mod = self.shell[i]
         mod.load_state_dict(sd, strict=True, assign=True)
         mod.eval()
+        mod._packed = {n: src[n] for n in LINEARS}
         mod._input_scales = {n: src[n].input_scale for n in LINEARS if n.startswith("mlp")}
         return mod
 
     def release(self, i: int) -> None:
         self.shell[i].to("meta")
+        self.shell[i]._packed = None
 
     def run_layer(self, mod, i: int, h, pos, cache: LayerCache, act_mode: str = "a16", stats: dict | None = None):
         """h [T, H] at absolute positions pos [T]. Returns the new h."""
