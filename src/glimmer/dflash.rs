@@ -982,4 +982,35 @@ mod tests {
             }
         }
     }
+
+    /// Review repro. [`DEFAULT_RING`]'s promise: "a cut the target can take without a snapshot costs the drafter nothing
+    /// either". The server's default prefill chunk is the largest that fits, up to 8192.
+    #[test]
+    fn review_default_ring_follows_every_cut_the_target_takes() {
+        use crate::glimmer::kv::{KvConfig, KvState};
+        let mut bad = Vec::new();
+        for chunk in [1024usize, 2048, 4096, 8192] {
+            let mut kv = KvState::new(&KvConfig::glimmer(131_072, chunk));
+            let mut s = Span { r: DEFAULT_RING, len: 0, lo: 0 };
+            // A prompt of 3000 tokens, a reply of 5000, and the next turn without the reply's reasoning.
+            let prompt = 3000;
+            while kv.len() < prompt + 5000 {
+                let n = if kv.len() < prompt { (prompt - kv.len()).min(chunk) } else { 1 };
+                kv.begin(n).unwrap();
+                kv.commit(n).unwrap();
+                s.append(n);
+                s.write(BLOCK);
+            }
+            if kv.can_truncate(prompt) {
+                s.truncate(prompt);
+                println!("chunk {chunk}: the target cuts 8000 -> {prompt}, the drafter sees {} of 2047 keys", s.visible());
+                if s.visible() < 2047 {
+                    bad.push(chunk);
+                }
+            } else {
+                println!("chunk {chunk}: the target restores a snapshot");
+            }
+        }
+        assert!(bad.is_empty(), "chunks {bad:?}");
+    }
 }
