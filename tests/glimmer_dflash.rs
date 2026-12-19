@@ -20,6 +20,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// `ring_for` a target with 8192-row prefill chunks.
+const LARGE_RING: usize = 10304;
 const BLOCKS: [usize; 5] = [4, 6, 8, 12, 16];
 /// Largest oracle score gap at which another choice counts as a near-tie. Scores are of order 10-40.
 const TIE: f32 = 0.15;
@@ -106,6 +108,7 @@ fn down(s: &Arc<Stream>, t: &Tensor<f32>, n: usize) -> Result<Vec<f32>> {
 /// The PTX module loads on the device and has every kernel the drafter launches.
 #[test]
 fn all_kernels_load() {
+    assert_eq!((dflash::ring_for(4096), dflash::ring_for(10240)), (DEFAULT_RING, LARGE_RING));
     if !dflash::available() {
         return skip("no cuda-oxide kernels".into());
     }
@@ -178,11 +181,76 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn drafts_match_the_oracle() -> Result<()> {
+    oracle(DEFAULT_RING)
+}
+
+/// With the ring of a target at 8192-row prefill chunks.
+#[test]
+fn drafts_match_the_oracle_large_ring() -> Result<()> {
+    oracle(LARGE_RING)
+}
+
+/// The larger ring wraps: same drafts and context as a small one at the same positions.
+#[test]
+fn large_ring_wraps() -> Result<()> {
+    let Some(dump) = Dump::open("long_code") else { return Ok(()) };
+    let mut all = Vec::new();
+    for ring in [LARGE_RING, 2112] {
+        let Some((s, mut d)) = rig(ring) else { return Ok(()) };
+        let taps = Taps::new(&s, &dump)?;
+        // Positions 8000 ..: rows of the large ring wrap at 10304.
+        let (base, mut at, mut out) = (8000, 0, Vec::new());
+        d.reset();
+        d.skip(base)?;
+        while at + 17 < taps.seq.len() {
+            let k = [16, 3, 200, 1, 16, 700][out.len() % 6].min(taps.seq.len() - 1 - at);
+            d.launch_draft(Some(taps.rows(at, k)), taps.seq[at + k] as u32, BLOCK)?;
+            at += k;
+            let x = d.read()?;
+            let n = d.len();
+            out.push((n, d.visible(), d.context_rows(n - d.visible(), n)?, x));
+        }
+        ensure!(out.last().unwrap().0 > LARGE_RING + 1000, "no wrap: {}", out.last().unwrap().0);
+        all.push(out);
+    }
+    assert_eq!(all[0].len(), all[1].len());
+    for (a, b) in all[0].iter().zip(&all[1]) {
+        assert!(a == b, "at {}: the ring size changes the context or the draft", a.0);
+    }
+    println!("{} drafts up to position {} equal in rings of {LARGE_RING} and 2112 rows", all[0].len(), all[0].last().unwrap().0);
+    Ok(())
+}
+
+/// Fewer positions left than a block: the context still grows, the draft is empty, nothing fails.
+#[test]
+fn nothing_is_drafted_past_the_last_position() -> Result<()> {
+    const MAX: usize = 1 << 20;
+    let Some(dump) = Dump::open("code1") else { return Ok(()) };
+    let Some((s, mut d)) = rig(DEFAULT_RING) else { return Ok(()) };
+    let taps = Taps::new(&s, &dump)?;
+    for (left, want) in [(17usize, 15), (16, 15), (15, 0), (1, 0), (0, 0)] {
+        for k in [0usize, 5, 16, 21] {
+            d.reset();
+            d.skip(MAX - left - k)?;
+            d.launch_draft((k > 0).then(|| taps.rows(0, k)), 1000, BLOCK)?;
+            let x = d.read()?;
+            assert_eq!((x.tokens.len(), x.conf.len(), d.len()), (want, want, MAX - left), "{left} positions left, {k} appended");
+            assert!(x.conf.iter().all(|c| c.is_finite()));
+        }
+    }
+    assert!(d.draft(1000, BLOCK)?.tokens.is_empty());
+    d.reset();
+    d.append_context(taps.rows(0, 40))?;
+    assert_eq!(d.draft(taps.seq[40] as u32, BLOCK)?.tokens.len(), BLOCK - 1);
+    Ok(())
+}
+
+fn oracle(ring: usize) -> Result<()> {
     let dumps: Vec<Dump> = ["code1", "long_code"].into_iter().filter_map(Dump::open).collect();
     if dumps.is_empty() {
         return Ok(());
     }
-    let Some((s, mut d)) = rig(DEFAULT_RING) else { return Ok(()) };
+    let Some((s, mut d)) = rig(ring) else { return Ok(()) };
     let (mut worst, mut seqs, mut ties) = (0f64, 0, 0);
     for dump in &dumps {
         let taps = Taps::new(&s, dump)?;
@@ -239,7 +307,7 @@ fn drafts_match_the_oracle() -> Result<()> {
             }
         }
     }
-    println!("{seqs} sequences, {ties} differ at a near-tie (< {TIE}); worst relative L2 {worst:.2e}");
+    println!("ring {ring}: {seqs} sequences, {ties} differ at a near-tie (< {TIE}); worst relative L2 {worst:.2e}");
     Ok(())
 }
 
@@ -381,7 +449,7 @@ fn bench_round() -> Result<()> {
         let t = Instant::now();
         feed(&mut d, &taps, n)?;
         sync(&s)?;
-        println!("append 2047 context rows (pass {pass}): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        println!("append {n} context rows (pass {pass}): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
     for pdl in [true, false] {
         d.set_mode(true, pdl);

@@ -185,13 +185,6 @@ def accept(name):
     print(f"{name}: {len(hits[16])} anchors x {len(BLOCKS)} blocks, {time.time() - t0:.0f}s", flush=True)
 
 
-def write_prompts():
-    """prompts.json for examples/glimmer_dflash_accept.rs (no GPU)."""
-    tok = lib.tokenizer()
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "prompts.json").write_text(json.dumps(prompts(tok)))
-
-
 def table():
     print(f"tokens per round\n{'':12s} " + " ".join(f"native{b:<3d} cut{b:<4d}" for b in BLOCKS) + "  mean accepted at 16")
     for name in NAMES:
@@ -206,14 +199,12 @@ def table():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["list", "prompts", "text", "accept", "table"])
+    ap.add_argument("cmd", choices=["list", "text", "accept", "table"])
     ap.add_argument("name", nargs="?", choices=NAMES)
     ap.add_argument("--tokens", type=int, default=192)
     a = ap.parse_args()
     if a.cmd == "list":
         print(" ".join(NAMES))
-    elif a.cmd == "prompts":
-        write_prompts()
     elif a.cmd == "table":
         table()
     elif a.name is None:

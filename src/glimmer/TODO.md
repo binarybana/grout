@@ -119,3 +119,44 @@ Real weights, f16 KV, base c8aceef5 + drafter 0c3ac662 (tests in `tests/glimmer_
 Server: `Sampler::set` per request, `spec::feed` for every part of a prompt, `spec::first_token`, `spec::run`; after `run` cut the token list to `engine.len()`. The drafter's length must follow the cache: `Drafter::truncate(n)` with every KV truncate and restore, `reset` with reset. Keep a drafter snapshot (`Drafter::snapshot`, 40 MiB of pinned host memory at most) next to each KV snapshot: cutting it instead is correct but leaves it without context when the ring has moved on, and drafts fail until it refills (15.7 against 2 tokens per round in `resumed_context_with_drafter`).
 
 Open: top-k above 64, or top-p / min-p without top-k, sample on the host (slow); costs above 4K of context come from the running measurement only; no presence penalty; the sampler stays outside the step graph (gain below 0.5% of a round, estimated).
+
+## DFlash-2 drafter (`dflash.rs`, `oxide-kernels/src/glimmer_dflash.rs`)
+
+Code: 5-layer block drafter over taps of the target's layers 1, 13, 25, 37, 49. Context K / V in an f16 ring (`ring_for` the target's: 4160 rows at chunk 2048, 10304 at 8192); the
+block's own keys sit past the committed length, so a rejected draft needs no rollback. cuda-oxide kernels only (`available()`); no
+cuTile fallback. Tests `tests/glimmer_dflash.rs`; oracle dumps `scripts/glimmer_dflash_accept.py`; prompt set
+`scripts/glimmer_dflash_prompts.py`.
+
+**Gates** (real weights): 75 oracle sequences (contexts 40..4278, blocks 4..16) identical, worst relative L2 1.74e-3 (limit 2e-2); context
+in pieces = one shot and graph / eager x PDL on / off are bitwise equal; rings of 4160 and 10304 rows, wrap, rollback, snapshot, end of the positions.
+
+**Time** (RTX 5090, 16 rows + append of 5 tokens): 2.17 ms per round (1.99 without the append); the bandwidth floor is ~1.37 ms by
+arithmetic. Of it: lm_head 0.47, SwiGLU 0.51, other NVFP4 projections 0.64, conv projections 0.17, attention 0.13, conv + norm 0.14.
+8 rows save 0.1 ms, so always draft 16. Appending context costs 11 us per token. Memory 1.84 GiB at
+chunk 2048 (weights 1784 MiB, ring 81, buffers 18); the ring is 201 MiB at chunk 8192.
+
+**Speculative decode against plain**, `dflash_text` of `tests/glimmer_spec_model.rs`, 4 prompts x up to 512 tokens per set, drafter at 2.4 ms
+per round (before the attention fix), plain 92-95 tok/s. Mean ratio per set, and the lowest adaptive ratio of one prompt:
+
+| set | T=1 16 rows | T=1 adaptive | lowest | greedy 16 rows | greedy adaptive | lowest |
+| --- | --: | --: | --: | --: | --: | --: |
+| code | 2.82x | 3.07x | 1.93x | 3.07x | 3.34x | 3.10x |
+| long_code | 2.67x | 2.93x | 2.33x | 3.29x | 3.56x | 2.72x |
+| chat | 1.77x | 2.00x | 1.58x | 1.84x | 2.07x | 1.77x |
+| prose | 1.43x | 1.63x | 1.39x | 1.61x | 1.81x | 1.64x |
+| tools | 5.63x | 5.79x | 2.98x | 6.07x | 6.22x | 3.54x |
+| reasoning | 2.98x | 3.22x | 2.76x | 3.35x | 3.60x | 3.05x |
+
+T=1 is top-p 0.95, top-k 64. Text identical to plain in all 96 drafted runs. Tool calls are short (106-266 tokens) and formulaic: do not read
+their ratio as typical.
+
+**Notes**
+- 512 threads per CTA leave 128 registers each; the attention loop needs ~160 and spilled: 85 -> 26 us per layer with 256 threads.
+- Static shared memory stops at 48 KiB per CTA, and one kernel over it makes the driver reject the whole PTX module. Dynamic: 130 KiB was
+  refused on this GPU, 65 KiB works (after `cuFuncSetAttribute`).
+- The ring must start zeroed: unwritten rows in a 16-key tile have weight 0, but 0 x Inf = NaN.
+- A prefill computes the context of every row the target's rings still hold at its end, not just the last 2047: a cut the target takes
+  without a snapshot (next turn without the old reasoning) keeps the drafter's window. Costs 0.11-0.14 s in a prefill of 8000-12000.
+- With fewer than 16 positions left before 2^20 the draft is empty and the loop takes plain steps.
+- PDL is off: 2% slower at 16 rows. Drafting natively at 4..12 rows showed no clear gain over cutting a 16-row draft (2 prompts, oracle).
+- Open: engine tap buffers are f32 at full chunk capacity (~270 MiB at chunk 2048) although only the last 2047 positions matter.

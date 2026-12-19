@@ -796,8 +796,9 @@ impl Drafter<Engine> for DflashDrafter<'_> {
     }
 
     fn prefilled(&mut self, e: &Engine, n: usize, rest: usize) -> Result<()> {
-        // Keys further back than the drafter's window are never read.
-        if rest >= super::config::WINDOW - 1 { self.d.skip(n) } else { self.d.append_context(Self::rows(e, n)?) }
+        let ring = dflash::ring_for(e.kv().config().ring_rows());
+        ensure!(self.d.ring() >= ring, "drafter ring of {} rows, the target needs {ring} (dflash::ring_for)", self.d.ring());
+        self.d.prefill_context(Self::rows(e, n)?, rest)
     }
 }
 
