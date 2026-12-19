@@ -52,6 +52,10 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
 - 2026-12-19 **USER DECISION: NVFP4 global KV is the default.** It replaces three rulings above: `auto` = f16 while it fits, `--max-seq-len auto` = the largest f16 context, and W4A4 + NVFP4 KV only when both are asked for. `--kv-dtype auto` or no flag is now `nvfp4,own` (own prefill chunk exact) whatever the free memory; `--kv-dtype f16` is the opt-out; a format is never replaced by another (f16 that does not fit is refused, with a tip); plain nvfp4 stays behind `GROUT_GLIMMER_KV_PLAIN=1`. W4A4 stays opt-in and now meets NVFP4 KV by default, so the warning fires for it and names `--kv-dtype f16`.
   - **The cost was known when this was decided and is still a missed limit:** +0.006 to +0.009 nats/token on long decodes against f16, over the +0.005 fixed before the measurement. Missed, accepted by the user.
   - **Split gate (`nvfp4_splits`): top-1 limit 98% -> 97.9%, relaxed after the measurement** (plain nvfp4: 236 of 241 = 97.93%, which failed the original limit). `nvfp4,own`, the default, met the original limit (98.76%). The KL condition is unchanged.
+  - **Open: with the expanded KV `nvfp4,own` fails this gate at its default chunk 2048** (split KL 2.27e-2 > 2.20e-2 against f16; top-1 99.17%;
+    the old path 1.96e-2 <= 2.12e-2). The limit was not touched. Old and new path at chunks 1600, 2048, 2560, 3072, 4096, 6144, 8192:
+    same verdict for `nvfp4,own` except at 2048, both fail at 2560, 4096, 6144, 8192; split KL new/old 0.71, 1.16, 1.07, 1.09, 1.04, 1.07,
+    1.03 (all against the same 1500-token split), KL to f16 KV 0.93, 1.04, 0.77, 0.95, 0.90, 1.00, 0.36. Single rows with KL 1-4 carry the mean.
 
 - 2026-12-19 Other models (REGRESS): 57 of 57 requests identical for Inkling, Qwen4 and Nemotron, speed and memory unchanged.
   Accepted side effect: `tojson` (`src/server/template.rs`) prints floats below 1e-4 as Python's `json.dumps` does (`1e-05`,
@@ -135,13 +139,26 @@ block staged in its spare rows; commit = a host-side length change, rollback = n
 plan's 2048-row ring (its first rows would lose keys they need).
 
 **Kernels.** `gl_prep` (QK norm, RoPE, cache write) then
-- prefill (t > 16): `gl_attend`, cuTile, 64 queries x 64 keys, gate fused;
+- prefill (t > 16): `gl_attend`, cuTile, 64 queries x 64 keys, gate fused; over NVFP4 KV see "Expanded KV" below;
 - blocks of 1..16 rows: `glm_attn_split_*` + `glm_attn_merge` (cuda-oxide): the 16 heads of a KV head share one CTA, so
   K / V are read once per token; split over the keys (local 8; global 16 / 32 / 64 by the token's position).
 Every choice depends on absolute positions only: a row has the same bits in any block of 1..16 rows.
 
 **NVFP4 "own chunk exact"** applies to prefill chunks only. Blocks of <= 16 rows read their own keys quantized, or a
 verified row would differ from a decoded one. So does a last prefill chunk of <= 16 rows.
+
+**Expanded KV** (prefill chunks, `nvfp4,own`, both paths). `gl_expand` decodes the layer's committed rows once to f16, `gl_prep`
+puts the chunk's exact K / V behind them, `gl_attend` runs its f16 form. Decoding every tile in the inner loop had cost 57% of
+the speed (the pass over the exact own rows cost nothing).
+- No memory of its own: the f16 copy lies in the arena behind the q|k|v|gate columns (previous layer's gate|up, `y`, staged
+  weights), the softmax state in `swiglu`, all dead during attention. `engine_scratch_is_dead_memory` fills them with NaN before every
+  layer: same logits. The old own-rows buffer is gone (8 MiB at chunk 8192).
+- One pass holds 416,256 positions at chunk 2048, 719,360 at 4096, and more than the model has at 8192. Longer contexts take
+  several passes with the softmax state saved in between; the bits are those of one pass.
+- The several-pass variant (`SEG = 1`) is slower, 155 against 192 TFLOP/s: any load or store of the accumulator tile makes tileiras
+  choose 4 warps per CTA instead of 8. Forcing 8 (`num_worker_warps_per_cta`) gave 88. Not solved.
+- Plain `nvfp4` (experiments) and `GROUT_GLIMMER_KV_EXPAND=0` (comparisons) use the old path. Not the bits of the old path: the
+  keys are summed in other tiles. Error against an f64 reference: 1.0002x the old one (1248 rows).
 
 **Tuning notes**
 - A `select` on the V tile that merges back into the common path costs every tile (f16 global 165 -> 192 TFLOP/s by
@@ -157,9 +174,9 @@ verified row would differ from a decoded one. So does a last prefill chunk of <=
 
 | context | local M=1 / 16 | global f16 M=1 / 16 | global NVFP4 M=1 / 16 | prefill 2048 rows: local f16 | global f16 | global NVFP4 (own exact) |
 |---|---|---|---|---|---|---|
-| 2K | 13.6 / 18.8 | 11.3 / 25.0 | 11.0 / 24.4 | 441 (156 TFLOP/s) | 598 (172) | 1142 (90) |
-| 32K | 13.6 / 18.8 | 33.0 / 118 | 28.8 / 102 | 440 (156) | 5857 (194) | 13608 (83) |
-| 128K | | | | 530 (130) | 22905 (194) | 53352 (83) |
+| 2K | 13.6 / 18.8 | 11.3 / 25.0 | 11.0 / 24.4 | 441 (156 TFLOP/s) | 598 (172) | 1142 (90; before the expansion) |
+| 32K | 13.6 / 18.8 | 33.0 / 118 | 28.8 / 102 | 440 (156) | 5857 (194) | 5930 (was 13658) |
+| 128K | | | | 530 (130) | 22905 (194) | 23063 (was 53680) |
 | 256K | 17.0 / 21.9 | 174 / 656 | 89 / 568 | | | |
 
 Times include `gl_prep` (53 us local / 26 us global for 2048 rows). f16 decode at 256K streams K + V at 1.55 TB/s.
@@ -170,9 +187,6 @@ quality or latency measurement.
 **Open**
 - Local layers get ~3.5 us (M = 1) / 90 us (2048 rows) slower per layer past ~105K positions. Probably the slow range
   reduction of sin / cos for arguments above 105615 in `gl_prep` (not confirmed); a Cody-Waite reduction would avoid it.
-- NVFP4 prefill decodes every K / V tile once per query tile. A decoded f16 copy per layer would fix that but needs the
-  memory NVFP4 is meant to save.
-- `glimmer_attn_kernels` is not in the JIT prewarm table (`src/jit_prewarm.rs`).
 - `attn::tests::kernels_compile` compiles every specialization on the CPU without a CUDA context: run it before queueing
   for the GPU.
 
@@ -222,12 +236,12 @@ the cache and the drafter together, and any error resets both.
 ### Memory plan
 - On what CUDA reports as free, before the weights are read (fail early) and again after them. Order of concessions: prefill
   chunk, optional drafter; never the requested context, the KV format or anything set by a flag. One log line says what was chosen and why; a refusal names the shortfall and what would fit.
-- Default (NVFP4 KV, 131072 tokens, drafter, images): planned 10305 of 14591 MiB (global KV 468, rings 398, activations
+- Default (NVFP4 KV, 131072 tokens, drafter, images): planned 10297 of 14591 MiB (global KV 468, rings 390, activations
   2568, snapshots 320, drafter 3089 of which 1 GiB are the five taps at chunk 8192, image encoder 2437, runtime 514, spare
   512). With f16 the global KV takes 1664. Everything that is not a planned buffer (cuBLAS, modules, step graphs of 1..16
   rows with the taps) took 25-126 MiB of the 512 reserved; 512 more stay unplanned (`GROUT_GLIMMER_RESERVE_MB`).
-- `--max-seq-len auto --image` with the drafter: 1048576 tokens, all the model has, at chunk 8192 (13581 of 14591 MiB planned,
-  4715 free after warmup, before the encoder loads). With `--kv-dtype f16`: 606208 tokens, chunk 2048. An automatic
+- `--max-seq-len auto --image` with the drafter: 1048576 tokens, all the model has, at chunk 8192 (13573 MiB planned,
+  4307 of 14104 free after warmup, before the encoder loads). With `--kv-dtype f16`: 606208 tokens, chunk 2048. An automatic
   drafter is dropped last, so memory pressure costs the prefill chunk first.
 - Snapshots: at most 78 MiB each, `GROUT_GLIMMER_SNAPSHOT_MIB` (320) in the plan.
 
@@ -249,8 +263,20 @@ Commit b94977cd. Default KV (NVFP4), plain against drafter, equal texts; then f1
 | source code, explain | 30190 | 91.0 | 179.1 | 1.97 | 90.6 | 8.20 | 8.71 |
 | source code, explain | 97959 | 89.5 | 194.9 | 2.18 | 86.4 | 21.96 | 27.59 |
 
-NVFP4 decodes long contexts a little faster and prefills them slower (every K / V tile is decoded once per query tile):
-300,224 tokens in 183.9 s (1633 tok/s) against 124.8 s (2407 tok/s) with f16; decode there 81 against 74 tok/s. Five
+The NVFP4 first-token times are from before the expanded KV.
+
+Prefill with the expanded KV (ABBA against the build before it, tok/s of one more chunk at that depth):
+
+| chunk, depth | NVFP4 before | NVFP4 now | f16 |
+|---|---|---|---|
+| 2048, 0 | 3505 | 3512 | not comparable (noisy run) |
+| 2048, 32K | 2668 | 3075 | 3013 |
+| 2048, 128K | 1494 | 2281 | 2267 |
+| 8192, 128K | 1738 | 2535 | |
+| 8192, 300,224 tokens from empty | 187 s | 125 s | 125 s |
+
+KL of prefill, 4179 rows, before / now: against bf16 6.65e-2 / 6.72e-2, against w4a16 (f16 KV) 6.98e-3 / 7.49e-3; loss 1.2679 / 1.2676.
+Five
 facts hidden at 6K, 75K, 150K, 225K and 291K tokens were all found with both formats (`examples/glimmer_needle.rs`).
 
 ### Images

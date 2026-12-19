@@ -9,9 +9,8 @@
 #
 # KV format: NVFP4 is the default. It costs +0.006 to +0.009 nats/token on long
 # decodes (measured at 16K-27K tokens) against f16, over the +0.005 its quality
-# gate allowed. KV_DTYPE=f16 avoids that and takes 3.6x the memory per token. It
-# also reads long prompts faster: 98K tokens in 22 s instead of 28, 300K in 125
-# instead of 184 (short ones alike).
+# gate allowed. KV_DTYPE=f16 avoids that and takes 3.6x the memory per token. Both
+# read prompts equally fast (300K tokens in 125 s).
 #
 # Usage: ./run_glimmer.sh [extra grout-server args...]
 #   ./run_glimmer.sh                          # 127.0.0.1:8080, 131072-token context

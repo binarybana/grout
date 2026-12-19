@@ -9,6 +9,12 @@
 //! - `gl_prep`: grid (token blocks, 36 head columns): Q heads → f16 `AttnScratch::q`, K / V heads → the cache;
 //! - `gl_attend`: grid (query blocks, 32 heads): key tiles at absolute multiples of 64, online softmax, gate.
 //!
+//! Prefill chunks (more than [`BLOCK_MAX`] rows) over an NVFP4 global cache with exact own rows (`nvfp4,own`) run the f16
+//! `gl_attend` on both paths: `gl_expand` decodes the layer's committed rows once into [`KvExpand`], `gl_prep` puts the
+//! chunk's exact rows behind them. Plain `nvfp4` (experiments) and `GROUT_GLIMMER_KV_EXPAND=0` decode each tile where it is
+//! used instead, at 0.43x the speed. A context longer than that scratch takes several passes over the keys, with the
+//! softmax state saved in between; its output has the bits of a single pass.
+//!
 //! `AttnPath::Fast` runs blocks of up to 16 rows on the cuda-oxide kernels (`oxide-kernels/src/glimmer_attn.rs`): K / V
 //! streamed once per token and KV head, split over the keys.
 //!
@@ -16,7 +22,7 @@
 //! ascending absolute position, so a row's output does not depend on which other rows share its block. Values of keys
 //! no row of the CTA sees are zeroed before the MMA: their P is 0, but the rows may hold stale NaN / inf.
 
-use super::kv::{GlimmerKv, KvFormat, LayerKind, OwnBlock};
+use super::kv::{GlimmerKv, KV_BLOCKS, KV_TILE, KvFormat, LayerKind, OwnBlock};
 use crate::inkling::simt_gemv;
 use crate::qwen4::{Alloc, D, dptr, hint_free, nbytes};
 use anyhow::{Result, anyhow, ensure};
@@ -141,13 +147,117 @@ impl AttnScratch {
     }
 }
 
+/// Scratch of the prefill attention over an NVFP4 cache with exact own rows: one layer's K / V in f16, as a window
+/// `[4, rows, 128]` of consecutive positions, and the softmax state between passes. Nothing in it outlives one
+/// [`attention`] call, so it may lie in memory that is only dead during those ([`KvExpand::over`]).
+pub struct KvExpand {
+    x: Tensor<f16>,
+    /// Running sums `[R, 4096]` and (max, weight sum) `[R, 2 * 32]`: two copies, a pass reads one and writes the other
+    /// (a cuTile kernel that loads and stores one tensor has lost state before).
+    acc: [Tensor<f32>; 2],
+    ml: [Tensor<f32>; 2],
+    rows: usize,
+    /// Rows a pass may use, `<= rows`.
+    limit: usize,
+    t_max: usize,
+    _owned: Option<(D<f16>, D<f32>)>,
+}
+
+impl KvExpand {
+    /// Bytes of one expanded position.
+    pub const ROW_BYTES: usize = KV_BLOCKS * KvFormat::F16.row_bytes();
+    /// Bytes of softmax state per query row.
+    pub const STATE_ROW_BYTES: usize = 2 * nbytes::<f32>(Q_DIM + 2 * NUM_HEADS);
+
+    /// Positions a buffer of `bytes` holds.
+    pub const fn rows_in(bytes: usize) -> usize {
+        bytes / Self::ROW_BYTES / KV_TILE * KV_TILE
+    }
+
+    /// Over borrowed memory, `(device address, bytes)`: as many positions as `x` holds, and the state of `t_max` rows.
+    ///
+    /// # Safety
+    /// Both regions must outlive the result and hold nothing live whenever [`attention`] runs.
+    pub unsafe fn over(stream: &Arc<Stream>, x: (u64, usize), state: (u64, usize), t_max: usize) -> Result<Self> {
+        let r = t_max.next_multiple_of(ROW_PAD);
+        // i32 element offsets.
+        let rows = Self::rows_in(x.1).min(1 << 21);
+        ensure!(rows >= r + KV_TILE, "expanded KV: {rows} rows for blocks of {t_max}");
+        ensure!(state.1 >= r * Self::STATE_ROW_BYTES, "expanded KV: {} bytes of state for blocks of {t_max}", state.1);
+        let c = stream.context();
+        let acc = |i: usize| state.0 + (i * nbytes::<f32>(r * Q_DIM)) as u64;
+        let ml = |i: usize| acc(2) + (i * nbytes::<f32>(r * 2 * NUM_HEADS)) as u64;
+        let f = |p: u64, w: usize| unsafe { Tensor::borrow_raw_parts(p, c.clone(), vec![r as i32, w as i32], vec![w as i32, 1]) };
+        Ok(Self {
+            x: unsafe {
+                Tensor::borrow_raw_parts(
+                    x.0,
+                    c.clone(),
+                    vec![KV_BLOCKS as i32, rows as i32, HEAD_DIM as i32],
+                    vec![(rows * HEAD_DIM) as i32, HEAD_DIM as i32, 1],
+                )
+            },
+            acc: [f(acc(0), Q_DIM), f(acc(1), Q_DIM)],
+            ml: [f(ml(0), 2 * NUM_HEADS), f(ml(1), 2 * NUM_HEADS)],
+            rows,
+            limit: rows,
+            t_max,
+            _owned: None,
+        })
+    }
+
+    /// In its own memory, for callers without an engine.
+    pub fn new(stream: &Arc<Stream>, rows: usize, t_max: usize) -> Result<Self> {
+        let r = t_max.next_multiple_of(ROW_PAD);
+        let rows = rows.next_multiple_of(KV_TILE).max(r + KV_TILE);
+        let mut a = Alloc::new(stream);
+        let x = a.zeros::<f16>(&[KV_BLOCKS * rows * HEAD_DIM])?;
+        let st = a.zeros::<f32>(&[r * Self::STATE_ROW_BYTES / 4])?;
+        // SAFETY: owned below, never handed out for anything else.
+        let mut s = unsafe { Self::over(stream, (dptr(&x), rows * Self::ROW_BYTES), (dptr(&st), r * Self::STATE_ROW_BYTES), t_max) }?;
+        s._owned = Some((x, st));
+        Ok(s)
+    }
+
+    /// Positions one pass can hold.
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Makes every pass use at most `rows` positions, to reach the segmented variant with a short context (warmup,
+    /// tests); `None`: all there are.
+    pub fn set_limit(&mut self, rows: Option<usize>) -> Result<()> {
+        let n = rows.unwrap_or(self.rows);
+        ensure!(n <= self.rows && n % KV_TILE == 0 && n >= KV_TILE, "expanded KV: passes of {n} rows, {} allocated", self.rows);
+        self.limit = n;
+        Ok(())
+    }
+
+    /// The expanded positions (tests).
+    pub fn tensor(&self) -> &Tensor<f16> {
+        &self.x
+    }
+}
+
+/// Key positions of each pass of a block `[pos0, pos0 + t)`, at most `limit` (a multiple of [`KV_TILE`]) rows each:
+/// consecutive, starting at multiples of [`KV_TILE`], as few as possible, the whole block in the last one. The last
+/// range ends with the block.
+fn passes(pos0: usize, t: usize, limit: usize) -> Result<Vec<std::ops::Range<usize>>> {
+    let end = pos0 + t;
+    let last = end.saturating_sub(limit).next_multiple_of(KV_TILE);
+    ensure!(last <= pos0, "expanded KV: a block of {t} rows at {pos0} in passes of {limit}");
+    let mut v: Vec<_> = (0..last).step_by(limit).map(|a| a..(a + limit).min(last)).collect();
+    v.push(last..end);
+    Ok(v)
+}
+
 fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
     move |e| anyhow!("kernel `{name}` failed: {e:?}")
 }
 
 /// Attention of the open block's `t` rows in `layer`: `proj` (fused q|k|v|gate, f32 `[R, 8704]`) → `out` (f16
 /// `[R, 4096]`, gated, the input of `o_proj`), `R >= t` a multiple of 64. Writes the block's K / V into the layer's
-/// staged rows. `sp` holds the block's `pos0` (word 0) and `t` (word 1).
+/// staged rows. `sp` holds the block's `pos0` (word 0) and `t` (word 1). `x` is needed where [`KvConfig::expands`].
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     ctx: &ExecutionContext,
@@ -157,6 +267,7 @@ pub fn attention(
     layer: usize,
     proj: &Tensor<f32>,
     sc: &AttnScratch,
+    x: Option<&KvExpand>,
     out: &Tensor<f16>,
     path: AttnPath,
 ) -> Result<()> {
@@ -166,30 +277,155 @@ pub fn attention(
     let rows = |s: &[i32], w: usize| s.len() == 2 && s[1] as usize == w && s[0] as usize >= t && s[0] as usize % ROW_PAD == 0;
     ensure!(rows(proj.shape(), QKVG_ROWS) && rows(out.shape(), Q_DIM), "attention: proj {:?}, out {:?}", proj.shape(), out.shape());
     ensure!(layer < kv.layers.len(), "attention: layer {layer}");
-    prep(ctx, sp, t, kv, layer, proj, sc)?;
+    if expanded(kv, layer, t) {
+        return attend_expanded(ctx, sp, t, kv, layer, proj, sc, need(x)?, out);
+    }
+    prep(ctx, sp, t, kv, layer, proj, sc, x)?;
     if path == AttnPath::Fast && t <= BLOCK_MAX && crate::inkling::simt::ptx().is_some() {
         return attend_block(ctx, sp, t, kv, layer, proj, sc, out);
     }
-    attend(ctx, sp, t, kv, layer, proj, sc, out)
+    attend(ctx, sp, t, kv, layer, proj, sc, out, None)
 }
 
-/// Generics shared by the kernels: local, KV format code, exact own block. Only prefill chunks get exact own keys:
+fn need(x: Option<&KvExpand>) -> Result<&KvExpand> {
+    x.ok_or_else(|| anyhow!("attention over an NVFP4 cache with exact own rows needs the expansion scratch"))
+}
+
+/// Whether this block reads the layer's cache through [`KvExpand`].
+fn expanded(kv: &GlimmerKv, layer: usize, t: usize) -> bool {
+    kv.config().expands() && kv.layers[layer].kind == LayerKind::Global && t > BLOCK_MAX
+}
+
+/// Prefill attention over an NVFP4 cache, read as f16 (module doc). Per pass: the committed rows, then (last pass) the
+/// block's exact ones, which overwrite the stale end of the tile that holds `pos0`, then the attention.
+#[allow(clippy::too_many_arguments)]
+fn attend_expanded(
+    ctx: &ExecutionContext,
+    sp: &Tensor<i32>,
+    t: usize,
+    kv: &GlimmerKv,
+    layer: usize,
+    proj: &Tensor<f32>,
+    sc: &AttnScratch,
+    x: &KvExpand,
+    out: &Tensor<f16>,
+) -> Result<()> {
+    let (pos0, _) = kv.block().ok_or_else(|| anyhow!("attention outside a KV block"))?;
+    ensure!(t <= x.t_max, "attention: {t} rows, expansion scratch for {}", x.t_max);
+    let ps = passes(pos0, t, x.limit)?;
+    let (n, last) = (ps.len(), ps[ps.len() - 1].start);
+    if n > 1 {
+        // The queries alone: the block's K / V rows would be overwritten by the passes before the last.
+        prep_cols(ctx, sp, t, kv, layer, proj, sc, Some((x, last)), 0..NUM_HEADS)?;
+    }
+    for (i, p) in ps.iter().enumerate() {
+        expand(ctx, kv, layer, x, p.start, p.end.min(pos0))?;
+        if i + 1 == n {
+            let first = if n > 1 { NUM_HEADS } else { 0 };
+            prep_cols(ctx, sp, t, kv, layer, proj, sc, Some((x, last)), first..PREP_COLS)?;
+        }
+        let pass = Pass { x, seg: (n > 1).then_some((i, p.clone())) };
+        attend(ctx, sp, t, kv, layer, proj, sc, out, Some(pass))?;
+    }
+    Ok(())
+}
+
+/// Decodes committed rows `[from, to)` of a global NVFP4 layer to the start of `x` (public for tests and the benchmark).
+/// `from` is a multiple of [`KV_TILE`]; whole tiles are written, so up to 63 rows past `to` hold junk.
+pub fn expand(ctx: &ExecutionContext, kv: &GlimmerKv, layer: usize, x: &KvExpand, from: usize, to: usize) -> Result<()> {
+    let l = &kv.layers[layer];
+    if to <= from {
+        return Ok(());
+    }
+    ensure!(l.format == KvFormat::Nvfp4 && from % KV_TILE == 0 && to <= l.rows && to - from <= x.rows, "expand: rows {from}..{to} of {}", l.rows);
+    unsafe {
+        gl_expand(&x.x, &*l.kv4, &*l.kv4s, hint_free(from / KV_TILE))
+            .generics(vec![KV_TILE.to_string()])
+            .grid((KV_BLOCKS as u32, (to - from).div_ceil(KV_TILE) as u32, 1))
+            .execute(ctx)
+    }
+    .map_err(kerr("gl_expand"))?;
+    Ok(())
+}
+
+/// One pass of [`attend_expanded`].
+struct Pass<'a> {
+    x: &'a KvExpand,
+    /// Pass number and key positions, if there are several.
+    seg: Option<(usize, std::ops::Range<usize>)>,
+}
+
+/// Generics shared by the kernels: local, KV format code, exact own block (1: in `GlimmerKv::own`, 2: in [`KvExpand`]).
+/// Only prefill chunks get exact own keys:
 /// blocks of up to [`BLOCK_MAX`] rows read their own keys quantized, or a verified row would not equal a decoded one.
 fn variant(kv: &GlimmerKv, layer: usize, t: usize) -> (i32, i32, i32) {
     let l = &kv.layers[layer];
     let nv = l.format == KvFormat::Nvfp4;
-    ((l.kind == LayerKind::Local) as i32, nv as i32, (nv && t > BLOCK_MAX && kv.config().own == OwnBlock::Exact) as i32)
+    let own = match nv && t > BLOCK_MAX && kv.config().own == OwnBlock::Exact {
+        true if kv.config().expands() => 2,
+        own => own as i32,
+    };
+    ((l.kind == LayerKind::Local) as i32, nv as i32, own)
 }
 
+/// Head columns of `gl_prep`: Q, K, V.
+const PREP_COLS: usize = NUM_HEADS + 2 * NUM_KV_HEADS;
+
 /// Norm, RoPE and the cache write: the first half of [`attention`] (public for the benchmark).
-pub fn prep(ctx: &ExecutionContext, sp: &Tensor<i32>, t: usize, kv: &GlimmerKv, layer: usize, proj: &Tensor<f32>, sc: &AttnScratch) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+pub fn prep(
+    ctx: &ExecutionContext,
+    sp: &Tensor<i32>,
+    t: usize,
+    kv: &GlimmerKv,
+    layer: usize,
+    proj: &Tensor<f32>,
+    sc: &AttnScratch,
+    x: Option<&KvExpand>,
+) -> Result<()> {
+    let x = if expanded(kv, layer, t) {
+        let (x, pos0) = (need(x)?, kv.block().map_or(0, |b| b.0));
+        Some((x, passes(pos0, t, x.limit)?.pop().map_or(0, |p| p.start)))
+    } else {
+        None
+    };
+    prep_cols(ctx, sp, t, kv, layer, proj, sc, x, 0..PREP_COLS)
+}
+
+/// [`prep`] for head columns `cols`; `x`: where the exact K / V rows go, and the position of its row 0.
+#[allow(clippy::too_many_arguments)]
+fn prep_cols(
+    ctx: &ExecutionContext,
+    sp: &Tensor<i32>,
+    t: usize,
+    kv: &GlimmerKv,
+    layer: usize,
+    proj: &Tensor<f32>,
+    sc: &AttnScratch,
+    x: Option<(&KvExpand, usize)>,
+    cols: std::ops::Range<usize>,
+) -> Result<()> {
     let l = &kv.layers[layer];
     let (local, nv, own) = variant(kv, layer, t);
+    let (f16_kv, x_rows, x_pos) = x.map_or((&*l.kv, 0, 0), |(x, p)| (&x.x, x.rows, p));
     unsafe {
-        gl_prep(&*sc.q, &*l.kv, &*l.kv4, &*l.kv4s, &*kv.own, proj, &*sc.inv_freq, sp, hint_free(l.rows), 0i32)
-            .generics(vec![PREP_BT.to_string(), local.to_string(), nv.to_string(), own.to_string()])
-            .grid((t.div_ceil(PREP_BT) as u32, (NUM_HEADS + 2 * NUM_KV_HEADS) as u32, 1))
-            .execute(ctx)
+        gl_prep(
+            &*sc.q,
+            f16_kv,
+            &*l.kv4,
+            &*l.kv4s,
+            &*kv.own,
+            proj,
+            &*sc.inv_freq,
+            sp,
+            hint_free(l.rows),
+            hint_free(x_rows),
+            hint_free(x_pos),
+            hint_free(cols.start),
+        )
+        .generics(vec![PREP_BT.to_string(), local.to_string(), nv.to_string(), own.to_string()])
+        .grid((t.div_ceil(PREP_BT) as u32, cols.len() as u32, 1))
+        .execute(ctx)
     }
     .map_err(kerr("gl_prep"))?;
     Ok(())
@@ -268,9 +504,11 @@ fn attend(
     proj: &Tensor<f32>,
     sc: &AttnScratch,
     out: &Tensor<f16>,
+    pass: Option<Pass>,
 ) -> Result<()> {
     let l = &kv.layers[layer];
-    let (local, nv, own) = variant(kv, layer, t);
+    // An expanded cache is an f16 one.
+    let (local, nv, own) = if pass.is_some() { (0, 0, 0) } else { variant(kv, layer, t) };
     let TileCfg { bq, hq, bn, occ, lat } = if t <= BLOCK_MAX { SMALL } else { prefill_cfg() };
     // The gate columns of `proj` as `[R, 4096]`.
     // SAFETY: a strided view inside `proj`, which outlives it.
@@ -282,21 +520,34 @@ fn attend(
             vec![QKVG_ROWS as i32, 1],
         )
     };
+    let f16_kv = pass.as_ref().map_or(&*l.kv, |p| &p.x.x);
+    let seg = pass.as_ref().and_then(|p| p.seg.as_ref().map(|s| (p.x, s)));
+    // `gate` stands in for the unused state tensors of a single pass.
+    let (a0, ml0, a1, ml1, keys) = match seg {
+        Some((x, (i, p))) => (&x.acc[i % 2], &x.ml[i % 2], &x.acc[(i + 1) % 2], &x.ml[(i + 1) % 2], p.clone()),
+        None => (&gate, &gate, &gate, &gate, 0..0),
+    };
     unsafe {
         gl_attend(
             out,
             &*sc.q,
-            &*l.kv,
+            f16_kv,
             &*l.kv4,
             &*l.kv4s,
             &*kv.own,
             &gate,
             sp,
+            a0,
+            ml0,
+            a1,
+            ml1,
             hint_free(l.rows),
             hint_free(kv.config().window),
             softmax_scale(),
+            hint_free(keys.start),
+            hint_free(keys.end),
         )
-        .generics([bq, hq, hq * HEAD_DIM, bq * hq, bn, local as usize, nv as usize, own as usize, lat].iter().map(|x| x.to_string()).collect())
+        .generics([bq, hq, hq * HEAD_DIM, bq * hq, bn, local as usize, nv as usize, own as usize, lat, seg.is_some() as usize].iter().map(|x| x.to_string()).collect())
         .compile_options(if occ > 0 { CompileOptions::default().occupancy(occ) } else { CompileOptions::default() })
         .grid((t.div_ceil(bq) as u32, (NUM_HEADS / hq) as u32, 1))
         .execute(ctx)
@@ -305,7 +556,7 @@ fn attend(
     Ok(())
 }
 
-pub use glimmer_attn_kernels::{gl_attend, gl_prep};
+pub use glimmer_attn_kernels::{gl_attend, gl_expand, gl_prep};
 
 #[cutile::module]
 pub mod glimmer_attn_kernels {
@@ -468,7 +719,8 @@ pub mod glimmer_attn_kernels {
     }
 
     /// Q / K / V heads of `BT` tokens (module doc of `attn.rs`). Grid: (⌈t / BT⌉, 36): columns 0..32 Q heads,
-    /// 32..34 K, 34..36 V. `zero` = 0 keeps the grid's y extent untied from `q_out`'s 32 column tiles.
+    /// 32..34 K, 34..36 V, from `col0` on (which also keeps the grid's y extent untied from `q_out`'s 32 column tiles).
+    /// `OWN == 2`: the exact rows go to `kv`, `x_rows` rows per block, whose row 0 is position `x_pos`.
     #[cutile::entry(print_ir = false)]
     unsafe fn gl_prep<const BT: i32, const LOCAL: i32, const NV: i32, const OWN: i32>(
         q_out: &Tensor<f16, { [-1, -1] }>,
@@ -480,7 +732,9 @@ pub mod glimmer_attn_kernels {
         inv_freq: &Tensor<f32, { [-1] }>,
         step: &Tensor<i32, { [-1] }>,
         cache_rows: f32,
-        zero: i32,
+        x_rows: f32,
+        x_pos: f32,
+        col0: f32,
     ) {
         let gtok: Token = unsafe { gdc_wait_tko(None) };
         unsafe { q_out.set_token(gtok); own.set_token(gtok); proj.set_token(gtok); step.set_token(gtok); }
@@ -490,7 +744,8 @@ pub mod glimmer_attn_kernels {
         let cache_rows: i32 = convert_scalar(cache_rows);
         let pid: (i32, i32, i32) = get_tile_block_id();
         let tb: i32 = pid.0;
-        let j: i32 = pid.1 + zero;
+        let col0: i32 = convert_scalar(col0);
+        let j: i32 = pid.1 + col0;
         let r: Tile<i32, { [BT] }> = iota(const_shape![BT]);
         let r: Tile<i32, { [BT] }> = r + broadcast_scalar(tb * BT, const_shape![BT]);
         let p: Tile<i32, { [BT] }> = r + broadcast_scalar(pos0, const_shape![BT]);
@@ -521,8 +776,34 @@ pub mod glimmer_attn_kernels {
                     let mut op = unsafe { own.partition_full_mut(const_shape![1, BT, 128]) };
                     op.store(x16.reshape(const_shape![1, BT, 128]), [blk, tb, 0i32]);
                 }
+                if OWN == 2i32 {
+                    let x_rows: i32 = convert_scalar(x_rows);
+                    let x_pos: i32 = convert_scalar(x_pos);
+                    let xr: Tile<i32, { [BT] }> = p + broadcast_scalar(blk * x_rows - x_pos, const_shape![BT]);
+                    scatter_rows::<f16, BT, 128>(kv.as_ptr(), x16, xr, live, gtok);
+                }
             }
         }
+    }
+
+    /// Row tiles `tile0..` of an NVFP4 cache, decoded to f16 (the values `load_tile` gives). Grid: (4 blocks, tiles).
+    #[cutile::entry(print_ir = false)]
+    unsafe fn gl_expand<const BT: i32>(
+        out: &Tensor<f16, { [-1, -1, -1] }>,
+        kv4: &Tensor<u8, { [-1, -1, -1] }>,
+        kv4s: &Tensor<u8, { [-1, -1, -1] }>,
+        tile0: f32,
+    ) {
+        // `out` may alias buffers earlier kernels used.
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(gtok); kv4.set_token(gtok); kv4s.set_token(gtok); }
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let tile0: i32 = convert_scalar(tile0);
+        let c: Tile<u8, { [1, BT, 64] }> = kv4.partition(const_shape![1, BT, 64]).load([pid.0, pid.1 + tile0, 0i32]);
+        let s: Tile<u8, { [1, BT, 8] }> = kv4s.partition(const_shape![1, BT, 8]).load([pid.0, pid.1 + tile0, 0i32]);
+        let x: Tile<f16, { [BT, 128] }> = nvfp4_decode::<BT>(c.reshape(const_shape![BT, 64]), s.reshape(const_shape![BT, 8]));
+        let mut op = unsafe { out.partition_full_mut(const_shape![1, BT, 128]) };
+        op.store(x.reshape(const_shape![1, BT, 128]), [pid.0, pid.1, 0i32]);
     }
 
     /// K or V tile: `BN` rows of block `blk` at row tile `jt` of the cache.
@@ -552,6 +833,13 @@ pub mod glimmer_attn_kernels {
     /// Attention of `BM = BQ * HQ` query rows (`BQ` tokens x `HQ` heads of one KV head, token-major) over committed +
     /// staged keys, times sigmoid(gate). Grid: (⌈t / BQ⌉, 32 / HQ). `HQD = 128 HQ`; `gate` is `[R, 4096]`; `scale` the
     /// softmax scale (natural-log units).
+    ///
+    /// `SEG == 1`: one of several passes, over key positions `[seg0, seg1)` (clipped to what each row sees), `kv` row 0 =
+    /// `seg0`, a multiple of `BN`. The state comes from `acc_in` / `ml_in` unless `seg0` is 0, and goes to `acc_out` /
+    /// `ml_out` unless this pass ends the block; `out` is right after that one only. A separate variant because it is slower:
+    /// 155 against 192 TFLOP/s. Any load or store of `acc` makes tileiras give the CTA 4 warps instead of 8 (`m` and `l` cost
+    /// nothing). No help: pointer loads and stores, half-width or transposed tiles, adding the state after the loop, a
+    /// normalized `acc`, other occupancies and latencies; asking for 8 warps: 88 TFLOP/s.
     #[cutile::entry(print_ir = false)]
     unsafe fn gl_attend<
         const BQ: i32,
@@ -563,6 +851,7 @@ pub mod glimmer_attn_kernels {
         const NV: i32,
         const OWN: i32,
         const LAT: i32,
+        const SEG: i32,
     >(
         out: &Tensor<f16, { [-1, -1] }>,
         q: &Tensor<f16, { [-1, -1] }>,
@@ -572,12 +861,19 @@ pub mod glimmer_attn_kernels {
         own: &Tensor<f16, { [-1, -1, -1] }>,
         gate: &Tensor<f32, { [-1, -1] }>,
         step: &Tensor<i32, { [-1] }>,
+        acc_in: &Tensor<f32, { [-1, -1] }>,
+        ml_in: &Tensor<f32, { [-1, -1] }>,
+        acc_out: &Tensor<f32, { [-1, -1] }>,
+        ml_out: &Tensor<f32, { [-1, -1] }>,
         cache_rows: f32,
         window: f32,
         scale: f32,
+        seg0: f32,
+        seg1: f32,
     ) {
         let gtok: Token = unsafe { gdc_wait_tko(None) };
         unsafe { out.set_token(gtok); q.set_token(gtok); kv.set_token(gtok); kv4.set_token(gtok); kv4s.set_token(gtok); own.set_token(gtok); gate.set_token(gtok); step.set_token(gtok); }
+        unsafe { acc_in.set_token(gtok); ml_in.set_token(gtok); acc_out.set_token(gtok); ml_out.set_token(gtok); }
         let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pos0: i32 = sp_get(step, 0i32);
         let t_len: i32 = sp_get(step, 1i32);
@@ -588,8 +884,15 @@ pub mod glimmer_attn_kernels {
         let qb: i32 = pid.0;
         let hb: i32 = pid.1;
         let kvh: i32 = hb * HQ / 16i32;
-        let p_first: i32 = pos0 + qb * BQ;
-        let p_last: i32 = pos0 + imin(qb * BQ + BQ, t_len) - 1i32;
+        let mut p_first: i32 = pos0 + qb * BQ;
+        let mut p_last: i32 = pos0 + imin(qb * BQ + BQ, t_len) - 1i32;
+        let seg0: i32 = convert_scalar(seg0);
+        let seg1: i32 = convert_scalar(seg1);
+        if SEG == 1i32 {
+            // From here on positions count from `seg0`, so that the loop is the one of a single pass.
+            p_last = imin(p_last, seg1 - 1i32) - seg0;
+            p_first = p_first - seg0;
+        }
         // Keys any row of this CTA sees: [k_first, p_last].
         let mut k_first: i32 = 0i32;
         if LOCAL == 1i32 {
@@ -616,6 +919,16 @@ pub mod glimmer_attn_kernels {
         let mut m: Tile<f32, { [BM, 1] }> = constant(-1.0e30f32, const_shape![BM, 1]);
         let mut l: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]);
         let mut acc: Tile<f32, { [BM, 128] }> = constant(0.0f32, const_shape![BM, 128]);
+        if SEG == 1i32 {
+            if seg0 > 0i32 {
+                let a2: Tile<f32, { [BQ, HQD] }> = acc_in.partition(const_shape![BQ, HQD]).load([qb, hb]);
+                let m2: Tile<f32, { [BQ, HQ] }> = ml_in.partition(const_shape![BQ, HQ]).load([qb, hb]);
+                let l2: Tile<f32, { [BQ, HQ] }> = ml_in.partition(const_shape![BQ, HQ]).load([qb, hb + 32i32 / HQ]);
+                acc = a2.reshape(const_shape![BM, 128]);
+                m = m2.reshape(const_shape![BM, 1]);
+                l = l2.reshape(const_shape![BM, 1]);
+            }
+        }
 
         for it in 0i32..(n_cache + n_own) {
             let mut base: i32 = (j0 + it) * BN;
@@ -706,6 +1019,15 @@ pub mod glimmer_attn_kernels {
             }
             m = m_new;
         }
+        if SEG == 1i32 {
+            if seg1 < pos0 + t_len {
+                let mut ap = unsafe { acc_out.partition_full_mut(const_shape![BQ, HQD]) };
+                ap.store(acc.reshape(const_shape![BQ, HQD]), [qb, hb]);
+                let mut mp = unsafe { ml_out.partition_full_mut(const_shape![BQ, HQ]) };
+                mp.store(m.reshape(const_shape![BQ, HQ]), [qb, hb]);
+                mp.store(l.reshape(const_shape![BQ, HQ]), [qb, hb + 32i32 / HQ]);
+            }
+        }
 
         // Rows >= t saw no key or stale ones: junk, as documented.
         let zero_l: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]);
@@ -763,6 +1085,28 @@ mod tests {
         Ok(t0.elapsed().as_secs_f64())
     }
 
+    /// The passes tile `[0, pos0 + t)` in order, at most `limit` rows each, as few as possible, the block in the last.
+    #[test]
+    fn passes_cover_the_keys() {
+        for limit in [128usize, 192, 2112, 4096] {
+            for t in [17usize, 64, 65, 100, 2047, 2048] {
+                for pos0 in [0usize, 1, 63, 64, 65, 127, 128, 129, 2000, 4095, 4096, 4097, 8191, 50_000, 50_001] {
+                    if t + KV_TILE > limit {
+                        continue;
+                    }
+                    let v = passes(pos0, t, limit).unwrap();
+                    assert!(v[0].start == 0 && v[v.len() - 1].end == pos0 + t);
+                    assert!(v.windows(2).all(|w| w[0].end == w[1].start));
+                    assert!(v.iter().all(|p| p.start % KV_TILE == 0 && !p.is_empty() && p.len() <= limit));
+                    assert!(v[v.len() - 1].start <= pos0);
+                    assert_eq!(v.len(), (pos0 + t).div_ceil(limit), "{pos0} + {t} in {limit}");
+                }
+            }
+        }
+        assert!(passes(1, 128, 128).is_err(), "the block has to fit behind an unaligned start");
+        assert_eq!(passes(0, 128, 128).unwrap(), vec![0..128]);
+    }
+
     /// Every specialization the engine can launch gets through the JIT compiler.
     #[test]
     fn kernels_compile() -> Result<()> {
@@ -774,15 +1118,22 @@ mod tests {
         let mut att = vec![("out", vec![r, 4096], 2), ("q", vec![r, 4096], 2)];
         att.extend(cache);
         att.extend([("gate", vec![r, 4096], 4), ("step", vec![8], 4)]);
+        att.extend([("acc_in", vec![r, 4096], 4), ("ml_in", vec![r, 64], 4), ("acc_out", vec![r, 4096], 4), ("ml_out", vec![r, 64], 4)]);
+        let exp = [("out", vec![4, 4096, 128], 2), ("kv4", vec![4, 4096, 64], 1), ("kv4s", vec![4, 4096, 8], 1)];
         let mut failed = vec![];
-        for (local, nv, own) in [(1, 0, 0), (0, 0, 0), (0, 1, 0), (0, 1, 1)] {
+        match compile("gl_expand", &[KV_TILE], &exp, 0) {
+            Ok(s) => println!("gl_expand: {s:.1} s"),
+            Err(e) => failed.push(format!("{e:#}")),
+        }
+        for (local, nv, own, seg) in [(1, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 1), (0, 1, 0, 0), (0, 1, 1, 0), (0, 1, 2, 0)] {
             match compile("gl_prep", &[16, local, nv, own], &prep, 0) {
                 Ok(s) => println!("gl_prep {local}{nv}{own}: {s:.1} s"),
                 Err(e) => failed.push(format!("{e:#}")),
             }
-            for TileCfg { bq, hq, bn, occ, lat } in [SMALL, prefill_cfg()] {
-                match compile("gl_attend", &[bq, hq, hq * HEAD_DIM, bq * hq, bn, local, nv, own, lat], &att, occ) {
-                    Ok(s) => println!("gl_attend {bq}x{hq} {bn} {local}{nv}{own}: {s:.1} s"),
+            // Own rows in the expansion are read by the f16 variants.
+            for TileCfg { bq, hq, bn, occ, lat } in [SMALL, prefill_cfg()].into_iter().filter(|_| own < 2) {
+                match compile("gl_attend", &[bq, hq, hq * HEAD_DIM, bq * hq, bn, local, nv, own, lat, seg], &att, occ) {
+                    Ok(s) => println!("gl_attend {bq}x{hq} {bn} {local}{nv}{own}{seg}: {s:.1} s"),
                     Err(e) => failed.push(format!("{e:#}")),
                 }
             }

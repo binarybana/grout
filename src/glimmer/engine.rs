@@ -15,7 +15,7 @@
 //! Activations live in one arena of `chunk` rows (rounded up to 64); kernels get fixed-capacity views, so their JIT
 //! variants do not depend on the block length. The residual stream ping-pongs between two buffers.
 
-use super::attn::{self, AttnPath, AttnScratch};
+use super::attn::{self, AttnPath, AttnScratch, KvExpand};
 use super::config::*;
 use super::kernels::{self as k, ROWS_PAD};
 use super::kv::{GlimmerKv, KvConfig};
@@ -213,11 +213,14 @@ struct Arena {
     resid: [Tensor<f32>; 2],
     /// Norm output: the next projection's input (the final norm's after the last layer).
     x: Tensor<f16>,
+    /// The memory of `proj`, `y` and `stage` in this order. Behind the attention's `cap * QKVG_ROWS` f32 it holds the
+    /// expanded KV during a prefill block's attention, see [`Arena::kv_expand`].
+    slab: Tensor<f32>,
     /// Fused projection outputs, `cap * 2 * INTER` f32.
     proj: Tensor<f32>,
     /// Gated attention output (o input).
     attn: Tensor<f16>,
-    /// SwiGLU output (down input).
+    /// SwiGLU output (down input); the softmax state of the expanded attention during that.
     swiglu: Tensor<f16>,
     /// o / down output.
     y: Tensor<f32>,
@@ -235,20 +238,31 @@ impl Arena {
         let cap = chunk.next_multiple_of(ROWS_PAD);
         let q = if w4a4 { cap } else { 1 };
         let s = stream;
+        let (proj_len, y_len) = (cap * 2 * INTER * 4, cap * HIDDEN * 4);
+        let slab: Tensor<f32> = alloc(s, &[(proj_len + y_len) / 4 + STAGE_ELEMS / 2])?;
+        // SAFETY: views of the slab, which the arena owns.
+        let (proj, y, stage) = unsafe {
+            (
+                view(&slab, 0, &[cap, 2 * INTER], &[2 * INTER, 1]),
+                view(&slab, proj_len, &[cap, HIDDEN], &[HIDDEN, 1]),
+                view(&slab, proj_len + y_len, &[STAGE_ELEMS], &[1]),
+            )
+        };
         let a = Self {
             cap,
+            slab,
             ids: alloc(s, &[cap])?,
             resid: [alloc(s, &[cap, HIDDEN])?, alloc(s, &[cap, HIDDEN])?],
             x: alloc(s, &[cap, HIDDEN])?,
-            proj: alloc(s, &[cap, 2 * INTER])?,
+            proj,
             attn: alloc(s, &[cap, Q_WIDTH])?,
             swiglu: alloc(s, &[cap, INTER])?,
-            y: alloc(s, &[cap, HIDDEN])?,
+            y,
             ones: alloc(s, &[cap])?,
             rs: alloc(s, &[cap])?,
             qc: alloc(s, &[q * INTER / 2])?,
             qs: alloc(s, &[q * INTER / 16])?,
-            stage: alloc(s, &[STAGE_ELEMS])?,
+            stage,
             logits: [alloc(s, &[LOGIT_ROWS, VOCAB])?, alloc(s, &[LOGIT_ROWS, VOCAB])?],
         };
         // Padding rows are computed like live ones: start them finite.
@@ -268,6 +282,21 @@ impl Arena {
         unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&a.ones), one.as_ptr(), cap, s) }.map_err(|e| anyhow!("H2D: {e:?}"))?;
         s.synchronize().map_err(|e| anyhow!("sync: {e:?}"))?;
         Ok(a)
+    }
+
+    /// The scratch of the prefill attention over NVFP4 KV, in memory that is dead while it runs: the slab behind the
+    /// q|k|v|gate columns, i.e. the previous layer's gate|up (read last by its SwiGLU), `y` (by its residual add) and the
+    /// staged weights, and for the softmax state `swiglu` (read last by its down projection). All are written again
+    /// after this layer's attention, before anything reads them. What stays behind in padding rows is junk like theirs (no
+    /// row reads another). Step blocks, taps, the norms' outputs and logits are elsewhere or come later.
+    ///
+    /// Room for 148 positions per arena row and 113,152 more: 416K at chunk 2048, 720K at 4096, more than the model has at
+    /// 8192. Longer contexts take several passes.
+    fn kv_expand(&self, stream: &Arc<Stream>) -> Result<KvExpand> {
+        let off = self.cap * QKVG_ROWS * 4;
+        let len = self.slab.shape()[0] as usize * 4 - off;
+        // SAFETY: the arena is never reallocated and is dropped with the engine; see above for what is live.
+        unsafe { KvExpand::over(stream, (dptr(&self.slab) + off as u64, len), (dptr(&self.swiglu), self.cap * INTER * 2), self.cap) }
     }
 
     fn bytes(chunk: usize, w4a4: bool) -> usize {
@@ -300,6 +329,8 @@ pub struct Engine {
     step: StepBuf,
     attn: AttnScratch,
     a: Arena,
+    /// Views into `a`, for NVFP4 global KV ([`KvConfig::expands`]).
+    expand: Option<KvExpand>,
     /// Most rows per block.
     chunk: usize,
     max_seq: usize,
@@ -376,6 +407,7 @@ impl Engine {
         let step = StepBuf::new(&stream)?;
         let attn = AttnScratch::new(&stream, chunk)?;
         let a = Arena::new(&stream, chunk, w4a4)?;
+        let expand = if kv.config().expands() { Some(a.kv_expand(&stream)?) } else { None };
         memlog::mark("engine ready");
         if memlog::enabled() {
             let m = |b: usize| b as f64 / (1 << 20) as f64;
@@ -387,7 +419,7 @@ impl Engine {
                 m(AttnScratch::bytes(chunk))
             );
         }
-        Ok(Self { weights, policy: opts.policy, stream, kv, step, attn, a, chunk, max_seq: opts.max_seq, last_t: 0, taps: Vec::new(), tapped: Vec::new(),
+        Ok(Self { weights, policy: opts.policy, stream, kv, step, attn, a, expand, chunk, max_seq: opts.max_seq, last_t: 0, taps: Vec::new(), tapped: Vec::new(),
             graphs: (!std::env::var("GROUT_GLIMMER_GRAPH").is_ok_and(|v| v == "0")).then(Default::default),
             step_logits: Cell::new(false),
             check_finite: std::env::var("GROUT_GLIMMER_CHECK_FINITE").is_ok_and(|v| v == "1"),
@@ -421,6 +453,17 @@ impl Engine {
 
     pub fn kv(&self) -> &GlimmerKv {
         &self.kv
+    }
+
+    /// Contexts of more than this many tokens are prefilled with several attention passes (NVFP4 KV). `None`: never.
+    pub fn one_pass_rows(&self) -> Option<usize> {
+        self.expand.as_ref().map(|x| x.rows())
+    }
+
+    /// Cuts those passes to `rows` positions (a multiple of 64, at least the block + 64), to reach that variant with a short
+    /// context; `None` undoes it. Same results either way.
+    pub fn limit_pass(&mut self, rows: Option<usize>) -> Result<()> {
+        self.expand.as_mut().map_or(Ok(()), |x| x.set_limit(rows))
     }
 
     /// Snapshot / restore / truncate between blocks.
@@ -639,7 +682,7 @@ impl Engine {
             simt_gemv::project(ctx, Self::w4(&l.qkvg)?, &a.x, t, Out::Plain(&qkvg), pdl)?;
             self.tick("qkvg")?;
             probe(i, "qkvg", ProbeT::F32(&qkvg))?;
-            attn::attention(ctx, &self.step.dev, t, &self.kv, i, &qkvg, &self.attn, &a.attn, self.policy.attn)?;
+            attn::attention(ctx, &self.step.dev, t, &self.kv, i, &qkvg, &self.attn, self.expand.as_ref(), &a.attn, self.policy.attn)?;
             self.tick(if is_global(i) { "attention global" } else { "attention local" })?;
             probe(i, "attn_gated", ProbeT::F16(&a.attn))?;
             simt_gemv::project(ctx, Self::w4(&l.o)?, &a.attn, t, Out::Plain(&a.y), true)?;
@@ -714,7 +757,7 @@ impl Engine {
             probe(i, "input_norm", ProbeT::F16(&a.x))?;
             this.linear_staged(&ctx, &l.qkvg, dptr(&a.x), t, dptr(&qkvg), QKVG_ROWS)?;
             probe(i, "qkvg", ProbeT::F32(&qkvg))?;
-            attn::attention(&ctx, &this.step.dev, t, &this.kv, i, &qkvg, &this.attn, &a.attn, this.policy.attn)?;
+            attn::attention(&ctx, &this.step.dev, t, &this.kv, i, &qkvg, &this.attn, this.expand.as_ref(), &a.attn, this.policy.attn)?;
             this.tick("attention")?;
             probe(i, "attn_gated", ProbeT::F16(&a.attn))?;
             this.linear_staged(&ctx, &l.o, dptr(&a.attn), t, dptr(&a.y), HIDDEN)?;

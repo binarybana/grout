@@ -316,6 +316,19 @@ impl Backend {
             let s = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: Some(0) };
             self.generate(Some(s), 3, &[], &mut |_| true)?;
             mark(&format!("prefill {n}"));
+            if n > SHORT_PREFILL && 2 * n + 4 <= self.plan.max_seq {
+                // Behind committed tokens: the global KV is decoded first.
+                self.prefill(&ids, &[], 0)?;
+                mark(&format!("prefill +{n}"));
+                if self.engine.one_pass_rows().is_some_and(|r| r < self.plan.max_seq) && 3 * n + 4 <= self.plan.max_seq {
+                    // As in contexts longer than one attention pass.
+                    self.engine.limit_pass(Some((n + 64).next_multiple_of(64)))?;
+                    let r = self.prefill(&ids, &[], 0);
+                    self.engine.limit_pass(None)?;
+                    r?;
+                    mark(&format!("prefill ++{n}"));
+                }
+            }
         }
         // A graph per block length: rounds use any of them, and so do short prompts.
         if self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX && self.pos() + spec::ROWS_MAX <= self.plan.max_seq {
@@ -374,8 +387,8 @@ impl Backend {
 }
 
 /// Prefill lengths of the warmup: step blocks, the cuBLAS path with the small-block attention (a last chunk of up to 16
-/// rows after a full one is the only way there, so it is not warmed), and with the large one. A full chunk adds neither
-/// kernels nor memory (measured at 8192 rows) and takes 2 s.
+/// rows after a full one is the only way there, so it is not warmed), and with the large one, also behind committed
+/// tokens. A full chunk adds neither kernels nor memory (measured at 8192 rows) and takes 2 s.
 const WARM_PREFILLS: [usize; 3] = [1, 16, 100];
 /// A text prompt's remainder of up to this many tokens runs as step blocks: a prefill block dequantizes all weights first,
 /// about 55 ms however few rows it has. Both are W4A16.

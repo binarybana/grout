@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(p.item("global KV"), 468 * M);
         let f16 = plan(&Needs { kv: Some("f16".into()), ..needs(20000) }).unwrap();
         assert_eq!((f16.kv.as_str(), f16.item("global KV")), ("f16", 1664 * M));
-        assert!(f16.item("local rings") / M == 390 && p.item("local rings") / M == 398);
+        assert!(f16.item("local rings") / M == 390 && p.item("local rings") / M == 390);
         assert_eq!(p.total(), p.items.iter().map(|i| i.1).sum::<usize>());
         assert_eq!(snapshot_bytes(), 39 * 2047 * 1024);
         // 4.5 bits per weight.

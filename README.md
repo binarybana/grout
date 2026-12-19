@@ -577,8 +577,7 @@ Speculative decoding is on when the drafter is there and fits (`--mtp` / `--no-m
 prompt each through the server on an RTX 5090, default sampling, tok/s plain / with the drafter: chat 95 / 181, code
 95 / 279, after a 98K-token prompt 89 / 195. `--max-seq-len auto` picks the longest context that fits. The global KV cache is
 NVFP4, which costs +0.006 to +0.009 nats/token on long decodes; `--kv-dtype f16` (`KV_DTYPE=f16 ./run_glimmer.sh`) avoids
-that for 3.6x the memory per token, and reads long prompts faster (98K tokens in 22 s instead of 28, 300K in 125 s
-instead of 184). The model reasons at effort xhigh unless told otherwise
+that for 3.6x the memory per token; both read prompts equally fast (300K tokens in 125 s). The model reasons at effort xhigh unless told otherwise
 (`--reasoning-effort`, or `reasoning_effort` per request) and reasoning counts towards `max_tokens`. JPEG input is decoded
 slightly differently from libjpeg-turbo, which moves the model's output more than PNG input does; response schemas are
 prompted, not enforced.
