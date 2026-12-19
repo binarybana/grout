@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Golden prompt preparation for Nemotron-3.5-Decision (PLAN_NEMOTRON_DECISION.md P0.3/P0.4, Gate 2).
+"""Golden prompt preparation for Nemotron-3.5-Decision (plans/PLAN_NEMOTRON_DECISION.md P0.3/P0.4, Gate 2).
 
 Runs the checkpoint's own `decision_utils.prepare_decisions` (remote code of the BF16 repo, imported by path) with
 the checkpoint tokenizer and `decision_template.jinja`, and writes the shared fixture files:

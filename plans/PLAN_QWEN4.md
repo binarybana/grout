@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B in grout: implementation plan
 
-Status 2026-12-05: functional milestone (Phases 0-3) closed, see `TODO.md`. Decisions (user, CHECKPOINT 0): (a) RadixArk NVFP4, (b) engram mmap in place, (c) download BF16 reference, (d) separate Qwen4 server path. Decisions (user, CHECKPOINT A, 2026-12-05): (e) the KL floor is intrinsic (MoE routing near-ties, `NUMERICS.md`), so G3/G4a/G4b are re-based: strict correctness gates with the reference's MoE routing forced, plus free-running KL ≤ 2× the reference's own f16-`m` floor (§3); (f) keep f16 `m` (no higher-precision activations); (g) MoE prefill default stays grouped W4A4, an FP8-activation × FP4-weight grouped variant is planned (`PLAN_NEXT.md` §P.2); (h) `PLAN_NEXT.md` (approved) replaces the "Later phases" of §3. Inputs: `RESEARCH.md` (architecture, tensors, memory) and `CODEBASE_MAP.md` (reuse, gaps). This file
+Status 2026-12-05: functional milestone (Phases 0-3) closed, see `src/qwen4/TODO.md`. Decisions (user, CHECKPOINT 0): (a) RadixArk NVFP4, (b) engram mmap in place, (c) download BF16 reference, (d) separate Qwen4 server path. Decisions (user, CHECKPOINT A, 2026-12-05): (e) the KL floor is intrinsic (MoE routing near-ties, `src/qwen4/NUMERICS.md`), so G3/G4a/G4b are re-based: strict correctness gates with the reference's MoE routing forced, plus free-running KL ≤ 2× the reference's own f16-`m` floor (§3); (f) keep f16 `m` (no higher-precision activations); (g) MoE prefill default stays grouped W4A4, an FP8-activation × FP4-weight grouped variant is planned (`PLAN_QWEN4_NEXT.md` §P.2); (h) `PLAN_QWEN4_NEXT.md` (approved) replaces the "Later phases" of §3. Inputs: `src/qwen4/RESEARCH.md` (architecture, tensors, memory) and `src/qwen4/CODEBASE_MAP.md` (reuse, gaps). This file
 adds scope, decisions, phases, interfaces and gates. When this plan and the Python reference disagree, the reference wins.
 
 ---
@@ -135,7 +135,7 @@ Conventions for every agent:
   `inkling_kld.rs`, same ref format).
 - **Gates re-based at CHECKPOINT A (user, 2026-12-05).** The original G3 (X ≤ 5e-3 at L39) and G4a (KL ≤ 1e-3, top-1
   ≥ 98.5%, prefill vs decode ≤ 2e-4) sit below the model's own floor: MoE top-8 routing is near-tied, so any f16-level
-  activation error flips experts and the flips spread through GDN/QSA (`NUMERICS.md` §1-2). Grout c2048 vs c512 alone
+  activation error flips experts and the flips spread through GDN/QSA (`src/qwen4/NUMERICS.md` §1-2). Grout c2048 vs c512 alone
   is KL 7.9e-3; the fp32 reference with only f16 block inputs ("m16") is 5.3e-3 (2K) / 5.5e-3 (4K). Correctness is
   therefore gated with the reference's MoE routing forced (`examples/qwen4_numerics.rs --force-a ref`, `Probe::router`;
   2K wikitext, dense QSA), and what users see is gated free-running against 2× the reference's m16 floor.
@@ -151,7 +151,7 @@ Conventions for every agent:
   reference's own m16 floor at that length (≤ 1.1e-2 at 4K, ≤ 1.05e-2 at 2K), top-1 ≥ 96.5%. Report KL(grout c2048 ‖
   grout c512) alongside as the noise floor.
 - MoE prefill default stays grouped W4A4 even though it lands at ~2.2× the floor free-running (GEMV ~1.3×); an
-  FP8-activation × FP4-weight grouped variant is planned to bring it to ~1.3× (`PLAN_NEXT.md` §P.2).
+  FP8-activation × FP4-weight grouped variant is planned to bring it to ~1.3× (`PLAN_QWEN4_NEXT.md` §P.2).
 - Smoke: greedy on 5 prompts (prose, code, math, Chinese, thinking chat) coherent; T=1 sampling histograms over full
   vocab (Gumbel-bug lesson).
 - **USER CHECKPOINT A:** demo `grout --model … --prompt`, `qwen4_kld` table, per-component KL attribution from
@@ -172,7 +172,7 @@ Conventions for every agent:
 - **G6:** pi end-to-end: thinking on/off, two tool-call turns, a 30K-token agent session.
 - **USER CHECKPOINT B:** (i) perf with RadixArk, (ii) Phase 9 re-quant, order of Phases 4-8.
 
-### Later phases — SUPERSEDED by `PLAN_NEXT.md` (approved 2026-12-05; kept for history)
+### Later phases — SUPERSEDED by `PLAN_QWEN4_NEXT.md` (approved 2026-12-05; kept for history)
 - **P4 decode perf:** fused HC glue (81 mixers/token dominate launches) + PDL; CUDA graphs split G0/G1 around the
   engram gather; device sampling; SIMT GEMVs (Q8_0 + NVFP4, reuse oxide `gemv.rs`). Target: beat llama.cpp 175 t/s
   (UD-Q4_K_XL, 5090). Bandwidth floor ≈ 1.8 ms/token.

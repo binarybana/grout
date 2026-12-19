@@ -1,5 +1,5 @@
 //! One CUDA graph for many length regimes: a device-side router picks the
-//! body (PLAN_ZERO_WARMUP_GRAPHS.md §2.3 Option B / Phase 3).
+//! body (plans/PLAN_NEMOTRON_DECISION_ZERO_WARMUP_GRAPHS.md §2.3 Option B / Phase 3).
 //!
 //! [`ConditionalGraph`] is a top-level graph of two parts:
 //!

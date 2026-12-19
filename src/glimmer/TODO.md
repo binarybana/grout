@@ -2,7 +2,7 @@
 
 ## Plan vs review: rulings (orchestrator, 2026-12-18)
 
-The plan (`PLAN_MUSE_GLIMMER_1_5.md`) and the external review (`PLAN_MUSE_GLIMMER_1_5_REVIEW.md`) were weighed on their
+The plan (`plans/PLAN_MUSE_GLIMMER_1_5.md`) and the external review (`plans/PLAN_MUSE_GLIMMER_1_5_REVIEW.md`) were weighed on their
 merits; neither wins by default. "Checked" means the claim was confirmed in this repo's code or by arithmetic.
 
 | Topic | Ruling | Why |

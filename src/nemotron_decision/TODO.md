@@ -1,6 +1,6 @@
 # Nemotron Decision: status, measured numbers, open work
 
-Orchestrator log of checkpoint calls and merged changes goes here (plan: `PLAN_NEMOTRON_DECISION.md`).
+Orchestrator log of checkpoint calls and merged changes goes here (plan: `plans/PLAN_NEMOTRON_DECISION.md`).
 
 ## Prompt prep + answers (agent P, P0/P2)
 - Done: Gate 2 passes (`cargo test --release --test nemo_prompt`): 77 golden cases (57 prepared, 20 upstream
@@ -491,7 +491,7 @@ disk cache (of which f16 native costs 0.4-2.4 s too: the long-read chunk shapes 
 
 ## Short-read latency (Stage 0)
 
-Agent P0, 2026-12-17, base pzxxnklm (`PLAN_SHORT_READ_LATENCY.md` §2). Measurement only; no code left behind.
+Agent P0, 2026-12-17, base pzxxnklm (`plans/PLAN_NEMOTRON_DECISION_SHORT_READ_LATENCY.md` §2). Measurement only; no code left behind.
 Raw data, traces and scripts: `~/.cache/grout-nemo/sr/P0/` (`native_short.nsys-rep`/`.sqlite`, `nsys_stages.py`,
 `sweep.log` + `sweep_parse.py`, `server_c1.json`, `p0_timing_instrumentation.diff` = the temporary env-gated
 event/host timers used for the wall columns). Desktop GPU shared with Chrome and other agents' builds: run-to-run
@@ -599,7 +599,7 @@ Gates:
 
 ## Short-read latency (S: server path), 2026-12-17
 
-Gate (PLAN_SHORT_READ_LATENCY.md Track S): implement only if `total - service` > 1.0 ms or tail spikes at
+Gate (plans/PLAN_NEMOTRON_DECISION_SHORT_READ_LATENCY.md Track S): implement only if `total - service` > 1.0 ms or tail spikes at
 T = 128..512. **Not met; nothing implemented** (agrees with Stage 0). Base pzxxnklm, `grout-decision` native
 defaults on a private port, `scripts/decision_bench.py --concurrency 1 --repeat 10` (now also reports
 `x-grout-total-ms`, `total - service` p50/p90 and `wall - total`). Medians in ms:
@@ -710,7 +710,7 @@ n / b, plus a second new vs new-mi run (ABBAAB, c1 x30). Responses to the 77 fix
 
 ## Short-read latency (G: dense_fp4 small-M kernels, agent G, 2026-12-17)
 
-Track G of `PLAN_SHORT_READ_LATENCY.md`, base pzxxnklm. Changes: ylqosuyn (G1 GEMM tiles + prewarm lengths), kuovlont
+Track G of `plans/PLAN_NEMOTRON_DECISION_SHORT_READ_LATENCY.md`, base pzxxnklm. Changes: ylqosuyn (G1 GEMM tiles + prewarm lengths), kuovlont
 (G2 quantizer tiles). G3 (split-K) built, measured, rejected. Raw data: `~/.cache/grout-nemo/sr/G/` (`sweep/`,
 `nsys/` + `nsys_stages2.py`, `abba/`, `bitid/`, `g3_snapshot/` = the split-K code).
 

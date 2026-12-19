@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B: next phases (performance, speculation, context, features)
 
-Status 2026-12-05: approved by the user 2026-12-05 (CHECKPOINT A; §1.1 settled on outcome (a)). Follows `PLAN.md` Phases 0-3 (functional milestone: change
-`lupvlxpn` + server G + numerics, merged in `tlktosll`). Replaces `PLAN.md` §3 "Later phases" (P4-P9). Inputs: `TODO.md` Findings,
-`RESEARCH.md` §5.8/§5.9/§9/§10/§12, Inkling history (`src/inkling/TODO.md`, memory notes). **Every speed and memory
+Status 2026-12-05: approved by the user 2026-12-05 (CHECKPOINT A; §1.1 settled on outcome (a)). Follows `PLAN_QWEN4.md` Phases 0-3 (functional milestone: change
+`lupvlxpn` + server G + numerics, merged in `tlktosll`). Replaces `PLAN_QWEN4.md` §3 "Later phases" (P4-P9). Inputs: `src/qwen4/TODO.md` Findings,
+`src/qwen4/RESEARCH.md` §5.8/§5.9/§9/§10/§12, Inkling history (`src/inkling/TODO.md`, memory notes). **Every speed and memory
 number below is an estimate** until the Phase N measurement step replaces it, except the measured milestone numbers
 in §0 (CLI + server, 2026-12-05).
 
@@ -27,8 +27,8 @@ SGLang recipe flags:
 ## 1. Dependencies and global rules
 
 1. **Numerics decision: settled on (a) (user, CHECKPOINT A, 2026-12-05).**
-   - **(a) chosen:** the 7.9e-3 chunk-size floor is intrinsic (MoE routing near-ties, `NUMERICS.md`): keep f16 `m`;
-     KL gates re-based (`PLAN.md` §3 G3'/G4a'/G4b', §1.3 here).
+   - **(a) chosen:** the 7.9e-3 chunk-size floor is intrinsic (MoE routing near-ties, `src/qwen4/NUMERICS.md`): keep f16 `m`;
+     KL gates re-based (`PLAN_QWEN4.md` §3 G3'/G4a'/G4b', §1.3 here).
    - (b) rejected: higher-precision block inputs (bf16 or f32 `m`) would not lower KL vs the reference (bf16 is worse,
      9.2e-3; a router fed f32 `m` gains nothing).
    - `Act`-generic kernels (`type Act`, f16) are no longer required; harmless if a kernel already has them. N.3 is
@@ -39,7 +39,7 @@ SGLang recipe flags:
    build. nsys step span (per-kernel profiling with `GROUT_QWEN4_PDL=0`), Inkling `seg.py`/`kgrid.py`. Perf claims need
    ≥ 3 interleaved pairs vs the untouched baseline. Report tg128 at d0/4K/32K/128K and pp at 2K/16K/64K.
 3. **KL gates (every perf change; re-baseline on merge).**
-   - (0) Forced-routing correctness gates (`PLAN.md` G3'/G4a', `qwen4_numerics --force-a ref`) for any kernel or
+   - (0) Forced-routing correctness gates (`PLAN_QWEN4.md` G3'/G4a', `qwen4_numerics --force-a ref`) for any kernel or
      numerics change; they see regressions far below the free-running floor.
    - (i) KL(emulated ref ‖ new) on 4K wikitext + 4K code + 16K refs, `--mode prefill|decode|verify`: ≤ baseline ×
      1.10, or ≤ baseline + 0.25 × floor. Medians as well as means.
@@ -119,7 +119,7 @@ L2 (`cp.async.bulk.prefetch.L2`; Inkling +3%; 14 MB/layer of active experts fits
 tg128 ≥ 260 d0 / ≥ 230 @ 32K (ABBA vs start-of-phase build); KL (i)-(iii); greedy text unchanged on 5 prompts modulo
 near-ties. **USER CHECKPOINT N:** numbers vs llama.cpp, KV format decision (§K), whether to bake γ into weights.
 
-> **Checkpoint N (user, 2026-12-06):** N closed (317 t/s d0, 289 @32K, see TODO.md). KV default = NVFP4 K/V + fp8 indexer; lift the 256K auto cap after a 512K needle test. Phase S approved; GGUF baseline download approved.
+> **Checkpoint N (user, 2026-12-06):** N closed (317 t/s d0, 289 @32K, see src/qwen4/TODO.md). KV default = NVFP4 K/V + fp8 indexer; lift the 256K auto cap after a 512K needle test. Phase S approved; GGUF baseline download approved.
 
 ## S. Phase S: speculative decoding (MTP/NEXTN). Target ≥ 1.35x plain on code/chat at T=0 (≥ 350 t/s), ≥ 1.2x prose T=1; never < 1.0x
 
@@ -171,7 +171,7 @@ Acceptance ≥ 0.85/0.65 (depth 1/2, greedy, code); MTP greedy == plain greedy o
 `--mode verify` ≤ decode KL × 1.1; server 18-request geomean ≥ 1.3x plain; pi 18/18 at T=1. **USER CHECKPOINT S:**
 MTP default-on (Auto/`--mtp`/`--no-mtp`), hot-vocab size, NVFP4 vs Q8 MTP experts.
 
-> **Checkpoint S (user, 2026-12-06):** Gate S passed (TODO.md "Gate S"). MTP **on by default** (CLI + server, `--no-mtp` opt-out). Next: cheaper draft head + draft-cache memory (user: losing 2-4 points of draft acceptance is acceptable for worthwhile memory/speed savings), Phase P prefill, Phase V vision + F.2 snapshots. N-gram drafting not selected.
+> **Checkpoint S (user, 2026-12-06):** Gate S passed (src/qwen4/TODO.md "Gate S"). MTP **on by default** (CLI + server, `--no-mtp` opt-out). Next: cheaper draft head + draft-cache memory (user: losing 2-4 points of draft acceptance is acceptable for worthwhile memory/speed savings), Phase P prefill, Phase V vision + F.2 snapshots. N-gram drafting not selected.
 
 ## P. Prefill. Target ≥ 10K t/s pp2048 @ d0, ≥ 7K @ 32K, ≥ 3K @ 256K
 Measured at the milestone: 5.9-8.0K t/s on 1.5-8K-token suffixes resumed at 1.6-45K cached tokens (server).

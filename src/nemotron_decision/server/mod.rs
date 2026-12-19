@@ -1,4 +1,4 @@
-//! `grout-decision`: the HTTP decision server (PLAN_NEMOTRON_DECISION.md Phase 3; contract in `../API.md`).
+//! `grout-decision`: the HTTP decision server (plans/PLAN_NEMOTRON_DECISION.md Phase 3; contract in `../API.md`).
 //!
 //! - [`api`]: envelopes (`/v1/decisions` hosted body, `/v1/systemone` vLLM native adapter), limits, usage,
 //!   answers, error bodies.

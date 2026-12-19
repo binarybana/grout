@@ -7,7 +7,7 @@
 #   "numpy",
 # ]
 # ///
-"""BF16 reference dumps for the Nemotron-3.5-Decision-8B port (PLAN_NEMOTRON_DECISION.md P0.2/P0.3).
+"""BF16 reference dumps for the Nemotron-3.5-Decision-8B port (plans/PLAN_NEMOTRON_DECISION.md P0.2/P0.3).
 
 Runs the upstream remote code (`modeling_nemotron_decision.py`, transformers 5.26 `ministral3`) of the BF16
 checkpoint on the GPU, eval + inference_mode, SDPA restricted to the flash / mem-efficient / cuDNN kernels (the

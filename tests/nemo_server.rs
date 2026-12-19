@@ -1,4 +1,4 @@
-//! Gate 3 (PLAN_NEMOTRON_DECISION.md Phase 3) with the CPU mock executor: schema / error / usage fixtures,
+//! Gate 3 (plans/PLAN_NEMOTRON_DECISION.md Phase 3) with the CPU mock executor: schema / error / usage fixtures,
 //! saturation, aggregate limits, deadlines, disconnect cancellation, fairness, ordering and slot release.
 //! The contract under test is `src/nemotron_decision/API.md`.
 //!

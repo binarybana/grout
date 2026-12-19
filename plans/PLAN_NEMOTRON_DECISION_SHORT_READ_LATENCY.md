@@ -59,7 +59,7 @@ File ownership is disjoint across tracks so swarm agents can work in parallel af
    - Target `down` (`N=4096, K=14336`) and optionally `o` / `qkv` (`K=4096`) for `M <= 512`.
    - Split `k_tiles` into `S` slices (`S ∈ {2, 4, 8}`, chosen so `grid_x * grid_y * S` fills ~1–2 waves of 170 SMs).
    - Each slice writes its f32 partial to a small arena scratch `[S, M, N]` (~8 MiB for `M=128, N=4096, S=4`, L2-resident), followed by a deterministic reduction kernel (`out (+)= alpha * sum_s partial[s]`).
-   - **Accuracy gate:** Split-K changes K-reduction order. Run `nemo_kld --mode native` across `GROUT_NEMO_QK_SCALE_ULP ∈ {0, -1, -2, +3}` and confirm mean KL vs. BF16 and top-1 stay within the existing native-mode noise band (`TODO.md`: mean KL ~0.0147, top-1 ~58/59).
+   - **Accuracy gate:** Split-K changes K-reduction order. Run `nemo_kld --mode native` across `GROUT_NEMO_QK_SCALE_ULP ∈ {0, -1, -2, +3}` and confirm mean KL vs. BF16 and top-1 stay within the existing native-mode noise band (`src/nemotron_decision/TODO.md`: mean KL ~0.0147, top-1 ~58/59).
 
 ### Track C — Engine Execution, Sync Elimination & CUDA Graphs
 **Files:** `src/nemotron_decision/engine.rs`, `src/nemotron_decision/memplan.rs`, `src/nemotron_decision/server/engine_exec.rs`
@@ -92,9 +92,9 @@ File ownership is disjoint across tracks so swarm agents can work in parallel af
 ---
 
 ## 4. Explicitly Out of Scope (Already Measured / Declined)
-- **O-projection quantize fusion into FMHA epilogue:** Upper bound already measured in `TODO.md` at `-1.1..1.9%` (noise level) and declined.
+- **O-projection quantize fusion into FMHA epilogue:** Upper bound already measured in `src/nemotron_decision/TODO.md` at `-1.1..1.9%` (noise level) and declined.
 - **`qkv_rope_pack` tiling:** Already launches `8 × 48 = 384` CTAs at `T = 128` (well saturated).
-- **FP8 attention for short reads (`T < 8192`):** Already measured in `TODO.md` (`-2%` at 1K, Q/K/V quantize overhead dominates below ~4–8K).
+- **FP8 attention for short reads (`T < 8192`):** Already measured in `src/nemotron_decision/TODO.md` (`-2%` at 1K, Q/K/V quantize overhead dominates below ~4–8K).
 
 ---
 

@@ -3,7 +3,7 @@
 > **User decisions 2026-12-05:** T.5 on-disk pre-converted weight cache — **declined** (keep load-time conversion). T.6 VRAM-holder process — **declined**. Disk slot (PCIe 3.0 x4 link, ~3.4 GB/s) — noted only; plan around 3.4 GB/s. Approved to proceed: T.1-T.4, M.1-M.4 per the sequencing below.
 
 
-Status 2026-12-05: proposal, not yet approved. Adds two tracks to `PLAN_NEXT.md`: **T** (startup) and **M** (VRAM).
+Status 2026-12-05: proposal, not yet approved. Adds two tracks to `PLAN_QWEN4_NEXT.md`: **T** (startup) and **M** (VRAM).
 They don't repeat §K: KV formats (§K.1/K.3), embed → host (§K.2) and the fit check (§K.5) stay there and are referenced
 below. Numbers come from a survey on 2026-12-05: build of 22:34 (`target/release`, copied to `~/.cache/grout-q4/survey/`),
 RTX 5090 with ~5.4-5.9 GiB used by the desktop, i9-12900K. The driver `~/.cache/grout-q4/survey/survey.py` timestamps

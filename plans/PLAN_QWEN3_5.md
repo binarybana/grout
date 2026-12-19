@@ -2,7 +2,7 @@
 
 Status 2026-12-07: draft, awaiting the user's CHECKPOINT 0 decisions (§2). Inputs: the checkpoint's `config.json` and
 safetensors header (HF cache `models--Qwen--Qwen3.5-0.8B`), transformers `models/qwen3_5/modeling_qwen3_5.py`, and
-the Qwen4 port (`src/qwen4/`: `PLAN.md`, `PLAN_NEXT.md`, `RESEARCH.md`, `CODEBASE_MAP.md`, `NUMERICS.md`). When this
+the Qwen4 port (`PLAN_QWEN4.md`, `PLAN_QWEN4_NEXT.md`, `src/qwen4/`: `RESEARCH.md`, `CODEBASE_MAP.md`, `NUMERICS.md`). When this
 plan and the Python reference disagree, the reference wins.
 
 **Approach in one line:** build Qwen3.5 out of the Qwen4 port's blocks, not out of the Qwen3 engine. Qwen4 was
@@ -90,7 +90,7 @@ Size per decode token (Q8_0 dense, 1.0625 B/param): GDN layers 18 × 21.5M, atte
 
 ## 3. Phases, gates, checkpoints
 
-Conventions: as `src/qwen4/PLAN.md` §3. In short:
+Conventions: as `PLAN_QWEN4.md` §3. In short:
 - jj workspaces per agent, changes described `qwen35 P<n> <area>: …`, no bookmarks.
 - Build outside the GPU lock; run under `gpu-run -m … -M …`.
 - Python under `systemd-run --user --scope -q -p MemoryMax=<N>G -p MemorySwapMax=0`.

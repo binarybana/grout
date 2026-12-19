@@ -177,7 +177,7 @@ max context per read 131072
 
 ## 3. Phases, gates, checkpoints
 
-Conventions: as `src/qwen4/PLAN.md` §3. In short:
+Conventions: as `PLAN_QWEN4.md` §3. In short:
 - jj workspaces per agent, changes described `nemo P<n> <area>: …`, no bookmarks.
 - Build outside the GPU lock; run under `gpu-run -m … -M …`.
 - Python under `systemd-run --user --scope -q -p MemoryMax=<N>G -p MemorySwapMax=0`.

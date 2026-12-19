@@ -10,7 +10,7 @@ Hashes and versions are in `testdata/nemotron_decision/MANIFEST.json`. When this
 
 ## Plan corrections (agent R, P0)
 
-Places where the reference contradicts or sharpens `PLAN_NEMOTRON_DECISION.md`:
+Places where the reference contradicts or sharpens `plans/PLAN_NEMOTRON_DECISION.md`:
 
 1. **Readout logits are BF16-rounded upstream.** `_score_options` computes `self.lm_head(selected).float()`. The
    matmul runs in BF16, so every option logit is rounded to bf16 before the temperature and softmax. At logit

@@ -2,7 +2,7 @@
 //! "qwen4_moe"`): a 40-layer hybrid MoE, 10 × [3 × (Gated DeltaNet → MoE),
 //! 1 × (QSA sparse attention → MoE)], with 4-stream hyper-connections in
 //! place of every norm and a hashed n-gram embedding (engram/PLE) at layer 1.
-//! Design: `PLAN.md`; architecture: `RESEARCH.md`; status: `TODO.md`.
+//! Design: `plans/PLAN_QWEN4.md`; architecture: `RESEARCH.md`; status: `TODO.md`.
 //!
 //! Module owners (PLAN §4; agents edit only their own files, `mod.rs`,
 //! `engine.rs` and the struct definitions in `weights.rs` belong to the lead):
