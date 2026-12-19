@@ -299,9 +299,9 @@ mod tests {
 
     #[test]
     fn python_floats_and_clock() {
-        let ctx = json!({"x": [1.0, 1e-5, 1e16, 0.1, 3]});
-        assert_eq!(render("{{ x | tojson }}", ctx.clone()), "[1.0, 1e-05, 1e+16, 0.1, 3]");
-        assert_eq!(render("{% for v in x %}{{ v | string }} {% endfor %}", ctx), "1.0 1e-05 1e+16 0.1 3 ");
+        let ctx = json!({"x": [1.0, 1e-5, 1e-4, 1e16, 0.1, 3]});
+        assert_eq!(render("{{ x | tojson }}", ctx.clone()), "[1.0, 1e-05, 0.0001, 1e+16, 0.1, 3]");
+        assert_eq!(render("{% for v in x %}{{ v | string }} {% endfor %}", ctx), "1.0 1e-05 0.0001 1e+16 0.1 3 ");
         let t = ChatTemplate::from_source_with_clock(
             "{{ strftime_now('%Y-%m-%d') }}|{{ strftime_now('%a %H:%M:%S %j') }}|{{ strftime_now('') }}",
             fixed_clock(2026, 3, 9, 14, 5, 6),

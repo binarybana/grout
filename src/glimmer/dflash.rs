@@ -208,6 +208,11 @@ impl Span {
         self.len += n;
     }
 
+    /// How many of the next `n` positions, the first ones, no draft after `rest` more will see.
+    fn unneeded(&self, n: usize, rest: usize) -> usize {
+        (n + rest).saturating_sub(self.r).min(n)
+    }
+
     /// Positions `len .. len + n` pass without their rows being written.
     fn skip(&mut self, n: usize) {
         if n > 0 {
@@ -752,7 +757,7 @@ impl Drafter {
     fn append_impl(&mut self, t: TapRows, keep: usize, rest: usize) -> Result<usize> {
         let taps = Self::tap_ptrs(&t)?;
         ensure!(self.s.len + t.n <= self.max_pos, "drafter context past {} positions", self.max_pos);
-        let drop = (t.n + rest).saturating_sub(self.s.r).min(t.n);
+        let drop = self.s.unneeded(t.n, rest);
         self.s.skip(drop);
         let mut done = drop;
         while t.n - done > keep {
@@ -1048,7 +1053,7 @@ mod tests {
                     let n = if kv.len() < prompt { t } else { (prompt + reply - kv.len()).min(5) };
                     kv.commit(n).unwrap();
                     let rest = prompt.saturating_sub(kv.len());
-                    let drop = (n + rest).saturating_sub(s.r).min(n);
+                    let drop = s.unneeded(n, rest);
                     s.skip(drop);
                     s.append(n - drop);
                     if rest == 0 {

@@ -19,6 +19,7 @@
 #   ./run_glimmer.sh --no-mtp                 # plain decoding: same text, slower, 3 GiB less memory
 #   ./run_glimmer.sh --reasoning-effort low   # default effort (low, medium, high, xhigh)
 #   ./run_glimmer.sh --help                   # this text and the server's options
+# Ctrl-C ends running replies and stops the server; a second one exits at once.
 #
 #   curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
 #     "messages": [{"role": "user", "content": "Why is the sky blue?"}], "reasoning_effort": "low"}'
@@ -27,7 +28,10 @@
 # each. The encoder loads with the first one. They are on by default,
 # except with KV_DTYPE=f16 and MAX_SEQ_LEN above 524288, where the context needs
 # the memory (--image insists).
-# Env: MODEL (default ../hf_models/muse_glimmer_1_5_nvfp4), PORT (default 8080),
+# Env (the server's own flags --model, --port, --host, --max-seq-len,
+#      --kv-dtype and --prefill-chunk do the same and win):
+#      MODEL (default ../hf_models/muse_glimmer_1_5_nvfp4, relative to this
+#      script), PORT (default 8080),
 #      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 131072, or auto),
 #      KV_DTYPE (nvfp4, the default, or f16), PREFILL_CHUNK (default: the
 #      largest of 8192 .. 1024 that fits), GROUT_GLIMMER_SNAPSHOT_MIB
@@ -45,19 +49,38 @@
 # Clients: point an OpenAI client at http://$HOST:$PORT/v1, model
 # "muse-glimmer-1.5-30b".
 set -euo pipefail
-cd "$(dirname "$0")"
+SELF=$(realpath "$0")
+cd "$(dirname "$SELF")"
 
 ARGS=() IMAGE=auto
-for a in "$@"; do
-    case $a in
+while [ $# -gt 0 ]; do
+    var=
+    case $1 in
         -h | --help)
-            sed -n '2,/^set -/{/^set -/d;s/^# \{0,1\}//;p}' "$0"
+            sed -n '2,/^set -/{/^set -/d;s/^# \{0,1\}//;p}' "$SELF"
             [ ! -x target/release/grout-server ] || exec ./target/release/grout-server --help
             exit 0 ;;
         --image) IMAGE=on ;;
         --no-image) IMAGE=off ;;
-        *) ARGS+=("$a") ;;
+        # Flags this script sets itself: the user's value replaces the variable's.
+        --model | --model=*) var=MODEL ;;
+        --port | --port=*) var=PORT ;;
+        --host | --host=*) var=HOST ;;
+        --max-seq-len | --max-seq-len=*) var=MAX_SEQ_LEN ;;
+        --kv-dtype | --kv-dtype=*) var=KV_DTYPE ;;
+        --prefill-chunk | --prefill-chunk=*) var=PREFILL_CHUNK ;;
+        *) ARGS+=("$1") ;;
     esac
+    if [ -n "$var" ]; then
+        case $1 in
+            *=*) declare "$var=${1#*=}" ;;
+            *)
+                [ $# -gt 1 ] || { echo "$1 needs a value" >&2; exit 2; }
+                declare "$var=$2"
+                shift ;;
+        esac
+    fi
+    shift
 done
 
 MODEL=${MODEL:-../hf_models/muse_glimmer_1_5_nvfp4}
@@ -65,6 +88,11 @@ PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}
 MAX_SEQ_LEN=${MAX_SEQ_LEN:-131072}
 KV_DTYPE=${KV_DTYPE:-nvfp4}
+while [[ $MODEL == ?*/ ]]; do MODEL=${MODEL%/}; done # ${MODEL}_assistant
+if [ "$MAX_SEQ_LEN" != auto ] && ! [[ $MAX_SEQ_LEN =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "MAX_SEQ_LEN must be a number of tokens or auto, not '$MAX_SEQ_LEN'" >&2
+    exit 2
+fi
 
 if [ ! -f "$MODEL/config.json" ]; then
     echo "model not found at $MODEL; download meta-models/Muse-Glimmer-1.5-30B-NVFP4 with:" >&2
@@ -89,7 +117,9 @@ BASE=(--model "$MODEL" --host "$HOST" --port "$PORT" --max-seq-len "$MAX_SEQ_LEN
 # Take the shared GPU lock if it exists (other agents/benchmarks use it).
 LOCK=()
 if command -v flock >/dev/null && [ -e /tmp/gpu.lock ]; then
-    LOCK=(flock /tmp/gpu.lock)
+    flock -n /tmp/gpu.lock true || echo "waiting for the GPU: another program holds /tmp/gpu.lock" >&2
+    # --no-fork: signals sent to this script's process reach the server.
+    LOCK=(flock --no-fork /tmp/gpu.lock)
 fi
 
 exec "${LOCK[@]}" ./target/release/grout-server "${BASE[@]}" "${ARGS[@]}"

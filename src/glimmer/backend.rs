@@ -36,8 +36,9 @@ pub const DEFAULT_CONTEXT: usize = 131_072;
 
 /// Turns images into the rows that replace their `<|patch|>` embeddings.
 pub trait ImageRows {
-    /// Decodes and checks `images` (host only; a bad one is a `BadInput`) and keeps the result for `encode`.
-    fn prepare(&mut self, images: &[PromptImage]) -> Result<()>;
+    /// Decodes and checks `images` (host only; a bad one is a `BadInput`) and keeps the result for `encode`. Stops early
+    /// once `cancelled()`.
+    fn prepare(&mut self, images: &[PromptImage], cancelled: &dyn Fn() -> bool) -> Result<()>;
     /// f32 `[sum of tokens, HIDDEN]` on the device, in order, after `perception_emb_norm`. `images` were prepared.
     fn encode(&mut self, stream: &Arc<Stream>, images: &[PromptImage]) -> Result<Tensor<f32>>;
     /// The job is over: prepared pixels can go.
@@ -150,7 +151,7 @@ pub struct Backend {
     engine: Engine,
     /// The tokens in the KV state.
     tokens: Vec<u32>,
-    /// Rows of the last block fed: its last row's logits start a reply.
+    /// Committed rows of the last block, whose last row's logits start a reply; 0 when the context does not end there.
     rows: usize,
     sampler: Sampler,
     host_sampler_noted: bool,
@@ -169,6 +170,15 @@ pub struct Backend {
 
 impl Backend {
     pub fn load(dir: &Path, opts: BackendOptions) -> Result<Self> {
+        let r = Self::load_now(dir, opts);
+        if r.is_err() {
+            // Its threads panic if the process ends under them.
+            let _ = crate::jit_prewarm::wait();
+        }
+        r
+    }
+
+    fn load_now(dir: &Path, opts: BackendOptions) -> Result<Self> {
         let t0 = Instant::now();
         memlog::mark_start();
         crate::jit_prewarm::start(crate::jit_prewarm::Model::MuseGlimmer);
@@ -382,6 +392,7 @@ impl GlimmerBackend for Backend {
 
     fn reset(&mut self) -> Result<()> {
         self.engine.reset();
+        self.rows = 0;
         if let Some(d) = &mut self.draft {
             d.reset();
         }
@@ -393,8 +404,8 @@ impl GlimmerBackend for Backend {
         self.engine.chunk()
     }
 
-    fn prepare_images(&mut self, images: &[PromptImage]) -> Result<()> {
-        self.images.as_mut().context("this server was started without --image")?.prepare(images)
+    fn prepare_images(&mut self, images: &[PromptImage], cancelled: &dyn Fn() -> bool) -> Result<()> {
+        self.images.as_mut().context("this server was started without --image")?.prepare(images, cancelled)
     }
 
     fn prefill(&mut self, ids: &[u32], images: &[PromptImage], rest: usize) -> Result<()> {
@@ -422,7 +433,9 @@ impl GlimmerBackend for Backend {
         if !self.sampler.on_device() && !std::mem::replace(&mut self.host_sampler_noted, true) {
             eprintln!("grout-server: note: top_k above {} (or none with top_p / min_p) samples on the host, which is much slower", super::sample::K_MAX);
         }
-        let first = spec::first_token(&mut self.engine, &self.sampler, self.rows)?;
+        // Gone if this fails.
+        let rows = std::mem::take(&mut self.rows);
+        let first = spec::first_token(&mut self.engine, &self.sampler, rows)?;
         let lim = Limits { max_new, stop: stops, vocab: VOCAB };
         let taps: &[usize] = if self.draft.is_some() { &dflash::TAPS } else { &[] };
         let mut target = EngineTarget::new(&mut self.engine, &self.sampler, taps);
@@ -430,6 +443,7 @@ impl GlimmerBackend for Backend {
             Some(d) => spec::run(&mut target, &mut DflashDrafter::new(d), &mut self.policy, &mut self.tokens, first, lim, emit)?,
             None => spec::run(&mut target, &mut no_drafter(), &mut self.policy, &mut self.tokens, first, lim, emit)?,
         };
+        self.rows = out.last_rows.unwrap_or(rows);
         // The last token is not in the cache.
         self.tokens.truncate(self.engine.len());
         if let Some(d) = &self.draft {
@@ -444,6 +458,9 @@ impl GlimmerBackend for Backend {
     }
 
     fn truncate(&mut self, n: usize) -> Result<()> {
+        if n < self.engine.len() {
+            self.rows = 0;
+        }
         self.engine.kv_mut().truncate(n)?;
         if let Some(d) = &mut self.draft {
             d.truncate(n)?;
@@ -477,6 +494,7 @@ impl GlimmerBackend for Backend {
     fn restore(&mut self, id: SnapshotId) -> Result<()> {
         let s = self.snaps.get(&id).with_context(|| format!("snapshot {id}"))?;
         ensure!(s.len <= self.tokens.len(), "snapshot of {} tokens in a context of {}", s.len, self.tokens.len());
+        self.rows = 0;
         let stream = self.engine.stream().clone();
         self.engine.kv_mut().restore(&stream, &s.kv)?;
         match (&mut self.draft, &s.draft) {

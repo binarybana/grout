@@ -41,8 +41,8 @@ fn model(max_seq: usize, chunk: usize) -> Result<Option<GlimmerModel>> {
         return Ok(None);
     };
     let arith = std::env::var("GLIMMER_ARITH").unwrap_or_else(|_| "reference".into());
-    // `GLIMMER_KV=f16`: the opt-out instead of the default format.
-    let kv = std::env::var("GLIMMER_KV").ok();
+    // `GLIMMER_KV`, spelled as for `--kv-dtype`: another format than the default.
+    let kv = grout::glimmer::memplan::kv_choice(std::env::var("GLIMMER_KV").ok().as_deref())?;
     println!("global KV {}", kv.as_deref().unwrap_or("default"));
     Ok(Some(GlimmerModel::load(&dir, &EngineOptions { max_seq, chunk, policy: Arith::parse(&arith)?, kv, ..Default::default() })?))
 }

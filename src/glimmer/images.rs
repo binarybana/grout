@@ -39,6 +39,14 @@ pub struct Tower {
 /// Host memory for decoded images that wait for their turn, about 13 of the largest. What does not fit is decoded again.
 const READY_BYTES: usize = 256 << 20;
 
+/// Pixels of the new images of one request before they are resized: about 70 of 4K, or 6 s of decoding, which other
+/// requests wait for. A picture of a few kilobytes can have 100 million.
+pub const MAX_PIXELS: u64 = 600_000_000;
+
+fn bad(i: usize, e: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::msg(BadInput(format!("image {} could not be decoded: {}", i + 1, e.root_cause())))
+}
+
 fn decode(bytes: &[u8]) -> Result<PreparedImage> {
     vision::prepare_image(bytes, MAX_IMAGE_TOKENS)
 }
@@ -50,13 +58,20 @@ impl Tower {
 }
 
 impl ImageRows for Tower {
-    fn prepare(&mut self, images: &[PromptImage]) -> Result<()> {
+    fn prepare(&mut self, images: &[PromptImage], cancelled: &dyn Fn() -> bool) -> Result<()> {
         self.ready.clear();
+        let pixels = images.iter().enumerate().map(|(i, img)| vision::input_pixels(&img.bytes).map_err(|e| bad(i, e))).sum::<Result<u64>>()?;
+        if pixels > MAX_PIXELS {
+            let (n, mp, max) = (images.len(), pixels / 1_000_000, MAX_PIXELS / 1_000_000);
+            return Err(anyhow::Error::msg(BadInput(format!("{n} new images of {mp} megapixels; a request may add {max} together, send smaller ones"))));
+        }
         let mut held = 0;
         // One at a time: a small file can be a picture of hundreds of megabytes before it is resized.
         for (i, img) in images.iter().enumerate() {
-            let p = decode(&img.bytes)
-                .map_err(|e| anyhow::Error::msg(BadInput(format!("image {} could not be decoded: {}", i + 1, e.root_cause()))))?;
+            if cancelled() {
+                return Ok(());
+            }
+            let p = decode(&img.bytes).map_err(|e| bad(i, e))?;
             ensure!(p.grid.tokens() == img.tokens, "image of {} tokens has room for {}", p.grid.tokens(), img.tokens);
             held += std::mem::size_of_val(&p.patches[..]);
             if held <= READY_BYTES {
@@ -106,11 +121,31 @@ mod tests {
         let n = tokens(&bytes).unwrap();
         let mut t = Tower::new("nowhere".into());
         let images: Vec<_> = (0..16).map(|i| PromptImage { start: i * n, tokens: n, bytes: Arc::new(bytes.clone()) }).collect();
-        t.prepare(&images).unwrap();
+        t.prepare(&images, &|| false).unwrap();
         let held: usize = t.ready.iter().map(|r| std::mem::size_of_val(&r.1.patches[..])).sum();
         assert!(t.ready.len() < 16 && held <= READY_BYTES && held > READY_BYTES / 2, "{} images, {held} bytes", t.ready.len());
         t.release();
         assert!(t.ready.is_empty());
+        // Cancelled during the third.
+        let n = std::cell::Cell::new(0);
+        t.prepare(&images, &|| n.replace(n.get() + 1) >= 3).unwrap();
+        assert_eq!(t.ready.len(), 3);
+    }
+
+    /// Small files of huge pictures: refused by their headers.
+    #[test]
+    fn pixels_of_a_request_are_bounded() {
+        let mut png = Vec::new();
+        image::DynamicImage::new_luma8(8000, 8000).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let n = tokens(&png).unwrap();
+        let images: Vec<_> = (0..10).map(|i| PromptImage { start: i * n, tokens: n, bytes: Arc::new(png.clone()) }).collect();
+        let t0 = Instant::now();
+        let e = Tower::new("nowhere".into()).prepare(&images, &|| false).unwrap_err();
+        assert!(e.downcast_ref::<BadInput>().is_some_and(|b| b.0.contains("640 megapixels")), "{e}");
+        assert!(t0.elapsed().as_millis() < 200, "{:?}", t0.elapsed());
+        let t0 = Instant::now();
+        Tower::new("nowhere".into()).prepare(&images[..9], &|| false).unwrap();
+        println!("576 megapixels in {:?}", t0.elapsed());
     }
 
     /// No grid the server accepts needs more than the plan has.
@@ -127,6 +162,6 @@ mod tests {
     fn bad_images_are_the_clients_error() {
         let mut t = Tower::new("nowhere".into());
         let img = PromptImage { start: 0, tokens: 4, bytes: Arc::new(b"not an image".to_vec()) };
-        assert!(t.prepare(&[img]).unwrap_err().downcast_ref::<BadInput>().is_some());
+        assert!(t.prepare(&[img], &|| false).unwrap_err().downcast_ref::<BadInput>().is_some());
     }
 }

@@ -98,8 +98,9 @@ pub trait GlimmerBackend {
 
     /// Called before a job changes anything, with every image it is going
     /// to prefill: decode and check them here, so that a bad one (a
-    /// [`BadInput`] error) leaves the KV state and its snapshots alone.
-    fn prepare_images(&mut self, _images: &[PromptImage]) -> Result<()> {
+    /// [`BadInput`] error) leaves the KV state and its snapshots alone. May
+    /// return early once `cancelled()`: the job then ends here.
+    fn prepare_images(&mut self, _images: &[PromptImage], _cancelled: &dyn Fn() -> bool) -> Result<()> {
         Ok(())
     }
 
@@ -493,7 +494,11 @@ impl Worker {
         let resume = plan_resume(hist, usable, ids.len(), |n| engine.can_truncate(n), &snaps);
         let fresh: Vec<PromptImage> = images.iter().filter(|i| i.end() > resume.cached()).cloned().collect();
         if !fresh.is_empty() {
-            engine.prepare_images(&fresh)?;
+            engine.prepare_images(&fresh, &|| events.is_closed())?;
+            if events.is_closed() {
+                // Nothing has changed yet.
+                return Ok(Stats { prompt_tokens: ids.len(), queue_elapsed, ..Default::default() });
+            }
         }
         if hist > 0 && self.opts.prefix_cache && !matches!(resume, Resume::Append(_)) {
             self.log_divergence(&ids, shared, resume);
@@ -587,18 +592,32 @@ impl Worker {
     }
 }
 
+/// A job and its place in the queue, given back when the job is over.
+pub struct Queued {
+    pub job: GlimmerJob,
+    pub slot: tokio::sync::OwnedSemaphorePermit,
+}
+
 /// The engine thread while it loads (see [`spawn`]).
 pub struct Pending {
     ready: std_mpsc::Receiver<Result<usize>>,
-    jobs: std_mpsc::Sender<GlimmerJob>,
+    jobs: std_mpsc::Sender<Queued>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// The engine thread, ready.
+pub struct Running {
+    /// Dropping it ends the thread after the jobs already in it.
+    pub jobs: std_mpsc::Sender<Queued>,
+    pub max_seq: usize,
+    pub thread: std::thread::JoinHandle<()>,
 }
 
 impl Pending {
-    /// Waits until the engine is loaded and warm: the job queue and the
-    /// engine's context length.
-    pub fn ready(self) -> Result<(std_mpsc::Sender<GlimmerJob>, usize)> {
+    /// Waits until the engine is loaded and warm.
+    pub fn ready(self) -> Result<Running> {
         let max_seq = self.ready.recv().map_err(|_| anyhow!("engine thread exited during load"))??;
-        Ok((self.jobs, max_seq))
+        Ok(Running { jobs: self.jobs, max_seq, thread: self.thread })
     }
 }
 
@@ -608,9 +627,9 @@ pub fn spawn<F>(load: F, tok: Arc<Tokenizer>, sp: GlimmerSpecial, opts: WorkerOp
 where
     F: FnOnce() -> Result<Box<dyn GlimmerBackend>> + Send + 'static,
 {
-    let (jobs, job_rx) = std_mpsc::channel::<GlimmerJob>();
+    let (jobs, job_rx) = std_mpsc::channel::<Queued>();
     let (ready_tx, ready) = std_mpsc::channel();
-    std::thread::Builder::new().name("glimmer-engine".into()).spawn(move || {
+    let thread = std::thread::Builder::new().name("glimmer-engine".into()).spawn(move || {
         let mut engine = match load() {
             Ok(e) => e,
             Err(e) => {
@@ -620,11 +639,12 @@ where
         };
         let _ = ready_tx.send(Ok(engine.max_seq()));
         let mut worker = Worker::new(tok, sp, opts);
-        for job in job_rx {
+        for Queued { job, slot } in job_rx {
             worker.run(engine.as_mut(), job);
+            drop(slot);
         }
     })?;
-    Ok(Pending { ready, jobs })
+    Ok(Pending { ready, jobs, thread })
 }
 
 /// A scripted engine with the real one's KV rules, for tests here and in
@@ -665,6 +685,7 @@ pub(crate) mod fake {
         pub emitted: usize,
         pub delay: Duration,
         pub prefill_delay: Duration,
+        pub image_delay: Duration,
         pub fail_generate: bool,
         /// Emit in bursts of this many, as accepted drafts do.
         pub burst: usize,
@@ -750,9 +771,14 @@ pub(crate) mod fake {
         fn prefill_chunk(&self) -> usize {
             self.chunk
         }
-        fn prepare_images(&mut self, images: &[PromptImage]) -> Result<()> {
+        fn prepare_images(&mut self, images: &[PromptImage], cancelled: &dyn Fn() -> bool) -> Result<()> {
             self.prepared.clear();
             for i in images {
+                if cancelled() {
+                    return Ok(());
+                }
+                let delay = self.script.lock().unwrap().image_delay;
+                std::thread::sleep(delay);
                 if i.bytes.starts_with(b"corrupt") {
                     return Err(anyhow!("decoder detail").context(BadInput("image could not be decoded".into())));
                 }

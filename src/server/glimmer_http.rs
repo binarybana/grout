@@ -45,7 +45,7 @@ use crate::inkling::engine::SamplingParams;
 use crate::server::api::{StreamOptions, error_body, now_secs};
 use crate::server::glimmer_chat::{self, ChatOptions, GlimmerChat, normalize_messages, template_kwargs};
 use crate::server::glimmer_parse::{GlimmerParser, GlimmerSpecial, Out, SEPARATOR, ToolSchemas};
-use crate::server::glimmer_worker::{self, GlimmerBackend, GlimmerJob, PromptImage, WorkerOptions};
+use crate::server::glimmer_worker::{self, GlimmerBackend, GlimmerJob, PromptImage, Queued, WorkerOptions};
 use crate::server::parse::Delta;
 use crate::server::qwen_http::{StopMatcher, delta_json};
 use crate::server::qwen_parse::{Reply, reply_message};
@@ -64,8 +64,8 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
-use tokio::sync::mpsc;
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 /// Sampling when a request sets nothing.
@@ -113,11 +113,21 @@ pub const MAX_IMAGE_BYTES: usize = 64 << 20;
 /// Those as base64, and as much text again as any context holds.
 const MAX_BODY: usize = 128 << 20;
 
+/// Requests at once, the running one included. Each may hold [`MAX_IMAGE_BYTES`] while it waits; more are told to come
+/// back (503).
+pub const MAX_JOBS: usize = 17;
+/// After Ctrl-C: how long open connections get to take their last words, and the engine to stop.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
 /// Image tokens of an encoded image (from its header), for `--image`.
 pub type ImageProbe = Arc<dyn Fn(&[u8]) -> Result<usize> + Send + Sync>;
 
 pub struct GlimmerState {
-    pub jobs: Mutex<std::sync::mpsc::Sender<GlimmerJob>>,
+    pub jobs: Mutex<std::sync::mpsc::Sender<Queued>>,
+    /// [`MAX_JOBS`] permits.
+    pub slots: Arc<Semaphore>,
+    /// True once the server is stopping: ends every reply.
+    pub down: watch::Sender<bool>,
     pub tokenizer: Arc<Tokenizer>,
     pub chat: GlimmerChat,
     pub special: GlimmerSpecial,
@@ -426,6 +436,9 @@ async fn models(State(st): State<Arc<GlimmerState>>) -> Json<JsonValue> {
 }
 
 async fn chat_completions(State(st): State<Arc<GlimmerState>>, body: axum::body::Bytes) -> Response {
+    let Ok(slot) = st.slots.clone().try_acquire_owned() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, &format!("{} requests are waiting already; try again later", MAX_JOBS - 1), None);
+    };
     let st2 = st.clone();
     // Encoding a long conversation takes milliseconds: off the async runtime.
     let prepared = tokio::task::spawn_blocking(move || {
@@ -443,6 +456,7 @@ async fn chat_completions(State(st): State<Arc<GlimmerState>>, body: axum::body:
     let parser = GlimmerParser::new(st.tokenizer.clone(), st.special.clone(), p.schemas.clone()).with_max_calls(p.max_calls);
     let mut g = Generation {
         st: st.clone(),
+        down: st.down.subscribe(),
         events: ev_rx,
         bad_input: Arc::default(),
         enough: Arc::default(),
@@ -471,7 +485,7 @@ async fn chat_completions(State(st): State<Arc<GlimmerState>>, body: axum::body:
         events: ev_tx,
         queued: Instant::now(),
     };
-    if st.jobs.lock().unwrap().send(job).is_err() {
+    if st.jobs.lock().unwrap().send(Queued { job, slot }).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "engine thread is not running", None);
     }
     let id = format!("chatcmpl-{:016x}", rand::random::<u64>());
@@ -508,6 +522,7 @@ impl Usage {
 /// A queued job's event stream, turned into OpenAI deltas.
 struct Generation {
     st: Arc<GlimmerState>,
+    down: watch::Receiver<bool>,
     events: mpsc::UnboundedReceiver<Event>,
     /// Whose fault an `Event::Error` is (see `GlimmerJob`).
     bad_input: Arc<AtomicBool>,
@@ -618,7 +633,13 @@ impl Generation {
 
     /// `None` when the worker went away.
     async fn next(&mut self) -> Option<Step> {
-        match self.events.recv().await? {
+        let event = tokio::select! {
+            biased;
+            // Returning drops the receiver, which cancels the job.
+            _ = self.down.wait_for(|d| *d) => return Some(Step::Failed(StatusCode::SERVICE_UNAVAILABLE, "the server is stopping".into())),
+            e = self.events.recv() => e?,
+        };
+        match event {
             Event::Token(t) => {
                 self.n_tokens += 1;
                 if self.st.verbose {
@@ -782,12 +803,46 @@ pub struct GlimmerServeConfig {
     pub image_probe: Option<ImageProbe>,
 }
 
-/// Serves until Ctrl-C. `load` builds the engine on its own thread; it gets
+/// Takes the address without accepting connections yet: one in use is an error before the model is loaded, and clients
+/// that wait for the server are refused until it is ready.
+async fn bind(addr: &str) -> Result<tokio::net::TcpSocket> {
+    let mut last = anyhow!("no address");
+    for a in tokio::net::lookup_host(addr).await.with_context(|| format!("failed to resolve {addr}"))? {
+        let s = if a.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+        s.set_reuseaddr(true)?;
+        match s.bind(a) {
+            Ok(()) => return Ok(s),
+            Err(e) => last = e.into(),
+        }
+    }
+    Err(last.context(format!("failed to bind {addr}")))
+}
+
+/// Serves until `stop`, then ends running and queued replies with an error and closes the connections.
+async fn serve_until(listener: tokio::net::TcpListener, state: Arc<GlimmerState>, stop: impl Future<Output = ()> + Send + 'static) -> Result<()> {
+    let mut down = state.down.subscribe();
+    let st = state.clone();
+    let served = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+        stop.await;
+        st.down.send_replace(true);
+    });
+    tokio::select! {
+        r = served.into_future() => r?,
+        _ = async {
+            let _ = down.wait_for(|d| *d).await;
+            tokio::time::sleep(STOP_GRACE).await;
+        } => eprintln!("grout-server: connections still open after {} s, closing them", STOP_GRACE.as_secs()),
+    }
+    Ok(())
+}
+
+/// Serves until Ctrl-C; a second one exits at once. `load` builds the engine on its own thread; it gets
 /// the tokenizer the HTTP side uses.
 pub async fn serve<F>(cfg: GlimmerServeConfig, load: F) -> Result<()>
 where
     F: FnOnce(Arc<Tokenizer>) -> Result<Box<dyn GlimmerBackend>> + Send + 'static,
 {
+    let socket = bind(&cfg.addr).await?;
     let defaults = GlimmerSampling::from_model_dir(&cfg.model_dir, &cfg.overrides)?;
     let default_effort = match &cfg.default_effort {
         Some(e) => map_effort(&JsonValue::String(e.clone())).map_err(|e| anyhow!(e))?,
@@ -804,26 +859,41 @@ where
         "grout-server: Muse-Glimmer sampling defaults {defaults:?}, effort {}; response_format schemas are prompted, not enforced",
         default_effort.as_deref().unwrap_or("xhigh (template)")
     );
-    let (jobs, max_seq) = tokio::task::spawn_blocking(move || pending.ready()).await??;
+    let engine = tokio::task::spawn_blocking(move || pending.ready()).await??;
     let state = Arc::new(GlimmerState {
-        jobs: Mutex::new(jobs),
+        jobs: Mutex::new(engine.jobs),
+        slots: Arc::new(Semaphore::new(MAX_JOBS)),
+        down: watch::Sender::new(false),
         tokenizer,
         chat,
         special,
         model_id: cfg.model_name.clone(),
-        max_seq,
+        max_seq: engine.max_seq,
         defaults,
         default_effort,
         verbose: cfg.verbose,
         image_probe: cfg.image_probe,
     });
-    let listener = tokio::net::TcpListener::bind(&cfg.addr).await.with_context(|| format!("failed to bind {}", cfg.addr))?;
+    let listener = socket.listen(1024).with_context(|| format!("failed to listen on {}", cfg.addr))?;
+    // From here on Ctrl-C is ours; while loading it ends the process.
+    let mut ctrl_c = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     eprintln!("grout-server: serving {} on http://{}/v1", cfg.model_name, cfg.addr);
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    serve_until(listener, state, async move {
+        ctrl_c.recv().await;
+        eprintln!("grout-server: stopping (Ctrl-C again exits at once)");
+        tokio::spawn(async move {
+            ctrl_c.recv().await;
+            // SAFETY: ends the process without exit handlers, which could wait for the driver.
+            unsafe { libc::_exit(130) }
+        });
+    })
+    .await?;
+    // The queue closed with the last connection; the engine stops at its next token or prefill chunk.
+    let t = Instant::now();
+    while !engine.thread.is_finished() && t.elapsed() < STOP_GRACE {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    eprintln!("grout-server: stopped");
     Ok(())
 }
 
@@ -835,13 +905,15 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
-    use std::time::Duration;
 
     struct Server {
         addr: SocketAddr,
         script: Arc<Mutex<Script>>,
         tok: Arc<Tokenizer>,
-        _rt: tokio::runtime::Runtime,
+        engine: std::thread::JoinHandle<()>,
+        served: tokio::task::JoinHandle<Result<()>>,
+        stop: tokio::sync::oneshot::Sender<()>,
+        rt: tokio::runtime::Runtime,
     }
 
     impl Server {
@@ -854,14 +926,16 @@ mod tests {
             let opts = WorkerOptions { prefix_cache: true, snapshot_budget: 4 << 20 };
             let pending =
                 glimmer_worker::spawn(move || Ok(Box::new(FakeEngine::new(s2, 4096, 256)) as _), tok.clone(), special.clone(), opts).unwrap();
-            let (jobs, max_seq) = pending.ready().unwrap();
+            let engine = pending.ready().unwrap();
             let state = Arc::new(GlimmerState {
-                jobs: Mutex::new(jobs),
+                jobs: Mutex::new(engine.jobs),
+                slots: Arc::new(Semaphore::new(MAX_JOBS)),
+                down: watch::Sender::new(false),
                 tokenizer: tok.clone(),
                 chat,
                 special,
                 model_id: "glimmer-test".into(),
-                max_seq,
+                max_seq: engine.max_seq,
                 defaults: GlimmerSampling::from_model_dir(&model_dir().unwrap(), &SamplingOverrides::default()).unwrap(),
                 default_effort: None,
                 verbose: false,
@@ -870,8 +944,14 @@ mod tests {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
             let addr = listener.local_addr().unwrap();
-            rt.spawn(async move { axum::serve(listener, router(state)).await });
-            Some(Self { addr, script, tok, _rt: rt })
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let served = rt.spawn(serve_until(listener, state, async move {
+                // A dropped sender is the end of a test, not a Ctrl-C.
+                if stopped.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }));
+            Some(Self { addr, script, tok, engine: engine.thread, served, stop, rt })
         }
 
         fn replies(&self, r: &[&str]) {
@@ -1227,6 +1307,87 @@ mod tests {
         let sc = s.script.lock().unwrap();
         let fed = sc.ops.iter().filter(|o| matches!(o, Op::Prefill(_))).count();
         assert!(fed < 8 && !sc.ops.iter().any(|o| matches!(o, Op::Generate(_))), "{:?}", sc.ops);
+    }
+
+    /// Ctrl-C: running and queued replies end with an error, streaming or not, the engine stops, the server returns.
+    #[test]
+    fn glimmer_http_stops_under_load() {
+        let Some(s) = Server::start(false) else { return };
+        s.replies(&[&format!(" to=user<|message|>{}", "word ".repeat(3000))]);
+        s.script.lock().unwrap().delay = Duration::from_millis(2);
+        let conns: Vec<TcpStream> = (0..4)
+            .map(|i| s.open("POST", "/v1/chat/completions", &json!({"messages": msgs("go"), "stream": i % 2 == 0}).to_string()))
+            .collect();
+        s.idle(|sc| sc.emitted > 20);
+        std::thread::sleep(Duration::from_millis(200)); // The others are queued by now.
+        let Server { script, engine, served, stop, rt, .. } = s;
+        let t0 = Instant::now();
+        stop.send(()).unwrap();
+        for mut c in conns {
+            let mut text = String::new();
+            c.read_to_string(&mut text).unwrap();
+            assert!(text.contains("the server is stopping"), "{text}");
+        }
+        rt.block_on(served).unwrap().unwrap();
+        engine.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert!(script.lock().unwrap().emitted < 1500);
+    }
+
+    /// A full queue refuses with 503; clients that gave up leave it as soon as the engine gets to them.
+    #[test]
+    fn glimmer_http_queue_is_bounded() {
+        let Some(s) = Server::start(false) else { return };
+        s.replies(&[&format!(" to=user<|message|>{}", "word ".repeat(3000))]);
+        s.script.lock().unwrap().delay = Duration::from_millis(2);
+        let body = json!({"messages": msgs("go")}).to_string();
+        let conns: Vec<TcpStream> = (0..MAX_JOBS).map(|_| s.open("POST", "/v1/chat/completions", &body)).collect();
+        s.idle(|sc| sc.emitted > 20);
+        std::thread::sleep(Duration::from_millis(300));
+        let (st, _, r) = s.post(json!({"messages": msgs("one more")}));
+        assert_eq!(st, 503, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("16 requests are waiting"), "{r}");
+        drop(conns);
+        s.replies(&[ANSWER]);
+        let t0 = Instant::now();
+        while s.post(json!({"messages": msgs("next")})).0 != 200 {
+            assert!(t0.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A client that leaves while its pictures are decoded frees the engine at the next one; the cache stays.
+    #[test]
+    fn glimmer_http_cancelled_between_images() {
+        use base64::Engine;
+        let Some(s) = Server::start(true) else { return };
+        s.replies(&[ANSWER]);
+        let long = msgs("a question long enough to be worth caching");
+        s.post(json!({"messages": long}));
+        s.script.lock().unwrap().image_delay = Duration::from_millis(100);
+        let part = |i: usize| json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(format!("pic{i:02}")))}});
+        let body = json!({"messages": [{"role": "user", "content": (0..40).map(part).collect::<Vec<_>>()}]}).to_string();
+        let conn = s.open("POST", "/v1/chat/completions", &body);
+        std::thread::sleep(Duration::from_millis(300));
+        drop(conn);
+        let t0 = Instant::now();
+        let (st, _, r) = s.post(json!({"messages": long}));
+        assert!(st == 200 && t0.elapsed() < Duration::from_secs(1), "{st} after {:?}", t0.elapsed());
+        assert!(r["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() > 10, "{r}");
+    }
+
+    #[test]
+    fn a_port_in_use_is_an_error_before_listening() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let first = bind("127.0.0.1:0").await.unwrap();
+            let addr = first.local_addr().unwrap();
+            // Nobody is served yet.
+            assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+            let _listening = first.listen(1).unwrap();
+            let e = format!("{:#}", bind(&addr.to_string()).await.unwrap_err());
+            assert!(e.contains("failed to bind") && e.contains("in use"), "{e}");
+        });
     }
 
     /// Concurrent requests queue; each gets its own complete reply.

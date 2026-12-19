@@ -53,6 +53,10 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
   - **The cost was known when this was decided and is still a missed limit:** +0.006 to +0.009 nats/token on long decodes against f16, over the +0.005 fixed before the measurement. Missed, accepted by the user.
   - **Split gate (`nvfp4_splits`): top-1 limit 98% -> 97.9%, relaxed after the measurement** (plain nvfp4: 236 of 241 = 97.93%, which failed the original limit). `nvfp4,own`, the default, met the original limit (98.76%). The KL condition is unchanged.
 
+- 2026-12-19 Other models (REGRESS): 57 of 57 requests identical for Inkling, Qwen4 and Nemotron, speed and memory unchanged.
+  Accepted side effect: `tojson` (`src/server/template.rs`) prints floats below 1e-4 as Python's `json.dumps` does (`1e-05`,
+  not `0.00001`), as in transformers; Inkling prompts containing such values change. Tested by `python_floats_and_clock`.
+
 ## Server (SRV): `src/server/glimmer_{chat,parse,worker,http}.rs`
 
 Status: connected to the engine (next section) and tested live. The HTTP, chat and parser tests also run without a GPU
@@ -200,6 +204,16 @@ Connected: text, the device sampler, the DFlash-2 drafter (`--mtp` / `--no-mtp` 
 `images.rs`; the tower loads with the first image, into memory planned for it). One sampler, drafter and policy per server;
 every block feeds the drafter, so a request without speculation leaves it ready. Cut, snapshot, restore and reset act on
 the cache and the drafter together, and any error resets both.
+
+### Starting, stopping, limits
+- The address is taken before the model is loaded and listens after it: one in use fails within a second. A context that
+  cannot fit is refused before the weights are read.
+- Ctrl-C: running and queued replies end with "the server is stopping" (503, or an error event in a stream), then the
+  process ends; connections that stay open get 5 s. A second Ctrl-C exits at once (status 130).
+- 17 requests at once, the running one included; more get a 503. New pictures of one request: 600 megapixels together
+  (4-6 s of decoding on the engine thread, which checks between pictures whether the client left). Decoding them on
+  another thread would let other requests run meanwhile; not done.
+- Tests: `scripts/glimmer_server_stop_test.py` (real server), `glimmer_http_*` (scripted engine).
 
 ### Memory plan
 - On what CUDA reports as free, before the weights are read (fail early) and again after them. Order of concessions: prefill

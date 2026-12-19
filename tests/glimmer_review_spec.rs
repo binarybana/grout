@@ -25,7 +25,7 @@ fn random_sessions_equal_serial_text() -> Result<()> {
     const P: usize = 2000;
     const MAX: usize = P + 170;
     let chunk = std::env::var("GLIMMER_REVIEW_CHUNK").map_or(Ok(2048), |v| v.parse())?;
-    let kv = std::env::var("GLIMMER_REVIEW_KV").unwrap_or_else(|_| "f16".into());
+    let kv = grout::glimmer::engine::user_kv_format(&std::env::var("GLIMMER_REVIEW_KV").unwrap_or_else(|_| "f16".into()))?;
     println!("{kv} global KV, chunk {chunk}");
     let opts = EngineOptions { max_seq: MAX, chunk, policy: Arith::parse("fast")?, kv: Some(kv), ..Default::default() };
     let mut m = GlimmerModel::load(&dir, &opts)?;

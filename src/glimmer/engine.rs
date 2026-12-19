@@ -337,8 +337,12 @@ impl Engine {
         let stream = Context::new(0)
             .and_then(|c| c.new_stream())
             .map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
-        let w = weights::load_with(dir, &stream, &LoadOptions { layers: opts.layers.clone() })?;
-        Self::new(stream, Arc::new(w), opts)
+        let r = weights::load_with(dir, &stream, &LoadOptions { layers: opts.layers.clone() }).and_then(|w| Self::new(stream, Arc::new(w), opts));
+        if r.is_err() {
+            // Its threads panic if the process ends under them.
+            let _ = crate::jit_prewarm::wait();
+        }
+        r
     }
 
     pub fn new(stream: Arc<Stream>, weights: Arc<GlimmerWeights>, opts: &EngineOptions) -> Result<Self> {

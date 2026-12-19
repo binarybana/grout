@@ -18,7 +18,7 @@ use grout::glimmer::spec::{self, Mode};
 use grout::inkling::engine::SamplingParams;
 use grout::glimmer::config::*;
 use grout::glimmer::engine::{Policy, argmax, read_into};
-use grout::glimmer::memplan::{VisionBytes, weight_bytes};
+use grout::glimmer::memplan::{VisionBytes, kv_choice, weight_bytes};
 use grout::glimmer::{dflash, images, kernels, vision, weights};
 use grout::qwen4::{Alloc, memlog};
 use grout::server::glimmer_worker::{GlimmerBackend, PromptImage};
@@ -44,9 +44,9 @@ fn inputs() -> Result<Option<(PathBuf, Vec<u32>)>> {
 
 /// Drafts verified per round of the last reply. The text must not depend on them, so a test that compares texts has to
 /// show that they did differ between the modes.
-/// The default global KV format, or the one in `GLIMMER_KV` (`f16`).
+/// The default global KV format, or the one in `GLIMMER_KV`, spelled as for `--kv-dtype`.
 fn kv() -> Option<String> {
-    let kv = std::env::var("GLIMMER_KV").ok();
+    let kv = kv_choice(std::env::var("GLIMMER_KV").ok().as_deref()).expect("GLIMMER_KV");
     println!("global KV {}", kv.as_deref().unwrap_or("default"));
     kv
 }
@@ -118,15 +118,18 @@ fn feed(b: &mut Backend, ids: &[u32]) -> Result<()> {
 }
 
 /// Drops the backend and waits until the device memory is back, for the next load to plan with: cuda-core frees it on a
-/// thread of its own, some time after the stream has passed the last use.
+/// thread of its own, into the stream's pool, which gives it back at the next synchronization after that.
 fn unload(b: Backend) -> Result<()> {
     let stream = b.engine().stream().clone();
     let free = || memlog::free_mib().context("free device memory");
     let want = free()? + (weight_bytes() >> 20) as f64 * 0.98;
     drop(b);
-    stream.synchronize().map_err(|e| anyhow!("stream sync: {e:?}"))?;
     let t = Instant::now();
-    while free()? < want {
+    loop {
+        stream.synchronize().map_err(|e| anyhow!("stream sync: {e:?}"))?;
+        if free()? >= want {
+            break;
+        }
         ensure!(t.elapsed().as_secs() < 20, "{:.0} MiB free 20 s after the engine was dropped, expected {want:.0}", free()?);
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -364,10 +367,18 @@ fn replies_ending_inside_a_round() -> Result<()> {
             t.push(x);
             t.len() != cancel
         })?;
+        ensure!(t.len() == 1 || b.spec_stats().is_some_and(|s| s.total_rounds() > 0), "no rounds");
         let n = CUT + 20 + t.len() - 1;
         let d = b.drafter().map(|d| d.len());
         ensure!(b.pos() == n && b.tokens().len() == n && d == Some(n), "{} tokens: cache {}, list {}, drafter {d:?}", t.len(), b.pos(), b.tokens().len());
         ensure!(b.tokens()[CUT + 20..] == t[..t.len() - 1], "context after the reply");
+        // The last token was not fed: asked again, the model gives it again, whatever the last round accepted.
+        let mut again = Vec::new();
+        b.generate(None, 1, &[], &mut |x| {
+            again.push(x);
+            true
+        })?;
+        ensure!(again[..] == t[t.len() - 1..] && b.pos() == n, "{again:?} after the context of {:?}", t.last());
         b.prefill(&ids[..5], &[], 0)?;
         let mut next = Vec::new();
         b.generate(None, 12, &[], &mut |x| {
@@ -383,13 +394,15 @@ fn replies_ending_inside_a_round() -> Result<()> {
         ensure!(want.0 == full[..n], "plain {n}");
         ensure!(turn(&mut b, Mode::Fixed(15), n, &[], 0)? == want, "max_new {n}");
         ensure!(turn(&mut b, Mode::Fixed(15), 40, &[], n)? == want, "cancelled at {n}");
-        inside += b.spec_stats().is_some_and(|s| s.total_rounds() > 0) as usize;
+        inside += 1;
         // Stops at the token's first occurrence.
         let stop = [full[n - 1]];
         let want = turn(&mut b, Mode::Plain, 40, &stop, 0)?;
         ensure!(turn(&mut b, Mode::Fixed(15), 40, &stop, 0)? == want && want.0.last() == Some(&stop[0]), "stop token at {n}");
     }
     println!("{inside} endings at 1..=24 tokens x (max_new, cancelled, stop token) equal plain decoding");
+    b.truncate(CUT)?;
+    ensure!(b.generate(None, 1, &[], &mut |_| true).is_err(), "generated from a block that was cut off");
     unload(b)
 }
 
@@ -397,7 +410,7 @@ fn replies_ending_inside_a_round() -> Result<()> {
 struct Echo(Arc<Mutex<Vec<f32>>>);
 
 impl ImageRows for Echo {
-    fn prepare(&mut self, _: &[PromptImage]) -> Result<()> {
+    fn prepare(&mut self, _: &[PromptImage], _: &dyn Fn() -> bool) -> Result<()> {
         Ok(())
     }
     fn encode(&mut self, stream: &Arc<Stream>, images: &[PromptImage]) -> Result<Tensor<f32>> {
@@ -453,7 +466,7 @@ fn drafter_on_image_prompts() -> Result<()> {
                         Ok(t)
                     };
                     b.reset()?;
-                    b.prepare_images(images)?;
+                    b.prepare_images(images, &|| false)?;
                     b.prefill(ids, images, 0)?;
                     let snap = b.snapshot()?;
                     let first = turn(&mut b)?;
@@ -525,7 +538,7 @@ fn image_rows_replace_embeddings() -> Result<()> {
     let images: Vec<PromptImage> = runs.iter().map(|&(start, tokens)| PromptImage { start, tokens, bytes: Arc::new(vec![start as u8]) }).collect();
     b.reset()?;
     feed(&mut b, head)?;
-    b.prepare_images(&images)?;
+    b.prepare_images(&images, &|| false)?;
     b.prefill(&masked, &images, 0)?;
     let got = b.engine().last_logits()?;
     assert!(same_bits(&want, &got), "KL {:.2e}", kl(&want, &got));

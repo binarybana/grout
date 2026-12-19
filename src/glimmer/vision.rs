@@ -334,6 +334,12 @@ fn swaps_axes(o: image::metadata::Orientation) -> bool {
     matches!(o, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH)
 }
 
+/// Width times height as stored (header only).
+pub fn input_pixels(bytes: &[u8]) -> Result<u64> {
+    let (w, h) = open(bytes)?.0.dimensions();
+    Ok(w as u64 * h as u64)
+}
+
 /// The grid [`prepare_image`] produces for `bytes` (header only, pixels are not decoded).
 pub fn probe_image(bytes: &[u8], max_tokens: usize) -> Result<ImageGrid> {
     let (d, o) = open(bytes)?;

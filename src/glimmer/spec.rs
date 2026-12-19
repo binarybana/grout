@@ -99,6 +99,8 @@ pub enum End {
 pub struct Output {
     pub tokens: Vec<u32>,
     pub end: End,
+    /// Rows kept of the last round's block, if there was a round: the last of them is the context's last token.
+    pub last_rows: Option<usize>,
     pub stats: SpecStats,
 }
 
@@ -125,7 +127,7 @@ pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<Output> {
     let mut st = SpecStats::default();
-    let mut tokens = Vec::new();
+    let (mut tokens, mut last_rows) = (Vec::new(), None);
     ensure!(lim.max_new > 0, "max_new = 0");
     ensure!(hist.len() == target.len(), "{} context tokens, {} in the cache", hist.len(), target.len());
     policy.new_request();
@@ -184,6 +186,7 @@ pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
         }
         let t3 = Instant::now();
         target.commit(rows)?;
+        last_rows = Some(rows);
         drafter.committed(target.ctx(), rows)?;
         let t4 = Instant::now();
         let (draft_s, verify_s, commit_s) = ((t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), (t4 - t3).as_secs_f64());
@@ -197,7 +200,7 @@ pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
     // The last block's rows too: the next request may continue this context.
     drafter.idle(target.ctx())?;
     st.total_s = t_run.elapsed().as_secs_f64();
-    Ok(Output { tokens, end: end.unwrap_or(End::ContextFull), stats: st })
+    Ok(Output { tokens, end: end.unwrap_or(End::ContextFull), last_rows, stats: st })
 }
 
 /// The text engine with a sampler whose parameters are set.
@@ -301,8 +304,9 @@ pub fn feed<D: Drafter<Engine> + ?Sized>(
     Ok(last)
 }
 
-/// The token after the context, whose last block had `rows` rows ([`feed`]). Nothing may have run since.
+/// The token after the context, whose last block had `rows` rows ([`feed`], [`Output::last_rows`]). Nothing may have run since.
 pub fn first_token(engine: &mut Engine, sampler: &Sampler, rows: usize) -> Result<u32> {
+    ensure!(rows > 0 && rows <= engine.len(), "no block to sample after ({rows} rows, {} tokens)", engine.len());
     let pos0 = engine.len() - rows;
     Ok(EngineTarget::new(engine, sampler, &[]).select(pos0, rows - 1, 1)?[0])
 }

@@ -404,10 +404,11 @@ fn last_block() -> Result<()> {
 
 /// Full multimodal prompts through the text engine (reference arithmetic), teacher-forced along the oracle's greedy
 /// continuation: once with the oracle's own image embeddings (isolates the text engine) and once from the image files.
-/// G1's rule: mean KL <= 1e-3 nats, and the top-1 token differs only where the oracle's top-2 gap is below 0.1.
+/// G1's rule, for both KV formats (`GLIMMER_KV`: only one): mean KL <= 1e-3 nats, and the top-1 token differs only where the oracle's top-2 gap is below 0.1.
 #[test]
 fn multimodal_end_to_end() -> Result<()> {
-    use grout::glimmer::engine::{EmbedOverride, Engine, EngineOptions, argmax};
+    use grout::glimmer::engine::{EmbedOverride, Engine, EngineOptions, KV_DEFAULT, argmax, user_kv_format};
+    use grout::glimmer::kv::KvConfig;
     let dir = models().join("muse_glimmer_1_5_nvfp4");
     let cases: Vec<(&str, Dump)> =
         ["square", "wide", "two", "max"].iter().filter_map(|n| Some((*n, Dump::open(&format!("multi_{n}"))?))).collect();
@@ -418,10 +419,23 @@ fn multimodal_end_to_end() -> Result<()> {
     let grids = ["tall", "wide", "max"].map(|n| Dump::open(n).map(|d| d.i64s("grid"))).into_iter().flatten();
     let grids: Vec<_> = grids.map(|g| ImageGrid { gh: g[0], gw: g[1], hash: 0 }).collect();
     let reserve = VisionEncoder::total_bytes(&grids);
-    let mut eng = Engine::load(&dir, &EngineOptions { max_seq: 8192, reserve, kv: Some("f16".into()), ..Default::default() })?;
+    let formats = match std::env::var("GLIMMER_KV") {
+        Ok(k) => vec![user_kv_format(&k)?],
+        Err(_) => vec!["f16".into(), KV_DEFAULT.into()],
+    };
+    let opts = |kv: &String| EngineOptions { max_seq: 8192, reserve, kv: Some(kv.clone()), ..Default::default() };
+    let mut eng = Engine::load(&dir, &opts(&formats[0]))?;
     let enc = VisionEncoder::load(&dir, eng.stream())?;
     let mut failed = vec![];
-    for (name, d) in &cases {
+    for (kv, (name, d)) in formats.iter().flat_map(|k| cases.iter().map(move |c| (k, c))) {
+        if eng.kv().config().format != KvConfig::glimmer(1, 1).with_format(kv)?.format {
+            let (stream, weights) = (eng.stream().clone(), eng.weights.clone());
+            drop(eng);
+            // The old one's memory comes back a moment later, and the new one plans with what is free.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            stream.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            eng = Engine::new(stream, weights, &opts(kv))?;
+        }
         let files: &[&str] = match *name {
             "square" => &["square"],
             "wide" => &["wide"],
@@ -474,9 +488,9 @@ fn multimodal_end_to_end() -> Result<()> {
                 }
             }
             kl /= toks.len() as f64;
-            println!("{name} ({source}): T {} + {} tokens, mean KL {kl:.2e}, max {worst:.2e}, top-1 differs at (step, oracle gap) {differ:?}", ids.len(), toks.len());
+            println!("{kv} KV, {name} ({source}): T {} + {} tokens, mean KL {kl:.2e}, max {worst:.2e}, top-1 differs at (step, oracle gap) {differ:?}", ids.len(), toks.len());
             if !(kl <= 1e-3) || differ.iter().any(|d| !(d.1 < 0.1)) {
-                failed.push(format!("{name} ({source}): mean KL {kl:.2e}, differs {differ:?}"));
+                failed.push(format!("{kv} KV, {name} ({source}): mean KL {kl:.2e}, differs {differ:?}"));
             }
         }
     }

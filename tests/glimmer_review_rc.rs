@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 struct Rows(images::Tower, Arc<AtomicBool>);
 
 impl ImageRows for Rows {
-    fn prepare(&mut self, i: &[PromptImage]) -> Result<()> {
-        self.0.prepare(i)
+    fn prepare(&mut self, i: &[PromptImage], cancelled: &dyn Fn() -> bool) -> Result<()> {
+        self.0.prepare(i, cancelled)
     }
     fn encode(&mut self, s: &Arc<Stream>, i: &[PromptImage]) -> Result<Tensor<f32>> {
         let t = self.0.encode(s, i)?;
