@@ -9,7 +9,9 @@ To connect it (the only places to touch):
 1. Implement `glimmer_worker::GlimmerBackend` for the engine (contract in the trait's docs). `prefill` takes images
    with `start` relative to the slice; `generate` leaves the KV state at the prompt plus the first `pos - prompt`
    emitted tokens; snapshots are `Scope::Local`; `can_truncate` is the ring test.
-2. Build it in `run_glimmer`'s closure (runs on the engine thread); set `image_probe` when `--image` is given.
+2. Build it in `run_glimmer`'s closure (runs on the engine thread); set `image_probe` when `--image` is given:
+   `|b| Ok(glimmer::vision::probe_image(b, max_tokens)?.tokens())`, with the same `max_tokens` (4096 upstream) as the
+   engine's `prepare_image`. Return `prepare_image` failures as `glimmer_worker::BadInput` (a 400).
 3. Reserve the snapshot budget (`snapshot_budget_from_env`, 320 MiB) in the memory plan.
 4. Run `scripts/glimmer_server_e2e.py` against the live server.
 

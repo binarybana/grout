@@ -38,6 +38,7 @@ use crate::server::worker::{Event, Stats};
 use crate::tok::Tokenizer;
 use anyhow::{Result, anyhow, ensure};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -63,6 +64,20 @@ impl PromptImage {
     }
 }
 
+/// An engine error that is the request's fault (an image whose pixel data
+/// doesn't decode, which the header probe can't see): reported as a 400.
+/// Return it as the `anyhow::Error` itself or as a context.
+#[derive(Debug)]
+pub struct BadInput(pub String);
+
+impl std::fmt::Display for BadInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadInput {}
+
 /// What the server needs from the engine. One sequence; the KV state holds
 /// the first `pos()` tokens. All calls come from the engine thread. After an
 /// error the worker calls `reset` before anything else.
@@ -82,7 +97,8 @@ pub trait GlimmerBackend {
     fn prefill_chunk(&self) -> usize;
 
     /// Appends `ids` and leaves the last token's logits for `generate`.
-    /// `images` are the runs inside `ids`, `start` relative to `ids`.
+    /// `images` are the runs inside `ids`, `start` relative to `ids`. One
+    /// that doesn't decode is a [`BadInput`] error.
     fn prefill(&mut self, ids: &[u32], images: &[PromptImage]) -> Result<()>;
 
     /// Samples up to `max_new` tokens, starting from the last `prefill`'s
@@ -147,6 +163,8 @@ pub struct GlimmerJob {
     pub sampling: Option<SamplingParams>,
     /// For comparing the last reply with its re-rendering.
     pub schemas: Arc<ToolSchemas>,
+    /// Set before an `Event::Error` that is a [`BadInput`].
+    pub bad_input: Arc<AtomicBool>,
     /// Closing the receiver cancels the job.
     pub events: mpsc::UnboundedSender<Event>,
     pub queued: Instant,
@@ -334,6 +352,7 @@ impl Worker {
         if events.is_closed() {
             return; // The client went away while queued.
         }
+        let bad_input = job.bad_input.clone();
         match self.generate(engine, job) {
             Ok(stats) => {
                 let _ = events.send(Event::Done(stats));
@@ -342,6 +361,7 @@ impl Worker {
                 eprintln!("grout-server: generation failed: {e:#}");
                 // Leave no half-written state behind for the next prompt.
                 self.clear(engine);
+                bad_input.store(e.downcast_ref::<BadInput>().is_some(), Ordering::Release);
                 let _ = events.send(Event::Error(format!("{e:#}")));
             }
         }
@@ -706,6 +726,9 @@ pub(crate) mod fake {
             self.op(Op::Prefill(ids.len()));
             for i in images {
                 ensure!(i.start + i.tokens <= ids.len(), "image outside the block");
+                if i.bytes.starts_with(b"corrupt") {
+                    return Err(anyhow!("decoder detail").context(BadInput("image could not be decoded".into())));
+                }
                 self.script.lock().unwrap().image_bytes.push(i.bytes.to_vec());
             }
             let d = self.script.lock().unwrap().prefill_delay;
@@ -831,7 +854,7 @@ mod tests {
             let (events, rx) = mpsc::unbounded_channel();
             let schemas = Arc::new(ToolSchemas::default());
             let (forced, sampling) = (Vec::new(), None);
-            (GlimmerJob { ids, forced, images, max_new_tokens: 5000, sampling, schemas, events, queued: Instant::now() }, rx)
+            (GlimmerJob { ids, forced, images, max_new_tokens: 5000, sampling, schemas, bad_input: Default::default(), events, queued: Instant::now() }, rx)
         }
 
         /// Runs a prompt with a scripted reply; checks that the engine saw
