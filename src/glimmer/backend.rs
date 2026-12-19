@@ -200,11 +200,8 @@ impl Backend {
         (needs.weights, needs.free) = (0, free_bytes()?);
         let plan = memplan::plan(&needs)?;
         eprintln!("grout-server: memory: {}", plan.line());
-        if plan.kv != "f16" {
-            eprintln!("grout-server: note: {}", engine::NVFP4_NOTE);
-        }
-        if plan.kv != "f16" && needs.w4a4 {
-            eprintln!("grout-server: warning: W4A4 prefill on top of NVFP4 KV raises the KL against BF16 to 1.31-1.34x of W4A16's");
+        for l in engine::quality_notes(&plan.kv, opts.policy.mlp_prefill) {
+            eprintln!("grout-server: {l}");
         }
         let load_s = t0.elapsed().as_secs_f64();
         let o = EngineOptions { max_seq: plan.max_seq, chunk: plan.chunk, reserve: 0, policy: opts.policy, layers: None, kv: Some(plan.kv.clone()) };

@@ -5,15 +5,14 @@
 //! taken off. The plan runs twice: before the weights are read (a request that cannot fit fails at once) and again on
 //! the memory that is really left after them.
 //!
-//! What gives way, in this order ([`plan`]): the prefill chunk (speed only: at most ~14%), then the global KV goes from
-//! f16 to NVFP4 (`nvfp4,own`), with the largest chunk again, then an optional drafter. Never the requested context, and
-//! never anything the user asked for by name. An automatic context is the largest that fits with [`AUTO_CHUNK`] rows and
-//! f16 KV: NVFP4 costs quality on long decodes ([`super::engine::NVFP4_NOTE`]), so only a context asked for by number,
-//! or `--kv-dtype nvfp4`, gets it.
+//! What gives way, in this order ([`plan`]): the prefill chunk (speed only: at most ~14%), then an optional
+//! drafter. Never the requested context, never the KV format (NVFP4 unless `--kv-dtype f16`: see
+//! [`super::engine::KV_DEFAULT`]), and never anything the user asked for by name. An automatic context is the largest that
+//! fits with [`AUTO_CHUNK`] rows in that format.
 
 use super::attn::AttnScratch;
 use super::config::*;
-use super::engine::{CHUNKS, LOGIT_ROWS, activation_bytes, user_kv_format};
+use super::engine::{CHUNKS, KV_DEFAULT, LOGIT_ROWS, activation_bytes, user_kv_format};
 use super::dflash::ring_for;
 use super::kv::{KvConfig, LayerKind};
 use crate::qwen4::nbytes;
@@ -24,7 +23,6 @@ const MIB: f64 = (1 << 20) as f64;
 pub const AUTO_CHUNK: usize = 2048;
 /// An optional drafter is dropped before an automatic context gets shorter than this.
 pub const AUTO_MIN: usize = 32 * 1024;
-const COMPACT: &str = "nvfp4,own";
 
 /// The image encoder's share (loaded with the first image).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,9 +55,9 @@ pub struct Needs {
     pub max_seq: Option<usize>,
     /// `None`: the largest of [`CHUNKS`] that fits.
     pub chunk: Option<usize>,
-    /// A `KvConfig::with_format` string; `None`: f16 if it fits, else NVFP4.
+    /// A `KvConfig::with_format` string; `None`: [`KV_DEFAULT`].
     pub kv: Option<String>,
-    /// W4A4 prefill: more activations, and no quantized KV unless asked for (both together cost too much quality).
+    /// W4A4 prefill: more activations.
     pub w4a4: bool,
     pub snapshots: usize,
     /// cuBLAS workspaces, kernel modules, CUDA graphs.
@@ -174,12 +172,7 @@ pub fn plan(n: &Needs) -> Result<Plan> {
         changes.push(format!("chunk raised to the minimum, {LOGIT_ROWS}"));
     }
     let chunks: Vec<usize> = n.chunk.map_or(CHUNKS.to_vec(), |c| vec![c.max(LOGIT_ROWS)]);
-    let formats: Vec<String> = match (&n.kv, n.w4a4, n.max_seq) {
-        (Some(f), ..) => vec![f.clone()],
-        (None, true, _) => vec!["f16".into()],
-        (None, _, None) => vec!["f16".into()],
-        (None, _, Some(_)) => vec!["f16".into(), COMPACT.into()],
-    };
+    let kv = n.kv.as_deref().unwrap_or(KV_DEFAULT);
     let drafters: &[bool] = match n.drafter {
         None => &[false],
         Some(d) if d.required => &[true],
@@ -193,32 +186,26 @@ pub fn plan(n: &Needs) -> Result<Plan> {
         let max_seq = match n.max_seq {
             Some(m) => m,
             None => {
-                let m = longest(n, n.chunk.unwrap_or(AUTO_CHUNK), &formats[0], d)?;
+                let m = longest(n, n.chunk.unwrap_or(AUTO_CHUNK), kv, d)?;
                 if m == 0 || (d && drafters.len() > 1 && m < AUTO_MIN) {
                     continue;
                 }
                 m
             }
         };
-        for (fi, f) in formats.iter().enumerate() {
-            for (ci, &c) in chunks.iter().enumerate() {
-                let it = items(n, max_seq, c, f, d)?;
-                if total(&it) > n.free {
-                    continue;
-                }
-                if fi > 0 {
-                    let short = total(&items(n, max_seq, least_chunk, "f16", d)?) - n.free;
-                    changes.push(format!("NVFP4 KV: f16 is {} MiB short even with chunk {least_chunk}", mib(short)));
-                }
-                if ci > 0 && chunks[ci - 1].min(max_seq) > c {
-                    let short = total(&items(n, max_seq, chunks[ci - 1], f, d)?) - n.free;
-                    changes.push(format!("chunk {} is {} MiB short", chunks[ci - 1], mib(short)));
-                }
-                return Ok(Plan { max_seq, chunk: c.min(max_seq), kv: f.clone(), drafter: d, free: n.free, items: it, changes });
+        for (ci, &c) in chunks.iter().enumerate() {
+            let it = items(n, max_seq, c, kv, d)?;
+            if total(&it) > n.free {
+                continue;
             }
+            if ci > 0 && chunks[ci - 1].min(max_seq) > c {
+                let short = total(&items(n, max_seq, chunks[ci - 1], kv, d)?) - n.free;
+                changes.push(format!("chunk {} is {} MiB short", chunks[ci - 1], mib(short)));
+            }
+            return Ok(Plan { max_seq, chunk: c.min(max_seq), kv: kv.into(), drafter: d, free: n.free, items: it, changes });
         }
     }
-    Err(refusal(n, least_chunk, &formats[formats.len() - 1], *drafters.last().unwrap())?)
+    Err(refusal(n, least_chunk, kv, *drafters.last().unwrap())?)
 }
 
 /// Why nothing fits, and what would.
@@ -229,7 +216,7 @@ fn refusal(n: &Needs, chunk: usize, kv: &str, drafter: bool) -> Result<anyhow::E
     if n.max_seq.is_some() && best > 0 {
         tips.push(format!("--max-seq-len {best}"));
     }
-    if !kv.starts_with("nvfp4") && !n.w4a4 {
+    if !kv.starts_with("nvfp4") {
         tips.push("--kv-dtype nvfp4".into());
     }
     if n.chunk.is_some_and(|c| c > CHUNKS[CHUNKS.len() - 1]) {
@@ -305,10 +292,12 @@ mod tests {
     #[test]
     fn known_sizes() {
         let p = plan(&needs(20000)).unwrap();
-        assert_eq!((p.max_seq, p.chunk, p.kv.as_str(), p.changes.len()), (131072, 8192, "f16", 0));
-        // 13 KiB per token; 39 rings of 10240 rows, 1 KiB each, and three dummy tensors.
-        assert_eq!(p.item("global KV"), 1664 * M);
-        assert_eq!(p.item("local rings") / M, 390);
+        assert_eq!((p.max_seq, p.chunk, p.kv.as_str(), p.changes.len()), (131072, 8192, KV_DEFAULT, 0));
+        // 3744 bytes per token, f16 13 KiB; 39 rings of 10240 rows, 1 KiB each, and dummy tensors.
+        assert_eq!(p.item("global KV"), 468 * M);
+        let f16 = plan(&Needs { kv: Some("f16".into()), ..needs(20000) }).unwrap();
+        assert_eq!((f16.kv.as_str(), f16.item("global KV")), ("f16", 1664 * M));
+        assert!(f16.item("local rings") / M == 390 && p.item("local rings") / M == 398);
         assert_eq!(p.total(), p.items.iter().map(|i| i.1).sum::<usize>());
         assert_eq!(snapshot_bytes(), 39 * 2047 * 1024);
         // 4.5 bits per weight.
@@ -324,34 +313,37 @@ mod tests {
             vision: Some(VisionBytes { resident: 1654 * M, peak: 900 * M }),
             ..needs(0)
         };
-        // Less is worse: (no drafter, quantized KV, smaller chunk).
-        let rank = |p: &Plan| (!p.drafter, p.kv != "f16", CHUNKS.iter().position(|&c| c == p.chunk).unwrap());
-        let mut seen: Vec<(bool, bool, usize)> = Vec::new();
-        let mut failed = false;
-        for free in (1000..20000).rev().step_by(16) {
-            match plan(&Needs { free: free * M, ..full.clone() }) {
-                Ok(p) => {
-                    assert!(!failed, "fits again with less memory");
-                    assert!(p.total() <= p.free && p.max_seq == 131072);
-                    assert_eq!(p.changes.is_empty(), rank(&p) == (false, false, 0), "{:?}", p.changes);
-                    if seen.last() != Some(&rank(&p)) {
-                        assert!(seen.last().is_none_or(|l| *l < rank(&p)), "{seen:?} then {:?}", rank(&p));
-                        seen.push(rank(&p));
+        // Less is worse: (no drafter, smaller chunk). The format never changes.
+        let rank = |p: &Plan| (!p.drafter, CHUNKS.iter().position(|&c| c == p.chunk).unwrap());
+        for kv in [None, Some("f16".to_string())] {
+            let full = Needs { kv: kv.clone(), ..full.clone() };
+            let mut seen: Vec<(bool, usize)> = Vec::new();
+            let mut failed = false;
+            for free in (1000..20000).rev().step_by(16) {
+                match plan(&Needs { free: free * M, ..full.clone() }) {
+                    Ok(p) => {
+                        assert!(!failed, "fits again with less memory");
+                        assert!(p.total() <= p.free && p.max_seq == 131072 && p.kv == kv.as_deref().unwrap_or(KV_DEFAULT));
+                        assert_eq!(p.changes.is_empty(), rank(&p) == (false, 0), "{:?}", p.changes);
+                        if seen.last() != Some(&rank(&p)) {
+                            assert!(seen.last().is_none_or(|l| *l < rank(&p)), "{seen:?} then {:?}", rank(&p));
+                            seen.push(rank(&p));
+                        }
                     }
+                    Err(_) => failed = true,
                 }
-                Err(_) => failed = true,
             }
+            assert!(failed && seen.contains(&(false, 3)) && seen.last() == Some(&(true, 3)), "{seen:?}");
         }
-        assert!(failed && seen.contains(&(false, false, 3)) && seen.contains(&(false, true, 3)) && seen.last() == Some(&(true, true, 3)), "{seen:?}");
     }
 
     #[test]
     fn explicit_choices_are_kept_or_refused() {
         let n = needs(0);
-        // Just enough for chunk 1024 with NVFP4 KV, not for what was asked.
-        let free = cost(&n, 131072, 1024, COMPACT, false);
+        // Just enough for chunk 1024 in the default format, not for what was asked.
+        let free = cost(&n, 131072, 1024, KV_DEFAULT, false);
         let ok = plan(&Needs { free, ..n.clone() }).unwrap();
-        assert_eq!((ok.kv.as_str(), ok.chunk), (COMPACT, 1024));
+        assert_eq!((ok.kv.as_str(), ok.chunk), (KV_DEFAULT, 1024));
         for bad in [
             Needs { kv: Some("f16".into()), ..n.clone() },
             Needs { chunk: Some(4096), ..n.clone() },
@@ -362,7 +354,9 @@ mod tests {
             let e = plan(&Needs { free, ..bad }).unwrap_err().to_string();
             assert!(e.contains("does not fit") && e.contains("MiB short") && e.contains("try "), "{e}");
         }
-        assert!(plan(&Needs { free, ..n.clone() }).unwrap().changes.iter().any(|c| c.contains("NVFP4")));
+        // f16 is refused with a way out, never replaced.
+        let e = plan(&Needs { free, kv: Some("f16".into()), ..n.clone() }).unwrap_err().to_string();
+        assert!(e.contains("with f16 KV") && e.contains("--kv-dtype nvfp4"), "{e}");
         // The suggested context does fit.
         let e = plan(&Needs { free, max_seq: Some(1 << 20), ..n.clone() }).unwrap_err().to_string();
         let tip: usize = e.split("--max-seq-len ").nth(1).unwrap().split(',').next().unwrap().parse().unwrap();
@@ -375,19 +369,16 @@ mod tests {
     fn automatic_context() {
         let n = Needs { max_seq: None, ..needs(5000) };
         let p = plan(&n).unwrap();
-        assert_eq!((p.kv.as_str(), p.chunk, p.max_seq % 1024), ("f16", AUTO_CHUNK, 0));
-        assert!(p.total() <= p.free && cost(&n, p.max_seq + 1024, AUTO_CHUNK, "f16", false) > n.free);
-        // NVFP4 by name: a longer context. By number, the longer context gets it without being asked.
-        let f = plan(&Needs { kv: Some(COMPACT.into()), ..n.clone() }).unwrap();
-        assert!(f.max_seq > 3 * p.max_seq && f.kv == COMPACT);
-        let x = plan(&Needs { max_seq: Some(2 * p.max_seq), ..n.clone() }).unwrap();
-        assert!(x.kv == COMPACT && x.changes[0].contains("NVFP4"));
+        assert_eq!((p.kv.as_str(), p.chunk, p.max_seq % 1024), (KV_DEFAULT, AUTO_CHUNK, 0));
+        assert!(p.total() <= p.free && cost(&n, p.max_seq + 1024, AUTO_CHUNK, KV_DEFAULT, false) > n.free);
+        let f = plan(&Needs { kv: Some("f16".into()), ..n.clone() }).unwrap();
+        assert!(p.max_seq > 3 * f.max_seq && f.kv == "f16");
         // The model's limit: what is left goes to the chunk.
         let big = plan(&Needs { free: 25000 * M, ..n.clone() }).unwrap();
         assert_eq!((big.max_seq, big.chunk), (MAX_POSITIONS, 8192));
         // A drafter that would leave next to no context goes.
         let d = Some(DrafterBytes { fixed: 2000 * M, ring_row: 20480, taps: 5, required: false });
-        let tight = cost(&Needs { drafter: d, ..n.clone() }, AUTO_MIN - 1024, AUTO_CHUNK, "f16", true);
+        let tight = cost(&Needs { drafter: d, ..n.clone() }, AUTO_MIN - 1024, AUTO_CHUNK, KV_DEFAULT, true);
         let t = plan(&Needs { free: tight, drafter: d, ..n }).unwrap();
         assert!(!t.drafter && t.max_seq > AUTO_MIN && t.changes[0].contains("drafter off"));
     }
@@ -405,6 +396,6 @@ mod tests {
         assert_eq!(kv_choice(Some(" Auto ")).unwrap(), None);
         assert_eq!(kv_choice(Some("F16")).unwrap().as_deref(), Some("f16"));
         assert!(kv_choice(Some("int8")).is_err());
-        assert_eq!(kv_choice(Some("nvfp4")).unwrap().as_deref(), Some(COMPACT));
+        assert_eq!(kv_choice(Some("nvfp4")).unwrap().as_deref(), Some(KV_DEFAULT));
     }
 }

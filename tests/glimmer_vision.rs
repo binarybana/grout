@@ -418,7 +418,7 @@ fn multimodal_end_to_end() -> Result<()> {
     let grids = ["tall", "wide", "max"].map(|n| Dump::open(n).map(|d| d.i64s("grid"))).into_iter().flatten();
     let grids: Vec<_> = grids.map(|g| ImageGrid { gh: g[0], gw: g[1], hash: 0 }).collect();
     let reserve = VisionEncoder::total_bytes(&grids);
-    let mut eng = Engine::load(&dir, &EngineOptions { max_seq: 8192, reserve, ..Default::default() })?;
+    let mut eng = Engine::load(&dir, &EngineOptions { max_seq: 8192, reserve, kv: Some("f16".into()), ..Default::default() })?;
     let enc = VisionEncoder::load(&dir, eng.stream())?;
     let mut failed = vec![];
     for (name, d) in &cases {

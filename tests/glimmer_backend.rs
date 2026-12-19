@@ -44,6 +44,13 @@ fn inputs() -> Result<Option<(PathBuf, Vec<u32>)>> {
 
 /// Drafts verified per round of the last reply. The text must not depend on them, so a test that compares texts has to
 /// show that they did differ between the modes.
+/// The default global KV format, or the one in `GLIMMER_KV` (`f16`).
+fn kv() -> Option<String> {
+    let kv = std::env::var("GLIMMER_KV").ok();
+    println!("global KV {}", kv.as_deref().unwrap_or("default"));
+    kv
+}
+
 fn verified(b: &Backend) -> f64 {
     b.spec_stats().map_or(0.0, |s| s.rounds.iter().enumerate().map(|(k, n)| k * n).sum::<usize>() as f64 / s.total_rounds().max(1) as f64)
 }
@@ -343,7 +350,7 @@ fn replies_ending_inside_a_round() -> Result<()> {
     let Some((dir, ids)) = inputs()? else { return Ok(()) };
     let policy = Policy::parse("fast")?;
     let drafter = draft_choice(&dir, Some(true), None, policy)?;
-    let opts = BackendOptions { max_seq: Some(4096), chunk: Some(1024), kv: Some("f16".into()), policy, warmup: true, drafter, ..Default::default() };
+    let opts = BackendOptions { max_seq: Some(4096), chunk: Some(1024), kv: kv(), policy, warmup: true, drafter, ..Default::default() };
     let mut b = Backend::load(&dir, opts)?;
     const CUT: usize = 1000;
     feed(&mut b, &ids[..CUT])?;
@@ -430,7 +437,7 @@ fn drafter_on_image_prompts() -> Result<()> {
     for with in [false, true] {
         let drafter = if with { draft_choice(&dir, Some(true), None, policy)? } else { None };
         let images: Option<(Box<dyn ImageRows + Send>, _)> = Some((Box::new(images::Tower::new(dir.clone())), images::bytes(8192)));
-        let mut b = Backend::load(&dir, BackendOptions { max_seq: Some(16384), chunk: Some(8192), kv: Some("f16".into()), policy, snapshots: 320 << 20, drafter, images, ..Default::default() })?;
+        let mut b = Backend::load(&dir, BackendOptions { max_seq: Some(16384), chunk: Some(8192), kv: kv(), policy, snapshots: 320 << 20, drafter, images, ..Default::default() })?;
         let modes: &[Mode] = if with { &[Mode::Plain, Mode::Fixed(15), Mode::Adaptive] } else { &[Mode::Plain] };
         for &mode in modes {
             let (mut i, mut checked) = (0, Vec::new());

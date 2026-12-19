@@ -130,11 +130,27 @@ pub const W4A4_SCALE: MlpPrefill = MlpPrefill::W4A4Static;
 pub const W4A4_HELP: &str = "W4A4 MLP activations in prefill raise the KL against BF16 to 1.28x (static scale) / 1.23x (dynamic) \
 of W4A16's and the loss by 0.0079 / 0.0051 nats/token; the limits for a default are 1.15x and 0.005";
 
-/// `--kv-dtype auto`: f16 if the requested context fits, else NVFP4 global layers with the block's own rows exact.
+/// `--kv-dtype auto` and no flag: [`KV_DEFAULT`].
 pub const KV_AUTO: &str = "auto";
-const KV_COMPACT: &str = "nvfp4,own";
-/// Printed when the global KV is NVFP4, by choice or because f16 does not fit.
-pub const NVFP4_NOTE: &str = "NVFP4 global KV costs some quality on long decodes: +0.006 to +0.009 nats/token against f16 KV (measured at 16K-27K tokens)";
+/// NVFP4 global layers with the prefill chunk's own rows exact, whatever the free memory. The user's decision of
+/// 2026-12-19, knowing the cost in [`NVFP4_NOTE`], which is over the +0.005 the gates allowed.
+pub const KV_DEFAULT: &str = "nvfp4,own";
+const NVFP4_NOTE: &str = "NVFP4 global KV (the default) costs some quality on long decodes: +0.006 to +0.009 nats/token against \
+f16 KV, measured at 16K-27K tokens; --kv-dtype f16 avoids it and takes 3.6x the memory per token";
+const W4A4_KV_WARNING: &str = "warning: --arith w4a4 on top of NVFP4 KV combines two lossy modes: the KL against BF16 is 1.31-1.34x \
+of W4A16's; add --kv-dtype f16 for W4A4 alone";
+
+/// What to tell the user about the quality of KV `format` with these prefill MLPs.
+pub fn quality_notes(format: &str, mlp: MlpPrefill) -> Vec<String> {
+    let mut v = Vec::new();
+    if format != "f16" {
+        v.push(format!("note: {NVFP4_NOTE}"));
+        if mlp != MlpPrefill::W4A16 {
+            v.push(W4A4_KV_WARNING.to_string());
+        }
+    }
+    v
+}
 
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
@@ -898,7 +914,7 @@ pub fn user_kv_format(s: &str) -> Result<String> {
         KV_AUTO => KV_AUTO,
         "f16" => "f16",
         "nvfp4" if plain => "nvfp4",
-        "nvfp4" | KV_COMPACT => KV_COMPACT,
+        "nvfp4" | KV_DEFAULT => KV_DEFAULT,
         o => bail!("KV format `{o}` (expected auto, f16 or nvfp4)"),
     }
     .into())
@@ -912,9 +928,8 @@ fn kv_bytes(opts: &EngineOptions, max_seq: usize, format: &str, layers: usize) -
 
 /// Resolves the automatic ones of chunk, KV format and context length against the free device memory, less
 /// `opts.reserve` and a margin (`GROUT_GLIMMER_RESERVE_MB`, default 1024: cuBLAS workspaces, JIT modules, the desktop).
-/// Under memory pressure the chunk shrinks first, then the global KV goes from f16 to NVFP4 (own block exact), which then
-/// gets the largest chunk that fits. An automatic context is the largest multiple of 1024 that fits with 2048-row
-/// chunks and, unless the format is given, f16 KV: NVFP4 is only for a context asked for by number, see [`NVFP4_NOTE`].
+/// Under memory pressure the chunk shrinks; the KV format is [`KV_DEFAULT`] or the one given and never changes. An automatic
+/// context is the largest multiple of 1024 that fits with 2048-row chunks.
 fn resolve_memory(opts: &EngineOptions, layers: usize) -> Result<EngineOptions> {
     let margin = super::memplan::env_mib("GROUT_GLIMMER_RESERVE_MB")?.unwrap_or(1024) as f64;
     resolve_in(opts, layers, margin, &|| memlog::free_mib().context("device memory query failed"))
@@ -926,7 +941,9 @@ fn resolve_in(opts: &EngineOptions, layers: usize, margin: f64, free: &dyn Fn() 
     let auto_ctx = o.max_seq == crate::qwen4::engine::MAX_SEQ_AUTO;
     let auto_kv = o.kv.as_deref().is_none_or(|k| k.trim().eq_ignore_ascii_case(KV_AUTO));
     let auto_chunk = o.chunk == CHUNK_AUTO;
-    if !auto_ctx && !auto_kv && !auto_chunk {
+    let f = if auto_kv { KV_DEFAULT.to_string() } else { o.kv.clone().unwrap_or_default() };
+    if !auto_ctx && !auto_chunk {
+        o.kv = Some(f);
         return Ok(o);
     }
     let mib = (1 << 20) as f64;
@@ -937,37 +954,28 @@ fn resolve_in(opts: &EngineOptions, layers: usize, margin: f64, free: &dyn Fn() 
         let o = EngineOptions { chunk: chunk.min(n), ..opts.clone() };
         Ok((kv_bytes(&o, n, f, layers)? + Arena::bytes(o.chunk, w4a4) + AttnScratch::bytes(o.chunk)) as f64 / mib)
     };
-    let formats: Vec<String> = match (&o.kv, auto_kv) {
-        (Some(f), false) => vec![f.clone()],
-        // W4A4 prefill on top of quantized KV is worse still (KL 1.31-1.34x): only when both are asked for.
-        _ if w4a4 => vec!["f16".into()],
-        // "As long as fits" must not cost quality nobody asked to give up.
-        _ if auto_ctx => vec!["f16".into()],
-        _ => vec!["f16".into(), KV_COMPACT.into()],
-    };
     if auto_ctx {
         let chunk = if auto_chunk { 2048 } else { o.chunk };
         let (mut lo, mut hi) = (0, MAX_POSITIONS / 1024);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            if need(mid * 1024, &formats[0], chunk)? <= room { lo = mid } else { hi = mid - 1 }
+            if need(mid * 1024, &f, chunk)? <= room { lo = mid } else { hi = mid - 1 }
         }
         ensure!(lo > 0, "no room for a KV cache: {room:.0} MiB available");
         o.max_seq = lo * 1024;
     }
     let chunks: Vec<usize> = if auto_chunk { CHUNKS.to_vec() } else { vec![o.chunk] };
-    for f in &formats {
-        for &c in &chunks {
-            let n = need(o.max_seq, f, c)?;
-            if n <= room {
-                (o.kv, o.chunk) = (Some(f.clone()), c.min(o.max_seq));
-                eprintln!("glimmer: {} tokens of context, global KV {f}, chunk {}: {n:.0} of {room:.0} MiB available", o.max_seq, o.chunk);
-                return Ok(o);
-            }
+    for &c in &chunks {
+        let n = need(o.max_seq, &f, c)?;
+        if n <= room {
+            eprintln!("glimmer: {} tokens of context, global KV {f}, chunk {}: {n:.0} of {room:.0} MiB available", o.max_seq, c.min(o.max_seq));
+            (o.kv, o.chunk) = (Some(f), c.min(o.max_seq));
+            return Ok(o);
         }
     }
-    let least = need(o.max_seq, &formats[formats.len() - 1], chunks[chunks.len() - 1])?;
-    bail!("a context of {} tokens does not fit: {least:.0} MiB of KV and activations, {room:.0} MiB available", o.max_seq)
+    let least = need(o.max_seq, &f, chunks[chunks.len() - 1])?;
+    let tip = if f == "f16" { "; --kv-dtype nvfp4 takes less" } else { "" };
+    bail!("a context of {} tokens does not fit with {f} KV: {least:.0} MiB of KV and activations, {room:.0} MiB available{tip}", o.max_seq)
 }
 
 pub struct Generated {
@@ -1101,21 +1109,38 @@ impl GlimmerModel {
 mod tests {
     use super::*;
 
-    /// An automatic context keeps f16 KV; only a context asked for by number may fall back to NVFP4.
+    /// The format is the default or the one asked for, however much memory there is.
     #[test]
     fn automatic_memory_choices() {
         let auto = EngineOptions { max_seq: crate::qwen4::engine::MAX_SEQ_AUTO, ..Default::default() };
         let get = |o: &EngineOptions, free: f64| resolve_in(o, LAYERS, 1024.0, &|| Ok(free));
         let a = get(&auto, 6000.0).unwrap();
-        assert_eq!((a.kv.as_deref(), a.chunk), (Some("f16"), 2048));
-        assert!(a.max_seq > 100_000 && a.max_seq < 400_000, "{}", a.max_seq);
-        let n = get(&EngineOptions { kv: Some(KV_COMPACT.into()), ..auto.clone() }, 6000.0).unwrap();
-        assert!(n.kv.as_deref() == Some(KV_COMPACT) && n.max_seq > 3 * a.max_seq);
-        // The same room, a longer context by number.
-        let x = EngineOptions { max_seq: 2 * a.max_seq, ..auto };
-        assert_eq!(get(&x, 6000.0).unwrap().kv.as_deref(), Some(KV_COMPACT));
-        assert_eq!(get(&x, 20000.0).unwrap().kv.as_deref(), Some("f16"));
-        assert!(get(&EngineOptions { kv: Some("f16".into()), ..x }, 6000.0).is_err());
+        assert_eq!((a.kv.as_deref(), a.chunk), (Some(KV_DEFAULT), 2048));
+        let f = get(&EngineOptions { kv: Some("f16".into()), ..auto.clone() }, 6000.0).unwrap();
+        assert!(f.max_seq > 100_000 && f.max_seq < 400_000, "{}", f.max_seq);
+        assert!(f.kv.as_deref() == Some("f16") && a.max_seq > 3 * f.max_seq);
+        let x = EngineOptions { max_seq: 2 * f.max_seq, ..auto };
+        for free in [6000.0, 20000.0] {
+            for kv in [None, Some("auto".to_string())] {
+                assert_eq!(get(&EngineOptions { kv, ..x.clone() }, free).unwrap().kv.as_deref(), Some(KV_DEFAULT));
+            }
+        }
+        // Nothing automatic but the format: no memory query, still the default.
+        let y = EngineOptions { max_seq: 4096, chunk: 1024, ..Default::default() };
+        assert_eq!(resolve_in(&y, LAYERS, 0.0, &|| bail!("asked")).unwrap().kv.as_deref(), Some(KV_DEFAULT));
+        let e = get(&EngineOptions { kv: Some("f16".into()), ..x }, 6000.0).unwrap_err().to_string();
+        assert!(e.contains("--kv-dtype nvfp4"), "{e}");
+    }
+
+    /// Two lossy modes at once are never silent, also when the KV format is only the default.
+    #[test]
+    fn w4a4_with_quantized_kv_warns() {
+        assert!(quality_notes("f16", MlpPrefill::W4A4Static).is_empty());
+        assert_eq!(quality_notes(KV_DEFAULT, MlpPrefill::W4A16).len(), 1);
+        for m in [MlpPrefill::W4A4Static, MlpPrefill::W4A4Dynamic] {
+            let v = quality_notes(KV_DEFAULT, m);
+            assert!(v.len() == 2 && v[1].starts_with("warning") && v[1].contains("--kv-dtype f16"), "{v:?}");
+        }
     }
 
     /// Any positive temperature is accepted by the server; tiny ones approach greedy.

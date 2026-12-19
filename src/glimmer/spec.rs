@@ -447,7 +447,7 @@ impl Costs {
 }
 
 /// The table deterministic mode uses and adaptive mode starts from: draft, then (rows, verify) in seconds. Measured with
-/// `round_costs` in `tests/glimmer_spec_model.rs` on an RTX 5090 (f16 KV, taps, top-k 64 + top-p sampling, mean of the
+/// `round_costs` in `tests/glimmer_spec_model.rs` on an RTX 5090 (f16 KV, NVFP4 is within 2%; taps, top-k 64 + top-p sampling, mean of the
 /// medians at depths 500 and 4000). Nine rows take a second 8-row kernel tile, hence the step.
 pub const FIXED_COSTS: (f64, [(usize, f64); 5]) = (2.14e-3, [(1, 10.72e-3), (2, 11.00e-3), (8, 11.38e-3), (9, 12.39e-3), (16, 13.37e-3)]);
 

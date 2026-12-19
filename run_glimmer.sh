@@ -4,15 +4,17 @@
 # model_type. Defaults: W4A16 arithmetic, CUDA-graph decode, speculative
 # decoding with the DFlash-2 drafter in ${MODEL}_assistant if it is there and
 # fits (it changes the speed, not the text), image input, prefix reuse with
-# snapshots, f16 KV while the context fits with it (else NVFP4, with a note: it
-# costs +0.006-0.009 nats/token on long decodes), the largest prefill chunk
-# that fits. The server prints its memory plan at startup and
-# refuses a context that cannot fit.
+# snapshots, NVFP4 KV, the largest prefill chunk that fits. The server prints
+# its memory plan at startup and refuses a context that cannot fit.
+#
+# KV format: NVFP4 is the default. It costs +0.006 to +0.009 nats/token on long
+# decodes (measured at 16K-27K tokens) against f16, over the +0.005 its quality
+# gate allowed. KV_DTYPE=f16 avoids that and takes 3.6x the memory per token.
 #
 # Usage: ./run_glimmer.sh [extra grout-server args...]
 #   ./run_glimmer.sh                          # 127.0.0.1:8080, 131072-token context
-#   MAX_SEQ_LEN=auto ./run_glimmer.sh         # largest context that fits with f16 KV
-#   KV_DTYPE=f16 ./run_glimmer.sh             # insist on f16 KV
+#   MAX_SEQ_LEN=auto ./run_glimmer.sh         # largest context that fits
+#   KV_DTYPE=f16 ./run_glimmer.sh             # f16 KV: more exact, shorter contexts
 #   ./run_glimmer.sh --no-image               # text only: 2.4 GiB less memory planned
 #   ./run_glimmer.sh --no-mtp                 # plain decoding: same text, slower, 3 GiB less memory
 #   ./run_glimmer.sh --reasoning-effort low   # default effort (low, medium, high, xhigh)
@@ -22,12 +24,12 @@
 #     "messages": [{"role": "user", "content": "Why is the sky blue?"}], "reasoning_effort": "low"}'
 #
 # Images: "image_url" parts with data: URLs (PNG, JPEG, ..), up to 4096 tokens
-# each. The encoder loads with the first one. They are on by default unless
-# MAX_SEQ_LEN is above 524288, where the context needs the memory (--image
-# insists).
+# each. The encoder loads with the first one. They are on by default,
+# except with KV_DTYPE=f16 and MAX_SEQ_LEN above 524288, where the context needs
+# the memory (--image insists).
 # Env: MODEL (default ../hf_models/muse_glimmer_1_5_nvfp4), PORT (default 8080),
 #      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 131072, or auto),
-#      KV_DTYPE (default auto; f16, nvfp4), PREFILL_CHUNK (default: the
+#      KV_DTYPE (nvfp4, the default, or f16), PREFILL_CHUNK (default: the
 #      largest of 8192 .. 1024 that fits), GROUT_GLIMMER_SNAPSHOT_MIB
 #      (prefix snapshots, default 320), GROUT_GLIMMER_RESERVE_MB (device memory
 #      left to other programs, default 512).
@@ -62,7 +64,7 @@ MODEL=${MODEL:-../hf_models/muse_glimmer_1_5_nvfp4}
 PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}
 MAX_SEQ_LEN=${MAX_SEQ_LEN:-131072}
-KV_DTYPE=${KV_DTYPE:-auto}
+KV_DTYPE=${KV_DTYPE:-nvfp4}
 
 if [ ! -f "$MODEL/config.json" ]; then
     echo "model not found at $MODEL; download meta-models/Muse-Glimmer-1.5-30B-NVFP4 with:" >&2
@@ -76,8 +78,8 @@ fi
 
 cargo build --release --bin grout-server
 
-if [ "$IMAGE" = auto ] && [ "$MAX_SEQ_LEN" != auto ] && [ "$MAX_SEQ_LEN" -gt 524288 ]; then
-    echo "note: image input is off at this context length (--image turns it on)" >&2
+if [ "$IMAGE" = auto ] && [ "$KV_DTYPE" = f16 ] && [ "$MAX_SEQ_LEN" != auto ] && [ "$MAX_SEQ_LEN" -gt 524288 ]; then
+    echo "note: image input is off at this context length with f16 KV (--image turns it on)" >&2
     IMAGE=off
 fi
 BASE=(--model "$MODEL" --host "$HOST" --port "$PORT" --max-seq-len "$MAX_SEQ_LEN" --kv-dtype "$KV_DTYPE")

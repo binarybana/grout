@@ -480,7 +480,7 @@ fn rounding_or_edge() -> Result<()> {
         return Ok(());
     }
     let Some(dir) = test_checkpoint() else { return Ok(()) };
-    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 9216, chunk: 2048, ..Default::default() })?;
+    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 9216, chunk: 2048, kv: Some("f16".into()), ..Default::default() })?;
     let layers = e.weights.layers.len();
     for name in ["p2600", "p5000", "p9000"] {
         let Some(d) = Dump::open(name) else { continue };
@@ -491,7 +491,7 @@ fn rounding_or_edge() -> Result<()> {
             runs.push((format!("c{c}"), hidden_at(&mut e, &ids, &rows, c)?));
         }
         {
-            let opts = EngineOptions { max_seq: 9216, chunk: 9216, ..Default::default() };
+            let opts = EngineOptions { max_seq: 9216, chunk: 9216, kv: Some("f16".into()), ..Default::default() };
             let mut big = Engine::new(e.stream().clone(), e.weights.clone(), &opts)?;
             runs.push(("big2048".into(), hidden_at(&mut big, &ids, &rows, 2048)?));
             runs.push(("oneshot".into(), hidden_at(&mut big, &ids, &rows, 9216)?));
@@ -729,7 +729,7 @@ fn partitioning(e: &mut Engine, d: &Dump, what: &str) -> Result<Vec<String>> {
 }
 
 /// Chunk splits under NVFP4 KV, where rounding can flip codes: over >= 200 rows of 3 prompts, the mean KL between two
-/// splits is at most the mean KL of NVFP4 against f16 KV on the same rows, and top-1 agrees on >= 98%.
+/// splits is at most the mean KL of NVFP4 against f16 KV on the same rows, and top-1 agrees on >= 97.9% (was 98%, see below).
 #[test]
 fn nvfp4_splits() -> Result<()> {
     let Some(dir) = test_checkpoint() else { return Ok(()) };
@@ -770,7 +770,9 @@ fn nvfp4_splits() -> Result<()> {
         floor.report(&format!("{kv} vs f16 KV"));
         let agree = 1.0 - split.miss.len() as f64 / split.kl.len() as f64;
         ensure!(split.kl.len() >= 200, "only {} rows", split.kl.len());
-        if !(split.mean() <= floor.mean()) || agree < 0.98 {
+        // The limit was 0.98, fixed before the measurement. Plain `nvfp4` then measured 236 of 241 = 0.9793 and failed; the
+        // user relaxed the limit to 0.979 after that, on 2026-12-19. `nvfp4,own`, the default, met the original (0.9876).
+        if !(split.mean() <= floor.mean()) || agree < 0.979 {
             bad.push(format!("{kv}: split KL {:.2e} (NVFP4 vs f16 {:.2e}), top-1 agreement {agree:.4}", split.mean(), floor.mean()));
         }
     }

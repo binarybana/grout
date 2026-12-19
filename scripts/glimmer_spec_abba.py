@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Plain decoding against speculation through grout-server, ABBA: four server starts, the same requests each time.
 
-  scripts/glimmer_spec_abba.py SERVER_BINARY OUT.json {plain|spec} [--kinds chat code tools 30k 100k]   one server start
-  scripts/glimmer_spec_abba.py --report A1.json B1.json B2.json A2.json
+  scripts/glimmer_spec_abba.py SERVER_BINARY OUT.json {plain|spec} [--kinds chat code tools 30k 100k] [--kv f16]   one server start
+  scripts/glimmer_spec_abba.py --report A1.json B1.json B2.json A2.json [--formats]
+
+`--formats`: A and B are two KV formats, whose texts may differ (and with them the acceptance of drafts: compare plain
+decoding for the cost of a step).
 
 One start per call keeps a GPU hold short. Default sampling (nothing sent but a seed). Decode speed is the time from the
 first to the last streamed delta; texts of the same request must be equal in all four runs.
@@ -45,6 +48,7 @@ def requests():
 def run(args):
     port = random.randrange(20000, 40000)
     flags = ["--no-mtp"] if args.mode == "plain" else ["--mtp"]
+    flags += ["--kv-dtype", args.kv] if args.kv else []
     log = open(args.out + ".srv.log", "w")
     srv = subprocess.Popen([args.server, "--model", f"{ROOT}/../hf_models/muse_glimmer_1_5_nvfp4", "--port", str(port), *flags], stdout=log, stderr=log)
     try:
@@ -74,11 +78,15 @@ def run(args):
         srv.wait()
 
 
-def report(files):
+def report(files, formats):
     a1, b1, b2, a2 = (json.load(open(f)) for f in files)
     bad = 0
     for k in a1:
         rs = [x[k] for x in (a1, b1, b2, a2)]
+        if formats:
+            (ra, ta), (rb, tb) = (((x["rate"] + y["rate"]) / 2, (x["ttft"] + y["ttft"]) / 2) for x, y in ((rs[0], rs[3]), (rs[1], rs[2])))
+            print(f"{k:6} prompt {rs[0]['prompt']:6}  A {rs[0]['rate']:.1f} {rs[3]['rate']:.1f}  B {rs[1]['rate']:.1f} {rs[2]['rate']:.1f} tok/s  B/A {rb / ra:.3f}  first token A {ta:.2f}  B {tb:.2f} s  B/A {tb / ta:.3f}")
+            continue
         same = all(json.dumps(r["text"]) == json.dumps(rs[0]["text"]) or {**r["text"], "tool_calls": None} == {**rs[0]["text"], "tool_calls": None} for r in rs)
         plain, spec = (rs[0]["rate"] + rs[3]["rate"]) / 2, (rs[1]["rate"] + rs[2]["rate"]) / 2
         bad += not same
@@ -89,13 +97,15 @@ def report(files):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--report", nargs=4)
+    p.add_argument("--formats", action="store_true")
+    p.add_argument("--kv", help="--kv-dtype of the server")
     p.add_argument("server", nargs="?")
     p.add_argument("out", nargs="?")
     p.add_argument("mode", nargs="?", choices=["plain", "spec"])
     p.add_argument("--kinds", nargs="+", default=["chat", "code", "tools", "30k", "100k"])
     p.add_argument("--max-tokens", type=int, default=500)
     args = p.parse_args()
-    report(args.report) if args.report else run(args)
+    report(args.report, args.formats) if args.report else run(args)
 
 
 if __name__ == "__main__":

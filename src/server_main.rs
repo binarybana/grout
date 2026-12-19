@@ -44,9 +44,8 @@ struct Args {
     /// the load fails with a message when it doesn't fit). Qwen4 also takes
     /// `auto`: the largest multiple of 1024 that fits next to the reserve,
     /// up to 1M (`GROUT_QWEN4_AUTO_CAP` lowers the bound). Muse Glimmer:
-    /// default 131072 (13 KiB per token with f16 KV, 3.7 with nvfp4), or
-    /// `auto`: the longest context that fits with f16 KV (with nvfp4 only
-    /// if `--kv-dtype nvfp4` asks for it).
+    /// default 131072 (3.7 KiB per token with nvfp4 KV, 13 with f16), or
+    /// `auto`: the longest context that fits with the `--kv-dtype`.
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
@@ -59,8 +58,10 @@ struct Args {
     /// QSA layer (K/V + indexer key) f16 2112 B, int8 1120 B, nvfp4 640 B,
     /// nvfp4 + fp8 indexer 608 B (the default), so `--max-seq-len auto`
     /// reaches ~2x (int8) / ~3.5x (nvfp4) the f16 context. Muse Glimmer:
-    /// auto (default: f16 if the context fits with it, else nvfp4), f16, or
-    /// nvfp4 (costs +0.006-0.009 nats/token on long decodes).
+    /// nvfp4 (default, also as auto) or f16. nvfp4 costs +0.006 to +0.009
+    /// nats/token on long decodes against f16, which is over the +0.005 its
+    /// quality gate allowed; f16 avoids that and takes 3.6x the memory per
+    /// token.
     #[arg(long)]
     kv_dtype: Option<String>,
 

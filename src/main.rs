@@ -32,10 +32,10 @@ struct Args {
     /// Qwen4 QSA K/V cache: f16, int8 or nvfp4, optionally `:own` (the
     /// chunk's own rows also read back quantized). Default:
     /// `GROUT_QWEN4_KV`, else nvfp4. Muse Glimmer: format of the global
-    /// layers' KV cache: auto (default: f16 if the context fits, else
-    /// nvfp4), f16, or nvfp4 (costs +0.006-0.009 nats/token on long decodes).
-    /// `--max-seq-len auto` is the longest context with f16 unless nvfp4 is
-    /// asked for.
+    /// layers' KV cache: nvfp4 (default, also as auto) or f16. nvfp4 costs
+    /// +0.006 to +0.009 nats/token on long decodes against f16, which is over
+    /// the +0.005 its quality gate allowed; f16 avoids that and takes 3.6x
+    /// the memory per token.
     #[arg(long)]
     kv_dtype: Option<String>,
 
@@ -354,8 +354,9 @@ fn run_glimmer(args: &Args) -> Result<()> {
         min_p: args.min_p,
         seed: args.seed.or(args.deterministic.then_some(0)),
     });
-    if m.engine.kv().config().format != grout::glimmer::kv::KvFormat::F16 {
-        eprintln!("note: {}", grout::glimmer::engine::NVFP4_NOTE);
+    let f16 = m.engine.kv().config().format == grout::glimmer::kv::KvFormat::F16;
+    for l in grout::glimmer::engine::quality_notes(if f16 { "f16" } else { "nvfp4" }, m.engine.policy.mlp_prefill) {
+        eprintln!("{l}");
     }
     println!("Loaded Muse Glimmer from {} (arith {}, max_seq {})", m.dir.display(), args.arith, m.engine.max_seq());
     println!("Prompt: {}", short_prompt(&args.prompt));

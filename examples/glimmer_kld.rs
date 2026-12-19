@@ -41,6 +41,7 @@ struct Args {
     /// Prefill MLP arithmetic on top of --arith: w4a16 | static | dynamic.
     #[arg(long)]
     mlp: Option<String>,
+    /// Global KV format; f16 unless given, so that a run measures the arithmetic alone (`decode` mode: the format compared).
     #[arg(long)]
     kv_dtype: Option<String>,
     #[arg(long, default_value_t = 2048)]
@@ -239,7 +240,7 @@ fn main() -> Result<()> {
         max_seq: lens.iter().copied().max().unwrap_or(1),
         chunk: args.chunk,
         policy,
-        kv: args.kv_dtype.clone(),
+        kv: Some(args.kv_dtype.clone().unwrap_or_else(|| "f16".into())),
         ..Default::default()
     };
     let mut e = Engine::load(&args.model, &opts)?;
