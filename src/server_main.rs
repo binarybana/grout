@@ -147,8 +147,10 @@ struct Args {
     reasoning_effort: Option<String>,
 
     /// Muse Glimmer only: `fast` (W4A16 everywhere), `reference` (W4A16
-    /// through the slow reference kernels) or `w4a4` (opt-in: NVFP4
-    /// activations in the prefill MLPs, faster but measurably worse).
+    /// through the slow reference kernels), `w4a4x2` (opt-in: prefill with
+    /// two-term FP4 activations, about twice as fast and within the quality
+    /// gate) or `w4a4` (opt-in: NVFP4 activations in the prefill MLPs,
+    /// no faster and measurably worse).
     #[arg(long, default_value = "fast")]
     arith: String,
 
@@ -294,14 +296,14 @@ async fn run_qwen4(args: Args) -> Result<()> {
 /// `glimmer::backend`).
 async fn run_glimmer(args: Args) -> Result<()> {
     use grout::glimmer::backend::{Backend, BackendOptions, DEFAULT_CONTEXT, draft_choice};
-    use grout::glimmer::engine::{CHUNKS, MlpPrefill, Policy, W4A4_HELP};
+    use grout::glimmer::engine::{CHUNKS, Policy, W4A4_HELP};
     use grout::glimmer::images;
     use grout::server::glimmer_http::{GlimmerServeConfig, SamplingOverrides, serve};
     if args.presence_penalty.is_some() {
         eprintln!("grout-server: --presence-penalty has no effect for Muse-Glimmer");
     }
     let policy = Policy::parse(&args.arith)?;
-    if policy.mlp_prefill != MlpPrefill::W4A16 {
+    if policy.mlp_prefill.one_term() {
         eprintln!("grout-server: warning: {W4A4_HELP}");
     }
     let draft_model = args.draft_model.as_deref().map(grout::hf_cache::resolve_model_arg).transpose()?;

@@ -8,6 +8,8 @@
 //!   (`nvfp4_to_f16`, at most [`STAGE_ELEMS`] elements at a time, always cut the same way) and multiplied by cuBLAS
 //!   (f16 x f16, f32 accumulate). The lm_head is tiled through the same staging.
 //! - `Fast`: also W4A16 everywhere, through the faster kernels.
+//! - `W4a4x2` (opt-in): `Fast` with all four projections of *prefill* blocks in two-term FP4 ([`super::fp4x2`]): exact weights,
+//!   inputs as a sum of two NVFP4 terms. Passes the quality gate; no weight staging.
 //! - `W4a4` (opt-in): `Fast` with the MLP projections of *prefill* blocks in W4A4 ([`MlpPrefill`]). Not a default: it
 //!   fails the quality gate with both activation scales ([`W4A4_HELP`]). Which arithmetic a token gets depends on the
 //!   block kind, never on the block's row count, so a short last chunk is computed like a long one.
@@ -17,6 +19,7 @@
 
 use super::attn::{self, AttnPath, AttnScratch};
 use super::config::*;
+use super::fp4x2;
 use super::kernels::{self as k, ROWS_PAD};
 use super::kv::{GlimmerKv, KvConfig};
 use super::weights::{self, GlimmerWeights, LoadOptions, NvLinear, alloc, dptr};
@@ -58,6 +61,8 @@ pub enum MlpPrefill {
     W4A4Static,
     /// NVFP4 activations, per-token scales (the QAT recipe).
     W4A4Dynamic,
+    /// Two NVFP4 terms, one per-token scale, on all four projections and not only the MLP's.
+    W4A4x2,
 }
 
 impl MlpPrefill {
@@ -66,8 +71,14 @@ impl MlpPrefill {
             "w4a16" => Self::W4A16,
             "static" => Self::W4A4Static,
             "dynamic" => Self::W4A4Dynamic,
-            o => bail!("MLP prefill arithmetic `{o}` (expected w4a16, static or dynamic)"),
+            "w4a4x2" => Self::W4A4x2,
+            o => bail!("prefill arithmetic `{o}` (expected w4a16, static, dynamic or w4a4x2)"),
         })
+    }
+
+    /// One-term FP4 MLP activations: fails the quality gate, and the arena needs buffers for the codes.
+    pub fn one_term(self) -> bool {
+        matches!(self, Self::W4A4Static | Self::W4A4Dynamic)
     }
 }
 
@@ -108,7 +119,7 @@ impl Policy {
         })
     }
 
-    /// `--arith`: `reference`, `fast` or `w4a4`. `GROUT_GLIMMER_W4A4_SCALE=static|dynamic` picks the latter's scale.
+    /// `--arith`: `reference`, `fast`, `w4a4x2` or `w4a4`. `GROUT_GLIMMER_W4A4_SCALE=static|dynamic` picks the latter's scale.
     pub fn parse(arith: &str) -> Result<Self> {
         match arith {
             "reference" => Ok(Self::reference()),
@@ -116,10 +127,11 @@ impl Policy {
             "w4a4" => {
                 let scale = std::env::var("GROUT_GLIMMER_W4A4_SCALE").ok();
                 let mlp_prefill = scale.as_deref().map_or(Ok(W4A4_SCALE), MlpPrefill::parse)?;
-                ensure!(mlp_prefill != MlpPrefill::W4A16, "GROUT_GLIMMER_W4A4_SCALE: expected static or dynamic");
+                ensure!(mlp_prefill.one_term(), "GROUT_GLIMMER_W4A4_SCALE: expected static or dynamic");
                 Ok(Self { mlp_prefill, ..Self::fast()? })
             }
-            o => bail!("--arith `{o}` (expected reference, fast or w4a4)"),
+            "w4a4x2" => Ok(Self { mlp_prefill: MlpPrefill::W4A4x2, ..Self::fast()? }),
+            o => bail!("--arith `{o}` (expected reference, fast, w4a4x2 or w4a4)"),
         }
     }
 }
@@ -145,7 +157,7 @@ pub fn quality_notes(format: &str, mlp: MlpPrefill) -> Vec<String> {
     let mut v = Vec::new();
     if format != "f16" {
         v.push(format!("note: {NVFP4_NOTE}"));
-        if mlp != MlpPrefill::W4A16 {
+        if mlp.one_term() {
             v.push(W4A4_KV_WARNING.to_string());
         }
     }
@@ -367,7 +379,7 @@ impl Engine {
             kc = kc.with_format(f)?;
         }
         kc.kinds.truncate(weights.layers.len());
-        let (kv_bytes, w4a4) = (kc.bytes(), opts.policy.mlp_prefill != MlpPrefill::W4A16);
+        let (kv_bytes, w4a4) = (kc.bytes(), opts.policy.mlp_prefill.one_term());
         let kv = GlimmerKv::new(&stream, kc)?;
         if opts.policy.step == StepPath::Simt && simt_gemv::simt_on() {
             simt_gemv::preload()?;
@@ -519,6 +531,62 @@ impl Engine {
         }
         self.tick("gemm w4a4")?;
         Ok(())
+    }
+
+    /// Two-term codes of a `[cap, k]` input in the memory of `buf` (9/8 k bytes per row), row scales in `rs`.
+    ///
+    /// # Safety
+    /// Nothing else may live in `buf` from the quantizer's launch to the GEMM's.
+    unsafe fn x2_codes<T: cutile::DType>(&self, buf: &Tensor<T>, k: usize) -> fp4x2::Codes {
+        let cap = self.a.cap;
+        unsafe {
+            fp4x2::Codes {
+                codes: view(buf, 0, &[cap, k], &[k, 1]),
+                scales: view(buf, cap * k, &[cap, k / 8], &[k / 8, 1]),
+                gs: view(&self.a.rs, 0, &[cap], &[1]),
+                cap,
+                k,
+            }
+        }
+    }
+
+    /// Two-term FP4: `out[r] = w · x[r]` for `t` rows, `x` in `q`; `out [cap, w.n]`. `tiles`: not the automatic ones.
+    fn gemm_x2(&self, ctx: &ExecutionContext, w: &NvLinear, q: &fp4x2::Codes, t: usize, out: &Tensor<f32>, tiles: Option<fp4x2::Tiles>) -> Result<()> {
+        for (run, g2) in w.scale_runs() {
+            // SAFETY: the weights and the arena outlive the launch.
+            let (wv, o) = unsafe { (w.rows(run.clone()), view::<f32, f32>(out, run.start * 4, &[self.a.cap, run.len()], &[w.n, 1])) };
+            fp4x2::gemm(ctx, &o, q, &wv, g2, t, tiles.unwrap_or_else(|| fp4x2::tiles(t, run.len())))?;
+        }
+        self.tick("gemm fp4x2")
+    }
+
+    /// [`Self::gemm_x2`] of f16 `x [cap, K]`, its codes in `buf` (see [`Self::x2_codes`]).
+    fn linear_x2<T: cutile::DType>(&self, ctx: &ExecutionContext, w: &NvLinear, x: &Tensor<f16>, buf: &Tensor<T>, t: usize, out: &Tensor<f32>) -> Result<()> {
+        // SAFETY: the callers pass a buffer that is dead until the next stage.
+        let q = unsafe { self.x2_codes(buf, w.k) };
+        fp4x2::quantize(ctx, &q, x, t, fp4x2::QUANT)?;
+        self.tick("quantize")?;
+        self.gemm_x2(ctx, w, &q, t, out, None)
+    }
+
+    /// Compiles what prefill blocks of other row counts than the warmup's would launch: the two-term GEMMs pick their tile by
+    /// the row count. Overwrites the activations of the last block.
+    pub fn warm_prefill_tiles(&mut self) -> Result<()> {
+        if self.policy.mlp_prefill != MlpPrefill::W4A4x2 {
+            return Ok(());
+        }
+        self.last_t = 0;
+        let ctx = ExecutionContext::new(self.stream.clone());
+        for tl in fp4x2::SMALL.iter().map(|x| x.0).chain([fp4x2::LARGE]) {
+            for l in &self.weights.layers {
+                for w in [&l.qkvg, &l.o, &l.gate_up, &l.down] {
+                    // SAFETY: arena views; the stream is idle and nothing in the arena is live between blocks.
+                    let (q, out) = unsafe { (self.x2_codes(&self.a.swiglu, w.k), view::<f32, f32>(&self.a.proj, 0, &[self.a.cap, w.n], &[w.n, 1])) };
+                    self.gemm_x2(&ctx, w, &q, 1, &out, Some(tl))?;
+                }
+            }
+        }
+        self.sync()
     }
 
     /// Runs `ids` (at most `chunk`) as an open KV block at the current length. Returns its first position. On an error
@@ -686,6 +754,7 @@ impl Engine {
         let this = &*self;
         this.tick("between blocks")?;
         let (w, a) = (&*this.weights, &this.a);
+        let probed = opts.probe.is_some();
         let mut probe = |l: usize, name: &str, p: ProbeT| -> Result<()> {
             if let Some(f) = opts.probe.as_mut() {
                 this.sync()?;
@@ -706,20 +775,42 @@ impl Engine {
                 view::<f32, f32>(&a.proj, 0, &[a.cap, 2 * INTER], &[2 * INTER, 1]),
             )
         };
-        let w4a4 = kind == BlockKind::Prefill && this.policy.mlp_prefill != MlpPrefill::W4A16;
+        let w4a4 = kind == BlockKind::Prefill && this.policy.mlp_prefill.one_term();
+        let x2 = kind == BlockKind::Prefill && this.policy.mlp_prefill == MlpPrefill::W4A4x2;
         k::rms_f16(&ctx, &a.x, &a.resid[0], &w.layers[0].pre_attn, RMS_EPS, t)?;
             this.tick("norms")?;
+        // Two-term codes live in `swiglu` (SwiGLU output otherwise): written by a norm or a quantizer, read by the GEMM that
+        // follows, so nothing is in it during attention. Whether the norm writes them itself, instead of `x`, which probes
+        // and `check_finite` look at, changes no bit.
+        let fused = x2 && !probed && !this.check_finite;
+        let codes = unsafe { this.x2_codes(&a.swiglu, HIDDEN) };
+        let mut ready = false;
         let mut cur = 0;
         for (i, l) in w.layers.iter().enumerate() {
             probe(i, "input_norm", ProbeT::F16(&a.x))?;
-            this.linear_staged(&ctx, &l.qkvg, dptr(&a.x), t, dptr(&qkvg), QKVG_ROWS)?;
+            if ready {
+                this.gemm_x2(&ctx, &l.qkvg, &codes, t, &qkvg, None)?;
+            } else if x2 {
+                this.linear_x2(&ctx, &l.qkvg, &a.x, &a.swiglu, t, &qkvg)?;
+            } else {
+                this.linear_staged(&ctx, &l.qkvg, dptr(&a.x), t, dptr(&qkvg), QKVG_ROWS)?;
+            }
             probe(i, "qkvg", ProbeT::F32(&qkvg))?;
             attn::attention(&ctx, &this.step.dev, t, &this.kv, i, &qkvg, &this.attn, &a.attn, this.policy.attn)?;
             this.tick("attention")?;
             probe(i, "attn_gated", ProbeT::F16(&a.attn))?;
-            this.linear_staged(&ctx, &l.o, dptr(&a.attn), t, dptr(&a.y), HIDDEN)?;
+            if x2 {
+                this.linear_x2(&ctx, &l.o, &a.attn, &a.swiglu, t, &a.y)?;
+            } else {
+                this.linear_staged(&ctx, &l.o, dptr(&a.attn), t, dptr(&a.y), HIDDEN)?;
+            }
             probe(i, "o", ProbeT::F32(&a.y))?;
-            k::post_add_pre(&ctx, &a.resid[cur ^ 1], &a.x, &a.resid[cur], &a.y, &a.ones, &l.post_attn, &l.pre_ff, t)?;
+            ready = fused;
+            if ready {
+                fp4x2::post_add_pre_quantize(&ctx, &a.resid[cur ^ 1], &codes, &a.resid[cur], &a.y, &l.post_attn, &l.pre_ff, t, fp4x2::NORM_QUANT)?;
+            } else {
+                k::post_add_pre(&ctx, &a.resid[cur ^ 1], &a.x, &a.resid[cur], &a.y, &a.ones, &l.post_attn, &l.pre_ff, t)?;
+            }
             this.tick("norms")?;
             cur ^= 1;
             probe(i, "resid_mid", ProbeT::F32(&a.resid[cur]))?;
@@ -727,6 +818,10 @@ impl Engine {
             let rs = if w4a4 { &a.rs } else { &a.ones };
             if w4a4 {
                 this.linear_w4a4(&ctx, &l.gate_up, &a.x, t, &gate_up)?;
+            } else if ready {
+                this.gemm_x2(&ctx, &l.gate_up, &codes, t, &gate_up, None)?;
+            } else if x2 {
+                this.linear_x2(&ctx, &l.gate_up, &a.x, &a.swiglu, t, &gate_up)?;
             } else {
                 this.linear_staged(&ctx, &l.gate_up, dptr(&a.x), t, dptr(&gate_up), 2 * INTER)?;
             }
@@ -736,12 +831,21 @@ impl Engine {
             probe(i, "down_in", ProbeT::F16(&a.swiglu))?;
             if w4a4 {
                 this.linear_w4a4(&ctx, &l.down, &a.swiglu, t, &a.y)?;
+            } else if x2 {
+                // `proj` (gate|up) was read by the SwiGLU.
+                this.linear_x2(&ctx, &l.down, &a.swiglu, &a.proj, t, &a.y)?;
             } else {
                 this.linear_staged(&ctx, &l.down, dptr(&a.swiglu), t, dptr(&a.y), HIDDEN)?;
             }
             probe(i, "down", ProbeT::F32(&a.y))?;
             let next = w.layers.get(i + 1).map_or(&w.final_norm, |n| &n.pre_attn);
-            k::post_add_pre(&ctx, &a.resid[cur ^ 1], &a.x, &a.resid[cur], &a.y, rs, &l.post_ff, next, t)?;
+            // The final norm's output is read as f16.
+            ready = fused && i + 1 < w.layers.len();
+            if ready {
+                fp4x2::post_add_pre_quantize(&ctx, &a.resid[cur ^ 1], &codes, &a.resid[cur], &a.y, &l.post_ff, next, t, fp4x2::NORM_QUANT)?;
+            } else {
+                k::post_add_pre(&ctx, &a.resid[cur ^ 1], &a.x, &a.resid[cur], &a.y, rs, &l.post_ff, next, t)?;
+            }
             this.tick("norms")?;
             cur ^= 1;
             probe(i, "hidden", ProbeT::F32(&a.resid[cur]))?;
@@ -951,7 +1055,7 @@ fn resolve_in(opts: &EngineOptions, layers: usize, margin: f64, free: &dyn Fn() 
         return Ok(o);
     }
     let mib = (1 << 20) as f64;
-    let w4a4 = o.policy.mlp_prefill != MlpPrefill::W4A16;
+    let w4a4 = o.policy.mlp_prefill.one_term();
     let room = free()? - margin - o.reserve as f64 / mib;
     // KV + activations, MiB.
     let need = |n: usize, f: &str, chunk: usize| -> Result<f64> {
@@ -1141,6 +1245,9 @@ mod tests {
     fn w4a4_with_quantized_kv_warns() {
         assert!(quality_notes("f16", MlpPrefill::W4A4Static).is_empty());
         assert_eq!(quality_notes(KV_DEFAULT, MlpPrefill::W4A16).len(), 1);
+        // Passes the gate with this KV format, and takes no memory of its own.
+        assert_eq!(quality_notes(KV_DEFAULT, MlpPrefill::W4A4x2).len(), 1);
+        assert!(!Policy::parse("w4a4x2").unwrap().mlp_prefill.one_term());
         for m in [MlpPrefill::W4A4Static, MlpPrefill::W4A4Dynamic] {
             let v = quality_notes(KV_DEFAULT, m);
             assert!(v.len() == 2 && v[1].starts_with("warning") && v[1].contains("--kv-dtype f16"), "{v:?}");

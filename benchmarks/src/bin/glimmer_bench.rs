@@ -25,7 +25,7 @@ struct Args {
     #[arg(long, value_delimiter = ',', default_value = "0")]
     depth: Vec<usize>,
     /// Policies to compare in one process, interleaved: comma list of `reference` or an MLP prefill arithmetic
-    /// (w4a16, static, dynamic) on top of `fast`.
+    /// (w4a16, static, dynamic, w4a4x2) on top of `fast`.
     #[arg(long, value_delimiter = ',', default_value = "w4a16")]
     policy: Vec<String>,
     #[arg(long, default_value_t = 2048)]
@@ -65,7 +65,7 @@ fn main() -> Result<()> {
     let deepest = a.depth.iter().max().copied().unwrap_or(0);
     let longest = a.prompt.iter().max().copied().unwrap_or(0).max(a.n + 1);
     // The arena has the W4A4 buffers if any policy needs them.
-    let load_policy = policies.iter().map(|p| p.1).find(|p| p.mlp_prefill != MlpPrefill::W4A16).unwrap_or(policies[0].1);
+    let load_policy = policies.iter().map(|p| p.1).find(|p| p.mlp_prefill.one_term()).unwrap_or(policies[0].1);
     let opts = EngineOptions { max_seq: deepest + longest.max(16), chunk: a.chunk, policy: load_policy, kv: a.kv_dtype.clone(), ..Default::default() };
     let mut e = Engine::load(&a.model, &opts)?;
     println!("{}", e.weights.stats.summary());

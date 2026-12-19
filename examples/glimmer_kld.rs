@@ -38,7 +38,7 @@ struct Args {
     /// reference | fast
     #[arg(long, default_value = "reference")]
     arith: String,
-    /// Prefill MLP arithmetic on top of --arith: w4a16 | static | dynamic.
+    /// Prefill arithmetic on top of --arith: w4a16 | static | dynamic (MLPs only) | w4a4x2 (all projections).
     #[arg(long)]
     mlp: Option<String>,
     /// Global KV format; f16 unless given, so that a run measures the arithmetic alone (`decode` mode: the format compared).
@@ -49,6 +49,9 @@ struct Args {
     /// Also list this many rows with the largest KL per set.
     #[arg(long, default_value_t = 0)]
     worst: usize,
+    /// Writes `set position KL` of every row here, for paired comparisons of two runs.
+    #[arg(long)]
+    dump_rows: Option<PathBuf>,
     #[arg(long, default_value_t = 1024)]
     decode_from: usize,
     #[arg(long, default_value_t = 256)]
@@ -251,6 +254,7 @@ fn main() -> Result<()> {
         m => anyhow::bail!("--mode {m}"),
     };
     let mut total = Stats::default();
+    let mut dump = String::new();
     for (name, set) in &sets {
         let ids: Vec<u32> = set.ints("input_ids")?.into_iter().map(|x| x as u32).collect();
         let mut row_at = vec![usize::MAX; ids.len()];
@@ -305,12 +309,16 @@ fn main() -> Result<()> {
             e.prefill_with(&ids, None, &[], &mut |e, pos0, t| score(e, pos0, t, &mut st))?;
         }
         println!("{}", st.line(name));
+        st.at.iter().for_each(|(k, p)| dump.push_str(&format!("{name} {p} {k:e}\n")));
         if args.worst > 0 {
             st.at.sort_by(|a, b| b.0.total_cmp(&a.0));
             let v: Vec<String> = st.at.iter().take(args.worst).map(|(k, p)| format!("{p}: {k:.2e}")).collect();
             println!("  worst rows {}", v.join("  "));
         }
         total.merge(&st);
+    }
+    if let Some(p) = &args.dump_rows {
+        std::fs::write(p, dump)?;
     }
     println!("{}", total.line("TOTAL"));
     Ok(())
