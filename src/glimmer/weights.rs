@@ -215,6 +215,15 @@ pub(crate) fn alloc<T: cutile::DType>(stream: &Arc<Stream>, shape: &[usize]) -> 
     Ok(unsafe { Tensor::from_raw_parts(ptr, bytes, stream.clone(), shape, strides) })
 }
 
+/// A device copy of `data` (synchronous), e.g. embedding override rows.
+pub fn upload_f32(stream: &Arc<Stream>, data: &[f32], shape: &[usize]) -> Result<Tensor<f32>> {
+    ensure!(data.len() == shape.iter().product::<usize>(), "upload of {} values as {shape:?}", data.len());
+    let t = alloc::<f32>(stream, shape)?;
+    unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&t), data.as_ptr(), data.len(), stream) }.map_err(|e| anyhow!("H2D copy: {e:?}"))?;
+    stream.synchronize().map_err(|e| anyhow!("stream sync: {e:?}"))?;
+    Ok(t)
+}
+
 /// Plans the uploads of NVFP4 projections of one checkpoint (also usable for the drafter's).
 pub struct Planner<'a> {
     pub ck: &'a Checkpoint,
