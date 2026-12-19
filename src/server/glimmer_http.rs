@@ -54,6 +54,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value as JsonValue, json};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -238,8 +239,11 @@ fn bad(msg: impl Into<String>) -> Response {
 }
 
 fn error(status: StatusCode, msg: &str, code: Option<&str>) -> Response {
-    let ty = if status.is_client_error() { "invalid_request_error" } else { "server_error" };
-    (status, Json(error_body(msg, ty, code))).into_response()
+    (status, Json(error_body(msg, error_type(status), code))).into_response()
+}
+
+fn error_type(status: StatusCode) -> &'static str {
+    if status.is_client_error() { "invalid_request_error" } else { "server_error" }
 }
 
 /// A validated request, ready to queue.
@@ -417,6 +421,7 @@ async fn chat_completions(State(st): State<Arc<GlimmerState>>, body: axum::body:
     let mut g = Generation {
         st: st.clone(),
         events: ev_rx,
+        bad_input: Arc::default(),
         parser,
         stop: StopMatcher::new(p.stops),
         forced: p.forced.clone(),
@@ -437,6 +442,7 @@ async fn chat_completions(State(st): State<Arc<GlimmerState>>, body: axum::body:
         max_new_tokens: p.max_new_tokens,
         sampling: p.sampling,
         schemas: p.schemas,
+        bad_input: g.bad_input.clone(),
         events: ev_tx,
         queued: Instant::now(),
     };
@@ -478,6 +484,8 @@ impl Usage {
 struct Generation {
     st: Arc<GlimmerState>,
     events: mpsc::UnboundedReceiver<Event>,
+    /// Whose fault an `Event::Error` is (see `GlimmerJob`).
+    bad_input: Arc<AtomicBool>,
     parser: GlimmerParser,
     stop: StopMatcher,
     forced: Vec<u32>,
@@ -497,7 +505,7 @@ struct Generation {
 enum Step {
     Deltas(Vec<Delta>),
     Finished { tail: Vec<Delta>, finish_reason: &'static str, usage: Usage },
-    Failed(String),
+    Failed(StatusCode, String),
 }
 
 impl Generation {
@@ -610,7 +618,10 @@ impl Generation {
                 Some(Step::Deltas(ds))
             }
             Event::Done(stats) => Some(self.finish(Vec::new(), Some(stats), false)),
-            Event::Error(e) => Some(Step::Failed(e)),
+            Event::Error(e) => {
+                let bad = self.bad_input.load(Ordering::Acquire);
+                Some(Step::Failed(if bad { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR }, e))
+            }
         }
     }
 }
@@ -667,8 +678,9 @@ fn stream_response(mut g: Generation, first: Vec<Delta>, id: String, include_usa
                     }
                     break;
                 }
-                Some(Step::Failed(e)) => {
-                    send(error_body(&e, "server_error", None));
+                Some(Step::Failed(status, e)) => {
+                    // The 200 is already sent; the type still tells.
+                    send(error_body(&e, error_type(status), None));
                     break;
                 }
                 None => {
@@ -700,7 +712,7 @@ async fn full_response(mut g: Generation, first: Vec<Delta>, id: String) -> Resp
                 }
                 return Json(body).into_response();
             }
-            Step::Failed(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e, None),
+            Step::Failed(status, e) => return error(status, &e, None),
         }
     }
     error(StatusCode::INTERNAL_SERVER_ERROR, "engine thread stopped", None)
@@ -1221,6 +1233,12 @@ mod tests {
         s.post(body(b"fghij"));
         s.post(body(b"fghij"));
         assert_eq!(s.script.lock().unwrap().image_bytes, [b"abcde", b"fghij"]);
+        // Passes the header probe, fails in the engine: the client's error.
+        let (st, _, r) = s.post(body(b"corrupt"));
+        assert_eq!((st, r["error"]["type"].as_str()), (400, Some("invalid_request_error")), "{r}");
+        let chunks = s.stream(body(b"corrupt"));
+        assert_eq!(chunks.last().unwrap()["error"]["type"], "invalid_request_error");
+        assert_eq!(s.post(body(b"fghij")).0, 200);
     }
 
     #[test]
