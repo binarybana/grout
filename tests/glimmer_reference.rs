@@ -8,7 +8,7 @@
 
 use anyhow::{Context as _, Result, ensure};
 use grout::glimmer::config::*;
-use grout::glimmer::engine::{BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, ProbeT, argmax, read_into};
+use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, ProbeT, argmax, read_into};
 use grout::glimmer::weights::test_checkpoint;
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
@@ -299,77 +299,151 @@ fn g1_reference_mode() -> Result<()> {
     Ok(())
 }
 
-/// Diagnostic, never fails (`GLIMMER_DRIFT=1`): how far the residual at each sampled row moves when nothing but rounding
-/// changes. Three runs against the engine's own base run: another chunk size, embeddings scaled by random
-/// 1 +- 2^-12 (half an f16 ulp, the size of the f16 activation rounding the oracle does not have), and both. Each is
-/// also compared with the oracle: a wrong kernel would stay equally far from it in every run.
+/// Residual after every layer at the sampled rows: `[layer][row index]`.
+type Hidden = Vec<Vec<Vec<f32>>>;
+
+fn hidden_at(e: &mut Engine, ids: &[u32], rows: &[usize], chunk: usize) -> Result<Hidden> {
+    let stream = e.stream().clone();
+    let mut out = vec![vec![Vec::new(); rows.len()]; e.weights.layers.len()];
+    e.reset();
+    for c in ids.chunks(chunk) {
+        let pos0 = e.len();
+        let mut probe = |l: usize, what: &str, p: ProbeT| -> Result<()> {
+            if what == "hidden" {
+                for (i, &r) in rows.iter().enumerate().filter(|(_, r)| (pos0..pos0 + c.len()).contains(*r)) {
+                    out[l][i] = grab(&stream, &p, HIDDEN, 0, HIDDEN, r - pos0)?;
+                }
+            }
+            Ok(())
+        };
+        e.forward_block(c, BlockKind::Prefill, &mut BlockOpts { probe: Some(&mut probe), ..Default::default() })?;
+        e.commit(c.len())?;
+    }
+    Ok(out)
+}
+
+/// What position `row` attends to in `layer` (host recomputation from the K / V cache): top weights per query head, with
+/// the residual norm of the attended position relative to the median (large = a massive-activation token).
+fn attended(e: &mut Engine, ids: &[u32], row: usize, layer: usize) -> Result<()> {
+    let stream = e.stream().clone();
+    let mut q = vec![0f32; Q_WIDTH];
+    let mut norms = vec![0f32; row + 1];
+    e.reset();
+    for c in ids[..=row].chunks(2048) {
+        let pos0 = e.len();
+        let mut probe = |l: usize, what: &str, p: ProbeT| -> Result<()> {
+            if l == layer && what == "qkvg" && row < pos0 + c.len() {
+                q = grab(&stream, &p, QKVG_ROWS, QKVG_Q0, Q_WIDTH, row - pos0)?;
+            }
+            if (l + 1 == layer || (layer == 0 && l == 0)) && what == "hidden" {
+                let h = grab(&stream, &p, HIDDEN, 0, c.len() * HIDDEN, 0)?;
+                for (n, r) in norms[pos0..].iter_mut().zip(h.chunks(HIDDEN)) {
+                    *n = r.iter().map(|x| x * x).sum::<f32>().sqrt();
+                }
+            }
+            Ok(())
+        };
+        e.forward_block(c, BlockKind::Prefill, &mut BlockOpts { probe: Some(&mut probe), ..Default::default() })?;
+        e.commit(c.len())?;
+    }
+    let mut sorted = norms.clone();
+    sorted.sort_by(f32::total_cmp);
+    let med = sorted[sorted.len() / 2];
+    let local = !is_global(layer);
+    let first = if local { (row + 1).saturating_sub(WINDOW) } else { 0 };
+    let ps: Vec<usize> = (first..=row).collect();
+    let kv = kv_rows(e, layer, &ps)?;
+    let mut score = std::collections::BTreeMap::<usize, f32>::new();
+    let mut entropy = 0f32;
+    for h in 0..HEADS {
+        let mut v: Vec<f32> = q[h * HEAD_DIM..(h + 1) * HEAD_DIM].to_vec();
+        let rms = (v.iter().map(|x| x * x).sum::<f32>() / HEAD_DIM as f32 + RMS_EPS).sqrt();
+        v.iter_mut().for_each(|x| *x *= QK_SCALE / rms);
+        if local {
+            let half = HEAD_DIM / 2;
+            for i in 0..half {
+                let a = row as f64 / (ROPE_THETA as f64).powf(2.0 * i as f64 / HEAD_DIM as f64);
+                let (s, c) = (a.sin() as f32, a.cos() as f32);
+                (v[i], v[i + half]) = (v[i] * c - v[i + half] * s, v[i + half] * c + v[i] * s);
+            }
+        }
+        let kh = h * KV_HEADS / HEADS;
+        let logit: Vec<f32> = kv
+            .chunks(2 * KV_WIDTH)
+            .map(|r| r[kh * HEAD_DIM..(kh + 1) * HEAD_DIM].iter().zip(&v).map(|(a, b)| a * b).sum::<f32>() / (HEAD_DIM as f32).sqrt())
+            .collect();
+        let m = logit.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+        let z: f32 = logit.iter().map(|x| (x - m).exp()).sum();
+        for (x, &p) in logit.iter().zip(&ps) {
+            let w = (x - m).exp() / z;
+            *score.entry(p).or_default() += w / HEADS as f32;
+            entropy -= if w > 0.0 { w * w.ln() } else { 0.0 } / HEADS as f32;
+        }
+    }
+    let mut top: Vec<(usize, f32)> = score.into_iter().collect();
+    top.sort_by(|a, b| b.1.total_cmp(&a.1));
+    println!("   layer {layer} ({}) row {row}: mean head entropy {entropy:.2}; own residual norm {:.1}x median; most attended:", if local { "local" } else { "global" }, norms[row] / med);
+    println!("   {}", top.iter().take(8).map(|(p, w)| format!("{p} w {w:.3} norm {:.1}x id {}", norms[*p] / med, ids[*p])).collect::<Vec<_>>().join("; "));
+    Ok(())
+}
+
+/// Diagnostic, never fails (`GLIMMER_DRIFT=1`): is an error against the oracle rounding or an edge bug? Every sampled
+/// row, worst layer's relative L2 against the f32 oracle: engine runs with moved chunk edges and ring phases (`big` has
+/// a ring that never wraps), and the oracle with f16 casts at the engine's cast points (`text_f16_s*`) where present.
+/// An edge bug moves with the chunking; amplified rounding stays with the token and shows in the cast oracle too.
 #[test]
-fn rounding_sensitivity() -> Result<()> {
+fn rounding_or_edge() -> Result<()> {
     if std::env::var("GLIMMER_DRIFT").is_err() {
         eprintln!("SKIP: set GLIMMER_DRIFT=1");
         return Ok(());
     }
     let Some(dir) = test_checkpoint() else { return Ok(()) };
-    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 12288, ..Default::default() })?;
-    let stream = e.stream().clone();
+    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 9216, ..Default::default() })?;
     let layers = e.weights.layers.len();
     for name in ["p2600", "p5000", "p9000"] {
         let Some(d) = Dump::open(name) else { continue };
         let ids = d.ids("input_ids")?;
         let rows: Vec<usize> = d.ids("rows")?.iter().map(|&r| r as usize).collect();
-        let want: Vec<Vec<f32>> = (0..layers).map(|l| d.f32(&format!("hidden.{l}"))).collect::<Result<_>>()?;
-        let mut embed = vec![0f32; ids.len() * HIDDEN];
-        // [layer][row] -> residual
-        let mut run = |chunk: usize, over: Option<&EmbedOverride>, embed: Option<&mut Vec<f32>>| -> Result<Vec<Vec<Vec<f32>>>> {
-            let mut out = vec![vec![Vec::new(); rows.len()]; layers];
-            let mut embed = embed;
-            e.reset();
-            for c in ids.chunks(chunk) {
-                let pos0 = e.len();
-                let mut probe = |l: usize, what: &str, p: ProbeT| -> Result<()> {
-                    if what == "embed_norm"
-                        && let (Some(m), ProbeT::F32(t)) = (embed.as_mut(), &p)
-                    {
-                        read_into(&stream, t, 0, &mut m[pos0 * HIDDEN..(pos0 + c.len()) * HIDDEN])?;
-                    }
-                    if what == "hidden" {
-                        for (i, &r) in rows.iter().enumerate().filter(|(_, r)| (pos0..pos0 + c.len()).contains(*r)) {
-                            out[l][i] = grab(&stream, &p, HIDDEN, 0, HIDDEN, r - pos0)?;
-                        }
-                    }
-                    Ok(())
-                };
-                e.forward_block(c, BlockKind::Prefill, &mut BlockOpts { embeds: over, probe: Some(&mut probe), ..Default::default() })?;
-                e.commit(c.len())?;
-            }
-            Ok(out)
-        };
-        let base = run(2048, None, Some(&mut embed))?;
-        let mut x = 0x9e37_79b9u32;
-        for v in &mut embed {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            *v *= if x & 1 == 0 { 1.0 + 1.0 / 4096.0 } else { 1.0 - 1.0 / 4096.0 };
+        let mut runs: Vec<(String, Hidden)> = Vec::new();
+        for c in [2048usize, 1536, 1000] {
+            runs.push((format!("c{c}"), hidden_at(&mut e, &ids, &rows, c)?));
         }
-        let t: cutile::tensor::Tensor<f32> = grout::glimmer::weights::upload_f32(&stream, &embed, &[ids.len(), HIDDEN])?;
-        let over = EmbedOverride { positions: (0..ids.len()).collect(), rows: t };
-        let runs = [("chunk 777", run(777, None, None)?), ("embed noise", run(2048, Some(&over), None)?), ("chunk 1024 + noise", run(1024, Some(&over), None)?)];
-        let worst = |a: &dyn Fn(usize, usize) -> f64, i: usize| (0..layers).map(|l| a(l, i)).fold(0f64, f64::max);
-        println!("== {name}: worst layer's relative L2 per row; ours vs oracle (base, then each run) | each run vs base");
-        let mut all: Vec<(f64, String)> = (0..rows.len())
-            .map(|i| {
-                let vs_oracle = |m: &Vec<Vec<Vec<f32>>>| worst(&|l, i| rel(&m[l][i], &want[l][i * HIDDEN..(i + 1) * HIDDEN]), i);
-                let b = vs_oracle(&base);
-                let mut s = format!("row {:5}  oracle {b:.1e}", rows[i]);
-                runs.iter().for_each(|(_, m)| s += &format!(" {:.1e}", vs_oracle(m)));
-                s += "  | self";
-                runs.iter().for_each(|(_, m)| s += &format!(" {:.1e}", worst(&|l, i| rel(&m[l][i], &base[l][i]), i)));
-                (b, s)
-            })
+        {
+            let opts = EngineOptions { max_seq: 9216, chunk: 9216, ..Default::default() };
+            let mut big = Engine::new(e.stream().clone(), e.weights.clone(), &opts)?;
+            runs.push(("big2048".into(), hidden_at(&mut big, &ids, &rows, 2048)?));
+            runs.push(("oneshot".into(), hidden_at(&mut big, &ids, &rows, 9216)?));
+        }
+        let want: Vec<Vec<f32>> = (0..layers).map(|l| d.f32(&format!("hidden.{l}"))).collect::<Result<_>>()?;
+        for s in 0..3 {
+            let Some(c) = Dump::open(&format!("../text_f16_s{s}/{name}")) else { continue };
+            ensure!(c.ids("input_ids")? == ids && c.ids("rows")? == d.ids("rows")?, "cast dump {s} of {name} has other rows");
+            let h = (0..layers).map(|l| Ok(c.f32(&format!("hidden.{l}"))?.chunks(HIDDEN).map(|r| r.to_vec()).collect())).collect::<Result<_>>()?;
+            runs.push((format!("cast_s{s}"), h));
+        }
+        // [run][layer][row]
+        let err: Vec<Vec<Vec<f64>>> = runs
+            .iter()
+            .map(|(_, h)| (0..layers).map(|l| (0..rows.len()).map(|i| rel(&h[l][i], &want[l][i * HIDDEN..(i + 1) * HIDDEN])).collect()).collect())
             .collect();
-        all.sort_by(|a, b| b.0.total_cmp(&a.0));
-        all.iter().take(12).for_each(|(_, s)| println!("{s}"));
+        println!("== {name}: worst layer's relative L2 against the f32 oracle, every sampled row");
+        println!("  row  {}", runs.iter().map(|r| format!("{:>14}", r.0)).collect::<String>());
+        let worst = |k: usize, i: usize| (0..layers).map(|l| (err[k][l][i], l)).fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a });
+        for (i, r) in rows.iter().enumerate() {
+            println!("{r:5}  {}", (0..runs.len()).map(|k| format!("{:>14}", { let w = worst(k, i); format!("{:.1e}@{}", w.0, w.1) })).collect::<String>());
+        }
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| worst(0, b).0.total_cmp(&worst(0, a).0));
+        for &i in order.iter().take(3) {
+            println!("-- {name} row {}: relative L2 by layer", rows[i]);
+            for (k, r) in runs.iter().enumerate() {
+                println!("{:>9} {}", r.0, (0..layers).map(|l| format!("{:.0}", err[k][l][i] * 1e5)).collect::<Vec<_>>().join(" "));
+            }
+            println!("          (x 1e-5)");
+            let jump = (1..layers).max_by(|&a, &b| (err[0][a][i] / err[0][a - 1][i]).total_cmp(&(err[0][b][i] / err[0][b - 1][i]))).unwrap();
+            println!("   largest step at layer {jump}: {:.1e} -> {:.1e}", err[0][jump - 1][i], err[0][jump][i]);
+            attended(&mut e, &ids, rows[i], jump)?;
+        }
     }
     Ok(())
 }
