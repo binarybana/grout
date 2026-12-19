@@ -16,7 +16,7 @@ const N: usize = 4600;
 #[test]
 fn attention_random_ops() -> Result<()> {
     let Some(s) = gpu() else { panic!("no GPU") };
-    for fmt in ["f16", "nvfp4"] {
+    for fmt in ["f16", "nvfp4", "nvfp4,own"] {
         // Serial truth in a ring that never wraps.
         let mut plain = Rig::new(&s, cfg(N + 64, N, fmt), 5, AttnPath::Fast)?;
         let want = plain.feed(N, 1)?;
@@ -82,11 +82,96 @@ fn attention_random_ops() -> Result<()> {
     Ok(())
 }
 
+/// `GLIMMER_REVIEW_KV` and `GLIMMER_REVIEW_CHUNK` replace f16 and 2048.
+fn kv_and_chunk() -> Result<(String, usize)> {
+    let kv = std::env::var("GLIMMER_REVIEW_KV").unwrap_or_else(|_| "f16".into());
+    let chunk = std::env::var("GLIMMER_REVIEW_CHUNK").map_or(Ok(2048), |v| v.parse())?;
+    println!("{kv} global KV, chunk {chunk}");
+    Ok((kv, chunk))
+}
+
+/// Cuts inside prefill chunks and at their edges. What was behind the cut must leave no trace: two contexts that are equal
+/// up to the cut and differ after it, in blocks of the same lengths, must continue with the same bits, by step blocks and by
+/// a prefill chunk that itself crosses an edge. The distance to a cold prefill that ends at the cut (other block shapes, so
+/// not the same bits) is printed.
+#[test]
+fn cuts_inside_and_at_the_edges_of_chunks() -> Result<()> {
+    let dir = grout::glimmer::weights::test_checkpoint().expect("checkpoint");
+    let (kv, chunk) = kv_and_chunk()?;
+    let total = if chunk > 4096 { chunk + 900 } else { 3 * chunk + 300 };
+    let opts = EngineOptions { max_seq: 16384, chunk, policy: Policy::parse("fast")?, kv: Some(kv), ..Default::default() };
+    let mut e = Engine::load(&dir, &opts)?;
+    let tok = grout::tok::load(&dir.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let words: Vec<&str> = "river stone lantern quiet seven market glass winter engine paper orange silver window thunder garden".split(' ').collect();
+    let mut g = StdRng::seed_from_u64(11);
+    let text = (0..total + 400).map(|_| words[g.gen_range(0..words.len())]).collect::<Vec<_>>().join(" ");
+    use grout::tok::TokenizerExt;
+    let ids = tok.encode_ids(&text, false).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let edge = (total / chunk) * chunk;
+    let mut cuts = vec![edge - 1, edge, edge + 1, edge + 16, edge + 17, total - 1];
+    cuts.extend([edge - 15, edge - 16, edge - 17].into_iter().filter(|&c| c > edge - chunk));
+    cuts.extend((0..6).map(|_| g.gen_range(edge - chunk.min(1800)..total)));
+    let (mut rows, mut skipped, mut bad, mut worst, mut flips) = (0, 0, Vec::new(), 0f64, 0);
+    for &cut in &cuts {
+        let mut got: Vec<Vec<Vec<f32>>> = Vec::new();
+        for arm in 0..3 {
+            let mut x = ids[..total].to_vec();
+            if arm == 1 {
+                x[cut..].iter_mut().enumerate().for_each(|(i, t)| *t = 1000 + (i as u32 * 37) % 90_000);
+            }
+            e.reset();
+            e.prefill(if arm == 2 { &x[..cut] } else { &x })?;
+            if arm < 2 {
+                if !e.kv().can_truncate(cut) {
+                    skipped += 1;
+                    break;
+                }
+                e.kv_mut().truncate(cut)?;
+            }
+            let mut out = Vec::new();
+            for &t in &ids[cut..cut + 3] {
+                e.decode(t)?;
+                out.push(e.last_logits()?);
+            }
+            e.forward_block(&ids[cut + 3..cut + 14], BlockKind::Step, &mut BlockOpts::default())?;
+            e.commit(11)?;
+            out.push(e.last_logits()?);
+            // Back to the cut, then one prefill on top.
+            e.kv_mut().truncate(cut)?;
+            e.prefill(&ids[cut..cut + 300])?;
+            out.push(e.last_logits()?);
+            got.push(out);
+        }
+        if got.len() < 3 {
+            continue;
+        }
+        for i in 0..got[0].len() {
+            rows += 1;
+            if got[0][i].iter().zip(&got[1][i]).any(|(a, b)| a.to_bits() != b.to_bits()) {
+                bad.push((cut, i));
+            }
+            let lp = |v: &[f32]| {
+                let m = v.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+                let z = v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln() + m;
+                v.iter().map(|&x| x as f64 - z).collect::<Vec<_>>()
+            };
+            let (p, q) = (lp(&got[2][i]), lp(&got[0][i]));
+            worst = worst.max(p.iter().zip(&q).map(|(a, b)| a.exp() * (a - b)).sum());
+            let top = |v: &[f64]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+            flips += usize::from(top(&p) != top(&q));
+        }
+    }
+    println!("{} cuts ({skipped} need a snapshot), {rows} logits rows: {} depend on what was behind the cut {bad:?}; against a cold prefill to the cut: worst KL {worst:.1e}, top-1 differs {flips}", cuts.len(), bad.len());
+    assert!(bad.is_empty() && rows >= 30);
+    Ok(())
+}
+
 /// The engine: random step blocks, taps, logits reads in any order, rejections, snapshots and cuts against serial decode.
 #[test]
 fn engine_random_ops() -> Result<()> {
     let dir = grout::glimmer::weights::test_checkpoint().expect("checkpoint");
-    let opts = EngineOptions { max_seq: 8192, chunk: 2048, policy: Policy::parse("fast")?, kv: Some("f16".into()), ..Default::default() };
+    let (kv, chunk) = kv_and_chunk()?;
+    let opts = EngineOptions { max_seq: 8192, chunk, policy: Policy::parse("fast")?, kv: Some(kv), ..Default::default() };
     let mut e = Engine::load(&dir, &opts)?;
     assert!(e.rows_independent());
     let s = e.stream().clone();
