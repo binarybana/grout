@@ -1,9 +1,10 @@
 //! `grout-server`: OpenAI-compatible chat-completions server for
-//! Inkling-2-Mini and Qwen4-35B-A3B (streaming, tool calls, reasoning,
+//! Inkling-2-Mini, Qwen4-35B-A3B and Muse-Glimmer-1.5-30B (streaming, tool calls, reasoning,
 //! prefix caching). The checkpoint's `model_type` picks the path:
-//! `qwen4_moe` runs `server::qwen_http`, anything else Inkling's.
+//! `qwen4_moe` runs `server::qwen_http`, `muse_glimmer` runs
+//! `server::glimmer_http`, anything else Inkling's.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::Parser;
 use grout::inkling::dspark::MtpMode;
 use grout::inkling::engine::{KvDtype, SamplingParams};
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "OpenAI-compatible server for Inkling-2-Mini and Qwen4 on cutile-rs")]
+#[command(author, version, about = "OpenAI-compatible server for Inkling-2-Mini, Qwen4 and Muse Glimmer on cutile-rs")]
 struct Args {
     /// Checkpoint directory, or the repo id thinkingmachines/Inkling-2-Mini
     /// if it is in the Hugging Face cache (see `grout-download`).
@@ -30,7 +31,8 @@ struct Args {
     port: u16,
 
     /// Model id reported by /v1/models (requests may name any model).
-    /// Default: inkling-2-mini, or qwen4-35b-a3b for a Qwen4 checkpoint.
+    /// Default: inkling-2-mini, qwen4-35b-a3b or muse-glimmer-1.5-30b, by
+    /// checkpoint.
     #[arg(long)]
     model_name: Option<String>,
 
@@ -41,7 +43,9 @@ struct Args {
     /// Default 65536 (Inkling), 32768 (Qwen4: ~6 KiB per token of nvfp4 KV;
     /// the load fails with a message when it doesn't fit). Qwen4 also takes
     /// `auto`: the largest multiple of 1024 that fits next to the reserve,
-    /// up to 1M (`GROUT_QWEN4_AUTO_CAP` lowers the bound).
+    /// up to 1M (`GROUT_QWEN4_AUTO_CAP` lowers the bound). Muse Glimmer:
+    /// default 131072 (13 KiB per token with f16 KV, 3.7 with nvfp4), or
+    /// `auto`.
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
@@ -53,7 +57,9 @@ struct Args {
     /// quantized); default `GROUT_QWEN4_KV` if set, else nvfp4. Per token and
     /// QSA layer (K/V + indexer key) f16 2112 B, int8 1120 B, nvfp4 640 B,
     /// nvfp4 + fp8 indexer 608 B (the default), so `--max-seq-len auto`
-    /// reaches ~2x (int8) / ~3.5x (nvfp4) the f16 context.
+    /// reaches ~2x (int8) / ~3.5x (nvfp4) the f16 context. Muse Glimmer:
+    /// auto (default: f16 if the context fits with it, else nvfp4), f16, or
+    /// nvfp4 (each prefill chunk reads its own rows exactly).
     #[arg(long)]
     kv_dtype: Option<String>,
 
@@ -63,7 +69,8 @@ struct Args {
     indexer_dtype: Option<String>,
 
     /// Prefill chunk size (tokens per forward pass; also sizes the activation
-    /// buffers, about 2 GB at 4096). Default 4096 (Inkling), 2048 (Qwen4).
+    /// buffers, about 2 GB at 4096). Default 4096 (Inkling), 2048 (Qwen4),
+    /// the largest of 8192 .. 1024 that fits (Muse Glimmer).
     #[arg(long)]
     prefill_chunk: Option<usize>,
 
@@ -123,9 +130,17 @@ struct Args {
     /// Default thinking effort when a request sets none (none, minimal, low,
     /// medium, high, xhigh, max, or a number in [0, 0.99]). Unset leaves the
     /// template's default (Inkling 0.9; Qwen4 high, which takes off, low,
-    /// high, xhigh and maps the other names onto them).
+    /// high, xhigh and maps the other names onto them; Muse-Glimmer xhigh,
+    /// which takes low, medium, high, xhigh and cannot turn reasoning off:
+    /// none and minimal are low).
     #[arg(long)]
     reasoning_effort: Option<String>,
+
+    /// Muse Glimmer only: `fast` (W4A16 everywhere), `reference` (W4A16
+    /// through the slow reference kernels) or `w4a4` (opt-in: NVFP4
+    /// activations in the prefill MLPs, faster but measurably worse).
+    #[arg(long, default_value = "fast")]
+    arith: String,
 
     /// Re-prefill the whole prompt on every request.
     #[arg(long, default_value_t = false)]
@@ -156,6 +171,9 @@ async fn main() -> Result<()> {
     args.model = grout::hf_cache::resolve_model_arg(&args.model)?;
     if model_type(&args.model)? == "qwen4_moe" {
         return run_qwen4(args).await;
+    }
+    if matches!(model_type(&args.model)?.as_str(), "muse_glimmer" | "muse_glimmer_text") {
+        return run_glimmer(args).await;
     }
     let template = ChatTemplate::from_model_dir(&args.model)?;
     let tok_path = args.model.join("tokenizer.json");
@@ -259,4 +277,50 @@ async fn run_qwen4(args: Args) -> Result<()> {
         model_dir: args.model,
     })
     .await
+}
+
+/// The Muse-Glimmer-1.5 server (`server::glimmer_http` over
+/// `glimmer::backend`).
+async fn run_glimmer(args: Args) -> Result<()> {
+    use grout::glimmer::backend::{Backend, BackendOptions, DEFAULT_CONTEXT};
+    use grout::glimmer::engine::{MlpPrefill, Policy, W4A4_HELP};
+    use grout::server::glimmer_http::{GlimmerServeConfig, SamplingOverrides, serve};
+    if args.presence_penalty.is_some() {
+        eprintln!("grout-server: --presence-penalty has no effect for Muse-Glimmer");
+    }
+    // INTEGRATION: the drafter (`BackendOptions::drafter`) and the image
+    // encoder (`BackendOptions::images`, and `image_probe` below).
+    ensure!(!args.mtp, "--mtp: speculative decoding is not connected for Muse-Glimmer yet");
+    ensure!(!args.image, "--image: image input is not connected for Muse-Glimmer yet");
+    let policy = Policy::parse(&args.arith)?;
+    if policy.mlp_prefill != MlpPrefill::W4A16 {
+        eprintln!("grout-server: warning: {W4A4_HELP}");
+    }
+    let opts = BackendOptions {
+        max_seq: match args.max_seq_len {
+            None => Some(DEFAULT_CONTEXT),
+            Some(grout::qwen4::engine::MAX_SEQ_AUTO) => None,
+            n => n,
+        },
+        chunk: args.prefill_chunk,
+        kv: grout::glimmer::memplan::kv_choice(args.kv_dtype.as_deref())?,
+        policy,
+        snapshots: if args.no_prefix_cache { 0 } else { grout::server::glimmer_worker::snapshot_budget_from_env() },
+        deterministic: args.deterministic,
+        warmup: !args.skip_prefill_warmup,
+        drafter: None,
+        images: None,
+    };
+    let cfg = GlimmerServeConfig {
+        model_dir: args.model.clone(),
+        addr: format!("{}:{}", args.host, args.port),
+        model_name: args.model_name.clone().unwrap_or_else(|| "muse-glimmer-1.5-30b".into()),
+        prefix_cache: !args.no_prefix_cache,
+        verbose: args.verbose,
+        default_effort: args.reasoning_effort.clone(),
+        overrides: SamplingOverrides { temperature: args.temperature, top_p: args.top_p, top_k: args.top_k, min_p: args.min_p },
+        image_probe: None,
+    };
+    let dir = args.model;
+    serve(cfg, move |_tok| Ok(Box::new(Backend::load(&dir, opts)?) as _)).await
 }

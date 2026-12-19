@@ -9,15 +9,18 @@
 //! - `simt_gemv` + `oxide-kernels/src/glimmer*.rs`: SIMT (W4A16 decode GEMV, small-M verify)
 //! - `sample`, `spec`: SPEC (later wave); `dflash`: DFLASH (later wave)
 //! - `vision`, `vision_encoder`: VISION (later wave)
+//! - `backend`, `memplan`: BACKEND (the server's engine)
 //! - `src/server/glimmer_*`, `src/server/template.rs`: SRV
 //! - `REFERENCE.md`, `scripts/glimmer_*`, `testdata/glimmer/`: REF
 
 pub mod attn;
+pub mod backend;
 pub mod config;
 pub mod dflash;
 pub mod engine;
 pub mod kernels;
 pub mod kv;
+pub mod memplan;
 pub mod sample;
 pub mod simt_gemv;
 pub mod spec;

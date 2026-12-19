@@ -400,19 +400,19 @@ async fn chat_completions(State(st): State<Arc<QwenState>>, body: axum::body::By
 }
 
 /// Holds back content that may be the start of a stop string.
-struct StopMatcher {
+pub(crate) struct StopMatcher {
     stops: Vec<String>,
     held: String,
 }
 
 impl StopMatcher {
-    fn new(stops: Vec<String>) -> Self {
+    pub(crate) fn new(stops: Vec<String>) -> Self {
         Self { stops, held: String::new() }
     }
 
     /// Text safe to emit, and whether a stop string matched (the text
     /// before it is returned; the rest is dropped).
-    fn push(&mut self, text: &str) -> (String, bool) {
+    pub(crate) fn push(&mut self, text: &str) -> (String, bool) {
         if self.stops.is_empty() {
             return (text.to_string(), false);
         }
@@ -435,7 +435,7 @@ impl StopMatcher {
         (out, false)
     }
 
-    fn flush(&mut self) -> String {
+    pub(crate) fn flush(&mut self) -> String {
         std::mem::take(&mut self.held)
     }
 }
@@ -553,7 +553,7 @@ impl Generation {
     }
 }
 
-fn delta_json(d: Delta) -> JsonValue {
+pub(crate) fn delta_json(d: Delta) -> JsonValue {
     match d {
         Delta::Reasoning(s) => json!({"reasoning_content": s}),
         Delta::Content(s) => json!({"content": s}),

@@ -1,0 +1,394 @@
+//! The engine behind `grout-server`'s Muse-Glimmer worker: [`GlimmerBackend`] over [`Engine`]. Owner: BACKEND.
+//!
+//! [`Backend::load`]: memory plan ([`memplan`]), weights, plan again on what is left, buffers, warmup. All of it runs on
+//! the engine thread.
+//!
+//! The committed context is `tokens` here and in the KV state at all times; only `reset`, `prefill`, `step` (one decoded
+//! token), `truncate` and `restore` change it, each in one place. A part that follows the context hooks in there:
+//! - **Images** ([`ImageRows`], implemented by the vision modules): `prepare` on the host before a job changes anything,
+//!   `encode` right before the rows are prefilled, `release` after the job.
+//! - **Speculation**: `generate` becomes `spec::run(target, drafter, policy, &mut self.tokens, first, limits, emit)`,
+//!   which keeps the same contract (cache = prompt and every emitted token but the last); [`Select`] becomes
+//!   `sample::Sampler` (`set` once per request, `select` after a block). The drafter's context follows in `prefill`
+//!   (`Drafter::prefilled`, with `rest` and the engine's taps), `truncate`, `reset`, and next to each [`KvSnapshot`].
+//!   Its bytes go into [`BackendOptions::drafter`].
+
+use super::config::*;
+use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, MlpPrefill, Policy};
+use super::kv::{KvSnapshot, Place, Scope};
+use super::memplan::{self, DrafterBytes, Needs, Plan, VisionBytes};
+use super::weights;
+use crate::inkling::engine::SamplingParams;
+use crate::qwen4::memlog;
+use crate::server::glimmer_worker::{GlimmerBackend, PromptImage, SnapshotId};
+use anyhow::{Context as _, Result, anyhow, ensure};
+use cutile::cuda_core::{Context, Stream};
+use cutile::tensor::Tensor;
+use rand::Rng;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// `grout-server`'s context without `--max-seq-len`.
+pub const DEFAULT_CONTEXT: usize = 131_072;
+
+/// Turns images into the rows that replace their `<|patch|>` embeddings.
+pub trait ImageRows {
+    /// Decodes and checks `images` (host only; a bad one is a `BadInput`) and keeps the result for `encode`.
+    fn prepare(&mut self, images: &[PromptImage]) -> Result<()>;
+    /// f32 `[sum of tokens, HIDDEN]` on the device, in order, after `perception_emb_norm`. `images` were prepared.
+    fn encode(&mut self, stream: &Arc<Stream>, images: &[PromptImage]) -> Result<Tensor<f32>>;
+    /// The job is over: prepared pixels can go.
+    fn release(&mut self) {}
+}
+
+pub struct BackendOptions {
+    /// `None`: as long as fits.
+    pub max_seq: Option<usize>,
+    /// `None`: the largest that fits.
+    pub chunk: Option<usize>,
+    /// See [`memplan::kv_choice`].
+    pub kv: Option<String>,
+    pub policy: Policy,
+    /// Device bytes the worker may spend on snapshots (0: none are taken).
+    pub snapshots: usize,
+    /// Requests without a seed use seed 0.
+    pub deterministic: bool,
+    /// Compile everything a first request needs before serving.
+    pub warmup: bool,
+    pub drafter: Option<DrafterBytes>,
+    /// The encoder, and what it will take.
+    pub images: Option<(Box<dyn ImageRows + Send>, VisionBytes)>,
+}
+
+impl Default for BackendOptions {
+    fn default() -> Self {
+        Self {
+            max_seq: Some(DEFAULT_CONTEXT),
+            chunk: None,
+            kv: None,
+            policy: Policy::reference(),
+            snapshots: 0,
+            deterministic: false,
+            warmup: false,
+            drafter: None,
+            images: None,
+        }
+    }
+}
+
+/// Device memory for cuBLAS workspaces, kernel modules and CUDA graphs: everything that is allocated after the engine's
+/// buffers and is not a snapshot. Measured: see TODO.md, "Memory".
+const RUNTIME_MIB: usize = 512;
+/// Never planned for (`GROUT_GLIMMER_RESERVE_MB`): other programs come and go.
+const SPARE_MIB: usize = 512;
+
+fn spare_bytes() -> usize {
+    std::env::var("GROUT_GLIMMER_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(SPARE_MIB) << 20
+}
+
+fn free_bytes() -> Result<usize> {
+    Ok((memlog::free_mib().context("device memory query failed")? * (1 << 20) as f64) as usize)
+}
+
+/// The next token from the last block's last row.
+struct Select {
+    sampling: Option<SamplingParams>,
+    seed: u64,
+}
+
+impl Select {
+    fn next(&self, e: &Engine) -> Result<u32> {
+        let l = e.last_logits()?;
+        Ok(match &self.sampling {
+            Some(p) => engine::sample(&l, p, self.seed, e.len()),
+            None => engine::argmax(&l) as u32,
+        })
+    }
+}
+
+pub struct Backend {
+    engine: Engine,
+    /// The tokens in the KV state.
+    tokens: Vec<u32>,
+    snaps: HashMap<SnapshotId, (KvSnapshot, usize)>,
+    next_snap: SnapshotId,
+    images: Option<Box<dyn ImageRows + Send>>,
+    plan: Plan,
+    deterministic: bool,
+    /// Device bytes free after the warmup.
+    warm_free: usize,
+    jit_seen: u64,
+}
+
+impl Backend {
+    pub fn load(dir: &Path, opts: BackendOptions) -> Result<Self> {
+        let t0 = Instant::now();
+        memlog::mark_start();
+        crate::jit_prewarm::start(crate::jit_prewarm::Model::MuseGlimmer);
+        let stream = Context::new(0).and_then(|c| c.new_stream()).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
+        let mut needs = Needs {
+            free: free_bytes()?,
+            weights: memplan::weight_bytes(),
+            max_seq: opts.max_seq,
+            chunk: opts.chunk,
+            kv: opts.kv,
+            w4a4: opts.policy.mlp_prefill != MlpPrefill::W4A16,
+            snapshots: opts.snapshots,
+            runtime: RUNTIME_MIB << 20,
+            spare: spare_bytes(),
+            vision: opts.images.as_ref().map(|i| i.1),
+            drafter: opts.drafter,
+        };
+        // A request that cannot fit fails here, not after reading the weights.
+        memplan::plan(&needs)?;
+        let w = weights::load_with(dir, &stream, &Default::default())?;
+        (needs.weights, needs.free) = (0, free_bytes()?);
+        let plan = memplan::plan(&needs)?;
+        eprintln!("grout-server: memory: {}", plan.line());
+        if plan.kv != "f16" && needs.w4a4 {
+            eprintln!("grout-server: warning: W4A4 prefill on top of NVFP4 KV raises the KL against BF16 to 1.31-1.34x of W4A16's");
+        }
+        let load_s = t0.elapsed().as_secs_f64();
+        let o = EngineOptions { max_seq: plan.max_seq, chunk: plan.chunk, reserve: 0, policy: opts.policy, layers: None, kv: Some(plan.kv.clone()) };
+        let mut b = Self {
+            engine: Engine::new(stream, Arc::new(w), &o)?,
+            tokens: Vec::new(),
+            snaps: HashMap::new(),
+            next_snap: 0,
+            images: opts.images.map(|i| i.0),
+            plan,
+            deterministic: opts.deterministic,
+            warm_free: 0,
+            jit_seen: 0,
+        };
+        let t1 = Instant::now();
+        let prewarm = crate::jit_prewarm::wait();
+        if let Some(r) = &prewarm {
+            eprintln!("grout-server: JIT prewarm: {r} (waited {:.2}s)", t1.elapsed().as_secs_f64());
+        }
+        if opts.warmup {
+            b.warmup(opts.snapshots > 0).context("warmup")?;
+            if let Err(e) = crate::jit_prewarm::record() {
+                eprintln!("grout-server: JIT manifest not written: {e:#}");
+            }
+        }
+        b.jit_seen = cutile::tile_kernel::jit_compile_count();
+        b.warm_free = free_bytes()?;
+        eprintln!(
+            "grout-server: loaded in {load_s:.1}s, warm in {:.1}s; {}",
+            t1.elapsed().as_secs_f64(),
+            b.memory_line(needs.free)
+        );
+        Ok(b)
+    }
+
+    /// Planned against used, and what is left.
+    fn memory_line(&self, before: usize) -> String {
+        let m = |b: usize| b as f64 / (1 << 20) as f64;
+        let p = &self.plan;
+        let buffers = p.item("global KV") + p.item("local rings") + p.item("activations");
+        format!(
+            "{:.0} MiB used since the plan, buffers planned at {:.0} (+{:.0} runtime, {:.0} reserved); {:.0} MiB free",
+            m(before.saturating_sub(self.warm_free)),
+            m(buffers),
+            m(before.saturating_sub(self.warm_free).saturating_sub(buffers)),
+            m(p.item("runtime")),
+            m(self.warm_free)
+        )
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn plan(&self) -> &Plan {
+        &self.plan
+    }
+
+    /// The context in the KV state.
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// One prefill per kernel regime, a decode step (captures its graph), the sampler, and a snapshot round trip.
+    fn warmup(&mut self, snapshot: bool) -> Result<()> {
+        let log = std::env::var("GROUT_WARMUP_LOG").is_ok_and(|v| v == "1");
+        let (mut t, mut jit) = (Instant::now(), cutile::tile_kernel::jit_compile_count());
+        let mut mark = |what: &str| {
+            let n = cutile::tile_kernel::jit_compile_count();
+            if log {
+                let free = memlog::free_mib().unwrap_or(f64::NAN);
+                eprintln!("warmup {what:<14} {:6.2}s  jit +{}  free {free:.0} MiB", t.elapsed().as_secs_f64(), n - jit);
+            }
+            (t, jit) = (Instant::now(), n);
+        };
+        for n in WARM_PREFILLS {
+            if n + 4 > self.plan.max_seq {
+                continue;
+            }
+            self.reset()?;
+            let ids: Vec<u32> = (0..n as u32).map(|i| if i == 0 { BOS } else { 1000 + i % 5000 }).collect();
+            self.prefill(&ids, &[], 0)?;
+            let s = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: Some(0) };
+            self.generate(Some(s), 3, &[], &mut |_| true)?;
+            mark(&format!("prefill {n}"));
+        }
+        if snapshot && self.pos() > 0 {
+            let id = self.snapshot()?;
+            self.restore(id)?;
+            self.free_snapshot(id);
+            mark("snapshot");
+        }
+        self.reset()
+    }
+
+    /// Runs and commits one generated token.
+    pub fn step(&mut self, t: u32) -> Result<()> {
+        self.engine.decode(t)?;
+        self.tokens.push(t);
+        Ok(())
+    }
+}
+
+/// Prefill lengths of the warmup: step blocks, the cuBLAS path with the small-block attention (a last chunk of up to 16
+/// rows after a full one is the only way there, so it is not warmed), and with the large one. A full chunk adds neither
+/// kernels nor memory (measured at 8192 rows) and takes 2 s.
+const WARM_PREFILLS: [usize; 3] = [1, 16, 100];
+/// A text prompt's remainder of up to this many tokens runs as step blocks: a prefill block dequantizes all weights first,
+/// about 55 ms however few rows it has. Both are W4A16.
+const SHORT_PREFILL: usize = 3 * engine::LOGIT_ROWS;
+
+impl GlimmerBackend for Backend {
+    fn max_seq(&self) -> usize {
+        self.engine.max_seq()
+    }
+
+    fn pos(&self) -> usize {
+        self.engine.len()
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.engine.reset();
+        self.tokens.clear();
+        Ok(())
+    }
+
+    fn prefill_chunk(&self) -> usize {
+        self.engine.chunk()
+    }
+
+    fn prepare_images(&mut self, images: &[PromptImage]) -> Result<()> {
+        self.images.as_mut().context("this server was started without --image")?.prepare(images)
+    }
+
+    fn prefill(&mut self, ids: &[u32], images: &[PromptImage], _rest: usize) -> Result<()> {
+        let embeds = if images.is_empty() {
+            None
+        } else {
+            let rows = self.images.as_mut().context("no image encoder")?.encode(self.engine.stream(), images)?;
+            let base = self.engine.len();
+            let positions = images.iter().flat_map(|i| base + i.start..base + i.start + i.tokens).collect();
+            Some(EmbedOverride { positions, rows })
+        };
+        if embeds.is_none() && ids.len() <= SHORT_PREFILL && self.engine.rows_independent() {
+            ensure!(self.pos() + ids.len() <= self.max_seq(), "context overflow");
+            for c in ids.chunks(engine::LOGIT_ROWS) {
+                self.engine.forward_block(c, BlockKind::Step, &mut BlockOpts::default())?;
+                self.engine.commit(c.len())?;
+            }
+        } else {
+            self.engine.prefill_with(ids, embeds.as_ref(), &[], &mut |_, _, _| Ok(()))?;
+        }
+        self.tokens.extend_from_slice(ids);
+        Ok(())
+    }
+
+    fn generate(&mut self, sampling: Option<SamplingParams>, max_new: usize, stops: &[u32], emit: &mut dyn FnMut(u32) -> bool) -> Result<()> {
+        ensure!(self.tokens.len() == self.engine.len(), "{} context tokens, {} in the cache", self.tokens.len(), self.engine.len());
+        let seed = match sampling.as_ref().and_then(|s| s.seed) {
+            Some(s) => s,
+            None if self.deterministic => 0,
+            None => rand::thread_rng().r#gen(),
+        };
+        let select = Select { sampling, seed };
+        for n in 1..=max_new {
+            let t = select.next(&self.engine)?;
+            if !emit(t) || stops.contains(&t) || n == max_new || self.engine.len() == self.engine.max_seq() {
+                break;
+            }
+            self.step(t)?;
+        }
+        Ok(())
+    }
+
+    fn can_truncate(&self, n: usize) -> bool {
+        self.engine.kv().can_truncate(n)
+    }
+
+    fn truncate(&mut self, n: usize) -> Result<()> {
+        self.engine.kv_mut().truncate(n)?;
+        self.tokens.truncate(n);
+        Ok(())
+    }
+
+    fn snapshot_bytes(&self) -> usize {
+        memplan::snapshot_bytes()
+    }
+
+    fn snapshot(&mut self) -> Result<SnapshotId> {
+        let s = self.engine.kv().snapshot(self.engine.stream(), Place::Device, Scope::Local)?;
+        self.next_snap += 1;
+        self.snaps.insert(self.next_snap, (s, self.tokens.len()));
+        Ok(self.next_snap)
+    }
+
+    fn can_restore(&self, id: SnapshotId) -> bool {
+        // The worker only asks for snapshots inside the tokens it still shares with the KV state, and drops the others;
+        // `kv` checks that the global rows below were not overwritten.
+        self.snaps.get(&id).is_some_and(|(s, n)| *n <= self.tokens.len() && self.engine.kv().can_restore(s))
+    }
+
+    fn restore(&mut self, id: SnapshotId) -> Result<()> {
+        let (s, n) = self.snaps.get(&id).with_context(|| format!("snapshot {id}"))?;
+        ensure!(*n <= self.tokens.len(), "snapshot of {n} tokens in a context of {}", self.tokens.len());
+        let stream = self.engine.stream().clone();
+        self.engine.kv_mut().restore(&stream, s)?;
+        self.tokens.truncate(*n);
+        Ok(())
+    }
+
+    fn free_snapshot(&mut self, id: SnapshotId) {
+        self.snaps.remove(&id);
+    }
+
+    fn after_job(&mut self) {
+        if let Some(i) = &mut self.images {
+            i.release();
+        }
+        // The server usually dies by a signal, so the engine's record on drop never runs.
+        let jit = cutile::tile_kernel::jit_compile_count();
+        if jit != self.jit_seen {
+            eprintln!("grout-server: the request compiled {} kernels the warmup missed", jit - self.jit_seen);
+            self.jit_seen = jit;
+            if let Err(e) = crate::jit_prewarm::record() {
+                eprintln!("grout-server: JIT manifest not written: {e:#}");
+            }
+        }
+        if memlog::enabled()
+            && let Ok(free) = free_bytes()
+        {
+            let m = |b: usize| b as f64 / (1 << 20) as f64;
+            let snaps: usize = self.snaps.values().map(|s| s.0.bytes()).sum();
+            eprintln!(
+                "memlog: glimmer pos {}: free {:.0} MiB, {:+.0} MiB since warmup, {} snapshots hold {:.0} MiB",
+                self.pos(),
+                m(free),
+                m(self.warm_free) - m(free),
+                self.snaps.len(),
+                m(snaps)
+            );
+        }
+    }
+}

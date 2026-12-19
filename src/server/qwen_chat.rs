@@ -150,7 +150,7 @@ fn write_py_json(v: &Json, out: &mut String) {
 /// Python `repr(float)`: shortest round-trip digits; scientific below 1e-4
 /// and from 1e16 with a signed, at least two-digit exponent (`1e-05`,
 /// `1e+16`). Rust's `{:?}` picks the same notation and digits.
-fn py_float(x: f64) -> String {
+pub(crate) fn py_float(x: f64) -> String {
     if !x.is_finite() {
         return if x.is_nan() { "NaN".into() } else if x > 0.0 { "Infinity".into() } else { "-Infinity".into() };
     }

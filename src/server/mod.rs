@@ -14,6 +14,12 @@
 //! - `qwen_parse`:  streaming parser (reasoning, content, `<tool_call>` → OpenAI tool calls)
 //! - `qwen_worker`: the engine thread, append-only prefix resume
 //! - `qwen_http`:   routes, sampling defaults, SSE
+//!
+//! Muse-Glimmer-1.5 (`model_type` `muse_glimmer`):
+//! - `glimmer_chat`:   message normalization for the checkpoint's Jinja template, control-token safety
+//! - `glimmer_parse`:  streaming parser (recipients, `<atem:function_calls>` → OpenAI tool calls)
+//! - `glimmer_worker`: the engine thread behind the `GlimmerBackend` trait; prefix resume, snapshots
+//! - `glimmer_http`:   routes, request API (JSON schemas are prompted, not enforced), SSE
 
 pub mod api;
 pub mod encoder;

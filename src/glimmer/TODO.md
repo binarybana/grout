@@ -105,3 +105,54 @@ Microbenchmark (`glimmer_gemv_bench --pdl`, synthetic weights, launches in a CUD
 - `tanh.approx` is only good to 2^-11; the softcap goes through `exp`.
 - Wrong turn worth remembering: the first sweep showed 2.9-3.7 TB/s for W = 8, above the DRAM limit: the bench launched half the CTAs. It
   now poisons the output and checks it against the host.
+
+## Server (SRV): `src/server/glimmer_{chat,parse,worker,http}.rs`
+
+Status: connected to the engine (next section) and tested live. The HTTP, chat and parser tests also run without a GPU
+(scripted engine, real tokenizer and template).
+
+Decisions:
+- **JSON schemas are not enforced.** `response_format` puts the schema into the system prompt (as the template does);
+  replies say so in an `x-grout-warning` header and a `warnings` field. Enforcement needs constrained decoding.
+- `tool_choice`: `none` drops the tools; a named function starts the reply inside its call (no reasoning); `required`
+  works with exactly one function, otherwise 400.
+- The model cannot turn reasoning off: effort `none` / `minimal` are `low`.
+- Snapshots: one at each prompt's end, one pinned at the end of the system messages (>= 512 tokens), LRU in
+  `GROUT_GLIMMER_SNAPSHOT_MIB`. Truncation is preferred while the rings still hold the window.
+- Control tokens in user text: the template escapes `<|` to `< |`; we follow it (byte-identical to upstream) and close
+  its holes (`upstream_holes` in `testdata/glimmer/chat/cases.json`).
+- Arguments of a tool call are valid JSON exactly when the call was complete and well formed.
+
+Upstream, reproduced or worked around: `parse_response` turns a string parameter `123` into a number even when the
+schema says string (we keep the string) and drops commentary (we return it as content).
+
+Open: constrained decoding; `n > 1`, logprobs, penalties (refused with 400); one sequence at a time.
+
+## Engine behind the server (BACKEND): `backend.rs`, `memplan.rs`, `run_glimmer` in `src/server_main.rs`
+
+Plain decoding, text only. Not connected yet: the device sampler and speculation, the drafter, images (`--mtp` and
+`--image` are refused at startup). Where they go in: module docs of `backend.rs`; their bytes: `BackendOptions::{drafter,
+images}`, already part of the plan.
+
+### Memory plan
+- On what CUDA reports as free, before the weights are read (fail early) and again after them. Order of concessions: prefill
+  chunk, f16 -> NVFP4 KV (`nvfp4,own`, with the largest chunk again), optional drafter; never the requested context or
+  anything set by a flag. One log line says what was chosen and why; a refusal names the shortfall and what would fit.
+- Default 131072 tokens: f16 KV, chunk 8192. Planned buffers 4622 MiB, allocated 4610. Everything else (cuBLAS, modules,
+  graphs) took 54-126 MiB; 512 are reserved for it and 512 stay unplanned (`GROUT_GLIMMER_RESERVE_MB`).
+- Snapshots: at most 78 MiB each, `GROUT_GLIMMER_SNAPSHOT_MIB` (320) in the plan.
+
+### Resume (G3), `tests/glimmer_backend.rs`, real weights, f16 and NVFP4 KV, engine base c8aceef5
+- Truncated, restored (twice, after > 4500 other tokens) and continued contexts at cuts 500, 2047-2049, 4095-4097, 6100: all 200
+  rows per format bit-identical to a cold run with the same block partition.
+- Against one-shot prefill (other partition): f16 mean KL 2.5e-6, top-1 equal on 16 of 16. NVFP4: 8.8e-4, 3 of 16 top-1
+  differ (gaps 0.23, 0.007, 0.007): decoded tokens read their own keys quantized, prefill chunks exactly. Not gated here.
+- Image rows: "images" made of text embeddings give the text's bits, with runs across chunk edges.
+
+### Latency
+- A remainder of up to 48 tokens runs as step blocks instead of a prefill block (which dequantizes all weights first): time
+  to first token of a 7-token remainder 108 -> 47 ms.
+- `--max-seq-len auto`: 1048576 tokens with NVFP4 KV, chunk 8192: buffers planned 6710 MiB, used 6780 with the runtime, 7787 MiB
+  free after warmup. A 9060-token prompt: 3754 tok/s. `--max-seq-len 1048576 --kv-dtype f16` is refused before the weights
+  are read (544 MiB short; suggests 1005568 or auto). Contexts near 1M were planned and allocated, not filled.
+- Ready 5.2 s after process start (8.4 s the first time in a source tree: 13 kernels are compiled and recorded).
