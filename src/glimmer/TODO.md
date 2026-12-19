@@ -196,3 +196,17 @@ images}`, already part of the plan.
   free after warmup. A 9060-token prompt: 3754 tok/s. `--max-seq-len 1048576 --kv-dtype f16` is refused before the weights
   are read (544 MiB short; suggests 1005568 or auto). Contexts near 1M were planned and allocated, not filled.
 - Ready 5.2 s after process start (8.4 s the first time in a source tree: 13 kernels are compiled and recorded).
+
+## SPEC: sampler and speculative loop (`sample.rs`, `spec.rs`)
+
+Real weights, f16 KV, base c8aceef5 + drafter 0c3ac662 (tests in `tests/glimmer_spec_model.rs`, run with `GLIMMER_REQUIRE=1 GLIMMER_ARITH=fast`):
+- Blocks of 1..16 rows, every rejection position, starts 200 / 2040 / 4090: logits and KV equal serial decoding bit for bit (2448 rows, and 408 next steps).
+- Speculative text equals plain text, ten prompts x 256 tokens, greedy and T 1.0 / top-p 0.95 / top-k 64: 66 of 66 runs with model-free drafters, 40 of 40 with DFlash.
+- Distribution gate (two-sample, 3 prompts, 1000 draws per arm, replayed drafts rather than DFlash): accepts the real rule, rejects one that takes a draft unseen one time in four.
+- DFlash on those prompts, tok/s: plain 94-95; adaptive 115 to 846, i.e. 1.2x (story, sampled) to 8.9x (a repeated list); adaptive beats fixed 16 rows in all 20 cases. These are 10 built-in prompts, not the acceptance sweep.
+- Round at 16 rows: draft 2.2 ms, verify 12.8, sampling 0.04 greedy / 0.38 sampled (0.36 of it is the kernel).
+- Costs, ms, sampled, depth 500 / 4000: verify 1 row 10.59 / 10.84, 8 rows 11.25 / 11.50, 9 rows 12.27 / 12.51, 16 rows 13.22 / 13.51; draft 2.25 / 2.50. `FIXED_COSTS` holds their means: re-measure with `round_costs` when kernels change.
+
+Server: `Sampler::set` per request, `spec::feed` for every part of a prompt, `spec::first_token`, `spec::run`; after `run` cut the token list to `engine.len()`. The drafter's length must follow the cache: `Drafter::truncate(n)` with every KV truncate and restore, `reset` with reset. Keep a drafter snapshot (`Drafter::snapshot`, 40 MiB of pinned host memory at most) next to each KV snapshot: cutting it instead is correct but leaves it without context when the ring has moved on, and drafts fail until it refills (15.7 against 2 tokens per round in `resumed_context_with_drafter`).
+
+Open: top-k above 64, or top-p / min-p without top-k, sample on the host (slow); costs above 4K of context come from the running measurement only; no presence penalty; the sampler stays outside the step graph (gain below 0.5% of a round, estimated).

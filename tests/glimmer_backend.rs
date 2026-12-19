@@ -13,7 +13,9 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use cutile::cuda_async::device_operation::ExecutionContext;
 use cutile::cuda_core::Stream;
 use cutile::tensor::Tensor;
-use grout::glimmer::backend::{Backend, BackendOptions, ImageRows};
+use grout::glimmer::backend::{Backend, BackendOptions, ImageRows, draft_choice};
+use grout::glimmer::spec::{self, Mode};
+use grout::inkling::engine::SamplingParams;
 use grout::glimmer::config::*;
 use grout::glimmer::engine::{Policy, argmax, read_into};
 use grout::glimmer::memplan::{VisionBytes, weight_bytes};
@@ -209,6 +211,80 @@ fn resumed_prefix_equals_cold_prefill() -> Result<()> {
         bad.extend(resume_cases(kv, &ids, &dir)?);
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+    Ok(())
+}
+
+/// The same contexts with the drafter following: every way back to a prefix gives the cold run's text, and the text of a
+/// server without a drafter, greedy and sampled, for fixed and adaptive block lengths.
+#[test]
+fn drafter_resumes_f16() -> Result<()> {
+    resumed_text_with_drafter("f16")
+}
+
+#[test]
+fn drafter_resumes_nvfp4() -> Result<()> {
+    resumed_text_with_drafter("nvfp4,own")
+}
+
+fn resumed_text_with_drafter(kv: &str) -> Result<()> {
+    let Some((dir, ids)) = inputs()? else { return Ok(()) };
+    let policy = Policy::parse("fast")?;
+    let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: Some(11) };
+    let junk: Vec<u32> = ids.iter().rev().copied().collect();
+    const CUTS: [usize; 4] = [500, 2048, 4097, 6100];
+    // Texts of the server without a drafter.
+    let mut plain: Vec<Vec<u32>> = Vec::new();
+    for with in [false, true] {
+        let drafter = if with { draft_choice(&dir, Some(true), None, policy)? } else { None };
+        let opts = BackendOptions { max_seq: Some(12288), chunk: Some(2048), kv: Some(kv.into()), policy, snapshots: 320 << 20, warmup: true, drafter, ..Default::default() };
+        let mut b = Backend::load(&dir, opts)?;
+        ensure!(b.drafter().is_some() == with, "drafter");
+        let modes: &[Mode] = if with { &[Mode::Plain, Mode::Fixed(15), Mode::Adaptive] } else { &[Mode::Plain] };
+        for &mode in modes {
+            let mut i = 0;
+            for cut in CUTS {
+                // A prefill chunk after the cut, or short step blocks.
+                for (n, sp) in [(300, None), (9, Some(sampled.clone()))] {
+                    b.set_policy(spec::Policy::new(mode, true));
+                    let mut rate = Vec::new();
+                    let mut text = |b: &mut Backend| -> Result<Vec<u32>> {
+                        b.prefill(&ids[cut..cut + n], &[], 0)?;
+                        let mut t = Vec::new();
+                        b.generate(sp.clone(), 64, &[], &mut |x| {
+                            t.push(x);
+                            true
+                        })?;
+                        ensure!(b.tokens()[cut + n..] == t[..t.len() - 1], "context after a reply");
+                        rate.push(b.spec_stats().map_or(0.0, |s| s.tokens_per_round()));
+                        Ok(t)
+                    };
+                    b.reset()?;
+                    feed(&mut b, &ids[..cut])?;
+                    let cold = text(&mut b)?;
+                    b.truncate(cut)?;
+                    ensure!(text(&mut b)? == cold, "{kv} {mode:?} cut {cut}: truncated");
+                    b.truncate(cut)?;
+                    let id = b.snapshot()?;
+                    feed(&mut b, &junk[..4500])?;
+                    b.generate(None, 20, &[], &mut |_| true)?;
+                    b.restore(id)?;
+                    ensure!(text(&mut b)? == cold, "{kv} {mode:?} cut {cut}: restored");
+                    b.free_snapshot(id);
+                    if !with {
+                        plain.push(cold);
+                    } else {
+                        ensure!(plain[i] == cold, "{kv} {mode:?} cut {cut} +{n}: differs from the server without a drafter");
+                    }
+                    i += 1;
+                    if mode != Mode::Plain {
+                        println!("{kv} {mode:?} cut {cut} +{n} {}: tok/round cold, cut, restored {rate:.1?}", if sp.is_some() { "sampled" } else { "greedy" });
+                    }
+                }
+            }
+            println!("{kv} drafter {with} {mode:?}: {i} cases x 2 resumes equal");
+        }
+        unload(b)?;
+    }
     Ok(())
 }
 

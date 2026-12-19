@@ -7,16 +7,17 @@
 //! token), `truncate` and `restore` change it, each in one place. A part that follows the context hooks in there:
 //! - **Images** ([`ImageRows`], implemented by the vision modules): `prepare` on the host before a job changes anything,
 //!   `encode` right before the rows are prefilled, `release` after the job.
-//! - **Speculation**: `generate` becomes `spec::run(target, drafter, policy, &mut self.tokens, first, limits, emit)`,
-//!   which keeps the same contract (cache = prompt and every emitted token but the last); [`Select`] becomes
-//!   `sample::Sampler` (`set` once per request, `select` after a block). The drafter's context follows in `prefill`
-//!   (`Drafter::prefilled`, with `rest` and the engine's taps), `truncate`, `reset`, and next to each [`KvSnapshot`].
-//!   Its bytes go into [`BackendOptions::drafter`].
+//! - **The drafter** (`dflash`, optional): its context holds the same tokens as the cache after every call here. It
+//!   follows in `feed`, `generate`, `truncate` and `reset`, and has a snapshot next to each [`KvSnapshot`]. Text and
+//!   distribution do not depend on it (`spec`): without it the same loop runs with plain rounds.
 
 use super::config::*;
+use super::dflash::{self, DraftSnapshot};
 use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, MlpPrefill, Policy};
 use super::kv::{KvSnapshot, Place, Scope};
 use super::memplan::{self, DrafterBytes, Needs, Plan, VisionBytes};
+use super::sample::Sampler;
+use super::spec::{self, DflashDrafter, EngineTarget, Limits, Mode, RandomDrafter, SpecStats};
 use super::weights;
 use crate::inkling::engine::SamplingParams;
 use crate::qwen4::memlog;
@@ -26,7 +27,7 @@ use cutile::cuda_core::{Context, Stream};
 use cutile::tensor::Tensor;
 use rand::Rng;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -57,9 +58,51 @@ pub struct BackendOptions {
     pub deterministic: bool,
     /// Compile everything a first request needs before serving.
     pub warmup: bool,
-    pub drafter: Option<DrafterBytes>,
+    pub drafter: Option<DraftChoice>,
     /// The encoder, and what it will take.
     pub images: Option<(Box<dyn ImageRows + Send>, VisionBytes)>,
+}
+
+/// A drafter to load, if it fits.
+#[derive(Clone, Debug)]
+pub struct DraftChoice {
+    pub dir: PathBuf,
+    /// Asked for by name: a drafter that cannot be loaded is an error, not a note.
+    pub required: bool,
+}
+
+/// Whether servers load a drafter nobody asked for: the criterion in TODO.md, "Speculation default".
+pub const DRAFT_BY_DEFAULT: bool = true;
+
+/// What `--mtp` (`Some(true)`), `--no-mtp` (`Some(false)`) and `--draft-model` mean for the model in `target`.
+pub fn draft_choice(target: &Path, mtp: Option<bool>, model: Option<PathBuf>, policy: Policy) -> Result<Option<DraftChoice>> {
+    if mtp == Some(false) {
+        ensure!(model.is_none(), "--draft-model and --no-mtp");
+        return Ok(None);
+    }
+    let required = mtp == Some(true) || model.is_some();
+    if !required && !DRAFT_BY_DEFAULT {
+        return Ok(None);
+    }
+    let named = model.is_some();
+    let dir = model.or_else(|| dflash::default_dir(target));
+    let missing = match &dir {
+        None => Some(format!("no drafter next to {} (expected {}_assistant, or --draft-model)", target.display(), target.file_name().unwrap_or_default().to_string_lossy())),
+        Some(d) if named && !d.join("config.json").is_file() => Some(format!("no drafter checkpoint in {}", d.display())),
+        Some(_) if !dflash::available() => Some("the drafter's kernels are not in this build (cuda-oxide), or are switched off".into()),
+        Some(_) if policy.step != engine::StepPath::Simt || policy.attn != super::attn::AttnPath::Fast => {
+            Some("drafts need --arith fast: without it a verified token can differ from a decoded one".into())
+        }
+        Some(_) => None,
+    };
+    match missing {
+        Some(why) if required => Err(anyhow!("speculative decoding: {why}")),
+        Some(why) => {
+            eprintln!("grout-server: speculative decoding off: {why}");
+            Ok(None)
+        }
+        None => Ok(dir.map(|dir| DraftChoice { dir, required })),
+    }
 }
 
 impl Default for BackendOptions {
@@ -92,27 +135,28 @@ fn free_bytes() -> Result<usize> {
     Ok((memlog::free_mib().context("device memory query failed")? * (1 << 20) as f64) as usize)
 }
 
-/// The next token from the last block's last row.
-struct Select {
-    sampling: Option<SamplingParams>,
-    seed: u64,
+/// Never asked: plain rounds only.
+fn no_drafter() -> RandomDrafter {
+    RandomDrafter { state: 0, vocab: 1 }
 }
 
-impl Select {
-    fn next(&self, e: &Engine) -> Result<u32> {
-        let l = e.last_logits()?;
-        Ok(match &self.sampling {
-            Some(p) => engine::sample(&l, p, self.seed, e.len()),
-            None => engine::argmax(&l) as u32,
-        })
-    }
+struct Snap {
+    kv: KvSnapshot,
+    draft: Option<DraftSnapshot>,
+    len: usize,
 }
 
 pub struct Backend {
     engine: Engine,
     /// The tokens in the KV state.
     tokens: Vec<u32>,
-    snaps: HashMap<SnapshotId, (KvSnapshot, usize)>,
+    /// Rows of the last block fed: its last row's logits start a reply.
+    rows: usize,
+    sampler: Sampler,
+    draft: Option<dflash::Drafter>,
+    policy: spec::Policy,
+    stats: Option<SpecStats>,
+    snaps: HashMap<SnapshotId, Snap>,
     next_snap: SnapshotId,
     images: Option<Box<dyn ImageRows + Send>>,
     plan: Plan,
@@ -136,10 +180,17 @@ impl Backend {
             kv: opts.kv,
             w4a4: opts.policy.mlp_prefill != MlpPrefill::W4A16,
             snapshots: opts.snapshots,
-            runtime: RUNTIME_MIB << 20,
+            runtime: (RUNTIME_MIB << 20) + Sampler::bytes(),
             spare: spare_bytes()?,
             vision: opts.images.as_ref().map(|i| i.1),
-            drafter: opts.drafter,
+            drafter: match &opts.drafter {
+                None => None,
+                Some(d) => Some(DrafterBytes {
+                    fixed: dflash::plan_bytes(&d.dir, dflash::DEFAULT_RING)?,
+                    taps: dflash::TAPS.len(),
+                    required: d.required,
+                }),
+            },
         };
         // A request that cannot fit fails here, not after reading the weights.
         memplan::plan(&needs)?;
@@ -155,8 +206,26 @@ impl Backend {
         }
         let load_s = t0.elapsed().as_secs_f64();
         let o = EngineOptions { max_seq: plan.max_seq, chunk: plan.chunk, reserve: 0, policy: opts.policy, layers: None, kv: Some(plan.kv.clone()) };
+        let engine = Engine::new(stream.clone(), Arc::new(w), &o)?;
+        let draft = match opts.drafter.filter(|_| plan.drafter) {
+            None => None,
+            Some(d) => match dflash::Drafter::load(&d.dir, &stream, engine.weights.clone(), dflash::DEFAULT_RING) {
+                Ok(x) => Some(x),
+                Err(e) if d.required => return Err(e.context(format!("drafter {}", d.dir.display()))),
+                Err(e) => {
+                    eprintln!("grout-server: speculative decoding off: {}: {e:#}", d.dir.display());
+                    None
+                }
+            },
+        };
+        let mode = if draft.is_some() { Mode::Adaptive } else { Mode::Plain };
         let mut b = Self {
-            engine: Engine::new(stream, Arc::new(w), &o)?,
+            rows: 0,
+            sampler: Sampler::new(&stream)?,
+            draft,
+            policy: spec::Policy::new(mode, opts.deterministic),
+            stats: None,
+            engine,
             tokens: Vec::new(),
             snaps: HashMap::new(),
             next_snap: 0,
@@ -191,7 +260,7 @@ impl Backend {
     fn memory_line(&self, before: usize) -> String {
         let m = |b: usize| b as f64 / (1 << 20) as f64;
         let p = &self.plan;
-        let buffers = p.item("global KV") + p.item("local rings") + p.item("activations");
+        let buffers = p.item("global KV") + p.item("local rings") + p.item("activations") + p.item("drafter");
         format!(
             "{:.0} MiB used since the plan, buffers planned at {:.0} (+{:.0} runtime, {:.0} reserved); {:.0} MiB free",
             m(before.saturating_sub(self.warm_free)),
@@ -238,6 +307,23 @@ impl Backend {
             self.generate(Some(s), 3, &[], &mut |_| true)?;
             mark(&format!("prefill {n}"));
         }
+        // A graph per block length: rounds use any of them, and so do short prompts.
+        if self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX && self.pos() + spec::ROWS_MAX <= self.plan.max_seq {
+            let taps: &[usize] = if self.draft.is_some() { &dflash::TAPS } else { &[] };
+            for t in 1..=spec::ROWS_MAX {
+                self.engine.forward_block(&vec![1000; t], BlockKind::Step, &mut BlockOpts { taps, ..Default::default() })?;
+                self.engine.rollback()?;
+            }
+            mark("step blocks");
+        }
+        if self.draft.is_some() && self.pos() > 0 {
+            let p = std::mem::replace(&mut self.policy, spec::Policy::new(Mode::Fixed(spec::DRAFTS_MAX), true));
+            self.prefill(&[1000], &[], 0)?;
+            let r = self.generate(None, 2 * spec::ROWS_MAX, &[], &mut |_| true);
+            self.policy = p;
+            r?;
+            mark("drafts");
+        }
         if snapshot && self.pos() > 0 {
             let id = self.snapshot()?;
             self.restore(id)?;
@@ -249,9 +335,31 @@ impl Backend {
 
     /// Runs and commits one generated token.
     pub fn step(&mut self, t: u32) -> Result<()> {
-        self.engine.decode(t)?;
-        self.tokens.push(t);
+        self.feed(&[t], None, true, 0)
+    }
+
+    /// `short`: as step blocks. `rest`: see [`GlimmerBackend::prefill`].
+    fn feed(&mut self, ids: &[u32], embeds: Option<&EmbedOverride>, short: bool, rest: usize) -> Result<()> {
+        self.rows = match &mut self.draft {
+            Some(d) => spec::feed(&mut self.engine, &mut DflashDrafter::new(d), ids, embeds, short, &dflash::TAPS, rest)?,
+            None => spec::feed(&mut self.engine, &mut no_drafter(), ids, embeds, short, &[], rest)?,
+        };
+        self.tokens.extend_from_slice(ids);
         Ok(())
+    }
+
+    pub fn drafter(&self) -> Option<&dflash::Drafter> {
+        self.draft.as_ref()
+    }
+
+    /// Of the last `generate`.
+    pub fn spec_stats(&self) -> Option<&SpecStats> {
+        self.stats.as_ref()
+    }
+
+    /// Overrides the choice of block lengths (tests, benches).
+    pub fn set_policy(&mut self, p: spec::Policy) {
+        self.policy = p;
     }
 }
 
@@ -274,6 +382,9 @@ impl GlimmerBackend for Backend {
 
     fn reset(&mut self) -> Result<()> {
         self.engine.reset();
+        if let Some(d) = &mut self.draft {
+            d.reset();
+        }
         self.tokens.clear();
         Ok(())
     }
@@ -286,7 +397,7 @@ impl GlimmerBackend for Backend {
         self.images.as_mut().context("this server was started without --image")?.prepare(images)
     }
 
-    fn prefill(&mut self, ids: &[u32], images: &[PromptImage], _rest: usize) -> Result<()> {
+    fn prefill(&mut self, ids: &[u32], images: &[PromptImage], rest: usize) -> Result<()> {
         let embeds = if images.is_empty() {
             None
         } else {
@@ -295,17 +406,8 @@ impl GlimmerBackend for Backend {
             let positions = images.iter().flat_map(|i| base + i.start..base + i.start + i.tokens).collect();
             Some(EmbedOverride { positions, rows })
         };
-        if embeds.is_none() && ids.len() <= SHORT_PREFILL && self.engine.rows_independent() {
-            ensure!(self.pos() + ids.len() <= self.max_seq(), "context overflow");
-            for c in ids.chunks(engine::LOGIT_ROWS.min(self.engine.chunk())) {
-                self.engine.forward_block(c, BlockKind::Step, &mut BlockOpts::default())?;
-                self.engine.commit(c.len())?;
-            }
-        } else {
-            self.engine.prefill_with(ids, embeds.as_ref(), &[], &mut |_, _, _| Ok(()))?;
-        }
-        self.tokens.extend_from_slice(ids);
-        Ok(())
+        let short = embeds.is_none() && ids.len() <= SHORT_PREFILL && self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX;
+        self.feed(ids, embeds.as_ref(), short, rest)
     }
 
     fn generate(&mut self, sampling: Option<SamplingParams>, max_new: usize, stops: &[u32], emit: &mut dyn FnMut(u32) -> bool) -> Result<()> {
@@ -315,14 +417,22 @@ impl GlimmerBackend for Backend {
             None if self.deterministic => 0,
             None => rand::thread_rng().r#gen(),
         };
-        let select = Select { sampling, seed };
-        for n in 1..=max_new {
-            let t = select.next(&self.engine)?;
-            if !emit(t) || stops.contains(&t) || n == max_new || self.engine.len() == self.engine.max_seq() {
-                break;
-            }
-            self.step(t)?;
+        self.stats = None;
+        self.sampler.set(self.engine.stream(), sampling.as_ref(), seed)?;
+        let first = spec::first_token(&mut self.engine, &self.sampler, self.rows)?;
+        let lim = Limits { max_new, stop: stops, vocab: VOCAB };
+        let taps: &[usize] = if self.draft.is_some() { &dflash::TAPS } else { &[] };
+        let mut target = EngineTarget::new(&mut self.engine, &self.sampler, taps);
+        let out = match &mut self.draft {
+            Some(d) => spec::run(&mut target, &mut DflashDrafter::new(d), &mut self.policy, &mut self.tokens, first, lim, emit)?,
+            None => spec::run(&mut target, &mut no_drafter(), &mut self.policy, &mut self.tokens, first, lim, emit)?,
+        };
+        // The last token is not in the cache.
+        self.tokens.truncate(self.engine.len());
+        if let Some(d) = &self.draft {
+            ensure!(d.len() == self.engine.len(), "drafter context {}, target {}", d.len(), self.engine.len());
         }
+        self.stats = Some(out.stats);
         Ok(())
     }
 
@@ -332,6 +442,9 @@ impl GlimmerBackend for Backend {
 
     fn truncate(&mut self, n: usize) -> Result<()> {
         self.engine.kv_mut().truncate(n)?;
+        if let Some(d) = &mut self.draft {
+            d.truncate(n)?;
+        }
         self.tokens.truncate(n);
         Ok(())
     }
@@ -341,29 +454,45 @@ impl GlimmerBackend for Backend {
     }
 
     fn snapshot(&mut self) -> Result<SnapshotId> {
-        let s = self.engine.kv().snapshot(self.engine.stream(), Place::Device, Scope::Local)?;
+        let kv = self.engine.kv().snapshot(self.engine.stream(), Place::Device, Scope::Local)?;
+        let draft = match &self.draft {
+            // Without it drafts are worse for a while after a restore, nothing else.
+            Some(d) => d.snapshot().inspect_err(|e| eprintln!("grout-server: no drafter snapshot: {e:#}")).ok(),
+            None => None,
+        };
         self.next_snap += 1;
-        self.snaps.insert(self.next_snap, (s, self.tokens.len()));
+        self.snaps.insert(self.next_snap, Snap { kv, draft, len: self.tokens.len() });
         Ok(self.next_snap)
     }
 
     fn can_restore(&self, id: SnapshotId) -> bool {
         // The worker only asks for snapshots inside the tokens it still shares with the KV state, and drops the others;
         // `kv` checks that the global rows below were not overwritten.
-        self.snaps.get(&id).is_some_and(|(s, n)| *n <= self.tokens.len() && self.engine.kv().can_restore(s))
+        self.snaps.get(&id).is_some_and(|s| s.len <= self.tokens.len() && self.engine.kv().can_restore(&s.kv))
     }
 
     fn restore(&mut self, id: SnapshotId) -> Result<()> {
-        let (s, n) = self.snaps.get(&id).with_context(|| format!("snapshot {id}"))?;
-        ensure!(*n <= self.tokens.len(), "snapshot of {n} tokens in a context of {}", self.tokens.len());
+        let s = self.snaps.get(&id).with_context(|| format!("snapshot {id}"))?;
+        ensure!(s.len <= self.tokens.len(), "snapshot of {} tokens in a context of {}", s.len, self.tokens.len());
         let stream = self.engine.stream().clone();
-        self.engine.kv_mut().restore(&stream, s)?;
-        self.tokens.truncate(*n);
+        self.engine.kv_mut().restore(&stream, &s.kv)?;
+        match (&mut self.draft, &s.draft) {
+            (Some(d), Some(ds)) => d.restore(ds)?,
+            (Some(d), None) => {
+                d.truncate(s.len)?;
+            }
+            _ => {}
+        }
+        self.tokens.truncate(s.len);
         Ok(())
     }
 
     fn free_snapshot(&mut self, id: SnapshotId) {
         self.snaps.remove(&id);
+    }
+
+    fn stats_line(&self) -> Option<String> {
+        self.draft.as_ref().and(self.stats.as_ref()).map(SpecStats::line)
     }
 
     fn after_job(&mut self) {
@@ -383,7 +512,7 @@ impl GlimmerBackend for Backend {
             && let Ok(free) = free_bytes()
         {
             let m = |b: usize| b as f64 / (1 << 20) as f64;
-            let snaps: usize = self.snaps.values().map(|s| s.0.bytes()).sum();
+            let snaps: usize = self.snaps.values().map(|s| s.kv.bytes()).sum();
             eprintln!(
                 "memlog: glimmer pos {}: free {:.0} MiB, {:+.0} MiB since warmup, {} snapshots hold {:.0} MiB",
                 self.pos(),

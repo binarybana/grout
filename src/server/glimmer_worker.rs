@@ -106,7 +106,8 @@ pub trait GlimmerBackend {
     /// Appends `ids` and leaves the last token's logits for `generate`.
     /// `images` are the runs inside `ids`, `start` relative to `ids`; they
     /// were passed to `prepare_images`. `rest` prompt tokens follow in
-    /// later calls.
+    /// later calls before anything else happens to the context (a snapshot,
+    /// the reply).
     fn prefill(&mut self, ids: &[u32], images: &[PromptImage], rest: usize) -> Result<()>;
 
     /// Samples up to `max_new` tokens, starting from the last `prefill`'s
@@ -451,7 +452,7 @@ impl Worker {
             }
             let inside: Vec<PromptImage> = images.iter().filter(|i| i.start >= from && i.end() <= end).cloned().collect();
             let relative: Vec<PromptImage> = inside.iter().cloned().map(|i| PromptImage { start: i.start - from, ..i }).collect();
-            engine.prefill(&ids[from..end], &relative, ids.len() - end)?;
+            engine.prefill(&ids[from..end], &relative, to - end)?;
             self.history.extend_from_slice(&ids[from..end]);
             self.images.extend(inside);
             ensure!(engine.pos() == end, "engine holds {} tokens after prefilling {end}", engine.pos());

@@ -85,13 +85,21 @@ struct Args {
     /// (no top-k / top-p / min-p), sampled ones by exact rejection sampling,
     /// and falls back to plain decoding where rounds don't pay. Qwen4: the
     /// MTP draft layer, on by default when it fits next to --max-seq-len
-    /// (`auto` then picks the largest context that fits with it).
+    /// (`auto` then picks the largest context that fits with it). Muse
+    /// Glimmer: the DFlash-2 drafter in `<model>_assistant` (or
+    /// `--draft-model`), on by default when it is there and fits; any
+    /// sampling settings; the text is the same with and without it.
     #[arg(long, overrides_with = "no_mtp")]
     mtp: bool,
 
     /// Don't load the draft head: plain decoding only.
     #[arg(long, overrides_with = "mtp")]
     no_mtp: bool,
+
+    /// Muse Glimmer: the drafter's checkpoint (a directory or a Hugging Face
+    /// id), instead of `<model>_assistant`. Fails if it can't be loaded.
+    #[arg(long)]
+    draft_model: Option<PathBuf>,
 
     /// Reproducible output: the speculative draft policy prices rounds from
     /// a fixed cost table instead of measured round times, so a request's
@@ -283,20 +291,20 @@ async fn run_qwen4(args: Args) -> Result<()> {
 /// The Muse-Glimmer-1.5 server (`server::glimmer_http` over
 /// `glimmer::backend`).
 async fn run_glimmer(args: Args) -> Result<()> {
-    use grout::glimmer::backend::{Backend, BackendOptions, DEFAULT_CONTEXT};
+    use grout::glimmer::backend::{Backend, BackendOptions, DEFAULT_CONTEXT, draft_choice};
     use grout::glimmer::engine::{MlpPrefill, Policy, W4A4_HELP};
     use grout::server::glimmer_http::{GlimmerServeConfig, SamplingOverrides, serve};
     if args.presence_penalty.is_some() {
         eprintln!("grout-server: --presence-penalty has no effect for Muse-Glimmer");
     }
-    // INTEGRATION: the drafter (`BackendOptions::drafter`) and the image
-    // encoder (`BackendOptions::images`, and `image_probe` below).
-    ensure!(!args.mtp, "--mtp: speculative decoding is not connected for Muse-Glimmer yet");
+    // INTEGRATION: the image encoder (`BackendOptions::images`, and
+    // `image_probe` below).
     ensure!(!args.image, "--image: image input is not connected for Muse-Glimmer yet");
     let policy = Policy::parse(&args.arith)?;
     if policy.mlp_prefill != MlpPrefill::W4A16 {
         eprintln!("grout-server: warning: {W4A4_HELP}");
     }
+    let draft_model = args.draft_model.as_deref().map(grout::hf_cache::resolve_model_arg).transpose()?;
     let opts = BackendOptions {
         max_seq: match args.max_seq_len {
             None => Some(DEFAULT_CONTEXT),
@@ -309,7 +317,7 @@ async fn run_glimmer(args: Args) -> Result<()> {
         snapshots: if args.no_prefix_cache { 0 } else { grout::server::glimmer_worker::snapshot_budget_from_env()? },
         deterministic: args.deterministic,
         warmup: !args.skip_prefill_warmup,
-        drafter: None,
+        drafter: draft_choice(&args.model, args.mtp.then_some(true).or(args.no_mtp.then_some(false)), draft_model, policy)?,
         images: None,
     };
     let cfg = GlimmerServeConfig {
