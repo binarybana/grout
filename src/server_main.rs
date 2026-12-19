@@ -1,7 +1,8 @@
 //! `grout-server`: OpenAI-compatible chat-completions server for
 //! Inkling-2-Mini and Qwen4-35B-A3B (streaming, tool calls, reasoning,
 //! prefix caching). The checkpoint's `model_type` picks the path:
-//! `qwen4_moe` runs `server::qwen_http`, anything else Inkling's.
+//! `qwen4_moe` runs `server::qwen_http`, `muse_glimmer` runs
+//! `server::glimmer_http`, anything else Inkling's.
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
@@ -123,7 +124,9 @@ struct Args {
     /// Default thinking effort when a request sets none (none, minimal, low,
     /// medium, high, xhigh, max, or a number in [0, 0.99]). Unset leaves the
     /// template's default (Inkling 0.9; Qwen4 high, which takes off, low,
-    /// high, xhigh and maps the other names onto them).
+    /// high, xhigh and maps the other names onto them; Muse-Glimmer xhigh,
+    /// which takes low, medium, high, xhigh and cannot turn reasoning off:
+    /// none and minimal are low).
     #[arg(long)]
     reasoning_effort: Option<String>,
 
@@ -156,6 +159,9 @@ async fn main() -> Result<()> {
     args.model = grout::hf_cache::resolve_model_arg(&args.model)?;
     if model_type(&args.model)? == "qwen4_moe" {
         return run_qwen4(args).await;
+    }
+    if matches!(model_type(&args.model)?.as_str(), "muse_glimmer" | "muse_glimmer_text") {
+        return run_glimmer(args).await;
     }
     let template = ChatTemplate::from_model_dir(&args.model)?;
     let tok_path = args.model.join("tokenizer.json");
@@ -259,4 +265,28 @@ async fn run_qwen4(args: Args) -> Result<()> {
         model_dir: args.model,
     })
     .await
+}
+
+/// The Muse-Glimmer-1.5 server (`server::glimmer_http`).
+async fn run_glimmer(args: Args) -> Result<()> {
+    use grout::server::glimmer_http::{GlimmerServeConfig, SamplingOverrides, serve};
+    for (set, flag) in [(args.deterministic, "--deterministic"), (args.presence_penalty.is_some(), "--presence-penalty")] {
+        if set {
+            eprintln!("grout-server: {flag} has no effect for Muse-Glimmer");
+        }
+    }
+    let cfg = GlimmerServeConfig {
+        model_dir: args.model.clone(),
+        addr: format!("{}:{}", args.host, args.port),
+        model_name: args.model_name.clone().unwrap_or_else(|| "muse-glimmer-1.5-30b".into()),
+        prefix_cache: !args.no_prefix_cache,
+        verbose: args.verbose,
+        default_effort: args.reasoning_effort.clone(),
+        overrides: SamplingOverrides { temperature: args.temperature, top_p: args.top_p, top_k: args.top_k, min_p: args.min_p },
+        image_probe: None,
+    };
+    // INTEGRATION: build the engine here (on the engine thread, from
+    // `args`), warm it up and return it as a `GlimmerBackend`; set
+    // `image_probe` with --image.
+    serve(cfg, |_tok| Err(anyhow!("the Muse-Glimmer engine is not connected to grout-server yet"))).await
 }
