@@ -342,4 +342,31 @@ attention output 0.041 (0.032 rotated).
   +0.001. By 8192 positions the att8 ratio is 1.10 / 1.10 / 1.08 / 1.14 and that of KV4 alone 1.05 / 1.08 / 1.07 / 1.11: no extra growth from att8.
   But `e4m3(P * 256)` drops weights below 2^-18 of the running maximum, and the lost softmax mass grows with the number of keys: mean 1.1e-4, worst row
   0.9% on the sets; 3.5e-4 and 2.3% in the 32K text (sampled in every fourth chunk). **Nothing beyond 32K was tested**, nor long decodes after such a prefill.
-- Raw tables: `../hf_models/muse_glimmer_ref/kld/g2p_{A,B,C,D,F,E_rust32k}.json`, printed by `scripts/glimmer_kld_reference.py report g2p_A ...`.
+- **fp4x2 with one global scale per token for both terms** (arithmetic of `moe_pack_fp4`, variant `fp4x2s_all`; allows one f32 accumulator): KL 0.0638,
+  1.014 ± 0.006x (1.010x without tool chat), NLL +0.0007 ± 0.0006; with KV4 0.0643, 1.021 ± 0.012x (1.038x), +0.0004 ± 0.0011; with
+  att8 0.0645, 1.025 ± 0.014x (1.054x), -0.0018 ± 0.0013. All pass, and the two
+  scale forms do not differ beyond the noise. Per row g = amax / 2688 (1 if 0), per 16 S = e4m3(amax / 6) without floor, residual in units of g.
+- Raw tables: `../hf_models/muse_glimmer_ref/kld/g2p_{A,B,C,D,F,G,H,E_rust32k}.json`, printed by `scripts/glimmer_kld_reference.py report g2p_A ...`.
+
+### MXFP8 attention at 8K-295K keys (attention only)
+`scripts/glimmer_long_attn.py`. Real Q / K / V of global layers 3, 15, 27, 39, 51 from a W4A16 forward of 294,912 tokens (alternating 8192-token blocks of
+WikiText and Rust, exact f16 KV, f16 attention; NLL of the last blocks 1.68 and 0.44, so the model still works there). 256 query rows x 32 heads per layer and
+position. Error = relative L2 of the attention output (before the gate) against exact attention, pooled over the five layers. KV4 as above.
+
+| keys (text) | KV4, exact attention | exact KV, MXFP8 | KV4 + MXFP8, exact P | KV4 + MXFP8 as `nemo_fmha_fp8` | only P rounded | softmax mass rounded to 0: mean / worst |
+|---|---|---|---|---|---|---|
+| 32,768 (Rust) | 0.0517 | 0.0281 | 0.0595 | 0.0597 | 0.0037 | 3.1e-4 / 1.6% |
+| 122,880 (wiki) | 0.0411 | 0.0250 | 0.0493 | 0.0496 | 0.0033 | 4.6e-4 / 4.1% |
+| 131,072 (Rust) | 0.0357 | 0.0266 | 0.0458 | 0.0461 | 0.0034 | 9.6e-4 / 5.0% |
+| 286,720 (wiki) | 0.0326 | 0.0256 | 0.0428 | 0.0430 | 0.0035 | 1.1e-3 / 8.9% |
+| 294,912 (Rust) | 0.0391 | 0.0246 | 0.0478 | 0.0481 | 0.0036 | 1.1e-3 / 7.1% |
+
+- The mass lost by `e4m3(P * 256)` grows with the number of keys, but it hardly matters: rounding P adds at most 0.0003 to the total error at every depth.
+  Even in the 1.5-1.7% of (row, head) pairs that lose over 1% at ~290K, the error is 0.097-0.099 against 0.093-0.097 with exact P.
+- Fixes: a power-of-two P scale per (row, 32 keys), or per (row, 64 keys) from the tile's score maximum, cuts the lost mass to ~1e-6 / 6e-6; dividing by the sum
+  of the rounded P lowers the P-only error from ~0.0035 to ~0.0025. Neither changes the total by more than 0.0003. **Keep the plain recipe** (constant 2^-8, f32 row sum).
+- The loss is not concentrated in diffuse rows. At ~290K its mean is 0.5-0.7e-3 for rows with fewer than 10 effective keys (exp of the entropy), 0.8-1.1e-3 for 10-100,
+  1.3-1.4e-3 for 100-1000 and 1.1e-3 above; the most diffuse rows have the smallest output error (0.03 against 0.05-0.07).
+- MXFP8 raises the attention error by 15% (32K) to 32% (287K) over NVFP4 KV alone; that is Q / K / V rounding. The total does not grow with depth.
+  The Hadamard rotation lowers the total by 4-7% from 16K on; KL on the sets showed no gain.
+- Not covered: how the error compounds over layers beyond 32K, the other 8 global layers, and decode after such a prefill.

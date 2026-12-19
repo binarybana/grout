@@ -36,6 +36,7 @@ Variants (weights / MLP activations / K,V of the 13 global layers):
                  w8_all | w8_mlp     MXFP8 weights, exact inputs
                  mx8_mlp_fp4x2_attn      mx8 on the MLP, fp4x2 on q, k, v, gate, o
                  fp4x2_all | fp4x2_mlp   exact weights, inputs as a sum of two dynamic NVFP4 terms
+                 fp4x2s_all          fp4x2_all with one global scale per token for both terms (as moe_pack_fp4)
                  w4a16 | dynamic
         +att8 / +att8rot = kvown with MXFP8 attention on the global layers, without / with Hadamard rotation of Q and K
     f16 / b16   w4a16 with every linear input and Q, K, V rounded to f16 / bf16 (residual stay f32)
@@ -77,6 +78,7 @@ GEMMS = {"w4a16": V(), "dynamic": V("dynamic")}
 for _s in ("all", "mlp"):
     GEMMS |= {f"mx8_{_s}": V(weights=_s, inputs=(("mx8", _s),)), f"a8_{_s}": V(inputs=(("mx8", _s),)),
               f"w8_{_s}": V(weights=_s), f"fp4x2_{_s}": V(inputs=(("fp4x2", _s),))}
+GEMMS["fp4x2s_all"] = V(inputs=(("fp4x2s", "all"),))
 GEMMS["mx8_mlp_fp4x2_attn"] = V(weights="mlp", inputs=(("mx8", "mlp"), ("fp4x2", "attn")))
 VARIANTS = G2_VARIANTS | {k: v for k, v in GEMMS.items() if k not in G2_VARIANTS}
 for _n, _v in GEMMS.items():
@@ -203,7 +205,8 @@ def step(o, mod, i, h, variant: V, stats=None, w8=None):
     if dt is not None:
         hooks.append(mod.self_attn.qk_norm.register_forward_hook(lambda m, a, out: out.to(dt).float()))
     for fmt, scope in variant.inputs:
-        hooks += input_hooks(mod, {"mx8": lib.mx8_fake_quant, "fp4x2": lib.fp4x2_fake_quant}[fmt], scope, stats)
+        hooks += input_hooks(mod, {"mx8": lib.mx8_fake_quant, "fp4x2": lib.fp4x2_fake_quant,
+                                   "fp4x2s": lib.fp4x2_shared_fake_quant}[fmt], scope, stats)
     swapped = {n: mod.get_submodule(n)._parameters["weight"] for n in in_scope(variant.weights)}
     for n in swapped:
         mod.get_submodule(n)._parameters["weight"] = w8[n]
@@ -462,6 +465,16 @@ def check():
          ("nvfp4 dynamic", lambda x: lib.act_quant(x, "dynamic", None)))}
     print("     gaussian rows, relative rms error:", {k: round(v, 5) for k, v in e.items()})
     ok("fp4x2: error = product of two nvfp4-like errors, below 2%", e["fp4x2"] < 0.02 < e["nvfp4 dynamic"])
+    shared = lib.fp4x2_shared_fake_quant
+    y = rnd(64, 256)
+    g1 = y.abs().amax(-1, keepdim=True) / 2688
+    a1 = lib.nvfp4_fake_quant(y, g1, floor=False)
+    two = a1 + lib.nvfp4_fake_quant(y - a1, g1, floor=False)
+    ok("fp4x2 shared: equals two nvfp4 passes under one global scale", (shared(y) - two).norm() < 1e-4 * y.norm())
+    ok("fp4x2 shared: 0 stays 0, exact on sums of two codes, scale covariant", (shared(z) == 0).all()
+       and (shared(6 * 448 * t(*([1.] * 16 + [0.] * 16))[None]) == 2688 * t(*([1.] * 16 + [0.] * 16))[None]).all()
+       and (shared(y * 2 ** -5) == shared(y) * 2 ** -5).all())
+    print(f"     gaussian rows, relative rms error, fp4x2 shared: {float((shared(x) - x).norm() / x.norm()):.5f}")
     h = lib.hadamard(128)
     ok("hadamard: H H^T = 128 I", (h @ h.T == 128 * torch.eye(128, device=DEV)).all())
     # MXFP8 attention: against a literal transcription of the kernel loop, and unquantized against softmax

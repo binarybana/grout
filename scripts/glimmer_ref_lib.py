@@ -191,6 +191,24 @@ def fp4x2_fake_quant(x: torch.Tensor, stats: dict | None = None) -> torch.Tensor
     return q
 
 
+def fp4x2_shared_fake_quant(x: torch.Tensor, stats: dict | None = None) -> torch.Tensor:
+    """Two-term FP4 with one per-token global scale, the arithmetic of `moe_pack_fp4` / `fp4_term`
+    (src/qwen4/moe_kernels.rs): g = amax_row / 2688 (1 if the row is 0), v = x * (1 / g); per 16: S = e4m3(amax / 6) with
+    no floor, code = e2m1(clamp(v * (1 / S), +-6)), 0 if S = 0; the second term does the same to v - code * S."""
+    g = x.abs().amax(-1, keepdim=True) / 2688.0
+    g = torch.where(g == 0, 1.0, g)
+    v = (x * (1 / g)).unflatten(-1, (-1, 16))
+
+    def term(v):
+        s = e4m3_rne((v.abs().amax(-1, keepdim=True) * 0.16666667).clamp_max(448.0))
+        return e2m1_rne(v * torch.where(s > 0, 1 / s, 0.0)) * s
+
+    a1 = term(v)
+    q = (a1 + term(v - a1)).flatten(-2) * g
+    add_stats(stats, x, q)
+    return q
+
+
 def hadamard(n: int, device=DEV) -> torch.Tensor:
     h = torch.ones(1, 1, device=device)
     while h.shape[0] < n:
@@ -198,10 +216,24 @@ def hadamard(n: int, device=DEV) -> torch.Tensor:
     return h
 
 
-def mx8_attention(q, k, v, mask, scale: float, rot: bool, stats: dict | None = None, quant: bool = True, tile: int = 64):
+def p_fake_quant(p: torch.Tensor, m: torch.Tensor, tile_max: torch.Tensor, mode: str) -> torch.Tensor:
+    """Attention weights p [.., key tiles, 64] (relative to the running maximum m) through e4m3. `const`: scale 2^-8, as
+    `nemo_fmha_fp8`. `block`: a power-of-two scale per (row, 32 keys) from their maximum. `tile`: one per (row, 64 keys),
+    2^(ceil(log2 of the tile's largest p) - 8), from the score maximum the kernel has anyway."""
+    if mode == "const":
+        return (p * 256).to(torch.float8_e4m3fn).float() / 256
+    if mode == "block":
+        return mx8_fake_quant(p)
+    s = torch.exp2(torch.ceil((tile_max - m) * 1.4426950408889634).clamp_min(-110.0))  # log2(e)
+    return (p / s * 256).to(torch.float8_e4m3fn).float() / 256 * s
+
+
+def mx8_attention(q, k, v, mask, scale: float, rot: bool, stats: dict | None = None, quant: bool = True, tile: int = 64,
+                  p_mode: str = "const", norm_q: bool = False):
     """MXFP8 attention as `nemo_fmha_fp8`, causal. q [Hq, Q, D] (before the 3.87), k, v [Hkv, T, D] with row = absolute
     position, mask [Q, T]. K and Q scales per (token, 32 channels), V per (32 tokens, channel), P = e4m3(p * 256) / 256 with
-    p relative to the running maximum over key tiles of 64 (online softmax), the row sum from the f32 p."""
+    p relative to the running maximum over key tiles of 64 (online softmax), the row sum from the f32 p, or from the rounded
+    p with `norm_q`. `p_mode`: see `p_fake_quant`."""
     st = (lambda n: stats.setdefault(n, {})) if stats is not None else (lambda n: None)
     mx = mx8_fake_quant if quant else (lambda x, dim=-1, stats=None: x)
     if rot:
@@ -213,10 +245,11 @@ def mx8_attention(q, k, v, mask, scale: float, rot: bool, stats: dict | None = N
     for a in range(0, q.shape[0], hs):  # hs query heads at a time, all of one KV head
         s = (q[a:a + hs] @ k[a // g].T * scale).masked_fill_(~mask, -1e30)
         s = F.pad(s, (0, pad), value=-1e30).unflatten(-1, (-1, tile))
-        m = s.amax(-1, keepdim=True).cummax(2).values
+        tm = s.amax(-1, keepdim=True)
+        m = tm.cummax(2).values
         p = s.sub_(m).exp_()
         alpha = (m - m[:, :, -1:]).exp()
-        pq = (p * 256).to(torch.float8_e4m3fn).float() / 256 if quant else p
+        pq = p_fake_quant(p, m, tm, p_mode) if quant else p
         if stats is not None:  # probability mass, and the part of it whose e4m3 code is 0 (p < 2^-18 of the running max)
             d, f = st("attn_p"), p * alpha
             add_stats(d, f, pq * alpha)
@@ -224,7 +257,7 @@ def mx8_attention(q, k, v, mask, scale: float, rot: bool, stats: dict | None = N
             w = torch.where(pq == 0, f, 0.0).flatten(-2).sum(-1) / f.flatten(-2).sum(-1)
             d["lost"], d["lost_max"] = d.get("lost", 0.0) + float(w.sum()), max(d.get("lost_max", 0.0), float(w.max()))
             del f, w
-        l = (p.sum(-1, keepdim=True) * alpha).sum(2)
+        l = ((pq if norm_q else p).sum(-1, keepdim=True) * alpha).sum(2)
         out.append(((pq * alpha).flatten(-2)[..., :k.shape[1]] @ v[a // g]) / l)
     return torch.cat(out)
 
@@ -239,7 +272,8 @@ def install_mx8_attention():
         if rot is None:
             return sdpa_attention_forward(module, q, k, v, mask, **kw)
         f, st = module.qk_scale_factor, module.mx8_stats
-        out = mx8_attention(q[0] / f, k[0], v[0], mask[0, 0], module.scaling * f, rot, st).transpose(0, 1)[None]
+        out = mx8_attention(q[0] / f, k[0], v[0], mask[0, 0], module.scaling * f, rot, st,
+                            **getattr(module, "mx8_p", {})).transpose(0, 1)[None]
         if st is not None:
             add_stats(st.setdefault("attn_out", {}), sdpa_attention_forward(module, q, k, v, mask, **kw)[0], out)
         return out, None
