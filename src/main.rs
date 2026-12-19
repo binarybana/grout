@@ -33,7 +33,7 @@ struct Args {
     /// chunk's own rows also read back quantized). Default:
     /// `GROUT_QWEN4_KV`, else nvfp4. Muse Glimmer: format of the global
     /// layers' KV cache: auto (default: f16 if the context fits, else
-    /// `nvfp4,own`), f16, nvfp4, or `nvfp4,own` (a block's own rows exact).
+    /// nvfp4), f16, or nvfp4 (each prefill chunk reads its own rows exactly).
     #[arg(long)]
     kv_dtype: Option<String>,
 
@@ -307,7 +307,7 @@ fn run_glimmer(args: &Args) -> Result<()> {
         max_seq: args.max_seq_len.unwrap_or(DEFAULT_MAX_SEQ),
         chunk: args.prefill_chunk.unwrap_or(CHUNK_AUTO),
         policy: Policy::parse(&args.arith)?,
-        kv: args.kv_dtype.clone(),
+        kv: args.kv_dtype.as_deref().map(grout::glimmer::engine::user_kv_format).transpose()?,
         ..Default::default()
     };
     if opts.policy.mlp_prefill != grout::glimmer::engine::MlpPrefill::W4A16 {

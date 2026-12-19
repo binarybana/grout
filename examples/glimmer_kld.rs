@@ -14,6 +14,7 @@
 use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
 use grout::glimmer::config::VOCAB;
+use grout::tok::TokenizerExt;
 use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, LOGIT_ROWS, MlpPrefill, Policy, argmax};
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -51,6 +52,16 @@ struct Args {
     decode_from: usize,
     #[arg(long, default_value_t = 256)]
     decode_n: usize,
+    /// Decode mode: rows per step block (1..=16). In `fast` a row has the same bits in every block size, so 16 measures
+    /// one-at-a-time decoding, faster.
+    #[arg(long, default_value_t = 1)]
+    block: usize,
+    /// Mode `kv`: compares KV formats in the engine itself (no reference): prefills `depths` tokens of this text, then
+    /// feeds `decode-n` more in step blocks; KL(f16 || --kv-dtype) over those rows.
+    #[arg(long)]
+    text: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',', default_value = "16384,65536,131072")]
+    depths: Vec<usize>,
 }
 
 struct Set {
@@ -129,11 +140,71 @@ impl Stats {
     }
 }
 
+/// See `Args::text`.
+fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
+    let path = args.text.as_ref().context("--mode kv needs --text")?;
+    let tok = grout::tok::load(&args.model.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?;
+    let mut ids = vec![grout::glimmer::config::BOS];
+    ids.extend(tok.encode_ids(&std::fs::read_to_string(path)?, false).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?);
+    let max = args.depths.iter().max().context("--depths")? + args.decode_n;
+    ensure!(ids.len() > max, "{} has {} tokens, {} needed", path.display(), ids.len(), max + 1);
+    let opts = |kv: &str| EngineOptions { max_seq: max, chunk: args.chunk, policy, kv: Some(kv.into()), ..Default::default() };
+    let other = args.kv_dtype.clone().unwrap_or_else(|| "nvfp4,own".into());
+    let mut e = Engine::load(&args.model, &opts("f16"))?;
+    let (stream, weights) = (e.stream().clone(), e.weights.clone());
+    let run = |e: &mut Engine, d: usize| -> Result<Vec<f32>> {
+        e.reset();
+        e.prefill(&ids[..d])?;
+        let mut out = Vec::with_capacity(args.decode_n * VOCAB);
+        for c in ids[d..d + args.decode_n].chunks(args.block) {
+            e.forward_block(c, BlockKind::Step, &mut BlockOpts::default())?;
+            e.commit(c.len())?;
+            out.extend(e.read_logits(0, c.len())?);
+        }
+        Ok(out)
+    };
+    println!("mode kv: KL(f16 || {other}) of {} decoded rows per depth, prefill chunk {}, policy {policy:?}", args.decode_n, args.chunk);
+    // One depth at a time: the logits of all rows are kept on the host.
+    for &d in &args.depths {
+        let f = run(&mut e, d)?;
+        drop(e);
+        let mut q = Engine::new(stream.clone(), weights.clone(), &opts(&other))?;
+        let g = run(&mut q, d)?;
+        drop(q);
+        let part: Vec<Stats> = f
+            .par_chunks(VOCAB)
+            .zip(g.par_chunks(VOCAB))
+            .enumerate()
+            .map(|(i, (a, b))| {
+                let (za, zb, next) = (lse(a), lse(b), ids[d + i + 1] as usize);
+                let kl = a.iter().zip(b).map(|(&x, &y)| (x as f64 - za).exp() * ((x as f64 - za) - (y as f64 - zb))).sum();
+                Stats {
+                    kl: vec![kl],
+                    at: vec![(kl, d + i)],
+                    miss: (argmax(a) != argmax(b)) as usize,
+                    loss: zb - b[next] as f64,
+                    ref_loss: za - a[next] as f64,
+                    n: 1,
+                }
+            })
+            .collect();
+        let mut st = Stats::default();
+        part.iter().for_each(|s| st.merge(s));
+        println!("{}", st.line(&format!("depth {d}")));
+        e = Engine::new(stream.clone(), weights.clone(), &opts("f16"))?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let mut policy = Policy::parse(&args.arith)?;
     if let Some(m) = &args.mlp {
         policy.mlp_prefill = MlpPrefill::parse(m)?;
+    }
+    ensure!((1..=LOGIT_ROWS).contains(&args.block), "--block {}", args.block);
+    if args.mode == "kv" {
+        return kv_formats(&args, policy);
     }
     let sets: Vec<(String, Set)> = args
         .sets
@@ -208,10 +279,13 @@ fn main() -> Result<()> {
         if decode {
             let from = args.decode_from.min(ids.len() / 2);
             e.prefill(&ids[..from])?;
-            for p in from..(from + args.decode_n).min(ids.len()) {
-                e.forward_block(&ids[p..p + 1], BlockKind::Step, &mut BlockOpts::default())?;
-                e.commit(1)?;
-                score(&e, p, 1, &mut st)?;
+            ensure!(args.block == 1 || e.rows_independent(), "--block > 1 needs --arith fast");
+            let mut p = from;
+            for c in ids[from..(from + args.decode_n).min(ids.len())].chunks(args.block) {
+                e.forward_block(c, BlockKind::Step, &mut BlockOpts::default())?;
+                e.commit(c.len())?;
+                score(&e, p, c.len(), &mut st)?;
+                p += c.len();
             }
         } else {
             e.prefill_with(&ids, None, &[], &mut |e, pos0, t| score(e, pos0, t, &mut st))?;

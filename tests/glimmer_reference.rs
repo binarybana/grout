@@ -147,6 +147,10 @@ fn grab(e: &std::sync::Arc<cutile::cuda_core::Stream>, p: &ProbeT, w: usize, c0:
 /// oracle rounds activations to f16 where the engine does, with no chunks and no KV ring. `None` unless all three
 /// samples are there.
 fn cast_errors(name: &str, ids: &[u32], rows: &[usize], hidden: &[Vec<f32>]) -> Result<Option<Vec<Vec<f64>>>> {
+    // Cast runs exist for the long prompts only; the short ones are held to the original limit.
+    if matches!(name, "short" | "p600") {
+        return Ok(None);
+    }
     let mut out = Vec::new();
     for s in 0..3 {
         let Some(c) = Dump::open(&format!("../text_f16_s{s}/{name}")) else { return Ok(None) };

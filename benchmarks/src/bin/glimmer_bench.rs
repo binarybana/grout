@@ -69,7 +69,10 @@ fn main() -> Result<()> {
     for &d in &a.depth {
         e.reset();
         if d > 0 {
+            let t0 = Instant::now();
             e.prefill(&ids(d, 1))?;
+            e.logits((d - 1) % e.chunk(), 1)?;
+            println!("fill {d} tokens from empty (once): {:.1} tok/s", d as f64 / t0.elapsed().as_secs_f64());
         }
         // Rewinding to `d` needs the ring rows a long prefill overwrites: keep real copies.
         let snap = e.kv().snapshot(e.stream(), grout::glimmer::kv::Place::Device, grout::glimmer::kv::Scope::Local)?;

@@ -598,6 +598,7 @@ impl Engine {
         // `glue` reads `h` early under PDL: not right after the embedding, which writes it.
         simt_gemv::glue(ctx, h, &a.x, None, &w.layers[0].pre_attn, RMS_EPS, t, false)?;
         self.tick("glue")?;
+        // `project` / `glue` ignore this unless GROUT_GLIMMER_SIMT_PDL=1 (no net gain measured).
         let mut pdl = true;
         for (i, l) in w.layers.iter().enumerate() {
             probe(i, "input_norm", ProbeT::F16(&a.x))?;
@@ -868,6 +869,21 @@ impl Engine {
 /// Device bytes of the engine's activation arena (memory planning; attention scratch and KV come on top).
 pub fn activation_bytes(chunk: usize, w4a4: bool) -> usize {
     Arena::bytes(chunk, w4a4)
+}
+
+/// `EngineOptions::kv` for a user's `--kv-dtype`: `auto`, `f16`, or `nvfp4` = `nvfp4,own` (prefill chunks read their own rows
+/// exactly). The variant that quantizes those too (`KvConfig`'s plain `nvfp4`) missed the chunk-split gate: it is for
+/// experiments, with `GROUT_GLIMMER_KV_PLAIN=1`.
+pub fn user_kv_format(s: &str) -> Result<String> {
+    let plain = std::env::var("GROUT_GLIMMER_KV_PLAIN").is_ok_and(|v| v == "1");
+    Ok(match s.trim().to_ascii_lowercase().as_str() {
+        KV_AUTO => KV_AUTO,
+        "f16" => "f16",
+        "nvfp4" if plain => "nvfp4",
+        "nvfp4" | KV_COMPACT => KV_COMPACT,
+        o => bail!("KV format `{o}` (expected auto, f16 or nvfp4)"),
+    }
+    .into())
 }
 
 fn kv_bytes(opts: &EngineOptions, max_seq: usize, format: &str, layers: usize) -> Result<usize> {
