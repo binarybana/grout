@@ -119,7 +119,9 @@ struct Args {
     deterministic: bool,
 
     /// Muse Glimmer: `fast` (default, W4A16), `reference` (W4A16 through
-    /// plain kernels; what correctness is judged on), or `w4a4` (opt-in:
+    /// plain kernels; what correctness is judged on), `w4a4x2` (opt-in:
+    /// prefill with activations as a sum of two FP4 terms, about twice as
+    /// fast and within the quality gate), or `w4a4` (opt-in:
     /// W4A4 MLPs in prefill, which fails the quality gate: KL against BF16
     /// 1.28x / 1.23x W4A16's with static / dynamic activation scales, loss
     /// +0.0079 / +0.0051 nats/token; the limits are 1.15x and 0.005).
@@ -329,7 +331,7 @@ fn run_glimmer(args: &Args) -> Result<()> {
         reserve: grout::glimmer::vision_encoder::VisionEncoder::total_bytes(&grids),
         ..Default::default()
     };
-    if opts.policy.mlp_prefill != grout::glimmer::engine::MlpPrefill::W4A16 {
+    if opts.policy.mlp_prefill.one_term() {
         eprintln!("warning: {}", grout::glimmer::engine::W4A4_HELP);
     }
     let mut m = GlimmerModel::load(&args.model, &opts)?;

@@ -298,3 +298,75 @@ mean KL <= 1.15x that of W4A16 and NLL not worse by > 0.005 nats/token. BF16 NLL
 - KL against BF16 is the chosen yardstick, not a direct quality measure: the NVFP4 checkpoint was trained with quantized MLP activations.
 - Not covered: generated (non-teacher-forced) text, contexts over 12K tokens, task accuracy.
 - Reference files `../hf_models/muse_glimmer_ref/kld/` are described in §7.
+
+### Candidate prefill arithmetic (phase 0 of the prefill work, 2026-12-19)
+Same script, sets and gate, only the prefill arithmetic emulated (`check` tests the emulated formats). Ratios are against W4A16 in the same run, which
+reproduced 0.0630 every time; the controls reproduced the table above (dynamic W4A4 0.0773 / +0.0051, NVFP4 KV own exact 0.0636).
+**mx8** = MXFP8: e4m3 codes, power-of-two scale per 32 along K (`mx8_rows` of `nemotron_decision/fmha_fp8.rs`); weights re-blocked from NVFP4 with
+`weight_scale_2` left outside the codes. **fp4x2** = exact NVFP4 weights, input ~ NVFP4(a) + NVFP4(a - first term), a dynamic per-token scale each.
+**all** = q, k, v, gate, o, mlp gate, up, down; **MLP** = the last three. **KV4** = NVFP4 KV, own chunk exact (2048), the default.
+**att8** = KV4 and MXFP8 attention on the 13 global layers (cached rows NVFP4 -> MXFP8, own rows exact -> MXFP8); **rot** = Hadamard rotation of Q, K.
+
+| linears | global KV / attention | KL mean | ratio (± s.e.) | ratio without tool chat | / KV4: pooled, no tools | KL p99 | top-1 disagree | NLL minus W4A16 (± s.e.) | code / long / multi / prose / repeat / tools | G2 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| W4A16 | KV4 | 0.0636 | 1.009 ± 0.010 | 1.024 | 1.000, 1.000 | 1.22 | 5.97% | +0.0003 ± 0.0010 | 1.05 / 1.06 / 1.00 / 1.04 / 1.00 / 1.00 | pass |
+| W4A4 MLP, dynamic (control) | f16 | 0.0773 | 1.227 ± 0.019 | 1.532 | 1.216, 1.495 | 1.43 | 7.07% | +0.0051 ± 0.0021 | 1.43 / 1.55 / 1.57 / 1.46 / 1.55 / 1.05 | FAIL |
+| mx8 all | f16 | 0.0651 | 1.035 ± 0.015 | 1.127 | 1.025, 1.100 | 1.23 | 6.26% | +0.0014 ± 0.0015 | 1.14 / 1.17 / 1.11 / 1.11 / 1.15 / 0.98 | pass |
+| mx8 MLP | f16 | 0.0671 | 1.066 ± 0.011 | 1.084 | 1.056, 1.059 | 1.35 | 6.14% | +0.0011 ± 0.0011 | 1.09 / 1.11 / 1.07 / 1.08 / 1.10 / 1.06 | pass |
+| mx8 inputs only, all | f16 | 0.0666 | 1.058 ± 0.014 | 1.077 | 1.048, 1.052 | 1.32 | 6.20% | +0.0013 ± 0.0014 | 1.14 / 1.08 / 1.06 / 1.07 / 1.13 / 1.05 | pass |
+| mx8 inputs only, MLP | f16 | 0.0646 | 1.026 ± 0.010 | 1.049 | 1.016, 1.024 | 1.27 | 6.06% | -0.0009 ± 0.0010 | 1.03 / 1.06 / 1.04 / 1.05 / 1.09 / 1.01 | pass |
+| mx8 weights only, all | f16 | 0.0649 | 1.031 ± 0.009 | 1.047 | 1.021, 1.023 | 1.26 | 5.96% | +0.0003 ± 0.0009 | 1.07 / 1.05 / 1.04 / 1.04 / 1.05 / 1.02 | pass |
+| mx8 weights only, MLP | f16 | 0.0643 | 1.021 ± 0.008 | 1.025 | 1.011, 1.001 | 1.30 | 5.99% | +0.0000 ± 0.0007 | 1.02 / 1.02 / 1.03 / 1.03 / 1.04 / 1.02 | pass |
+| fp4x2 all | f16 | 0.0636 | 1.011 ± 0.008 | 1.007 | 1.001, 0.984 | 1.23 | 5.96% | +0.0004 ± 0.0007 | 1.02 / 1.01 / 1.01 / 1.00 / 1.00 / 1.01 | pass |
+| fp4x2 MLP | f16 | 0.0632 | 1.003 ± 0.004 | 1.005 | 0.994, 0.982 | 1.23 | 5.93% | -0.0001 ± 0.0004 | 1.00 / 1.00 / 1.01 / 1.01 / 1.02 / 1.00 | pass |
+| W4A16 | att8 | 0.0644 | 1.023 ± 0.015 | 1.045 | 1.013, 1.021 | 1.24 | 6.05% | +0.0002 ± 0.0012 | 1.06 / 1.14 / 1.01 / 1.05 / 1.00 / 1.01 | pass |
+| W4A16 | att8 rot | 0.0653 | 1.037 ± 0.014 | 1.047 | 1.027, 1.022 | 1.24 | 6.04% | +0.0012 ± 0.0012 | 1.11 / 1.10 / 1.01 / 1.06 / 1.00 / 1.03 | pass |
+| mx8 all | KV4 | 0.0678 | 1.077 ± 0.015 | 1.159 | 1.067, 1.132 | 1.35 | 6.37% | +0.0004 ± 0.0016 | 1.17 / 1.27 / 1.12 / 1.15 / 1.15 / 1.03 | pass, **only with tool chat** |
+| mx8 all | att8 | 0.0689 | 1.094 ± 0.018 | 1.170 | 1.084, 1.143 | 1.34 | 6.39% | +0.0020 ± 0.0017 | 1.25 / 1.27 / 1.12 / 1.15 / 1.14 / 1.05 | pass, **only with tool chat** |
+| mx8 MLP | att8 | 0.0658 | 1.046 ± 0.017 | 1.121 | 1.036, 1.095 | 1.27 | 6.25% | +0.0003 ± 0.0015 | 1.18 / 1.19 / 1.08 / 1.12 / 1.16 / 1.00 | pass |
+| mx8 MLP, fp4x2 q k v gate o | KV4 | 0.0659 | 1.047 ± 0.015 | 1.101 | 1.037, 1.075 | 1.28 | 6.23% | +0.0004 ± 0.0014 | 1.09 / 1.14 / 1.07 / 1.13 / 1.13 / 1.02 | pass |
+| mx8 MLP, fp4x2 q k v gate o | att8 | 0.0661 | 1.050 ± 0.015 | 1.136 | 1.040, 1.109 | 1.29 | 6.25% | -0.0008 ± 0.0015 | 1.22 / 1.20 / 1.09 / 1.15 / 1.11 / 1.00 | pass |
+| fp4x2 all | KV4 | 0.0637 | 1.011 ± 0.012 | 1.036 | 1.002, 1.012 | 1.18 | 6.01% | -0.0007 ± 0.0011 | 1.05 / 1.09 / 1.01 / 1.04 / 1.01 / 1.00 | pass |
+| fp4x2 all | att8 | 0.0647 | 1.027 ± 0.014 | 1.055 | 1.018, 1.030 | 1.29 | 6.11% | -0.0014 ± 0.0013 | 1.12 / 1.11 / 1.02 / 1.05 / 1.01 / 1.01 | pass |
+
+Relative rms errors (all layers, all sets): mx8 inputs 0.0265 everywhere, mx8 weights 0.0214-0.0218; fp4x2 inputs 0.0082 (q, k, v, gate), 0.0080 (o),
+0.0086 (mlp gate, up), 0.0068 (down), against 0.093 / 0.073 for one NVFP4 term. MXFP8 attention: Q 0.027, K 0.024 (0.026 rotated), V 0.024, P 0.019,
+attention output 0.041 (0.032 rotated).
+
+- **Every candidate passes the fixed gate** (the W4A4 control fails, as before). It is a pooled mean, and tool chat dominates it: **MXFP8 on all linears together with KV4 passes only
+  because of that set** (1.16x without it, 1.17x with att8). All other candidates stay below 1.15x without tool chat too.
+- fp4x2 is close to lossless. For mx8 both halves count: inputs alone 1.077, weights alone 1.047, together 1.127 without tool chat.
+- att8 costs little over KV4, and the rotation gives no gain in KL (these layers have no RoPE), although it lowers the attention output error.
+- Differences of 0.01-0.02 in the pooled ratio are within its standard error (positions taken as independent, so the real error is larger).
+- Depth, one 32,768-token Rust text (`--long 32768`, outside the gate): KV4 1.076x W4A16, KV4 + att8 1.104x, fp4x2 all + KV4 + att8 1.099x, NLL within
+  +0.001. By 8192 positions the att8 ratio is 1.10 / 1.10 / 1.08 / 1.14 and that of KV4 alone 1.05 / 1.08 / 1.07 / 1.11: no extra growth from att8.
+  But `e4m3(P * 256)` drops weights below 2^-18 of the running maximum, and the lost softmax mass grows with the number of keys: mean 1.1e-4, worst row
+  0.9% on the sets; 3.5e-4 and 2.3% in the 32K text (sampled in every fourth chunk). **Nothing beyond 32K was tested**, nor long decodes after such a prefill.
+- **fp4x2 with one global scale per token for both terms** (arithmetic of `moe_pack_fp4`, variant `fp4x2s_all`; allows one f32 accumulator): KL 0.0638,
+  1.014 ± 0.006x (1.010x without tool chat), NLL +0.0007 ± 0.0006; with KV4 0.0643, 1.021 ± 0.012x (1.038x), +0.0004 ± 0.0011; with
+  att8 0.0645, 1.025 ± 0.014x (1.054x), -0.0018 ± 0.0013. All pass, and the two
+  scale forms do not differ beyond the noise. Per row g = amax / 2688 (1 if 0), per 16 S = e4m3(amax / 6) without floor, residual in units of g.
+- Raw tables: `../hf_models/muse_glimmer_ref/kld/g2p_{A,B,C,D,F,G,H,E_rust32k}.json`, printed by `scripts/glimmer_kld_reference.py report g2p_A ...`.
+
+### MXFP8 attention at 8K-295K keys (attention only)
+`scripts/glimmer_long_attn.py`. Real Q / K / V of global layers 3, 15, 27, 39, 51 from a W4A16 forward of 294,912 tokens (alternating 8192-token blocks of
+WikiText and Rust, exact f16 KV, f16 attention; NLL of the last blocks 1.68 and 0.44, so the model still works there). 256 query rows x 32 heads per layer and
+position. Error = relative L2 of the attention output (before the gate) against exact attention, pooled over the five layers. KV4 as above.
+
+| keys (text) | KV4, exact attention | exact KV, MXFP8 | KV4 + MXFP8, exact P | KV4 + MXFP8 as `nemo_fmha_fp8` | only P rounded | softmax mass rounded to 0: mean / worst |
+|---|---|---|---|---|---|---|
+| 32,768 (Rust) | 0.0517 | 0.0281 | 0.0595 | 0.0597 | 0.0037 | 3.1e-4 / 1.6% |
+| 122,880 (wiki) | 0.0411 | 0.0250 | 0.0493 | 0.0496 | 0.0033 | 4.6e-4 / 4.1% |
+| 131,072 (Rust) | 0.0357 | 0.0266 | 0.0458 | 0.0461 | 0.0034 | 9.6e-4 / 5.0% |
+| 286,720 (wiki) | 0.0326 | 0.0256 | 0.0428 | 0.0430 | 0.0035 | 1.1e-3 / 8.9% |
+| 294,912 (Rust) | 0.0391 | 0.0246 | 0.0478 | 0.0481 | 0.0036 | 1.1e-3 / 7.1% |
+
+- The mass lost by `e4m3(P * 256)` grows with the number of keys, but it hardly matters: rounding P adds at most 0.0003 to the total error at every depth.
+  Even in the 1.5-1.7% of (row, head) pairs that lose over 1% at ~290K, the error is 0.097-0.099 against 0.093-0.097 with exact P.
+- Fixes: a power-of-two P scale per (row, 32 keys), or per (row, 64 keys) from the tile's score maximum, cuts the lost mass to ~1e-6 / 6e-6; dividing by the sum
+  of the rounded P lowers the P-only error from ~0.0035 to ~0.0025. Neither changes the total by more than 0.0003. **Keep the plain recipe** (constant 2^-8, f32 row sum).
+- The loss is not concentrated in diffuse rows. At ~290K its mean is 0.5-0.7e-3 for rows with fewer than 10 effective keys (exp of the entropy), 0.8-1.1e-3 for 10-100,
+  1.3-1.4e-3 for 100-1000 and 1.1e-3 above; the most diffuse rows have the smallest output error (0.03 against 0.05-0.07).
+- MXFP8 raises the attention error by 15% (32K) to 32% (287K) over NVFP4 KV alone; that is Q / K / V rounding. The total does not grow with depth.
+  The Hadamard rotation lowers the total by 4-7% from 16K on; KL on the sets showed no gain.
+- Not covered: how the error compounds over layers beyond 32K, the other 8 global layers, and decode after such a prefill.

@@ -13,7 +13,7 @@
 
 use super::config::*;
 use super::dflash::{self, DraftSnapshot};
-use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, MlpPrefill, Policy};
+use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, Policy};
 use super::kv::{KvSnapshot, Place, Scope};
 use super::memplan::{self, DrafterBytes, Needs, Plan, VisionBytes};
 use super::sample::Sampler;
@@ -189,7 +189,7 @@ impl Backend {
             max_seq: opts.max_seq,
             chunk: opts.chunk,
             kv: opts.kv,
-            w4a4: opts.policy.mlp_prefill != MlpPrefill::W4A16,
+            w4a4: opts.policy.mlp_prefill.one_term(),
             snapshots: opts.snapshots,
             runtime: (RUNTIME_MIB << 20) + Sampler::bytes(),
             spare: spare_bytes()?,
@@ -330,6 +330,8 @@ impl Backend {
                 }
             }
         }
+        self.engine.warm_prefill_tiles()?;
+        mark("prefill tiles");
         // A graph per block length: rounds use any of them, and so do short prompts.
         if self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX && self.pos() + spec::ROWS_MAX <= self.plan.max_seq {
             let taps: &[usize] = if self.draft.is_some() { &dflash::TAPS } else { &[] };
@@ -393,6 +395,13 @@ const WARM_PREFILLS: [usize; 3] = [1, 16, 100];
 /// A text prompt's remainder of up to this many tokens runs as step blocks: a prefill block dequantizes all weights first,
 /// about 55 ms however few rows it has. Both are W4A16.
 const SHORT_PREFILL: usize = 3 * engine::LOGIT_ROWS;
+/// The same for two-term FP4 prefill, which stages no weights: 17..64 rows take 21 ms, step blocks 13 ms per 16 rows.
+const SHORT_PREFILL_X2: usize = engine::LOGIT_ROWS;
+
+/// Most tokens of a text remainder that run as step blocks under `p`.
+pub fn short_prefill(p: &Policy) -> usize {
+    if p.mlp_prefill == engine::MlpPrefill::W4A4x2 { SHORT_PREFILL_X2 } else { SHORT_PREFILL }
+}
 
 impl GlimmerBackend for Backend {
     fn max_seq(&self) -> usize {
@@ -430,7 +439,7 @@ impl GlimmerBackend for Backend {
             let positions = images.iter().flat_map(|i| base + i.start..base + i.start + i.tokens).collect();
             Some(EmbedOverride { positions, rows })
         };
-        let short = embeds.is_none() && ids.len() <= SHORT_PREFILL && self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX;
+        let short = embeds.is_none() && ids.len() <= short_prefill(&self.engine.policy) && self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX;
         self.feed(ids, embeds.as_ref(), short, rest)
     }
 

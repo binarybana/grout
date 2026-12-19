@@ -148,12 +148,12 @@ fn engine_scratch_is_dead_memory() -> Result<()> {
         grout::glimmer::weights::skip("no checkpoint");
         return Ok(());
     }
-    for arith in ["fast", "w4a4"] {
+    for arith in ["fast", "w4a4", "w4a4x2"] {
         let opts = EngineOptions { max_seq: 8192, chunk: 2048, policy: Policy::parse(arith)?, layers: Some(0..8), kv: Some(OWN.into()), ..Default::default() };
         let mut e = Engine::load(&dir, &opts)?;
         let st = e.stream().clone();
         let rows = e.one_pass_rows().context("no expansion scratch")?;
-        let mut run = |poison: bool, limit: Option<usize>| -> Result<Vec<u32>> {
+        let mut run = |probed: bool, poison: bool, limit: Option<usize>| -> Result<Vec<u32>> {
             e.reset();
             e.limit_pass(limit)?;
             let mut swiglu: Option<(u64, usize)> = None;
@@ -175,7 +175,11 @@ fn engine_scratch_is_dead_memory() -> Result<()> {
                     }
                     Ok(())
                 };
-                e.forward_block(&ids, BlockKind::Prefill, &mut BlockOpts { probe: Some(&mut probe), ..Default::default() })?;
+                let mut opts = BlockOpts::default();
+                if probed {
+                    opts.probe = Some(&mut probe);
+                }
+                e.forward_block(&ids, BlockKind::Prefill, &mut opts)?;
                 res.extend(e.read_logits(t - 17, 17)?.iter().map(|v| v.to_bits()));
                 e.commit(t)?;
             }
@@ -183,9 +187,11 @@ fn engine_scratch_is_dead_memory() -> Result<()> {
             assert!(last.is_none(), "{arith}: non-finite logits");
             Ok(res)
         };
-        let want = run(false, None)?;
-        assert!(run(true, None)? == want, "{arith}: a poisoned scratch changed the logits");
-        assert!(run(true, Some(2112))? == want, "{arith}: several passes changed the logits");
+        let want = run(true, false, None)?;
+        // Without probes `w4a4x2` quantizes in the norms, so its codes reach the scratch by another way.
+        assert!(run(false, false, None)? == want, "{arith}: probes changed the logits");
+        assert!(run(true, true, None)? == want, "{arith}: a poisoned scratch changed the logits");
+        assert!(run(true, true, Some(2112))? == want, "{arith}: several passes changed the logits");
         println!("{arith}: {} logits identical with a poisoned scratch, in one pass and in several", want.len());
     }
     Ok(())

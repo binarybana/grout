@@ -8,7 +8,7 @@
 
 use anyhow::{Context as _, Result, ensure};
 use grout::glimmer::config::*;
-use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, Policy, ProbeT, argmax, read_into};
+use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, MlpPrefill, Policy, ProbeT, argmax, read_into};
 use grout::glimmer::weights::{skip, test_checkpoint};
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
@@ -580,7 +580,7 @@ fn g3_partitioning() -> Result<()> {
 fn g3_fast() -> Result<()> {
     let Some(dir) = test_checkpoint() else { return Ok(()) };
     let Some(d) = Dump::open("p5000") else { return Ok(()) };
-    let policy = Policy::parse("fast")?;
+    let policy = Policy::parse(std::env::var("GLIMMER_ARITH").as_deref().unwrap_or("fast"))?;
     let ids = d.ids("input_ids")?;
     let opts = |policy, kv: &str| EngineOptions { max_seq: 8192, chunk: test_chunk(), policy, kv: Some(kv.into()), ..Default::default() };
     let mut e = Engine::load(&dir, &opts(Policy::reference(), "f16"))?;
@@ -618,8 +618,8 @@ fn g3_fast() -> Result<()> {
             let mut st = LogitStats::default();
             want.chunks(VOCAB).zip(eager.chunks(VOCAB)).for_each(|(a, b)| st.add(a, b));
             let r = st.report(&format!("fast {kv} vs reference at {at}"));
-            // NVFP4 KV is another arithmetic, judged by G2: reported only.
-            if kv == "f16" {
+            // NVFP4 KV and FP4 activations (GLIMMER_ARITH) are another arithmetic than the reference, judged by G2: reported only.
+            if kv == "f16" && policy.mlp_prefill == MlpPrefill::W4A16 {
                 bad.extend(r);
             }
         }
@@ -737,7 +737,7 @@ fn nvfp4_splits() -> Result<()> {
     if prompts.len() < 3 {
         return Ok(());
     }
-    let policy = Policy::parse("fast")?;
+    let policy = Policy::parse(std::env::var("GLIMMER_ARITH").as_deref().unwrap_or("fast"))?;
     let opts = |kv: &str| EngineOptions { max_seq: 9216, chunk: test_chunk(), policy, kv: Some(kv.into()), ..Default::default() };
     let run = |e: &mut Engine, ids: &[u32], chunk: usize| -> Result<Vec<Vec<f32>>> {
         e.reset();
