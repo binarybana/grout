@@ -25,6 +25,7 @@ pub mod memplan;
 pub mod sample;
 pub mod simt_gemv;
 pub mod spec;
+pub mod trellis;
 pub mod vision;
 pub mod vision_encoder;
 pub mod weights;

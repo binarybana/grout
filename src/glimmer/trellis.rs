@@ -1,0 +1,1389 @@
+//! Weight-only block-Viterbi trellis quantizer (QTIP-style, no RHT / no Hessian) in Rust cuTile.
+//!
+//! Each row of a weight matrix `[N, K]` is split into independent blocks of `BLOCK_LEN = 128` weights
+//! (matching `oxide-kernels/src/glimmer.rs`'s 128-element K-spans). With `V = 2` weights per trellis
+//! transition (`T = 64` transitions per block), shifting `R` bits per transition gives `R / 2` bits per
+//! weight (`R = 4, 5, 6, 7` => `2.0, 2.5, 3.0, 3.5` bpw) plus one `f16` block scale (`0.125` bpw).
+//!
+//! Two-pass GPU pipeline (strictly disjoint read/write buffers per kernel launch):
+//! 1. Forward-only Viterbi over `num_cands` candidate block scales (top-k magnitudes and/or RMS grid)
+//!    with zero backpointer memory; picks the exact minimum-MSE candidate `s^2 * min_state(cost)`.
+//! 2. Winning-scale Viterbi with `u8` backpointers + GPU traceback + optional closed-form L2 scale
+//!    refinement `s* = (w · q) / (q · q)` rounded to `f16`.
+
+use anyhow::{Context, Result, anyhow, ensure};
+use cutile::core::f16;
+use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
+use cutile::cuda_core::Stream;
+use cutile::prelude::{Reshape, ToHostVec};
+use cutile::tensor::Tensor;
+use cutile::tile_kernel::TileKernel;
+use rayon::prelude::*;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+pub const BLOCK_LEN: usize = 128;
+pub const V_DIM: usize = 2;
+pub const STEPS: usize = BLOCK_LEN / V_DIM; // 64
+
+/// Codebook mapping an `L`-bit trellis edge to `V = 2` unit-variance Gaussian-like values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodebookKind {
+    /// Exact inverse normal CDF on a bijective hash of the `L`-bit edge (ideal Gaussian reference).
+    Gaussian,
+    /// QTIP-style register-only compute codebook: 1MAD hash + Irwin-Hall sum of 4x4-bit nibbles
+    /// per weight (zero LUT, zero SMEM bank conflicts).
+    ThreeInst,
+}
+
+/// Trellis geometry `(L, R)` for `V = 2` (`K = R / 2` bpw).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrellisSpec {
+    /// Shift-register window width in bits (`12`, `14`, or `16`).
+    pub l: usize,
+    /// Bits shifted in per `V = 2` transition (`4` = 2.0 bpw, `5` = 2.5 bpw, `6` = 3.0 bpw, `7` = 3.5 bpw).
+    pub r: usize,
+}
+
+impl TrellisSpec {
+    pub fn new(l: usize, r: usize) -> Result<Self> {
+        ensure!(matches!(l, 12 | 14 | 16), "unsupported L={l} (expected 12, 14, or 16)");
+        ensure!(matches!(r, 4 | 5 | 6 | 7), "unsupported R={r} (expected 4..=7)");
+        ensure!(l >= 2 * r, "need L >= 2*R, got L={l}, R={r}");
+        Ok(Self { l, r })
+    }
+
+    pub fn deg(&self) -> usize {
+        1 << self.r
+    }
+
+    pub fn states(&self) -> usize {
+        1 << (self.l - self.r)
+    }
+
+    pub fn kept(&self) -> usize {
+        1 << (self.l - 2 * self.r)
+    }
+
+    pub fn edges(&self) -> usize {
+        1 << self.l
+    }
+
+    pub fn bpw_codes(&self) -> f64 {
+        self.r as f64 / V_DIM as f64
+    }
+
+    /// Effective bits/weight including 1 `f16` scale per 128 weights (and optional initial state).
+    pub fn bpw_total(&self, free_init: bool) -> f64 {
+        let scale_bits = 16.0;
+        let init_bits = if free_init { (self.l - self.r) as f64 } else { 0.0 };
+        self.bpw_codes() + (scale_bits + init_bits) / BLOCK_LEN as f64
+    }
+}
+
+/// Scale-candidate generation strategy for a 128-element block.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScaleMode {
+    /// Single candidate: `max(|w|) / c_max` (naive amax scaling).
+    Amax,
+    /// Single candidate: `rms(w)` (standard deviation scaling).
+    Rms,
+    /// Search over `k` candidates: top-`k` magnitudes `/ c_max`.
+    TopK(usize),
+    /// Hybrid search: top-`k` magnitudes `/ c_max` plus RMS-anchored multipliers (`0.7, 0.85, 1.0, 1.15, 1.35 * rms`).
+    TopKPlusRms(usize),
+    /// Fast 5-candidate search: `[0.85, 1.00, 1.15] * rms` plus `[top1, top4] / 2.5`.
+    Smart5,
+}
+
+/// Acklam's rational approximation to the inverse standard normal CDF `Phi^{-1}(p)`, accurate to < 1.2e-9.
+fn inv_norm_cdf(p: f64) -> f64 {
+    const A: [f64; 6] = [
+        -3.969683028665376e+01,
+        2.209460984245205e+02,
+        -2.759285104469687e+02,
+        1.383577518672690e+02,
+        -3.066479806614716e+01,
+        2.506628277459239e+00,
+    ];
+    const B: [f64; 5] = [
+        -5.447609879822406e+01,
+        1.615858368580409e+02,
+        -1.556989798598866e+02,
+        6.680131188771972e+01,
+        -1.328068155288572e+01,
+    ];
+    const C: [f64; 6] = [
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e+00,
+        -2.549732539343734e+00,
+        4.374664141464968e+00,
+        2.938163982698783e+00,
+    ];
+    const D: [f64; 4] = [
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e+00,
+        3.754408661907416e+00,
+    ];
+    const P_LOW: f64 = 0.02425;
+    const P_HIGH: f64 = 1.0 - P_LOW;
+
+    if p < P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    } else if p <= P_HIGH {
+        let q = p - 0.5;
+        let r = q * q;
+        (((((A[0] * r + A[1]) * r + A[2]) * r + A[3]) * r + A[4]) * r + A[5]) * q
+            / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
+            / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
+    }
+}
+
+#[inline]
+fn splitmix32(mut x: u32) -> u32 {
+    x = x.wrapping_add(0x9E37_79B9);
+    x = (x ^ (x >> 16)).wrapping_mul(0x85EB_CA6B);
+    x = (x ^ (x >> 13)).wrapping_mul(0xC2B2_AE35);
+    x ^ (x >> 16)
+}
+
+/// Evaluate the codebook for a single `L`-bit edge -> `(c0, c1)`.
+#[inline]
+pub fn decode_edge(edge: u32, kind: CodebookKind) -> (f32, f32) {
+    match kind {
+        CodebookKind::Gaussian => {
+            let h = splitmix32(edge);
+            let u0 = ((h & 0xFFFF) as f64 + 0.5) / 65536.0;
+            let u1 = (((h >> 16) & 0xFFFF) as f64 + 0.5) / 65536.0;
+            (inv_norm_cdf(u0) as f32, inv_norm_cdf(u1) as f32)
+        }
+        CodebookKind::ThreeInst => {
+            // 1MAD hash + Irwin-Hall sum of 4x4-bit nibbles (mean = 30, var = 85, std = sqrt(85)).
+            let h = edge.wrapping_mul(0x27D4_EB2D).wrapping_add(0x1656_67B1);
+            let a = h & 0xFFFF;
+            let b = h >> 16;
+            let s0 = ((a & 0xF) + ((a >> 4) & 0xF) + ((a >> 8) & 0xF) + ((a >> 12) & 0xF)) as i32 - 30;
+            let s1 = ((b & 0xF) + ((b >> 4) & 0xF) + ((b >> 8) & 0xF) + ((b >> 12) & 0xF)) as i32 - 30;
+            const INV_STD: f32 = 0.108_465_23; // 1 / sqrt(85)
+            (s0 as f32 * INV_STD, s1 as f32 * INV_STD)
+        }
+    }
+}
+
+/// Build the host codebook tables `(cb0, cb1)` of length `2^L` and return `(cb0, cb1, c_max)`.
+pub fn build_codebook(spec: TrellisSpec, kind: CodebookKind) -> (Vec<f32>, Vec<f32>, f32) {
+    let n = spec.edges();
+    let mut cb0 = Vec::with_capacity(n);
+    let mut cb1 = Vec::with_capacity(n);
+    let mut c_max = 0.0f32;
+    for e in 0..n as u32 {
+        let (v0, v1) = decode_edge(e, kind);
+        c_max = c_max.max(v0.abs()).max(v1.abs());
+        cb0.push(v0);
+        cb1.push(v1);
+    }
+    (cb0, cb1, c_max)
+}
+
+/// Generate `num_cands` candidate scales for one 128-weight block.
+pub fn make_block_candidates(block: &[f32], mode: ScaleMode, c_max: f32, out: &mut [f32]) {
+    let mut abs_vals = [0.0f32; BLOCK_LEN];
+    let mut ss = 0.0f64;
+    for i in 0..BLOCK_LEN {
+        let a = block[i].abs();
+        abs_vals[i] = a;
+        ss += (a as f64) * (a as f64);
+    }
+    let rms = ((ss / BLOCK_LEN as f64).sqrt() as f32).max(1e-7);
+    let inv_cmax = 1.0 / c_max.max(1e-6);
+
+    match mode {
+        ScaleMode::Amax => {
+            let amax = abs_vals.iter().copied().fold(0.0f32, f32::max);
+            out[0] = (amax * inv_cmax).max(1e-7);
+        }
+        ScaleMode::Rms => {
+            out[0] = rms;
+        }
+        ScaleMode::TopK(k) => {
+            abs_vals.sort_unstable_by(|a, b| b.total_cmp(a));
+            for j in 0..k {
+                let v = abs_vals[j.min(BLOCK_LEN - 1)];
+                out[j] = (v * inv_cmax).max(1e-7);
+            }
+        }
+        ScaleMode::TopKPlusRms(k) => {
+            abs_vals.sort_unstable_by(|a, b| b.total_cmp(a));
+            const RMS_MULTS: [f32; 5] = [0.70, 0.85, 1.00, 1.15, 1.35];
+            for j in 0..k {
+                let v = abs_vals[j.min(BLOCK_LEN - 1)];
+                out[j] = (v * inv_cmax).max(1e-7);
+            }
+            for (i, &m) in RMS_MULTS.iter().enumerate() {
+                out[k + i] = (rms * m).max(1e-7);
+            }
+        }
+        ScaleMode::Smart5 => {
+            abs_vals.sort_unstable_by(|a, b| b.total_cmp(a));
+            out[0] = (rms * 0.85).max(1e-7);
+            out[1] = rms;
+            out[2] = (rms * 1.15).max(1e-7);
+            out[3] = (abs_vals[0] / 2.5).max(1e-7);
+            out[4] = (abs_vals[3] / 2.5).max(1e-7);
+        }
+    }
+}
+
+pub fn num_candidates(mode: ScaleMode) -> usize {
+    match mode {
+        ScaleMode::Amax | ScaleMode::Rms => 1,
+        ScaleMode::TopK(k) => k,
+        ScaleMode::TopKPlusRms(k) => k + 5,
+        ScaleMode::Smart5 => 5,
+    }
+}
+
+/// CPU reference Viterbi for one block and one scale (used for exact verification against GPU cuTile).
+pub fn viterbi_block_cpu(
+    block: &[f32],
+    scale: f32,
+    spec: TrellisSpec,
+    cb0: &[f32],
+    cb1: &[f32],
+    free_init: bool,
+    refine_scale: bool,
+) -> (f32, Vec<u8>, u16, f16, Vec<f16>) {
+    let s_cnt = spec.states();
+    let deg = spec.deg();
+    let kept = spec.kept();
+    let l_minus_r = spec.l - spec.r;
+    let inv_s = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+
+    let mut cost = vec![if free_init { 0.0f32 } else { 1.0e30f32 }; s_cnt];
+    if !free_init {
+        cost[0] = 0.0;
+    }
+    let mut next_cost = vec![0.0f32; s_cnt];
+    let mut backptr = vec![0u8; STEPS * s_cnt];
+
+    for t in 0..STEPS {
+        let x0 = block[2 * t] * inv_s;
+        let x1 = block[2 * t + 1] * inv_s;
+        next_cost.fill(1.0e30f32);
+        let bp_row = &mut backptr[t * s_cnt..(t + 1) * s_cnt];
+        for d in 0..deg {
+            for k in 0..kept {
+                let prev = cost[d * kept + k];
+                let row_off = d * s_cnt + k * deg;
+                let st_base = k * deg;
+                for u in 0..deg {
+                    let edge = row_off + u;
+                    let d0 = x0 - cb0[edge];
+                    let d1 = x1 - cb1[edge];
+                    let cand = prev + d0 * d0 + d1 * d1;
+                    let st = st_base + u;
+                    if cand < next_cost[st] {
+                        next_cost[st] = cand;
+                        bp_row[st] = d as u8;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut cost, &mut next_cost);
+    }
+
+    let mut best_st = 0usize;
+    let mut best_c = 1.0e30f32;
+    for st in 0..s_cnt {
+        if cost[st] < best_c {
+            best_c = cost[st];
+            best_st = st;
+        }
+    }
+    let mse = best_c * scale * scale;
+
+    let mut syms = vec![0u8; STEPS];
+    let mut q = vec![0.0f32; BLOCK_LEN];
+    let mut st = best_st;
+    let mut dot_wq = 0.0f32;
+    let mut dot_qq = 0.0f32;
+    let sym_mask = deg - 1;
+    for t in (0..STEPS).rev() {
+        let d = backptr[t * s_cnt + st] as usize;
+        let sym = st & sym_mask;
+        let edge = (d << l_minus_r) | st;
+        syms[t] = sym as u8;
+        let q0 = cb0[edge];
+        let q1 = cb1[edge];
+        q[2 * t] = q0;
+        q[2 * t + 1] = q1;
+        dot_wq += block[2 * t] * q0 + block[2 * t + 1] * q1;
+        dot_qq += q0 * q0 + q1 * q1;
+        st = (d << (l_minus_r - spec.r)) | (st >> spec.r);
+    }
+    let s_final = if refine_scale && dot_qq > 0.0 {
+        f16::from_f32(dot_wq / dot_qq)
+    } else {
+        f16::from_f32(scale)
+    };
+    let sf = s_final.to_f32();
+    let recon: Vec<f16> = q.iter().map(|&v| f16::from_f32(v * sf)).collect();
+    (mse, syms, st as u16, s_final, recon)
+}
+
+#[cutile::module]
+pub mod glimmer_trellis_kernels {
+    use cutile::core::*;
+
+    /// Initialize `cost_out[cta, :, :]` to 0 (if `FREE_INIT == 1`) or `state == 0 ? 0 : 1e30`.
+    /// Grid: `(num_ctas, 1, 1)`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn trellis_init_cost<const DEG: i32, const KEPT: i32, const S: i32, const FREE_INIT: i32>(
+        cost_out: &Tensor<f32, { [-1, -1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let cta: i32 = pid.0;
+        let mut co = unsafe { cost_out.partition_full_mut(const_shape![1, DEG, KEPT]) };
+        if FREE_INIT == 1 {
+            let z: Tile<f32, { [1, DEG, KEPT] }> = constant(0.0f32, const_shape![1, DEG, KEPT]);
+            co.store(z, [cta, 0, 0]);
+        } else {
+            let idx: Tile<i32, { [S] }> = iota(const_shape![S]);
+            let z0: Tile<i32, { [S] }> = constant(0i32, const_shape![S]);
+            let zero_f: Tile<f32, { [S] }> = constant(0.0f32, const_shape![S]);
+            let inf_f: Tile<f32, { [S] }> = constant(1.0e30f32, const_shape![S]);
+            let init: Tile<f32, { [S] }> = select(eq_tile(idx, z0), zero_f, inf_f);
+            co.store(init.reshape(const_shape![1, DEG, KEPT]), [cta, 0, 0]);
+        }
+    }
+
+    /// One Viterbi DP step `t`: reads `cost_in`, writes `cost_out` (and optionally `backptr[b, t, :]`).
+    /// Strictly disjoint read/write buffers. Grid: `(num_blocks, num_cands, 1)`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn trellis_viterbi_step<const DEG: i32, const KEPT: i32, const S: i32, const WRITE_BP: i32>(
+        w_blocks: &Tensor<f32, { [-1, -1] }>,
+        scales: &Tensor<f32, { [-1, -1] }>,
+        cb0: &Tensor<f32, { [-1, -1] }>,
+        cb1: &Tensor<f32, { [-1, -1] }>,
+        cost_in: &Tensor<f32, { [-1, -1, -1] }>,
+        cost_out: &Tensor<f32, { [-1, -1, -1] }>,
+        backptr: &Tensor<u8, { [-1, -1, -1] }>,
+        t: i32,
+        num_cands: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let b: i32 = pid.0;
+        let c: i32 = pid.1;
+        let cta: i32 = b * num_cands + c;
+
+        let s: f32 = tile_to_scalar(scales.partition(const_shape![1, 1]).load([b, c]).reshape(const_shape![]));
+        let inv_s: f32 = 1.0f32 / s;
+
+        let wp = w_blocks.partition(const_shape![1, 1]);
+        let w0_r: f32 = tile_to_scalar(wp.load([b, t * 2i32]).reshape(const_shape![]));
+        let w1_r: f32 = tile_to_scalar(wp.load([b, t * 2i32 + 1i32]).reshape(const_shape![]));
+        let x0: Tile<f32, { [KEPT, DEG] }> = broadcast_scalar(w0_r * inv_s, const_shape![KEPT, DEG]);
+        let x1: Tile<f32, { [KEPT, DEG] }> = broadcast_scalar(w1_r * inv_s, const_shape![KEPT, DEG]);
+
+        let cin_p = cost_in.partition(const_shape![1, 1, KEPT]);
+        let cb0_p = cb0.partition(const_shape![1, S]);
+        let cb1_p = cb1.partition(const_shape![1, S]);
+
+        let mut best: Tile<f32, { [KEPT, DEG] }> = constant(1.0e30f32, const_shape![KEPT, DEG]);
+        let mut drop: Tile<i32, { [KEPT, DEG] }> = constant(0i32, const_shape![KEPT, DEG]);
+
+        for d in 0i32..DEG {
+            let prev: Tile<f32, { [1, 1, KEPT] }> = cin_p.load([cta, d, 0]);
+            let prev_b: Tile<f32, { [KEPT, DEG] }> =
+                prev.reshape(const_shape![KEPT, 1]).broadcast(const_shape![KEPT, DEG]);
+            let c0: Tile<f32, { [KEPT, DEG] }> = cb0_p.load([d, 0]).reshape(const_shape![KEPT, DEG]);
+            let c1: Tile<f32, { [KEPT, DEG] }> = cb1_p.load([d, 0]).reshape(const_shape![KEPT, DEG]);
+            let d0: Tile<f32, { [KEPT, DEG] }> = x0 - c0;
+            let d1: Tile<f32, { [KEPT, DEG] }> = x1 - c1;
+            let cand: Tile<f32, { [KEPT, DEG] }> = prev_b + (d0 * d0 + d1 * d1);
+            let better: Tile<bool, { [KEPT, DEG] }> = lt_tile(cand, best);
+            best = select(better, cand, best);
+            if WRITE_BP == 1 {
+                let dt: Tile<i32, { [KEPT, DEG] }> = broadcast_scalar(d, const_shape![KEPT, DEG]);
+                drop = select(better, dt, drop);
+            }
+        }
+
+        let mut co = unsafe { cost_out.partition_full_mut(const_shape![1, DEG, KEPT]) };
+        co.store(best.reshape(const_shape![1, DEG, KEPT]), [cta, 0, 0]);
+
+        if WRITE_BP == 1 {
+            let mut bp = unsafe { backptr.partition_full_mut(const_shape![1, 1, S]) };
+            let drop_u8: Tile<u8, { [1, 1, S] }> =
+                trunci(drop.reshape(const_shape![1, 1, S]), overflow::NoUnsignedWrap);
+            bp.store(drop_u8, [b, t, 0]);
+        }
+    }
+
+    /// Pass 1 finish: `out_mse[b, c] = s^2 * min_state(cost_in[cta])`. Grid: `(num_blocks, num_cands, 1)`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn trellis_finish_mse<const DEG: i32, const KEPT: i32, const S: i32>(
+        scales: &Tensor<f32, { [-1, -1] }>,
+        cost_in: &Tensor<f32, { [-1, -1, -1] }>,
+        out_mse: &Tensor<f32, { [-1, -1] }>,
+        num_cands: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let b: i32 = pid.0;
+        let c: i32 = pid.1;
+        let cta: i32 = b * num_cands + c;
+
+        let s: f32 = tile_to_scalar(scales.partition(const_shape![1, 1]).load([b, c]).reshape(const_shape![]));
+        let final_c: Tile<f32, { [S] }> =
+            cost_in.partition(const_shape![1, DEG, KEPT]).load([cta, 0, 0]).reshape(const_shape![S]);
+        let min_c: Tile<f32, { [] }> = reduce_min(final_c, 0i32);
+        let min_s: f32 = tile_to_scalar(min_c);
+        let mse: f32 = min_s * (s * s);
+        let mut op = unsafe { out_mse.partition_full_mut(const_shape![1, 1]) };
+        let mse_t: Tile<f32, { [1, 1] }> = scalar_to_tile(mse).reshape(const_shape![1, 1]);
+        op.store(mse_t, [b, c]);
+    }
+
+    /// Pass 2 finish: `out_end_state[b] = argmin_state(cost_in[b])`. Grid: `(num_blocks, 1, 1)`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn trellis_finish_argmin<const DEG: i32, const KEPT: i32, const S: i32>(
+        cost_in: &Tensor<f32, { [-1, -1, -1] }>,
+        out_end_state: &Tensor<i32, { [-1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let b: i32 = pid.0;
+
+        let final_c: Tile<f32, { [S] }> =
+            cost_in.partition(const_shape![1, DEG, KEPT]).load([b, 0, 0]).reshape(const_shape![S]);
+        let min_c: Tile<f32, { [] }> = reduce_min(final_c, 0i32);
+        let min_s: f32 = tile_to_scalar(min_c);
+        let min_b: Tile<f32, { [S] }> = broadcast_scalar(min_s, const_shape![S]);
+        let idx: Tile<i32, { [S] }> = iota(const_shape![S]);
+        let big: Tile<i32, { [S] }> = constant(1_000_000i32, const_shape![S]);
+        let win: Tile<i32, { [] }> = reduce_min(select(eq_tile(final_c, min_b), idx, big), 0i32);
+        let mut ep = unsafe { out_end_state.partition_full_mut(const_shape![1]) };
+        ep.store(win.reshape(const_shape![1]), [b]);
+    }
+
+    /// Pass 2b: traceback -> writes `out_syms`, `out_init`, `out_scales` (`f16`), and unit-scale `q_out` (`f32`).
+    /// Grid: `(num_blocks, 1, 1)`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn trellis_traceback<const L_MINUS_R: i32, const R: i32, const T: i32, const REFINE: i32>(
+        w_blocks: &Tensor<f32, { [-1, -1] }>,
+        best_scales: &Tensor<f32, { [-1] }>,
+        cb0_flat: &Tensor<f32, { [-1] }>,
+        cb1_flat: &Tensor<f32, { [-1] }>,
+        backptr: &Tensor<u8, { [-1, -1, -1] }>,
+        end_state: &Tensor<i32, { [-1] }>,
+        q_out: &Tensor<f32, { [-1, -1] }>,
+        out_syms: &Tensor<u8, { [-1, -1] }>,
+        out_init: &Tensor<i32, { [-1] }>,
+        out_scales: &Tensor<f16, { [-1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let b: i32 = pid.0;
+
+        let s_cand: f32 = tile_to_scalar(best_scales.partition(const_shape![1]).load([b]).reshape(const_shape![]));
+        let mut st: i32 = tile_to_scalar(end_state.partition(const_shape![1]).load([b]).reshape(const_shape![]));
+
+        let bp_p = backptr.partition(const_shape![1, 1, 1]);
+        let cb0_p = cb0_flat.partition(const_shape![1]);
+        let cb1_p = cb1_flat.partition(const_shape![1]);
+        let wp = w_blocks.partition(const_shape![1, 1]);
+        let mut qp_mut = unsafe { q_out.partition_full_mut(const_shape![1, 1]) };
+        let mut sp_mut = unsafe { out_syms.partition_full_mut(const_shape![1, 1]) };
+
+        let sym_mask: i32 = (1i32 << R) - 1i32;
+        let shift_hi: i32 = L_MINUS_R - R;
+
+        let mut dot_wq: f32 = 0.0f32;
+        let mut dot_qq: f32 = 0.0f32;
+
+        for rev in 0i32..T {
+            let t: i32 = T - 1i32 - rev;
+            let d_u8: Tile<u8, { [1, 1, 1] }> = bp_p.load([b, t, st]);
+            let d_i32: Tile<i32, { [1, 1, 1] }> = exti(d_u8);
+            let d: i32 = tile_to_scalar(d_i32.reshape(const_shape![]));
+            let sym: i32 = st & sym_mask;
+            let edge: i32 = (d << L_MINUS_R) | st;
+
+            let sym_i32: Tile<i32, { [1, 1] }> = scalar_to_tile(sym).reshape(const_shape![1, 1]);
+            let sym_u8: Tile<u8, { [1, 1] }> = trunci(sym_i32, overflow::NoUnsignedWrap);
+            sp_mut.store(sym_u8, [b, t]);
+
+            let q0: f32 = tile_to_scalar(cb0_p.load([edge]).reshape(const_shape![]));
+            let q1: f32 = tile_to_scalar(cb1_p.load([edge]).reshape(const_shape![]));
+            let q0_t: Tile<f32, { [1, 1] }> = scalar_to_tile(q0).reshape(const_shape![1, 1]);
+            let q1_t: Tile<f32, { [1, 1] }> = scalar_to_tile(q1).reshape(const_shape![1, 1]);
+            qp_mut.store(q0_t, [b, t * 2i32]);
+            qp_mut.store(q1_t, [b, t * 2i32 + 1i32]);
+
+            let w0: f32 = tile_to_scalar(wp.load([b, t * 2i32]).reshape(const_shape![]));
+            let w1: f32 = tile_to_scalar(wp.load([b, t * 2i32 + 1i32]).reshape(const_shape![]));
+            dot_wq = dot_wq + (w0 * q0 + w1 * q1);
+            dot_qq = dot_qq + (q0 * q0 + q1 * q1);
+
+            st = (d << shift_hi) | (st >> R);
+        }
+
+        let mut ip = unsafe { out_init.partition_full_mut(const_shape![1]) };
+        let st_t: Tile<i32, { [1] }> = scalar_to_tile(st).reshape(const_shape![1]);
+        ip.store(st_t, [b]);
+
+        let mut s_f32: f32 = s_cand;
+        if REFINE == 1 {
+            if dot_qq > 0.0f32 {
+                s_f32 = dot_wq / dot_qq;
+            }
+        }
+        let s_f32_t: Tile<f32, { [1] }> = scalar_to_tile(s_f32).reshape(const_shape![1]);
+        let s_f16: Tile<f16, { [1] }> = convert_tile(s_f32_t);
+        let mut sc_mut = unsafe { out_scales.partition_full_mut(const_shape![1]) };
+        sc_mut.store(s_f16, [b]);
+    }
+
+    /// Pass 2c: `out_recon[b, :] = f16(q_in[b, :] * f32(scales[b]))`. Grid: `(num_blocks, 1, 1)`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn trellis_apply_scale<const B: i32>(
+        q_in: &Tensor<f32, { [-1, -1] }>,
+        scales: &Tensor<f16, { [-1] }>,
+        out_recon: &Tensor<f16, { [-1, -1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let b: i32 = pid.0;
+        let s16: Tile<f16, { [1] }> = scales.partition(const_shape![1]).load([b]);
+        let s32: Tile<f32, { [1] }> = convert_tile(s16);
+        let sf: f32 = tile_to_scalar(s32.reshape(const_shape![]));
+        let q_row: Tile<f32, { [1, B] }> = q_in.partition(const_shape![1, B]).load([b, 0]);
+        let recon_f16: Tile<f16, { [1, B] }> = convert_tile(q_row * broadcast_scalar(sf, const_shape![1, B]));
+        let mut rp = unsafe { out_recon.partition_full_mut(const_shape![1, B]) };
+        rp.store(recon_f16, [b, 0]);
+    }
+
+    /// On-device `3inst` trellis -> f16 dequantization for staged cuBLAS GEMM (`linear_staged`).
+    /// `syms`: `[total_blocks, 64]` u8, `init_states`: `[total_blocks]` i32, `scales`: `[total_blocks]` f16,
+    /// `out`: `[num_blocks, 128]` f16 starting at block `blk0`. Grid: `(num_blocks, 1, 1)`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn trellis_3inst_to_f16<const L_MINUS_R: i32, const R: i32, const T: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        syms: &Tensor<u8, { [-1, -1] }>,
+        init_states: &Tensor<i32, { [-1] }>,
+        scales: &Tensor<f16, { [-1] }>,
+        blk0: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let bo: i32 = pid.0;
+        let b: i32 = blk0 + bo;
+
+        let s16: Tile<f16, { [1] }> = scales.partition(const_shape![1]).load([b]);
+        let s32: Tile<f32, { [1] }> = convert_tile(s16);
+        let sf: f32 = tile_to_scalar(s32.reshape(const_shape![]));
+        let mut st: i32 = tile_to_scalar(init_states.partition(const_shape![1]).load([b]).reshape(const_shape![]));
+
+        let sp = syms.partition(const_shape![1, 1]);
+        let mut op = unsafe { out.partition_full_mut(const_shape![1, 1]) };
+        let state_mask: i32 = (1i32 << L_MINUS_R) - 1i32;
+
+        for t in 0i32..T {
+            let sym_u8: Tile<u8, { [1, 1] }> = sp.load([b, t]);
+            let sym_i32: Tile<i32, { [1, 1] }> = exti(sym_u8);
+            let sym: i32 = tile_to_scalar(sym_i32.reshape(const_shape![]));
+            let edge: i32 = (st << R) | sym;
+
+            // 1MAD + Irwin-Hall 4x4-bit nibbles per weight (exact match to CodebookKind::ThreeInst).
+            let h: i32 = edge * 668_265_261i32 + 374_761_393i32;
+            let n0: i32 = (h & 15i32) + ((h >> 4i32) & 15i32) + ((h >> 8i32) & 15i32) + ((h >> 12i32) & 15i32) - 30i32;
+            let n1: i32 =
+                ((h >> 16i32) & 15i32) + ((h >> 20i32) & 15i32) + ((h >> 24i32) & 15i32) + ((h >> 28i32) & 15i32) - 30i32;
+
+            let f0_t: Tile<i32, { [1, 1] }> = scalar_to_tile(n0).reshape(const_shape![1, 1]);
+            let f1_t: Tile<i32, { [1, 1] }> = scalar_to_tile(n1).reshape(const_shape![1, 1]);
+            let q0_t: Tile<f32, { [1, 1] }> = convert_tile(f0_t);
+            let q1_t: Tile<f32, { [1, 1] }> = convert_tile(f1_t);
+            let mult: Tile<f32, { [1, 1] }> = broadcast_scalar(0.108_465_23f32 * sf, const_shape![1, 1]);
+            let w0: Tile<f16, { [1, 1] }> = convert_tile(q0_t * mult);
+            let w1: Tile<f16, { [1, 1] }> = convert_tile(q1_t * mult);
+            op.store(w0, [bo, t * 2i32]);
+            op.store(w1, [bo, t * 2i32 + 1i32]);
+
+            st = edge & state_mask;
+        }
+    }
+}
+
+use glimmer_trellis_kernels::{
+    trellis_3inst_to_f16, trellis_apply_scale, trellis_finish_argmin, trellis_finish_mse, trellis_init_cost,
+    trellis_traceback, trellis_viterbi_step,
+};
+
+fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
+    move |e| anyhow!("{name}: {e:?}")
+}
+
+/// Output of quantizing a chunk of `num_blocks` 128-element weight blocks.
+pub struct QuantChunkOut {
+    pub syms: Vec<u8>,
+    pub init_states: Vec<i32>,
+    pub scales: Vec<f16>,
+    pub recon: Vec<f16>,
+}
+
+/// Reusable GPU workspace for quantizing weight blocks with cuTile Viterbi.
+pub struct TrellisQuantizer {
+    pub spec: TrellisSpec,
+    pub kind: CodebookKind,
+    pub free_init: bool,
+    pub refine_scale: bool,
+    pub c_max: f32,
+    pub chunk_blocks: usize,
+    pub max_cands: usize,
+    stream: Arc<Stream>,
+    cb0: Arc<Tensor<f32>>,
+    cb1: Arc<Tensor<f32>>,
+    cb0_flat: Arc<Tensor<f32>>,
+    cb1_flat: Arc<Tensor<f32>>,
+    cost_a: Arc<Tensor<f32>>,
+    cost_b: Arc<Tensor<f32>>,
+    backptr: Arc<Tensor<u8>>,
+    q_scratch: Arc<Tensor<f32>>,
+}
+
+impl TrellisQuantizer {
+    pub fn new(
+        stream: Arc<Stream>,
+        spec: TrellisSpec,
+        kind: CodebookKind,
+        free_init: bool,
+        refine_scale: bool,
+        chunk_blocks: usize,
+        max_cands: usize,
+    ) -> Result<Self> {
+        let (cb0_h, cb1_h, c_max) = build_codebook(spec, kind);
+        let deg = spec.deg();
+        let kept = spec.kept();
+        let s_cnt = spec.states();
+
+        let cb0_h = Arc::new(cb0_h);
+        let cb1_h = Arc::new(cb1_h);
+        let cb0_flat =
+            Arc::new(cutile::api::copy_host_vec_to_device(&cb0_h).sync_on(&stream).map_err(kerr("cb0_flat"))?);
+        let cb1_flat =
+            Arc::new(cutile::api::copy_host_vec_to_device(&cb1_h).sync_on(&stream).map_err(kerr("cb1_flat"))?);
+        let cb0 = Arc::new(
+            cutile::api::copy_host_vec_to_device(&cb0_h)
+                .sync_on(&stream)
+                .map_err(kerr("cb0"))?
+                .reshape(&[deg, s_cnt])
+                .map_err(kerr("cb0 reshape"))?,
+        );
+        let cb1 = Arc::new(
+            cutile::api::copy_host_vec_to_device(&cb1_h)
+                .sync_on(&stream)
+                .map_err(kerr("cb1"))?
+                .reshape(&[deg, s_cnt])
+                .map_err(kerr("cb1 reshape"))?,
+        );
+
+        let max_ctas = chunk_blocks * max_cands;
+        let cost_a = Arc::new(
+            cutile::api::zeros::<f32>(&[max_ctas, deg, kept]).sync_on(&stream).map_err(kerr("cost_a"))?,
+        );
+        let cost_b = Arc::new(
+            cutile::api::zeros::<f32>(&[max_ctas, deg, kept]).sync_on(&stream).map_err(kerr("cost_b"))?,
+        );
+        let backptr = Arc::new(
+            cutile::api::zeros::<u8>(&[chunk_blocks, STEPS, s_cnt]).sync_on(&stream).map_err(kerr("backptr"))?,
+        );
+        let q_scratch = Arc::new(
+            cutile::api::zeros::<f32>(&[chunk_blocks, BLOCK_LEN]).sync_on(&stream).map_err(kerr("q_scratch"))?,
+        );
+
+        Ok(Self {
+            spec,
+            kind,
+            free_init,
+            refine_scale,
+            c_max,
+            chunk_blocks,
+            max_cands,
+            stream,
+            cb0,
+            cb1,
+            cb0_flat,
+            cb1_flat,
+            cost_a,
+            cost_b,
+            backptr,
+            q_scratch,
+        })
+    }
+
+    fn geom(&self) -> (i32, i32, i32) {
+        (self.spec.deg() as i32, self.spec.kept() as i32, self.spec.states() as i32)
+    }
+
+    /// Quantize `num_blocks <= self.chunk_blocks` contiguous 128-element weight blocks.
+    pub fn quantize_chunk(&self, w_host: &[f32], mode: ScaleMode) -> Result<QuantChunkOut> {
+        ensure!(w_host.len() % BLOCK_LEN == 0, "w_host len {} not multiple of {BLOCK_LEN}", w_host.len());
+        let nb = w_host.len() / BLOCK_LEN;
+        ensure!(nb > 0 && nb <= self.chunk_blocks, "nb={nb} exceeds chunk_blocks={}", self.chunk_blocks);
+        let nc = num_candidates(mode);
+        ensure!(nc <= self.max_cands, "nc={nc} exceeds max_cands={}", self.max_cands);
+
+        let mut cands_host = vec![0.0f32; nb * nc];
+        let c_max = self.c_max;
+        cands_host.par_chunks_mut(nc).enumerate().for_each(|(b, dst)| {
+            make_block_candidates(&w_host[b * BLOCK_LEN..(b + 1) * BLOCK_LEN], mode, c_max, dst);
+        });
+
+        let w_arc = Arc::new(w_host.to_vec());
+        let w_dev = cutile::api::copy_host_vec_to_device(&w_arc)
+            .sync_on(&self.stream)
+            .map_err(kerr("w_dev"))?
+            .reshape(&[nb, BLOCK_LEN])
+            .map_err(kerr("w_dev reshape"))?;
+
+        let ctx = ExecutionContext::new(self.stream.clone());
+        let (deg, kept, s_cnt) = self.geom();
+        let fi = if self.free_init { 1i32 } else { 0i32 };
+
+        // Pass 1: scale search (skip if nc == 1).
+        let best_scales_host: Vec<f32> = if nc == 1 {
+            cands_host
+        } else {
+            let cands_arc = Arc::new(cands_host.clone());
+            let cands_dev = cutile::api::copy_host_vec_to_device(&cands_arc)
+                .sync_on(&self.stream)
+                .map_err(kerr("cands_dev"))?
+                .reshape(&[nb, nc])
+                .map_err(kerr("cands reshape"))?;
+            let out_mse = cutile::api::zeros::<f32>(&[nb, nc]).sync_on(&self.stream).map_err(kerr("out_mse"))?;
+
+            unsafe {
+                trellis_init_cost(&self.cost_a)
+                    .generics(vec![deg.to_string(), kept.to_string(), s_cnt.to_string(), fi.to_string()])
+                    .grid(((nb * nc) as u32, 1, 1))
+                    .execute(&ctx)
+            }
+            .map_err(kerr("trellis_init_cost p1"))?;
+
+            let step_gen = vec![deg.to_string(), kept.to_string(), s_cnt.to_string(), "0".to_string()];
+            for t in 0..STEPS {
+                let (cin, cout) = if t % 2 == 0 { (&self.cost_a, &self.cost_b) } else { (&self.cost_b, &self.cost_a) };
+                unsafe {
+                    trellis_viterbi_step(
+                        &w_dev,
+                        &cands_dev,
+                        &self.cb0,
+                        &self.cb1,
+                        cin,
+                        cout,
+                        &self.backptr,
+                        t as i32,
+                        nc as i32,
+                    )
+                    .generics(step_gen.clone())
+                    .grid((nb as u32, nc as u32, 1))
+                    .execute(&ctx)
+                }
+                .map_err(kerr("trellis_viterbi_step p1"))?;
+            }
+
+            // STEPS = 64 is even, so final cost is in cost_a.
+            unsafe {
+                trellis_finish_mse(&cands_dev, &self.cost_a, &out_mse, nc as i32)
+                    .generics(vec![deg.to_string(), kept.to_string(), s_cnt.to_string()])
+                    .grid((nb as u32, nc as u32, 1))
+                    .execute(&ctx)
+            }
+            .map_err(kerr("trellis_finish_mse"))?;
+
+            let mse_host: Vec<f32> = out_mse.to_host_vec().sync_on(&self.stream).map_err(kerr("mse d2h"))?;
+            let mut best = Vec::with_capacity(nb);
+            for b in 0..nb {
+                let row = &mse_host[b * nc..(b + 1) * nc];
+                let mut best_c = 0usize;
+                let mut best_m = f32::INFINITY;
+                for c in 0..nc {
+                    if row[c] < best_m {
+                        best_m = row[c];
+                        best_c = c;
+                    }
+                }
+                best.push(cands_host[b * nc + best_c]);
+            }
+            best
+        };
+
+        // Pass 2a: winning-scale Viterbi with backpointers.
+        let best_scales_arc = Arc::new(best_scales_host);
+        let best_scales_1d = cutile::api::copy_host_vec_to_device(&best_scales_arc)
+            .sync_on(&self.stream)
+            .map_err(kerr("best_scales_1d"))?;
+        let best_scales_2d = cutile::api::copy_host_vec_to_device(&best_scales_arc)
+            .sync_on(&self.stream)
+            .map_err(kerr("best_scales_2d"))?
+            .reshape(&[nb, 1])
+            .map_err(kerr("best_scales_2d reshape"))?;
+        let end_state_dev = cutile::api::zeros::<i32>(&[nb]).sync_on(&self.stream).map_err(kerr("end_state"))?;
+
+        unsafe {
+            trellis_init_cost(&self.cost_a)
+                .generics(vec![deg.to_string(), kept.to_string(), s_cnt.to_string(), fi.to_string()])
+                .grid((nb as u32, 1, 1))
+                .execute(&ctx)
+        }
+        .map_err(kerr("trellis_init_cost p2"))?;
+
+        let step_gen_bp = vec![deg.to_string(), kept.to_string(), s_cnt.to_string(), "1".to_string()];
+        for t in 0..STEPS {
+            let (cin, cout) = if t % 2 == 0 { (&self.cost_a, &self.cost_b) } else { (&self.cost_b, &self.cost_a) };
+            unsafe {
+                trellis_viterbi_step(
+                    &w_dev,
+                    &best_scales_2d,
+                    &self.cb0,
+                    &self.cb1,
+                    cin,
+                    cout,
+                    &self.backptr,
+                    t as i32,
+                    1i32,
+                )
+                .generics(step_gen_bp.clone())
+                .grid((nb as u32, 1, 1))
+                .execute(&ctx)
+            }
+            .map_err(kerr("trellis_viterbi_step p2"))?;
+        }
+
+        unsafe {
+            trellis_finish_argmin(&self.cost_a, &end_state_dev)
+                .generics(vec![deg.to_string(), kept.to_string(), s_cnt.to_string()])
+                .grid((nb as u32, 1, 1))
+                .execute(&ctx)
+        }
+        .map_err(kerr("trellis_finish_argmin"))?;
+
+        // Pass 2b: traceback -> unit-scale q_scratch, symbols, refined f16 scale.
+        let out_syms = cutile::api::zeros::<u8>(&[nb, STEPS]).sync_on(&self.stream).map_err(kerr("out_syms"))?;
+        let out_init = cutile::api::zeros::<i32>(&[nb]).sync_on(&self.stream).map_err(kerr("out_init"))?;
+        let out_scales = cutile::api::zeros::<f16>(&[nb]).sync_on(&self.stream).map_err(kerr("out_scales"))?;
+        let out_recon =
+            cutile::api::zeros::<f16>(&[nb, BLOCK_LEN]).sync_on(&self.stream).map_err(kerr("out_recon"))?;
+
+        let refine = if self.refine_scale { 1i32 } else { 0i32 };
+        unsafe {
+            trellis_traceback(
+                &w_dev,
+                &best_scales_1d,
+                &self.cb0_flat,
+                &self.cb1_flat,
+                &self.backptr,
+                &end_state_dev,
+                &self.q_scratch,
+                &out_syms,
+                &out_init,
+                &out_scales,
+            )
+            .generics(vec![
+                (self.spec.l - self.spec.r).to_string(),
+                self.spec.r.to_string(),
+                (STEPS as i32).to_string(),
+                refine.to_string(),
+            ])
+            .grid((nb as u32, 1, 1))
+            .execute(&ctx)
+        }
+        .map_err(kerr("trellis_traceback"))?;
+
+        // Pass 2c: scale q_scratch -> f16 recon (disjoint read/write).
+        unsafe {
+            trellis_apply_scale(&self.q_scratch, &out_scales, &out_recon)
+                .generics(vec![(BLOCK_LEN as i32).to_string()])
+                .grid((nb as u32, 1, 1))
+                .execute(&ctx)
+        }
+        .map_err(kerr("trellis_apply_scale"))?;
+
+        let syms: Vec<u8> = out_syms.to_host_vec().sync_on(&self.stream).map_err(kerr("syms d2h"))?;
+        let init_states: Vec<i32> = out_init.to_host_vec().sync_on(&self.stream).map_err(kerr("init d2h"))?;
+        let scales: Vec<f16> = out_scales.to_host_vec().sync_on(&self.stream).map_err(kerr("scales d2h"))?;
+        let recon: Vec<f16> = out_recon.to_host_vec().sync_on(&self.stream).map_err(kerr("recon d2h"))?;
+
+        Ok(QuantChunkOut { syms, init_states, scales, recon })
+    }
+}
+
+/// Randomized Hadamard Transform (RHT) mode for incoherence processing (orthonormal, `H^T H = I`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RhtMode {
+    /// No transform (direct weight-space trellis quantization).
+    None,
+    /// 1-sided block-128 RHT along K (`W' = W D_R H_128`).
+    K128,
+    /// 1-sided block-512 RHT along K (`W' = W D_R H_512`; 512 divides 6656, 19968, and 4096).
+    K512,
+    /// 2-sided block-256 RHT along both N and K (`W' = H_256 D_L W D_R H_256`).
+    TwoD256,
+}
+
+/// In-place normalized Walsh-Hadamard transform on a power-of-2 slice (`H^T = H`, `H^2 = I`).
+pub fn fwht_inplace(x: &mut [f32]) {
+    let n = x.len();
+    debug_assert!(n.is_power_of_two());
+    let mut len = 1usize;
+    while len < n {
+        let step = len * 2;
+        for base in (0..n).step_by(step) {
+            for i in 0..len {
+                let a = x[base + i];
+                let b = x[base + i + len];
+                x[base + i] = a + b;
+                x[base + i + len] = a - b;
+            }
+        }
+        len = step;
+    }
+    let scale = 1.0f32 / (n as f32).sqrt();
+    for v in x.iter_mut() {
+        *v *= scale;
+    }
+}
+
+fn rht_signs(len: usize, seed: u64) -> Vec<f32> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let h = splitmix32((i as u32).wrapping_add(seed as u32));
+        out.push(if (h & 1) == 0 { 1.0f32 } else { -1.0f32 });
+    }
+    out
+}
+
+/// Apply forward RHT to row-major `[rows, cols]` matrix `w` (returns a new `Vec<f32>`).
+pub fn apply_rht_forward(w: &[f32], rows: usize, cols: usize, mode: RhtMode) -> Result<Vec<f32>> {
+    ensure!(w.len() == rows * cols, "shape mismatch");
+    let mut out = w.to_vec();
+    match mode {
+        RhtMode::None => {}
+        RhtMode::K128 | RhtMode::K512 => {
+            let blk = if mode == RhtMode::K128 { 128 } else { 512 };
+            ensure!(cols % blk == 0, "cols={cols} not divisible by RHT block {blk}");
+            let s_col = rht_signs(cols, 0xA5A5_1234);
+            for r in 0..rows {
+                let row = &mut out[r * cols..(r + 1) * cols];
+                for c in 0..cols {
+                    row[c] *= s_col[c];
+                }
+                for chunk in row.chunks_exact_mut(blk) {
+                    fwht_inplace(chunk);
+                }
+            }
+        }
+        RhtMode::TwoD256 => {
+            const BLK: usize = 256;
+            ensure!(rows % BLK == 0 && cols % BLK == 0, "2D RHT needs rows={rows}, cols={cols} divisible by {BLK}");
+            let s_col = rht_signs(cols, 0xA5A5_1234);
+            let s_row = rht_signs(rows, 0x5A5A_5678);
+            // Right transform along K: W <- W D_R H
+            for r in 0..rows {
+                let row = &mut out[r * cols..(r + 1) * cols];
+                for c in 0..cols {
+                    row[c] *= s_col[c];
+                }
+                for chunk in row.chunks_exact_mut(BLK) {
+                    fwht_inplace(chunk);
+                }
+            }
+            // Left transform along N: W <- H D_L W
+            let mut col_buf = [0.0f32; BLK];
+            for rb in (0..rows).step_by(BLK) {
+                for c in 0..cols {
+                    for i in 0..BLK {
+                        col_buf[i] = out[(rb + i) * cols + c] * s_row[rb + i];
+                    }
+                    fwht_inplace(&mut col_buf);
+                    for i in 0..BLK {
+                        out[(rb + i) * cols + c] = col_buf[i];
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Apply inverse RHT to row-major `[rows, cols]` `f16` reconstructed weights, returning `f16` in original weight space.
+pub fn apply_rht_inverse_f16(recon: &[f16], rows: usize, cols: usize, mode: RhtMode) -> Result<Vec<f16>> {
+    ensure!(recon.len() == rows * cols, "shape mismatch");
+    if mode == RhtMode::None {
+        return Ok(recon.to_vec());
+    }
+    let mut buf: Vec<f32> = recon.iter().map(|v| v.to_f32()).collect();
+    match mode {
+        RhtMode::None => unreachable!(),
+        RhtMode::K128 | RhtMode::K512 => {
+            let blk = if mode == RhtMode::K128 { 128 } else { 512 };
+            let s_col = rht_signs(cols, 0xA5A5_1234);
+            for r in 0..rows {
+                let row = &mut buf[r * cols..(r + 1) * cols];
+                for chunk in row.chunks_exact_mut(blk) {
+                    fwht_inplace(chunk);
+                }
+                for c in 0..cols {
+                    row[c] *= s_col[c];
+                }
+            }
+        }
+        RhtMode::TwoD256 => {
+            const BLK: usize = 256;
+            let s_col = rht_signs(cols, 0xA5A5_1234);
+            let s_row = rht_signs(rows, 0x5A5A_5678);
+            // Undo left transform: W <- D_L H W
+            let mut col_buf = [0.0f32; BLK];
+            for rb in (0..rows).step_by(BLK) {
+                for c in 0..cols {
+                    for i in 0..BLK {
+                        col_buf[i] = buf[(rb + i) * cols + c];
+                    }
+                    fwht_inplace(&mut col_buf);
+                    for i in 0..BLK {
+                        buf[(rb + i) * cols + c] = col_buf[i] * s_row[rb + i];
+                    }
+                }
+            }
+            // Undo right transform: W <- W H D_R
+            for r in 0..rows {
+                let row = &mut buf[r * cols..(r + 1) * cols];
+                for chunk in row.chunks_exact_mut(BLK) {
+                    fwht_inplace(chunk);
+                }
+                for c in 0..cols {
+                    row[c] *= s_col[c];
+                }
+            }
+        }
+    }
+    Ok(buf.into_iter().map(f16::from_f32).collect())
+}
+
+/// Summary metrics for quantized weight reconstruction.
+#[derive(Clone, Copy, Debug)]
+pub struct ReconStats {
+    pub num_weights: usize,
+    pub snr_db: f64,
+    pub rel_l2: f64,
+    pub max_abs_err: f32,
+    pub shannon_db: f64,
+}
+
+impl ReconStats {
+    pub fn compute(orig: &[f32], recon: &[f16], bpw_total: f64) -> Self {
+        let mut sig = 0.0f64;
+        let mut err = 0.0f64;
+        let mut max_e = 0.0f32;
+        for (&w, &r) in orig.iter().zip(recon.iter()) {
+            let rf = r.to_f32();
+            let d = w - rf;
+            sig += (w as f64) * (w as f64);
+            err += (d as f64) * (d as f64);
+            max_e = max_e.max(d.abs());
+        }
+        let snr_db = 10.0 * (sig / err.max(1e-30)).log10();
+        let rel_l2 = (err / sig.max(1e-30)).sqrt();
+        // Shannon Gaussian rate-distortion bound: D(R) = sigma^2 * 2^(-2R) => SNR_max = 6.0206 * R dB.
+        let shannon_db = 20.0 * (2.0f64).log10() * bpw_total;
+        Self { num_weights: orig.len(), snr_db, rel_l2, max_abs_err: max_e, shannon_db }
+    }
+}
+
+/// One device-resident `3inst` trellis-quantized linear projection `[n, k]`.
+pub struct TrellisWeight {
+    pub n: usize,
+    pub k: usize,
+    pub spec: TrellisSpec,
+    /// `[total_blocks, 64]` u8 (one `R`-bit symbol per byte).
+    pub syms: Arc<Tensor<u8>>,
+    /// `[total_blocks]` i32 initial trellis state per 128-weight block.
+    pub init_states: Arc<Tensor<i32>>,
+    /// `[total_blocks]` f16 block scale per 128-weight block.
+    pub scales: Arc<Tensor<f16>>,
+}
+
+impl TrellisWeight {
+    pub fn from_host(
+        stream: &Arc<Stream>,
+        n: usize,
+        k: usize,
+        spec: TrellisSpec,
+        syms: Vec<u8>,
+        init_states: Vec<i32>,
+        scales: Vec<f16>,
+    ) -> Result<Self> {
+        ensure!(k % BLOCK_LEN == 0, "k={k} not multiple of {BLOCK_LEN}");
+        let nb = n * (k / BLOCK_LEN);
+        ensure!(syms.len() == nb * STEPS && init_states.len() == nb && scales.len() == nb, "trellis length mismatch");
+        let syms_t = cutile::api::copy_host_vec_to_device(&Arc::new(syms))
+            .sync_on(stream)
+            .map_err(kerr("trellis syms h2d"))?
+            .reshape(&[nb, STEPS])
+            .map_err(kerr("trellis syms reshape"))?;
+        let init_t = cutile::api::copy_host_vec_to_device(&Arc::new(init_states))
+            .sync_on(stream)
+            .map_err(kerr("trellis init h2d"))?;
+        let sc_t = cutile::api::copy_host_vec_to_device(&Arc::new(scales))
+            .sync_on(stream)
+            .map_err(kerr("trellis scales h2d"))?;
+        Ok(Self {
+            n,
+            k,
+            spec,
+            syms: Arc::new(syms_t),
+            init_states: Arc::new(init_t),
+            scales: Arc::new(sc_t),
+        })
+    }
+
+    /// Dequantize rows `row0..row0 + nrows` into `out` (`[nrows * (k / 128), 128]` f16).
+    pub fn dequant_rows_to_f16(&self, ctx: &ExecutionContext, out: &Tensor<f16>, row0: usize, nrows: usize) -> Result<()> {
+        let bpr = self.k / BLOCK_LEN;
+        let blk0 = (row0 * bpr) as i32;
+        let nb = (nrows * bpr) as u32;
+        unsafe {
+            trellis_3inst_to_f16(out, &self.syms, &self.init_states, &self.scales, blk0)
+                .generics(vec![(self.spec.l - self.spec.r).to_string(), self.spec.r.to_string(), (STEPS as i32).to_string()])
+                .grid((nb, 1, 1))
+                .execute(ctx)
+        }
+        .map_err(kerr("trellis_3inst_to_f16"))?;
+        Ok(())
+    }
+}
+
+/// Trellis-quantized MLP weights for one decoder layer (`gate_up` fused + `down`).
+pub struct TrellisMlpLayer {
+    pub gate_up: TrellisWeight,
+    pub down: TrellisWeight,
+}
+
+/// Trellis-quantized MLP weights for all 52 Glimmer 1.5 layers.
+pub struct TrellisMlpWeights {
+    pub spec: TrellisSpec,
+    pub layers: Vec<TrellisMlpLayer>,
+}
+
+const TRELLIS_MAGIC: &[u8; 8] = b"GRTREL01";
+
+/// Host-side writer for streaming quantized layers to disk.
+pub struct TrellisFileWriter {
+    w: BufWriter<File>,
+}
+
+impl TrellisFileWriter {
+    pub fn create(path: &Path, spec: TrellisSpec, num_layers: usize) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut w = BufWriter::new(File::create(path).with_context(|| format!("create {}", path.display()))?);
+        w.write_all(TRELLIS_MAGIC)?;
+        w.write_all(&(spec.l as u32).to_le_bytes())?;
+        w.write_all(&(spec.r as u32).to_le_bytes())?;
+        w.write_all(&(num_layers as u32).to_le_bytes())?;
+        Ok(Self { w })
+    }
+
+    pub fn write_matrix(&mut self, n: usize, k: usize, syms: &[u8], init_states: &[i32], scales: &[f16]) -> Result<()> {
+        let nb = n * (k / BLOCK_LEN);
+        ensure!(syms.len() == nb * STEPS && init_states.len() == nb && scales.len() == nb);
+        self.w.write_all(&(n as u32).to_le_bytes())?;
+        self.w.write_all(&(k as u32).to_le_bytes())?;
+        self.w.write_all(syms)?;
+        for &st in init_states {
+            self.w.write_all(&(st as u16).to_le_bytes())?;
+        }
+        for &sc in scales {
+            self.w.write_all(&sc.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.w.flush()?;
+        Ok(())
+    }
+}
+
+fn read_u32(r: &mut impl Read) -> Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_matrix(r: &mut impl Read, stream: &Arc<Stream>, spec: TrellisSpec) -> Result<TrellisWeight> {
+    let n = read_u32(r)? as usize;
+    let k = read_u32(r)? as usize;
+    let nb = n * (k / BLOCK_LEN);
+    let mut syms = vec![0u8; nb * STEPS];
+    r.read_exact(&mut syms)?;
+    let mut init_raw = vec![0u8; nb * 2];
+    r.read_exact(&mut init_raw)?;
+    let init_states: Vec<i32> =
+        init_raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as i32).collect();
+    let mut sc_raw = vec![0u8; nb * 2];
+    r.read_exact(&mut sc_raw)?;
+    let scales: Vec<f16> = sc_raw.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]])).collect();
+    TrellisWeight::from_host(stream, n, k, spec, syms, init_states, scales)
+}
+
+impl TrellisMlpWeights {
+    pub fn load(path: &Path, stream: &Arc<Stream>) -> Result<Self> {
+        let mut r = BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        ensure!(&magic == TRELLIS_MAGIC, "bad trellis magic in {}", path.display());
+        let l = read_u32(&mut r)? as usize;
+        let r_bits = read_u32(&mut r)? as usize;
+        let num_layers = read_u32(&mut r)? as usize;
+        let spec = TrellisSpec::new(l, r_bits)?;
+        let mut layers = Vec::with_capacity(num_layers);
+        for _ in 0..num_layers {
+            let gate_up = read_matrix(&mut r, stream, spec)?;
+            let down = read_matrix(&mut r, stream, spec)?;
+            layers.push(TrellisMlpLayer { gate_up, down });
+        }
+        Ok(Self { spec, layers })
+    }
+}
+
+/// Number of packed `u32` words per 128-weight block (including `init_state` and `f16` scale in top 16 bits of last word).
+pub fn packed_words_per_block(spec: TrellisSpec) -> Result<usize> {
+    match (spec.l, spec.r) {
+        (14, 5) => Ok(11),
+        (12, 6) => Ok(13),
+        (16, 7) => Ok(15),
+        _ => anyhow::bail!("unsupported packed 3inst trellis spec L={} R={}", spec.l, spec.r),
+    }
+}
+
+/// Pack one 128-weight block (`syms[64]`, `init_state`, `scale`) into `out[w_words]`.
+pub fn pack_block_3inst(syms: &[u8], init_state: i32, scale: f16, spec: TrellisSpec, out: &mut [u32]) {
+    out.fill(0);
+    let r = spec.r;
+    let put = |buf: &mut [u32], bit_off: usize, val: u32, nbits: usize| {
+        let v = (val as u64) & ((1u64 << nbits) - 1);
+        let wi = bit_off / 32;
+        let bi = bit_off % 32;
+        buf[wi] |= (v << bi) as u32;
+        if bi + nbits > 32 {
+            buf[wi + 1] |= (v >> (32 - bi)) as u32;
+        }
+    };
+    for s in 0..STEPS {
+        put(out, (STEPS - 1 - s) * r, syms[s] as u32, r);
+    }
+    put(out, STEPS * r, init_state as u32, spec.l - r);
+    let last = out.len() - 1;
+    out[last] |= (scale.to_bits() as u32) << 16;
+}
+
+/// Device-resident bit-packed `3inst` trellis matrix `[n, k]` for the `oxide-kernels` MMA GEMV.
+pub struct PackedTrellisWeight {
+    pub n: usize,
+    pub k: usize,
+    pub spec: TrellisSpec,
+    pub w_words: usize,
+    /// `[n * (k / 128) * w_words + 1]` u32 (1 trailing padding word for branchless `R=7` loads).
+    pub data: Arc<Tensor<u32>>,
+}
+
+impl PackedTrellisWeight {
+    pub fn from_host_unpacked(
+        stream: &Arc<Stream>,
+        n: usize,
+        k: usize,
+        spec: TrellisSpec,
+        syms: &[u8],
+        init_states: &[i32],
+        scales: &[f16],
+    ) -> Result<Self> {
+        ensure!(k % BLOCK_LEN == 0, "k={k} not multiple of {BLOCK_LEN}");
+        let w_words = packed_words_per_block(spec)?;
+        let nb = n * (k / BLOCK_LEN);
+        ensure!(syms.len() == nb * STEPS && init_states.len() == nb && scales.len() == nb);
+        let mut packed = vec![0u32; nb * w_words + 1];
+        packed[..nb * w_words].par_chunks_exact_mut(w_words).enumerate().for_each(|(b, dst)| {
+            pack_block_3inst(&syms[b * STEPS..(b + 1) * STEPS], init_states[b], scales[b], spec, dst);
+        });
+        let data = cutile::api::copy_host_vec_to_device(&Arc::new(packed))
+            .sync_on(stream)
+            .map_err(kerr("packed trellis h2d"))?;
+        Ok(Self { n, k, spec, w_words, data: Arc::new(data) })
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.n * (self.k / BLOCK_LEN) * self.w_words * 4
+    }
+
+    pub fn effective_bpw(&self) -> f64 {
+        (self.w_words * 32) as f64 / BLOCK_LEN as f64
+    }
+
+    /// Launch the parameterized `oxide-kernels` `3inst` MMA GEMV (`Plain` or `SwiGlu`, `nr ∈ 1..=16`).
+    pub fn project(
+        &self,
+        ctx: &ExecutionContext,
+        x: &Tensor<f16>,
+        nr: usize,
+        out: super::simt_gemv::Out,
+        pdl: bool,
+    ) -> Result<()> {
+        use super::simt_gemv::{Geometry, Kind, Out, geometry, launch_trellis_raw};
+        let (kind, op) = match out {
+            Out::Plain(o) => (Kind::Plain, o.device_pointer().cu_deviceptr()),
+            Out::SwiGlu(o) => (Kind::SwiGlu, o.device_pointer().cu_deviceptr()),
+            Out::Logits { .. } => anyhow::bail!("trellis SIMT GEMV does not support Logits epilogue"),
+        };
+        // For `k > 8192` (`mlp.down`), W=8 gives 2x CTAs (416 vs 208 on RTX 5090's 170 SMs)
+        // and aligns 8 consecutive blocks to exact 32-byte L2 sectors for all W_WORDS ∈ {11, 13, 15}.
+        let g = if matches!(kind, Kind::Plain) && self.k > 8192 {
+            if nr <= 8 {
+                Geometry { w: 8, nt: 1, nb: 2, r: 1, warps: 8 }
+            } else {
+                Geometry { w: 8, nt: 2, nb: 1, r: 2, warps: 8 }
+            }
+        } else {
+            geometry(kind, self.k, nr)
+        };
+        let kstr = match kind {
+            Kind::Plain => "plain",
+            Kind::SwiGlu => "swiglu",
+            Kind::Logits => unreachable!(),
+        };
+        let rstr = if g.r == 1 { String::new() } else { format!("_r{}", g.r) };
+        let name = format!("glm_t3_l{}_r{}_{kstr}_w{}_n{}_b{}{rstr}", self.spec.l, self.spec.r, g.w, g.nt, g.nb);
+        unsafe {
+            launch_trellis_raw(
+                ctx,
+                &name,
+                op,
+                x.device_pointer().cu_deviceptr(),
+                self.data.device_pointer().cu_deviceptr(),
+                self.n,
+                self.k,
+                nr,
+                g.ctas(self.n),
+                g.warps,
+                pdl,
+            )
+        }
+    }
+}

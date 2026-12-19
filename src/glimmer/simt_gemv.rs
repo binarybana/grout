@@ -190,6 +190,31 @@ pub unsafe fn launch_raw(
     }
 }
 
+/// Launches a packed `3inst` trellis `glm_t3_*` kernel by name.
+///
+/// # Safety
+/// Device pointers valid for the shapes until the launch (or graph) is done.
+pub unsafe fn launch_trellis_raw(
+    ctx: &ExecutionContext,
+    name: &str,
+    out: u64,
+    x: u64,
+    w: u64,
+    m: usize,
+    k: usize,
+    nr: usize,
+    ctas: usize,
+    warps: usize,
+    pdl: bool,
+) -> Result<()> {
+    let f = function(name)?;
+    unsafe {
+        crate::inkling::simt_gemv::launch(ctx, &f, (ctas as u32, 1, 1), warps as u32 * 32, pdl, |b| {
+            b.push_args((out, x, w, m as u32, k as u32, nr as u32));
+        })
+    }
+}
+
 fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Error {
     move |e| anyhow!("{name} failed: {e:?}")
 }

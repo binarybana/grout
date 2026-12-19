@@ -320,6 +320,8 @@ pub struct Engine {
     prof: Option<std::cell::RefCell<Prof>>,
     /// Records this process's cuTile specializations for the next start, on drop.
     _jit_record: crate::jit_prewarm::RecordOnDrop,
+    /// Optional 3inst trellis-quantized MLP weights (overrides NVFP4 `gate_up` and `down` in staged mode).
+    trellis_mlp: Option<Arc<super::trellis::TrellisMlpWeights>>,
 }
 
 struct Prof {
@@ -395,7 +397,12 @@ impl Engine {
                 .is_ok_and(|v| v == "1")
                 .then(|| std::cell::RefCell::new(Prof { last: Instant::now(), stages: Default::default() })),
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
+            trellis_mlp: None,
         })
+    }
+
+    pub fn set_trellis_mlp(&mut self, w: Arc<super::trellis::TrellisMlpWeights>) {
+        self.trellis_mlp = Some(w);
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
@@ -489,6 +496,33 @@ impl Engine {
                 }
                 r0 += n;
             }
+        }
+        Ok(())
+    }
+
+    /// Trellis 3inst staged f16 GEMM (same staging + cuBLAS path as `linear_staged`).
+    fn linear_trellis_staged(
+        &self,
+        ctx: &ExecutionContext,
+        w: &super::trellis::TrellisWeight,
+        x: u64,
+        t: usize,
+        out: u64,
+        ldc: usize,
+    ) -> Result<()> {
+        let step = (STAGE_ELEMS / w.k) / 128 * 128;
+        let bpr = w.k / super::trellis::BLOCK_LEN;
+        let mut r0 = 0usize;
+        while r0 < w.n {
+            let n = step.min(w.n - r0);
+            unsafe {
+                let st_blks = view::<f16, f16>(&self.a.stage, 0, &[n * bpr, super::trellis::BLOCK_LEN], &[super::trellis::BLOCK_LEN, 1]);
+                w.dequant_rows_to_f16(ctx, &st_blks, r0, n)?;
+                self.tick("dequant")?;
+                gemm_f16_f32out_ldbc_raw(ctx, dptr(&self.a.stage), x, out + (r0 * 4) as u64, n, t, w.k, w.k, ldc)?;
+                self.tick("gemm")?;
+            }
+            r0 += n;
         }
         Ok(())
     }
@@ -727,6 +761,8 @@ impl Engine {
             let rs = if w4a4 { &a.rs } else { &a.ones };
             if w4a4 {
                 this.linear_w4a4(&ctx, &l.gate_up, &a.x, t, &gate_up)?;
+            } else if let Some(tm) = &this.trellis_mlp {
+                this.linear_trellis_staged(&ctx, &tm.layers[i].gate_up, dptr(&a.x), t, dptr(&gate_up), 2 * INTER)?;
             } else {
                 this.linear_staged(&ctx, &l.gate_up, dptr(&a.x), t, dptr(&gate_up), 2 * INTER)?;
             }
@@ -736,6 +772,8 @@ impl Engine {
             probe(i, "down_in", ProbeT::F16(&a.swiglu))?;
             if w4a4 {
                 this.linear_w4a4(&ctx, &l.down, &a.swiglu, t, &a.y)?;
+            } else if let Some(tm) = &this.trellis_mlp {
+                this.linear_trellis_staged(&ctx, &tm.layers[i].down, dptr(&a.swiglu), t, dptr(&a.y), HIDDEN)?;
             } else {
                 this.linear_staged(&ctx, &l.down, dptr(&a.swiglu), t, dptr(&a.y), HIDDEN)?;
             }
