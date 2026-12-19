@@ -264,77 +264,24 @@ macro_rules! w4_variant {
     };
 }
 
-w4_variant!(glm_w4_plain_w1_n1_b2, PLAIN, 1, 1, 2);
-w4_variant!(glm_w4_plain_w1_n1_b4, PLAIN, 1, 1, 4);
-w4_variant!(glm_w4_plain_w1_n1_b6, PLAIN, 1, 1, 6);
-w4_variant!(glm_w4_plain_w2_n1_b2, PLAIN, 2, 1, 2);
-w4_variant!(glm_w4_plain_w2_n1_b4, PLAIN, 2, 1, 4);
+// The engine's kernels (`simt_gemv::geometry`).
 w4_variant!(glm_w4_plain_w4_n1_b2, PLAIN, 4, 1, 2);
-w4_variant!(glm_w4_plain_w4_n1_b4, PLAIN, 4, 1, 4);
-w4_variant!(glm_w4_plain_w8_n1_b2, PLAIN, 8, 1, 2);
-w4_variant!(glm_w4_plain_w8_n1_b4, PLAIN, 8, 1, 4);
-w4_variant!(glm_w4_plain_w1_n2_b2, PLAIN, 1, 2, 2);
-w4_variant!(glm_w4_plain_w1_n2_b4, PLAIN, 1, 2, 4);
-w4_variant!(glm_w4_plain_w2_n2_b2, PLAIN, 2, 2, 2);
-w4_variant!(glm_w4_plain_w2_n2_b4, PLAIN, 2, 2, 4);
 w4_variant!(glm_w4_plain_w4_n2_b2, PLAIN, 4, 2, 2);
-w4_variant!(glm_w4_plain_w4_n2_b4, PLAIN, 4, 2, 4);
-w4_variant!(glm_w4_plain_w8_n2_b2, PLAIN, 8, 2, 2);
-w4_variant!(glm_w4_plain_w1_n4_b2, PLAIN, 1, 4, 2);
-w4_variant!(glm_w4_plain_w4_n4_b2, PLAIN, 4, 4, 2);
-w4_variant!(glm_w4_swiglu_w1_n1_b2, SWIGLU, 1, 1, 2);
-w4_variant!(glm_w4_swiglu_w1_n1_b4, SWIGLU, 1, 1, 4);
-w4_variant!(glm_w4_swiglu_w1_n2_b2, SWIGLU, 1, 2, 2);
-w4_variant!(glm_w4_swiglu_w1_n2_b4, SWIGLU, 1, 2, 4);
-w4_variant!(glm_w4_swiglu_w2_n1_b4, SWIGLU, 2, 1, 4);
-w4_variant!(glm_w4_swiglu_w2_n2_b4, SWIGLU, 2, 2, 4);
-w4_variant!(glm_w4_logits_w1_n1_b2, LOGITS, 1, 1, 2);
-w4_variant!(glm_w4_logits_w1_n1_b4, LOGITS, 1, 1, 4);
-w4_variant!(glm_w4_logits_w1_n2_b2, LOGITS, 1, 2, 2);
-w4_variant!(glm_w4_logits_w1_n2_b4, LOGITS, 1, 2, 4);
-w4_variant!(glm_w4_logits_w2_n1_b4, LOGITS, 2, 1, 4);
-w4_variant!(glm_w4_logits_w2_n2_b4, LOGITS, 2, 2, 4);
-w4_variant!(glm_w4_swiglu_w4_n1_b2, SWIGLU, 4, 1, 2);
-w4_variant!(glm_w4_swiglu_w4_n1_b4, SWIGLU, 4, 1, 4);
-w4_variant!(glm_w4_swiglu_w4_n2_b2, SWIGLU, 4, 2, 2);
-w4_variant!(glm_w4_swiglu_w4_n2_b4, SWIGLU, 4, 2, 4);
-w4_variant!(glm_w4_swiglu_w2_n1_b2, SWIGLU, 2, 1, 2);
-w4_variant!(glm_w4_swiglu_w2_n2_b2, SWIGLU, 2, 2, 2);
-w4_variant!(glm_w4_logits_w4_n1_b2, LOGITS, 4, 1, 2);
+w4_variant!(glm_w4_plain_w4_n2_b2_r2, PLAIN, 4, 2, 2, 2);
+w4_variant!(glm_w4_swiglu_w8_n1_b2, SWIGLU, 8, 1, 2);
+w4_variant!(glm_w4_swiglu_w8_n2_b1_r2, SWIGLU, 8, 2, 1, 2);
 w4_variant!(glm_w4_logits_w4_n1_b4, LOGITS, 4, 1, 4);
 w4_variant!(glm_w4_logits_w4_n2_b2, LOGITS, 4, 2, 2);
-w4_variant!(glm_w4_logits_w4_n2_b4, LOGITS, 4, 2, 4);
-w4_variant!(glm_w4_logits_w2_n1_b2, LOGITS, 2, 1, 2);
-w4_variant!(glm_w4_logits_w2_n2_b2, LOGITS, 2, 2, 2);
-w4_variant!(glm_w4_plain_w8_n2_b4, PLAIN, 8, 2, 4);
-w4_variant!(glm_w4_swiglu_w8_n1_b2, SWIGLU, 8, 1, 2);
-w4_variant!(glm_w4_swiglu_w8_n1_b4, SWIGLU, 8, 1, 4);
-w4_variant!(glm_w4_swiglu_w8_n2_b2, SWIGLU, 8, 2, 2);
-w4_variant!(glm_w4_swiglu_w8_n2_b4, SWIGLU, 8, 2, 4);
-w4_variant!(glm_w4_logits_w8_n1_b2, LOGITS, 8, 1, 2);
-w4_variant!(glm_w4_logits_w8_n1_b4, LOGITS, 8, 1, 4);
-w4_variant!(glm_w4_logits_w8_n2_b2, LOGITS, 8, 2, 2);
-w4_variant!(glm_w4_logits_w8_n2_b4, LOGITS, 8, 2, 4);
-w4_variant!(glm_w4_plain_w4_n1_b3, PLAIN, 4, 1, 3);
-w4_variant!(glm_w4_plain_w4_n2_b3, PLAIN, 4, 2, 3);
-w4_variant!(glm_w4_plain_w8_n1_b3, PLAIN, 8, 1, 3);
-w4_variant!(glm_w4_plain_w8_n2_b3, PLAIN, 8, 2, 3);
-w4_variant!(glm_w4_plain_w2_n1_b3, PLAIN, 2, 1, 3);
-w4_variant!(glm_w4_plain_w2_n2_b3, PLAIN, 2, 2, 3);
-w4_variant!(glm_w4_plain_w1_n1_b3, PLAIN, 1, 1, 3);
-w4_variant!(glm_w4_plain_w1_n2_b3, PLAIN, 1, 2, 3);
-w4_variant!(glm_w4_plain_w1_n1_b2_r2, PLAIN, 1, 1, 2, 2);
-w4_variant!(glm_w4_plain_w1_n2_b1_r2, PLAIN, 1, 2, 1, 2);
-w4_variant!(glm_w4_plain_w1_n2_b2_r2, PLAIN, 1, 2, 2, 2);
-w4_variant!(glm_w4_plain_w2_n1_b2_r2, PLAIN, 2, 1, 2, 2);
-w4_variant!(glm_w4_plain_w2_n2_b1_r2, PLAIN, 2, 2, 1, 2);
-w4_variant!(glm_w4_plain_w2_n2_b2_r2, PLAIN, 2, 2, 2, 2);
-w4_variant!(glm_w4_plain_w4_n1_b2_r2, PLAIN, 4, 1, 2, 2);
-w4_variant!(glm_w4_plain_w4_n2_b1_r2, PLAIN, 4, 2, 1, 2);
-w4_variant!(glm_w4_plain_w4_n2_b2_r2, PLAIN, 4, 2, 2, 2);
-w4_variant!(glm_w4_plain_w8_n1_b2_r2, PLAIN, 8, 1, 2, 2);
+// The drafter's (`dflash.rs`, launched by name; no cross-`nr` identity needed).
+w4_variant!(glm_w4_plain_w4_n1_b4, PLAIN, 4, 1, 4);
+w4_variant!(glm_w4_plain_w4_n2_b4, PLAIN, 4, 2, 4);
+w4_variant!(glm_w4_plain_w1_n1_b4, PLAIN, 1, 1, 4);
+w4_variant!(glm_w4_plain_w1_n2_b4, PLAIN, 1, 2, 4);
+w4_variant!(glm_w4_swiglu_w1_n1_b4, SWIGLU, 1, 1, 4);
+w4_variant!(glm_w4_swiglu_w1_n2_b4, SWIGLU, 1, 2, 4);
+// Plain forms of the SwiGLU geometry, for the microbenchmark.
+w4_variant!(glm_w4_plain_w8_n1_b2, PLAIN, 8, 1, 2);
 w4_variant!(glm_w4_plain_w8_n2_b1_r2, PLAIN, 8, 2, 1, 2);
-w4_variant!(glm_w4_plain_w8_n2_b2_r2, PLAIN, 8, 2, 2, 2);
 
 // ---- SIMT FMA comparators (one activation row per launch, or MR rows) ------
 
@@ -395,12 +342,7 @@ macro_rules! fma_variant {
     };
 }
 
-fma_variant!(glm_fma_l8_b4_r1, 8, 4, 1);
-fma_variant!(glm_fma_l8_b4_r2, 8, 4, 2);
-fma_variant!(glm_fma_l8_b4_r4, 8, 4, 4);
 fma_variant!(glm_fma_l16_b4_r1, 16, 4, 1);
-fma_variant!(glm_fma_l16_b4_r2, 16, 4, 2);
-fma_variant!(glm_fma_l16_b4_r4, 16, 4, 4);
 fma_variant!(glm_fma_l16_b8_r2, 16, 8, 2);
 
 /// One weight row per 16 lanes, `nr <= MR` activation rows.
@@ -497,10 +439,7 @@ macro_rules! fma_rows_variant {
     };
 }
 
-fma_rows_variant!(glm_fma_rows_b4_m2, 4, 2);
-fma_rows_variant!(glm_fma_rows_b4_m4, 4, 4);
 fma_rows_variant!(glm_fma_rows_b2_m8, 2, 8);
-fma_rows_variant!(glm_fma_rows_b2_m16, 2, 16);
 
 // ---- Decode glue: sandwich norms around the residual ------------------------
 

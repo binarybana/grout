@@ -19,7 +19,7 @@ use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cutile::cuda_core::{Context, IntoResult, Stream, f4e2m1fnx2, f8e4m3fn, sys as cu_sys};
 use cutile::tensor::{Reshape, Tensor};
-use grout::glimmer::simt_gemv::{self as sg, Out, W4, launch_raw};
+use grout::glimmer::simt_gemv::{self as sg, Kind, Out, W4, launch_raw};
 use grout::nemotron_decision::dequant::{E2M1, e4m3_to_f32, nvfp4_to_f16};
 
 #[path = "../../../src/cublas.rs"]
@@ -47,6 +47,18 @@ struct Args {
     /// through `project` / `glue`, for each of `--rows` (at most 16).
     #[arg(long)]
     chain: bool,
+    /// `--chain`: which launches use PDL, of `attn` (qkvg), `o`, `glue`, `up`,
+    /// `down`, `head` (default with `--pdl`: all). Repeat for several runs.
+    #[arg(long)]
+    chain_pdl: Vec<String>,
+    /// `--chain`: leave the glue out.
+    #[arg(long)]
+    no_glue: bool,
+    /// Also time the engine's own kernel for each shape and row count, with its
+    /// epilogue (`gate_up`: SwiGLU, `lm_head`: softcap; correctness is checked
+    /// by `tests/glimmer_simt_gemv.rs`, not here).
+    #[arg(long)]
+    engine: bool,
     /// Also time staged dequant + cuBLAS.
     #[arg(long)]
     staged: bool,
@@ -189,20 +201,37 @@ fn main() -> Result<()> {
             let y = api::zeros::<f32>(&[nr, 6656]).sync_on(&s)?;
             let act = api::zeros::<f16>(&[nr, 19968]).sync_on(&s)?;
             let logits = api::zeros::<f32>(&[nr, 202048]).sync_on(&s)?;
-            let us = time_graph(&s, 1, |ctx, _| {
-                for l in 0..52 {
-                    let w: Vec<W4> = layers[l % L].iter().map(|(c, sc)| W4 { codes: c, scales: sc, g2 }).collect();
-                    sg::project(ctx, w[0], &u, nr, Out::Plain(&q), args.pdl)?;
-                    sg::project(ctx, w[1], &a, nr, Out::Plain(&y), args.pdl)?;
-                    sg::glue(ctx, &h, &u, Some((&y, &norm, 1e-8)), &norm, 1e-5, nr, args.pdl)?;
-                    sg::project(ctx, w[2], &u, nr, Out::SwiGlu(&act), args.pdl)?;
-                    sg::project(ctx, w[3], &act, nr, Out::Plain(&y), args.pdl)?;
-                    sg::glue(ctx, &h, &u, Some((&y, &norm, 1e-8)), &norm, 1e-5, nr, args.pdl)?;
-                }
-                let hw = W4 { codes: &head.0, scales: &head.1, g2 };
-                sg::project(ctx, hw, &u, nr, Out::Logits { out: &logits, mult: 0.196_116_14, cap: 20.0 }, args.pdl)
-            })?;
-            println!("chain nr {nr} pdl {}: {:.3} ms per step ({:.1} steps/s)", args.pdl, us / 1e3, 1e6 / us);
+            let all = "attn,o,glue,up,down,head".to_string();
+            let mut sets = args.chain_pdl.clone();
+            if sets.is_empty() {
+                sets.push(if args.pdl { all } else { String::new() });
+            }
+            for set in &sets {
+                let on = |n: &str| set.split(',').any(|v| v == n);
+                let glue = |ctx: &ExecutionContext| -> Result<()> {
+                    if args.no_glue {
+                        return Ok(());
+                    }
+                    sg::glue(ctx, &h, &u, Some((&y, &norm, 1e-8)), &norm, 1e-5, nr, on("glue"))
+                };
+                let us = time_graph(&s, 1, |ctx, _| {
+                    for l in 0..52 {
+                        let w: Vec<W4> = layers[l % L].iter().map(|(c, sc)| W4 { codes: c, scales: sc, g2 }).collect();
+                        sg::project(ctx, w[0], &u, nr, Out::Plain(&q), on("attn"))?;
+                        sg::project(ctx, w[1], &a, nr, Out::Plain(&y), on("o"))?;
+                        glue(ctx)?;
+                        sg::project(ctx, w[2], &u, nr, Out::SwiGlu(&act), on("up"))?;
+                        sg::project(ctx, w[3], &act, nr, Out::Plain(&y), on("down"))?;
+                        glue(ctx)?;
+                    }
+                    let hw = W4 { codes: &head.0, scales: &head.1, g2 };
+                    sg::project(ctx, hw, &u, nr, Out::Logits { out: &logits, mult: 0.196_116_14, cap: 20.0 }, on("head"))
+                })?;
+                println!(
+                    "chain nr {nr} glue {} pdl [{set}]: {:.3} ms per step ({:.1} steps/s)",
+                    !args.no_glue, us / 1e3, 1e6 / us
+                );
+            }
         }
         return Ok(());
     }
@@ -232,7 +261,10 @@ fn main() -> Result<()> {
                 host_row(&c, &sc, g2, &xh[q * k..(q + 1) * k])
             })
             .collect();
-        let clear = || unsafe { cu_sys::cuMemsetD8_v2(dptr(&out), 0xff, max_rows * m * 4).result() }.map_err(e);
+        let clear = || {
+            unsafe { cu_sys::cuMemsetD8_v2(dptr(&out), 0xff, max_rows * m * 4).result() }.map_err(e)?;
+            unsafe { cu_sys::cuCtxSynchronize().result() }.map_err(e)
+        };
         // max |got - ref| / max |ref|; NaN (an unwritten output) reports as inf.
         let check = |nr: usize| -> Result<f64> {
             let mut got = vec![0.0f32; nr * m];
@@ -259,6 +291,21 @@ fn main() -> Result<()> {
                     launch_raw(ctx, kern, dptr(&out), dptr(&x), dptr(w), dptr(sc), g2, m, k, nr, (0.196, 20.0), ctas, warps, args.pdl)
                 })?;
                 println!("| {name} | {m} x {k} | {nr} | {kern} w/cta {warps} | {us:.2} | {:.0} | {:.1e} |", bytes as f64 / us / 1e3, check(nr)?);
+            }
+            if args.engine && nr <= sg::MAX_ROWS {
+                let kind = match name {
+                    "gate_up" => Kind::SwiGlu,
+                    "lm_head" => Kind::Logits,
+                    _ => Kind::Plain,
+                };
+                let g = sg::geometry(kind, k, nr);
+                let kern = g.name(kind);
+                let us = time_graph(&s, args.iters, |ctx, i| unsafe {
+                    let (w, sc) = &ws[i % copies];
+                    launch_raw(ctx, &kern, dptr(&out), dptr(&x), dptr(w), dptr(sc), g2, m, k, nr, (0.196, 20.0), g.ctas(m), g.warps, args.pdl)
+                })?;
+                let gbs = bytes as f64 / us / 1e3;
+                println!("| {name} | {m} x {k} | {nr} | engine {kern} w/cta {} | {us:.2} | {gbs:.0} ({:.0}% of 1792) | - |", g.warps, gbs / 17.92);
             }
             if args.staged && m * k * 2 < (1 << 30) {
                 let stage = api::zeros::<f16>(&[m, k]).sync_on(&s)?;

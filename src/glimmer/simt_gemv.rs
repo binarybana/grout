@@ -18,7 +18,7 @@
 //! 5. epilogue in f32: none, `silu(y_gate) * y_up` then one cast to f16, or
 //!    `cap * tanh(y * mult / cap)`.
 //!
-//! `W` depends on the weight shape only ([`geometry`]), so a row has the same
+//! `W` depends on the projection only ([`geometry`]), so a row has the same
 //! bits for every `nr` in `1..=16` and every position in the block. The staged
 //! path (`nvfp4_to_f16` + cuBLAS) rounds each fully scaled weight to f16 first
 //! and is therefore close but not bit-equal; so is the cuTile fallback (which
@@ -141,6 +141,15 @@ pub fn simt_on() -> bool {
     })
 }
 
+/// Whether [`project`] and [`glue`] honour their `pdl` argument: off unless
+/// `GROUT_GLIMMER_SIMT_PDL=1`. Measured worth (chain of a step's kernels
+/// without attention): -1% at 1 row, +1% at 16 rows. [`launch_raw`] does not
+/// look at this.
+pub fn pdl_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_GLIMMER_SIMT_PDL").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
+}
+
 /// A kernel of the cuda-oxide module by entry name (cached).
 pub fn function(name: &str) -> Result<Arc<Function>> {
     static F: OnceLock<Mutex<HashMap<String, Arc<Function>>>> = OnceLock::new();
@@ -217,20 +226,58 @@ pub enum Out<'a> {
     Logits { out: &'a Tensor<f32>, mult: f32, cap: f32 },
 }
 
-/// A SIMT kernel's shape: `w` warps split K (fixes the bits), `nb` spans in
-/// flight per warp, `warps` per CTA.
+/// A SIMT kernel's shape: `w` warps split K (fixes the bits), `nt` 8-column
+/// tiles, `nb` 128-value spans in flight per warp and weight tile, `r` 16-row
+/// weight tiles per warp, `warps` per CTA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geometry {
     pub w: usize,
+    pub nt: usize,
     pub nb: usize,
+    pub r: usize,
     pub warps: usize,
 }
 
-/// The measured choice per weight shape (`glimmer_gemv_bench`, RTX 5090). `w`
-/// must not depend on `nr`: it is what makes a verify row equal a decode row.
-pub fn geometry(swiglu: bool, m: usize, _k: usize, _nr: usize) -> Geometry {
-    let _ = (swiglu, m);
-    Geometry { w: 8, nb: 2, warps: 8 }
+/// Which projection epilogue a kernel has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Plain,
+    SwiGlu,
+    Logits,
+}
+
+/// The measured choice (`glimmer_gemv_bench --pdl`, RTX 5090; table in
+/// `TODO.md`). `w` must not depend on `nr`: it is what makes a verify row
+/// equal a decode row. At 9-16 rows two weight tiles per CTA or warp share the
+/// activations, which no longer fit L1.
+pub fn geometry(kind: Kind, k: usize, nr: usize) -> Geometry {
+    let g = |w, nt, nb, r, warps| Geometry { w, nt, nb, r, warps };
+    match (kind, nr <= 8) {
+        (Kind::SwiGlu, true) => g(8, 1, 2, 1, 8),
+        (Kind::SwiGlu, false) => g(8, 2, 1, 2, 8),
+        (Kind::Logits, true) => g(4, 1, 4, 1, 8),
+        (Kind::Logits, false) => g(4, 2, 2, 1, 8),
+        (Kind::Plain, true) => g(4, 1, 2, 1, if k > 8192 { 8 } else { 4 }),
+        (Kind::Plain, false) => g(4, 2, 2, if k > 8192 { 2 } else { 1 }, 8),
+    }
+}
+
+impl Geometry {
+    /// Entry name of the kernel.
+    pub fn name(&self, kind: Kind) -> String {
+        let kind = match kind {
+            Kind::Plain => "plain",
+            Kind::SwiGlu => "swiglu",
+            Kind::Logits => "logits",
+        };
+        let r = if self.r == 1 { String::new() } else { format!("_r{}", self.r) };
+        format!("glm_w4_{kind}_w{}_n{}_b{}{r}", self.w, self.nt, self.nb)
+    }
+
+    /// CTAs for `m` weight rows.
+    pub fn ctas(&self, m: usize) -> usize {
+        m.div_ceil(16 * self.r * self.warps / self.w)
+    }
 }
 
 /// `out[q, :] = epilogue(W x[q, :])` for `q < nr <= 16`; `x` is f16 `[.., k]`.
@@ -255,18 +302,18 @@ pub fn project_with(ctx: &ExecutionContext, w: W4, x: &Tensor<f16>, nr: usize, o
     };
     ensure!(or >= nr && oc == want, "glimmer W4: out [{or}, {oc}] for {nr} rows of {want}");
     if simt {
-        let (kind, op, p, swiglu) = match out {
-            Out::Plain(o) => ("plain", dptr(o), (0.0, 0.0), false),
-            Out::SwiGlu(o) => ("swiglu", dptr(o), (0.0, 0.0), true),
-            Out::Logits { out: o, mult, cap } => ("logits", dptr(o), (mult, cap), false),
+        let (kind, op, p) = match out {
+            Out::Plain(o) => (Kind::Plain, dptr(o), (0.0, 0.0)),
+            Out::SwiGlu(o) => (Kind::SwiGlu, dptr(o), (0.0, 0.0)),
+            Out::Logits { out: o, mult, cap } => (Kind::Logits, dptr(o), (mult, cap)),
         };
-        let g = geometry(swiglu, m, k, nr);
-        let name = format!("glm_w4_{kind}_w{}_n{}_b{}", g.w, nr.div_ceil(8), g.nb);
-        let ctas = m.div_ceil(16 * g.warps / g.w);
+        let g = geometry(kind, k, nr);
         // SAFETY: shapes checked above; the caller keeps the tensors alive as
         // for any asynchronous launch on `ctx`.
         return unsafe {
-            launch_raw(ctx, &name, op, dptr(x), dptr(w.codes), dptr(w.scales), w.g2, m, k, nr, p, ctas, g.warps, pdl)
+            launch_raw(
+                ctx, &g.name(kind), op, dptr(x), dptr(w.codes), dptr(w.scales), w.g2, m, k, nr, p, g.ctas(m), g.warps, pdl && pdl_on(),
+            )
         };
     }
     const BR: usize = 32;
@@ -342,7 +389,7 @@ pub fn glue(
     let f = function("glm_glue_k")?;
     // SAFETY: shapes checked above; see the PDL note.
     unsafe {
-        crate::inkling::simt_gemv::launch(ctx, &f, (nr as u32, 1, 1), 832, pdl, |b| {
+        crate::inkling::simt_gemv::launch(ctx, &f, (nr as u32, 1, 1), 832, pdl && pdl_on(), |b| {
             b.push_args((dptr(h), dptr(u), y, wp, dptr(w_next), eps_post, eps_next));
         })
     }
@@ -355,16 +402,9 @@ pub fn preload() -> Result<()> {
         return Ok(());
     }
     function("glm_glue_k")?;
-    for (kind, swiglu, m, k) in [
-        ("plain", false, 8704, 6656),
-        ("plain", false, 6656, 4096),
-        ("swiglu", true, 39936, 6656),
-        ("plain", false, 6656, 19968),
-        ("logits", false, 202048, 6656),
-    ] {
-        for nr in 1..=MAX_ROWS {
-            let g = geometry(swiglu, m, k, nr);
-            function(&format!("glm_w4_{kind}_w{}_n{}_b{}", g.w, nr.div_ceil(8), g.nb))?;
+    for (kind, k) in [(Kind::Plain, 6656), (Kind::Plain, 19968), (Kind::SwiGlu, 6656), (Kind::Logits, 6656)] {
+        for nr in [1, MAX_ROWS] {
+            function(&geometry(kind, k, nr).name(kind))?;
         }
     }
     Ok(())
