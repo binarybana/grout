@@ -33,22 +33,22 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
   - **KV: `--kv-dtype auto` (default)** = f16 while the requested context fits next to the enabled components, else NVFP4 with own chunk exact; explicit `f16` / `nvfp4` override. Log which one was chosen.
   - W4A4 + NVFP4 KV together (1.31-1.34x): allowed only when both are requested explicitly, with a warning.
   - Caveats: the checkpoint was QAT-trained with quantized MLP activations, so KL vs BF16 is not a direct quality measure; nothing beyond 12K tokens or on generated text was tested.
-- 2026-12-18 ~23:40 G1 per-layer misses (ad3423b9) are amplified f16 rounding, not an edge bug: present one-shot and with a never-wrapping ring; the f16-cast oracle shows 4.5e-2 at the same row and layer range (ours 5.2e-2). The original 2e-2 per-row limit FAILS and is reported as such; it ignored this noise floor.
+- 2026-12-18 ~23:40 G1 per-layer misses (76ad72e5) are amplified f16 rounding, not an edge bug: present one-shot and with a never-wrapping ring; the f16-cast oracle shows 4.5e-2 at the same row and layer range (ours 5.2e-2). The original 2e-2 per-row limit FAILS and is reported as such; it ignored this noise floor.
   Replacement criterion, fixed before cast samples s1/s2 (and all p5000/p9000 casts) were seen: per prompt, over all sampled rows of the per-row max-over-layers error, the engine's median, p90 and max are each <= 1.5x the largest of the 3 cast samples' same statistic; AND the median engine/cast ratio of rows within 8 of a multiple of 2048 is <= 1.5x that of the other rows (catches edge bugs). Single rows that miss are listed, not gated. Logits limits unchanged.
 - 2026-12-19 NVFP4 KV, chunk-split comparisons (fixed before the multi-row measurement): the f16 limit (1e-3) does not apply, because code flips and "own chunk exact" make results depend on the split by design. Criterion: over >= 200 rows from >= 3 prompts, mean KL(split A, split B) under NVFP4 KV <= mean KL(NVFP4 KV, f16 KV) on the same rows with the same split, and top-1 agreement between splits >= 98%. I.e. the split may not cost more than quantizing the cache does. Block-vs-serial and graph-vs-eager under NVFP4 stay bitwise requirements (own block exact applies to prefill only).
 - 2026-12-19 Default prefill chunk may go up to 8192 if G1/G3 pass at that size and the extra ring + scratch bytes are in the memory plan (auto shrinks the chunk before it shrinks context or drops a component).
-- 2026-12-19 PDL off by default for all projection/glue kernels (M=1 1.2% faster, M=16 ~1% slower). The intermittent glue bit-identity failure is EXPLAINED: the test filled its buffer with a memset not ordered with the stream (fails 11/25 PDL on, 21/25 PDL off; 0/25 with a sync). Not a kernel bug. SIMT frozen at 13804604 (zmpuowzx).
+- 2026-12-19 PDL off by default for all projection/glue kernels (M=1 1.2% faster, M=16 ~1% slower). The intermittent glue bit-identity failure is EXPLAINED: the test filled its buffer with a memset not ordered with the stream (fails 11/25 PDL on, 21/25 PDL off; 0/25 with a sync). Not a kernel bug. SIMT frozen at 2bfa74e0 (zmpuowzx).
 - 2026-12-19 `--kv-dtype nvfp4` and auto both mean own-chunk-exact; plain nvfp4 is env-only (failed the split gate by one row of 241; not rerun).
 - 2026-12-19 Vision gate 4: the plan's limits (rel L2 2e-2, min cosine 0.999) FAIL on 9 of 12 images; f16 rounding alone also misses the cosine limit. Replacement: rel L2 <= 1.5x the worst of 4 f16-floor variants (same factor as the text gate) + end-to-end mean KL <= 1e-3 on identical pixels.
 - 2026-12-19 Image position order: ij, from the config flag and three upstream implementations; our own test on 32 tables does not distinguish the orders.
 - 2026-12-19 G1 replacement criterion: PASS on all 3 prompts (worst ratio 0.65 of 1.5 allowed; 0.76-1.17 against s0 = plain rounding alone, since s1/s2 carry extra jitter). Edge check passes (no excess near multiples of 2048). Measured on an older attention kernel: CORE reconfirms on the final base. Open, low priority: p5000 row 2825 above all cast samples (2.2e-2 vs max 1.7e-2; the engine itself varies 2.4x there between chunk sizes).
-- 2026-12-19 Final engine base: wwulompr c8aceef5 (integrated as xwpkvrnq).
+- 2026-12-19 Final engine base: wwulompr 1759148c (integrated as xwpkvrnq).
 - 2026-12-19 Speculation default, criterion fixed before the sweep: at T=1.0 / top_p 0.95 / top_k 64, adaptive must beat plain on the mean of each of the 6 categories and never fall below 0.95x plain on any prompt. Otherwise opt-in. Evidence so far (2 prompts, final base): greedy 94 -> 241 tok/s, sampled 94 -> 212, text identical.
 - 2026-12-19 NVFP4 global KV: decoding at 16K-27K costs +0.0061 +- 0.0013 (code) / +0.0088 +- 0.0018 (prose) nats/token vs f16 KV, over the G2 limit of +0.005 (10 of 10 stretches worse); on the G2 sets it passes (1.12x, +0.0029). Ruling: `--max-seq-len auto` = largest context that fits with **f16**. NVFP4 is used only when (a) `--kv-dtype nvfp4`, or (b) an explicit --max-seq-len does not fit with f16 and --kv-dtype is auto; both log a quality note. Needles: 5/5 at 33K and 131K for both formats.
 - 2026-12-19 Vision last-block gate: limit stays 1.5x the worst of the 4 original floor variants. The 16-sample floors were added after failures and only for failing images, so they are explanation only. Recorded as FAILED: small fc2 max (4.88e-4 vs floor 1.36e-4), white layer.49 (3.63e-2 vs 1.50e-2), checker fc2 max (1.02e-3 vs 6.02e-4). Usability of images is decided by the end-to-end KL gate (<= 1e-3 from files).
 - 2026-12-19 Speculation sweep, 20/24 prompts (reasoning pending): all identical, lowest sampled adaptive ratio 1.389 (prose 3).
 - 2026-12-19 Speculation ON by default (criterion fixed before the sweep, passed): 24 prompts, 96/96 drafted runs identical; sampled adaptive category means code 3.07x, long code 2.93x, chat 2.00x, prose 1.63x, tools 5.79x (short formulaic outputs, flattering), reasoning 3.22x; lowest prompt 1.39x. Limits: harness not server, prompts < 4096 tokens, 4 prompts per category.
-- 2026-12-19 VISION frozen: tower qpquvuno 02e122c0, wiring twkxmnlu 38c472fb. Position order ij settled by element-wise match with the vendor's code (statistics lean the other way by ~2 SE on tall images; documented). JPEG end-to-end gate FAILED (6.0e-3 vs 1e-3; zune-jpeg vs libjpeg-turbo, max 4 levels; a bf16 tower has 6.6e-3 on the same image): accepted and documented, no C decoder. White layer-49 miss unexplained; given to REVIEW.
+- 2026-12-19 VISION frozen: tower qpquvuno f1867cb2, wiring twkxmnlu 6d9f8648. Position order ij settled by element-wise match with the vendor's code (statistics lean the other way by ~2 SE on tall images; documented). JPEG end-to-end gate FAILED (6.0e-3 vs 1e-3; zune-jpeg vs libjpeg-turbo, max 4 levels; a bf16 tower has 6.6e-3 on the same image): accepted and documented, no C decoder. White layer-49 miss unexplained; given to REVIEW.
 - 2026-12-19 **USER DECISION: NVFP4 global KV is the default.** It replaces three rulings above: `auto` = f16 while it fits, `--max-seq-len auto` = the largest f16 context, and W4A4 + NVFP4 KV only when both are asked for. `--kv-dtype auto` or no flag is now `nvfp4,own` (own prefill chunk exact) whatever the free memory; `--kv-dtype f16` is the opt-out; a format is never replaced by another (f16 that does not fit is refused, with a tip); plain nvfp4 stays behind `GROUT_GLIMMER_KV_PLAIN=1`. W4A4 stays opt-in and now meets NVFP4 KV by default, so the warning fires for it and names `--kv-dtype f16`.
   - **The cost was known when this was decided and is still a missed limit:** +0.006 to +0.009 nats/token on long decodes against f16, over the +0.005 fixed before the measurement. Missed, accepted by the user.
   - **Split gate (`nvfp4_splits`): top-1 limit 98% -> 97.9%, relaxed after the measurement** (plain nvfp4: 236 of 241 = 97.93%, which failed the original limit). `nvfp4,own`, the default, met the original limit (98.76%). The KL condition is unchanged.
@@ -56,6 +56,10 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
 - 2026-12-19 Other models (REGRESS): 57 of 57 requests identical for Inkling, Qwen4 and Nemotron, speed and memory unchanged.
   Accepted side effect: `tojson` (`src/server/template.rs`) prints floats below 1e-4 as Python's `json.dumps` does (`1e-05`,
   not `0.00001`), as in transformers; Inkling prompts containing such values change. Tested by `python_floats_and_clock`.
+
+- 2026-12-19 Image gate with the default KV (`multimodal_end_to_end`, limit unchanged: mean KL <= 1e-3): f16 passes all 12
+  cases (worst 3.8e-4); **`nvfp4,own` FAILS 9 of 12** (1.5e-3 to 2.7e-3; `square` passes at 8.0e-4). The oracle's own image
+  embeddings give the same KL, so it is the KV format on these prompts, not the vision path.
 
 ## Server (SRV): `src/server/glimmer_{chat,parse,worker,http}.rs`
 
@@ -108,7 +112,7 @@ Code: `config.rs`, `weights.rs`, `kernels.rs`, `engine.rs`; tests `tests/glimmer
   prefill speed of W4A16 at 2048-row chunks. Static is ~1% faster than dynamic, hence the default scale.
 - Debug: `GROUT_GLIMMER_CHECK_FINITE=1` (every layer's output), `GROUT_GLIMMER_PROFILE=1` (synchronized stage times), `GROUT_MEMLOG=1`.
 
-### G1 (Reference vs the f32 W4A16 oracle; prompts of 23 to 8999 tokens, chunk 2048, commit ad3423b9)
+### G1 (Reference vs the f32 W4A16 oracle; prompts of 23 to 8999 tokens, chunk 2048, commit 76ad72e5)
 - Logits pass: mean KL per prompt <= 3.4e-5 (limit 1e-3), max 7.0e-4, top-1 100%, prefill and 16 teacher-forced steps.
 - **The original per-layer limit (every row <= 2e-2) fails** at p2600 row 2045 (5.2e-2), p5000 4093 and 2825, p9000 8998. Cause:
   a few rows amplify f16 activation rounding by two orders of magnitude over layers 17-50. Evidence (`GLIMMER_DRIFT=1`,
@@ -227,21 +231,27 @@ the cache and the drafter together, and any error resets both.
   drafter is dropped last, so memory pressure costs the prefill chunk first.
 - Snapshots: at most 78 MiB each, `GROUT_GLIMMER_SNAPSHOT_MIB` (320) in the plan.
 
-### Resume (G3), `tests/glimmer_backend.rs`, real weights, f16 and NVFP4 KV, engine base c8aceef5
+### Resume (G3), `tests/glimmer_backend.rs`, real weights, f16 and NVFP4 KV, engine base 1759148c
 - Truncated, restored (twice, after > 4500 other tokens) and continued contexts at cuts 500, 2047-2049, 4095-4097, 6100: all 200
   rows per format bit-identical to a cold run with the same block partition.
 - Against one-shot prefill (other partition): f16 mean KL 2.5e-6, top-1 equal on 16 of 16. NVFP4: 8.8e-4, 3 of 16 top-1
   differ (gaps 0.23, 0.007, 0.007): decoded tokens read their own keys quantized, prefill chunks exactly. Not gated here.
 - Image rows: "images" made of text embeddings give the text's bits, with runs across chunk edges.
 
-### Speculation through the server (`scripts/glimmer_spec_abba.py`, ABBA, default sampling, one prompt per row, equal texts)
-| request | prompt | plain, tok/s | drafter, tok/s | ratio | first token, s, plain | drafter |
-|---|---|---|---|---|---|---|
-| chat | 169 | 94.7 | 175.0 | 1.85 | 0.15 | 0.14 |
-| code | 165 | 94.7 | 238.4 | 2.52 | 0.05 | 0.03 |
-| tool conversation (106 tokens) | 3274 | 94.8 | 450.4 | 4.75 | 0.98 | 1.01 |
-| source code, explain | 30144 | 90.6 | 208.7 | 2.30 | 8.07 | 8.17 |
-| source code, explain | 98000 | 86.4 | 215.0 | 2.49 | 21.67 | 21.77 |
+### Speculation and KV formats through the server (`scripts/glimmer_spec_abba.py`, ABBA, default sampling, one prompt per row)
+Commit b94977cd. Default KV (NVFP4), plain against drafter, equal texts; then f16 against NVFP4, plain decoding.
+
+| request | prompt | plain, tok/s | drafter, tok/s | ratio | f16, tok/s | first token, s: f16 | NVFP4 |
+|---|---|---|---|---|---|---|---|
+| chat | 169 | 94.6 | 181.4 | 1.92 | 94.6 | 0.16 | 0.15 |
+| code | 165 | 94.6 | 278.8 | 2.95 | 94.6 | 0.05 | 0.05 |
+| tool conversation (105 tokens) | 3274 | 94.8 | 477.2 | 5.04 | 94.6 | 0.99 | 0.99 |
+| source code, explain | 30190 | 91.0 | 179.1 | 1.97 | 90.6 | 8.20 | 8.71 |
+| source code, explain | 97959 | 89.5 | 194.9 | 2.18 | 86.4 | 21.96 | 27.59 |
+
+NVFP4 decodes long contexts a little faster and prefills them slower (every K / V tile is decoded once per query tile):
+300,224 tokens in 183.9 s (1633 tok/s) against 124.8 s (2407 tok/s) with f16; decode there 81 against 74 tok/s. Five
+facts hidden at 6K, 75K, 150K, 225K and 291K tokens were all found with both formats (`examples/glimmer_needle.rs`).
 
 ### Images
 100 images and 64 MiB of files per request. Every new one is decoded before the context changes, so a bad one is a 400 and the
@@ -258,7 +268,7 @@ it on four image prompts (greedy, sampled, next turn after a cut and after a res
 
 ## SPEC: sampler and speculative loop (`sample.rs`, `spec.rs`)
 
-Real weights, f16 KV, base c8aceef5 + drafter 0c3ac662 (tests in `tests/glimmer_spec_model.rs`, run with `GLIMMER_REQUIRE=1 GLIMMER_ARITH=fast`):
+Real weights, f16 KV, base 1759148c + drafter b4522f65 (tests in `tests/glimmer_spec_model.rs`, run with `GLIMMER_REQUIRE=1 GLIMMER_ARITH=fast`):
 - Blocks of 1..16 rows, every rejection position, starts 200 / 2040 / 4090: logits and KV equal serial decoding bit for bit (2448 rows, and 408 next steps).
 - Speculative text equals plain text, ten prompts x 256 tokens, greedy and T 1.0 / top-p 0.95 / top-k 64: 66 of 66 runs with model-free drafters, 40 of 40 with DFlash.
 - Distribution gate (two-sample, 3 prompts, 1000 draws per arm, replayed drafts rather than DFlash): accepts the real rule, rejects one that takes a draft unseen one time in four.
