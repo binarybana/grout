@@ -528,9 +528,9 @@ const AW: usize = 16;
 #[kernel]
 #[launch_bounds(512, 1)]
 pub unsafe fn dfl_attn_k(out: *mut u16, q: *const u8, ring: *const u8, step: *const i32, r_rows: u32, rows: u32) {
-    // Partials `[warp][16 rows][128]`, then `[warp][16 rows][m, l]`.
+    // Partials `[warp / 2][16 rows][128]`, then `[warp][16 rows][m, l]`.
     let red = unsafe { DynamicSharedArray::<u8, 16>::get_raw() }.cast::<f32>();
-    let ml = unsafe { red.add(AW * 16 * 128) };
+    let ml = unsafe { red.add(AW / 2 * 16 * 128) };
     let tid = thread::threadIdx_x() as usize;
     let (wi, lane) = (tid / 32, tid % 32);
     let (g, c) = (lane / 4, lane % 4);
@@ -695,7 +695,25 @@ pub unsafe fn dfl_attn_k(out: *mut u16, q: *const u8, ring: *const u8, step: *co
         for t in 0..16usize {
             #[unroll]
             for e in 0..2usize {
-                unsafe { *red.add((wi * 16 + row) * 128 + 16 * (2 * c + e) + t) = o[t][2 * h + e] * f };
+                o[t][2 * h + e] *= f;
+                if wi % 2 == 1 {
+                    unsafe { *red.add((wi / 2 * 16 + row) * 128 + 16 * (2 * c + e) + t) = o[t][2 * h + e] };
+                }
+            }
+        }
+    }
+    // All 16 partials at once would take 128 KiB, more than a CTA may have on this GPU (~99): even warps add theirs to
+    // the stored ones of their odd neighbours.
+    thread::sync_threads();
+    if wi % 2 == 0 {
+        #[unroll]
+        for h in 0..2usize {
+            #[unroll]
+            for t in 0..16usize {
+                #[unroll]
+                for e in 0..2usize {
+                    unsafe { *red.add((wi / 2 * 16 + g + 8 * h) * 128 + 16 * (2 * c + e) + t) += o[t][2 * h + e] };
+                }
             }
         }
     }
@@ -706,7 +724,7 @@ pub unsafe fn dfl_attn_k(out: *mut u16, q: *const u8, ring: *const u8, step: *co
         let idx = i * 512 + tid;
         let mut v = 0.0f32;
         let mut k = 0usize;
-        while k < AW {
+        while k < AW / 2 {
             v += unsafe { *red.add(k * 2048 + idx) };
             k += 1;
         }

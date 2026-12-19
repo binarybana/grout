@@ -2,7 +2,7 @@
 //!
 //! Needs the NVFP4 target (embedding and lm_head only), the assistant checkpoint, the cuda-oxide kernels, and the dumps
 //! `../hf_models/muse_glimmer_ref/dflash/{code1,long_code}.taps.safetensors` of `scripts/glimmer_dflash_accept.py`.
-//! Every test prints SKIP and passes when one is missing.
+//! Every test prints SKIP and passes when one is missing; with `GLIMMER_REQUIRE=1` it fails instead.
 //!
 //!     gpu-run -m "glimmer dflash" -M 8 -- cargo test --release --test glimmer_dflash -- --nocapture --test-threads 1
 //!     ... -- --ignored --nocapture bench      # draft time per round and bytes
@@ -36,7 +36,7 @@ impl Dump {
         match std::fs::File::open(&p) {
             Ok(f) => Some(Self { name, m: unsafe { Mmap::map(&f) }.ok()? }),
             Err(e) => {
-                eprintln!("SKIP: {}: {e}", p.display());
+                skip(format!("{}: {e}", p.display()));
                 None
             }
         }
@@ -103,14 +103,54 @@ fn down(s: &Arc<Stream>, t: &Tensor<f32>, n: usize) -> Result<Vec<f32>> {
     Ok(v)
 }
 
+/// The PTX module loads on the device and has every kernel the drafter launches.
+#[test]
+fn all_kernels_load() {
+    if !dflash::available() {
+        return skip("no cuda-oxide kernels".into());
+    }
+    let _s = Context::new(0).and_then(|c| c.new_stream()).expect("CUDA");
+    let names = [
+        "dfl_embed_k",
+        "dfl_taps_k",
+        "dfl_norm_k",
+        "dfl_prepare_k",
+        "dfl_finish_k",
+        "dfl_f16_proj_k",
+        "dfl_qkv_k",
+        "dfl_attn_k",
+        "dfl_topk1_k",
+        "dfl_topk2_k",
+        "dfl_select_k",
+        "dfl_bf16_to_f16_k",
+        "glm_w4_plain_w4_n1_b4",
+        "glm_w4_plain_w4_n2_b4",
+        "glm_w4_plain_w1_n1_b4",
+        "glm_w4_plain_w1_n2_b4",
+        "glm_w4_swiglu_w1_n1_b4",
+        "glm_w4_swiglu_w1_n2_b4",
+    ];
+    let bad: Vec<String> = names.iter().filter_map(|n| grout::glimmer::simt_gemv::function(n).err()).map(|e| format!("{e:#}")).collect();
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// Something a test needs is missing: fails under `GLIMMER_REQUIRE=1`.
+fn skip(why: String) {
+    assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: {why}");
+    eprintln!("SKIP: {why}");
+}
+
 fn rig(ring: usize) -> Option<(Arc<Stream>, Drafter)> {
-    let dir = weights::test_checkpoint()?;
+    let Some(dir) = weights::test_checkpoint() else {
+        skip("no target checkpoint".into());
+        return None;
+    };
     let Some(dd) = dflash::default_dir(&dir) else {
-        eprintln!("SKIP: no drafter checkpoint next to {}", dir.display());
+        skip(format!("no drafter checkpoint next to {}", dir.display()));
         return None;
     };
     if !dflash::available() {
-        eprintln!("SKIP: no cuda-oxide kernels");
+        skip("no cuda-oxide kernels".into());
         return None;
     }
     let s = Context::new(0).and_then(|c| c.new_stream()).expect("CUDA");
@@ -172,6 +212,11 @@ fn drafts_match_the_oracle() -> Result<()> {
                 if b == 16 {
                     let l: Vec<String> = err.iter().filter(|e| !e.0.starts_with("L0")).map(|e| format!("{} {:.1e}", e.0, e.1)).collect();
                     println!("{} n={n:5} visible {:4}: {}", dump.name, d.visible(), l.join(", "));
+                }
+                if top.1 > 2e-2 {
+                    for (name, e) in &err {
+                        println!("  {name:32} {e:.3e}");
+                    }
                 }
                 assert!(top.1 <= 2e-2, "{} b{b} n={n}: {} relative L2 {:.3e}", dump.name, top.0, top.1);
                 // The sequences, up to a documented near-tie.

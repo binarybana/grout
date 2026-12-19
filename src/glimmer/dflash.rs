@@ -37,7 +37,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::ExecutionContext;
 use cutile::cuda_async::launch::AsyncKernelLaunchBuilder;
-use cutile::cuda_core::{LaunchConfig, PinnedHostBuffer, Stream, memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async};
+use cutile::cuda_core::{memset_d8_async, Function, LaunchConfig, PinnedHostBuffer, Stream, sys, memcpy_dtod_async, memcpy_dtoh_async, memcpy_htod_async};
 use cutile::tensor::Tensor;
 use safetensors::Dtype;
 use std::collections::HashMap;
@@ -66,8 +66,8 @@ const TAP_GAIN: f32 = 1.0 / 16.0;
 /// drafter nothing either.
 pub const DEFAULT_RING: usize = 4096;
 const STEP_WORDS: usize = 8;
-/// Dynamic shared memory of `dfl_attn_k`: 16 warps x 16 rows x (128 partial sums + maximum + sum), f32.
-const ATTN_SMEM: u32 = 16 * 16 * (128 + 2) * 4;
+/// Dynamic shared memory of `dfl_attn_k`: 16 rows x (8 warp pairs x 128 partial sums + 16 warps x (maximum, sum)), f32.
+const ATTN_SMEM: u32 = 16 * (8 * 128 + 16 * 2) * 4;
 
 /// Whether the drafter can run: its kernels are cuda-oxide only. Looks at the PTX text, so it needs no CUDA context and
 /// hides no error; a module that does not load fails [`Drafter::load`].
@@ -334,7 +334,8 @@ impl Weights {
                 let k = f16_tensor(stream, &ck, &mut jobs, &format!("layers.{l}.{c}.kernel_projection.weight"), [CONV_OUT, HIDDEN])?;
                 let name = format!("layers.{l}.{c}.base_kernel");
                 ck.expect(&name, Dtype::BF16, &[2, 2, HIDDEN])?;
-                let base = ck.bf16_vec(&name, 4 * HIDDEN)?;
+                let raw = ck.bytes(&name)?.chunks_exact(2);
+                let base: Vec<f32> = raw.map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect();
                 Ok((k, Arc::new(upload_f32(stream, &base, &[4, HIDDEN])?)))
             };
             let ((ka, ba), (km, bm)) = (conv("attention_conv")?, conv("mlp_conv")?);
@@ -410,6 +411,11 @@ impl Buffers {
             out: alloc(s, &[2 * b])?,
             bytes: 0,
         };
+        // Tiles at the ends of the context read rows nothing has written: weight 0, but an Inf or NaN there would still
+        // make the sum NaN.
+        let bytes = DRAFT_LAYERS * 2 * KVH * r * HEAD_DIM * 2;
+        // SAFETY: the ring holds `bytes` bytes.
+        unsafe { memset_d8_async(dptr(&out.ring), 0, bytes, s) }.map_err(|e| anyhow!("clearing the ring: {e:?}"))?;
         let n = |t: &[i32], e: usize| t.iter().map(|&d| d as usize).product::<usize>() * e;
         out.bytes = [&out.taps, &out.ctx, &out.u, &out.a, &out.q, &out.attn, &out.swiglu, &out.ring].iter().map(|t| n(t.shape(), 2)).sum::<usize>()
             + [&out.cy, &out.ckv, &out.x, &out.h, &out.delta, &out.qkv, &out.y, &out.logits, &out.unary, &out.g, &out.rope[0], &out.rope[1]]
@@ -421,6 +427,15 @@ impl Buffers {
             + 4 * (2 * b + STEP_WORDS);
         Ok(out)
     }
+}
+
+/// Lets `f` use `bytes` of dynamic shared memory (the default limit is 48 KiB).
+fn allow_smem(f: &Function, bytes: u32) -> Result<()> {
+    let a = sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+    // SAFETY: a live function handle.
+    let r = unsafe { sys::cuFuncSetAttribute(f.cu_function(), a, bytes as i32) };
+    ensure!(r == 0, "dynamic shared memory limit of {bytes} bytes: CUDA error {r}");
+    Ok(())
 }
 
 /// Output of [`Rec::w4`]: f32 rows at a device address, or the SwiGLU product of a fused gate|up weight.
@@ -537,6 +552,7 @@ impl Rec<'_> {
                     let f = simt::function("dfl_attn_k")?;
                     let ring = dptr(&b.ring) + (i * 2 * KVH * self.r * HEAD_DIM * 2) as u64;
                     let grid = ((4 * rows).div_ceil(16) as u32, KVH as u32, 1);
+                    allow_smem(&f, ATTN_SMEM)?;
                     let mut k = AsyncKernelLaunchBuilder::new(f);
                     k.push_args((dptr(&b.attn), dptr(&b.q), ring, dptr(&b.step), self.r as u32, rows as u32));
                     k.set_launch_config(LaunchConfig { grid_dim: grid, block_dim: (512, 1, 1), shared_mem_bytes: ATTN_SMEM });
