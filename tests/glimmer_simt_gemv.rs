@@ -3,11 +3,10 @@
 //! identity of every activation row across block sizes 1..16, positions in
 //! the block, and eager / graph execution. SIMT tests skip (with a message)
 //! without the cuda-oxide PTX; the real-weight test skips without the
-//! checkpoint (`GLIMMER_NVFP4_DIR`, default `../hf_models/muse_glimmer_1_5_nvfp4`);
+//! checkpoint (`GROUT_GLIMMER_DIR`, default `../hf_models/muse_glimmer_1_5_nvfp4`);
 //! `GLIMMER_REQUIRE=1` makes a skip a failure. The PDL cases launch with PDL
 //! only under `GROUT_GLIMMER_SIMT_PDL=1`: run the file both ways.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -30,16 +29,12 @@ const SHAPES: [(&str, usize, usize); 5] =
 const MULT: f32 = 0.196_116_14;
 const CAP: f32 = 20.0;
 
+use grout::glimmer::weights::skip;
+
 type T<E> = Arc<Tensor<E>>;
 
 fn e<E: std::fmt::Debug>(e: E) -> anyhow::Error {
     anyhow!("{e:?}")
-}
-
-/// Reports a skipped test; a failure with `GLIMMER_REQUIRE=1`.
-fn skip(why: &str) {
-    assert!(std::env::var("GLIMMER_REQUIRE").map_or(true, |v| v != "1"), "GLIMMER_REQUIRE=1, but {why}");
-    eprintln!("skipping: {why}");
 }
 
 fn gpu() -> Option<Arc<Stream>> {
@@ -526,11 +521,7 @@ fn load_real(s: &Arc<Stream>, dir: &std::path::Path, names: &[String], k: usize)
 #[test]
 fn real_weights_match_host_and_staged_cublas() -> Result<()> {
     let Some(s) = simt_gpu() else { return Ok(()) };
-    let dir = PathBuf::from(std::env::var("GLIMMER_NVFP4_DIR").unwrap_or("../hf_models/muse_glimmer_1_5_nvfp4".into()));
-    if !dir.join("model.safetensors.index.json").is_file() {
-        skip(&format!("no checkpoint at {}", dir.display()));
-        return Ok(());
-    }
+    let Some(dir) = grout::glimmer::weights::test_checkpoint() else { return Ok(()) };
     for layer in [0usize, 30, 51] {
         let p = |n: &str| format!("model.language_model.layers.{layer}.{n}");
         let mut mods = vec![

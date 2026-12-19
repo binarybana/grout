@@ -133,6 +133,8 @@ of W4A16's and the loss by 0.0079 / 0.0051 nats/token; the limits for a default 
 /// `--kv-dtype auto`: f16 if the requested context fits, else NVFP4 global layers with the block's own rows exact.
 pub const KV_AUTO: &str = "auto";
 const KV_COMPACT: &str = "nvfp4,own";
+/// Printed when the global KV is NVFP4, by choice or because f16 does not fit.
+pub const NVFP4_NOTE: &str = "NVFP4 global KV costs some quality on long decodes: +0.006 to +0.009 nats/token against f16 KV (measured at 16K-27K tokens)";
 
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
@@ -329,6 +331,14 @@ impl Engine {
             weights.layers.first().is_some_and(|l| l.index == 0),
             "the engine needs layers 0..n (a subset must start at layer 0)"
         );
+        if opts.policy.step == StepPath::Simt {
+            for l in &weights.layers {
+                for (name, x) in [("q|k|v|gate", &l.qkvg), ("gate|up", &l.gate_up)] {
+                    let runs = x.scale_runs().len();
+                    ensure!(runs == 1, "layer {}: the parts of {name} have {runs} different weight_scale_2; the fast step kernels need one (--arith reference runs them)", l.index);
+                }
+            }
+        }
         let chunk = opts.chunk.min(opts.max_seq);
         let mut kc = KvConfig::glimmer(opts.max_seq, chunk);
         if let Some(f) = &opts.kv {
@@ -896,8 +906,14 @@ fn kv_bytes(opts: &EngineOptions, max_seq: usize, format: &str, layers: usize) -
 /// `opts.reserve` and a margin (`GROUT_GLIMMER_RESERVE_MB`, default 1024: cuBLAS workspaces, JIT modules, the desktop).
 /// Under memory pressure the chunk shrinks first, then the global KV goes from f16 to NVFP4 (own block exact), which then
 /// gets the largest chunk that fits. An automatic context is the largest multiple of 1024 that fits with 2048-row
-/// chunks and, unless the format is given, NVFP4 KV.
+/// chunks and, unless the format is given, f16 KV: NVFP4 is only for a context asked for by number, see [`NVFP4_NOTE`].
 fn resolve_memory(opts: &EngineOptions, layers: usize) -> Result<EngineOptions> {
+    let margin = super::memplan::env_mib("GROUT_GLIMMER_RESERVE_MB")?.unwrap_or(1024) as f64;
+    resolve_in(opts, layers, margin, &|| memlog::free_mib().context("device memory query failed"))
+}
+
+/// [`resolve_memory`] with `margin` MiB kept free of what `free` reports (asked only when something is automatic).
+fn resolve_in(opts: &EngineOptions, layers: usize, margin: f64, free: &dyn Fn() -> Result<f64>) -> Result<EngineOptions> {
     let mut o = opts.clone();
     let auto_ctx = o.max_seq == crate::qwen4::engine::MAX_SEQ_AUTO;
     let auto_kv = o.kv.as_deref().is_none_or(|k| k.trim().eq_ignore_ascii_case(KV_AUTO));
@@ -907,8 +923,7 @@ fn resolve_memory(opts: &EngineOptions, layers: usize) -> Result<EngineOptions> 
     }
     let mib = (1 << 20) as f64;
     let w4a4 = o.policy.mlp_prefill != MlpPrefill::W4A16;
-    let margin = std::env::var("GROUT_GLIMMER_RESERVE_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1024.0);
-    let room = memlog::free_mib().context("device memory query failed")? - margin - o.reserve as f64 / mib;
+    let room = free()? - margin - o.reserve as f64 / mib;
     // KV + activations, MiB.
     let need = |n: usize, f: &str, chunk: usize| -> Result<f64> {
         let o = EngineOptions { chunk: chunk.min(n), ..opts.clone() };
@@ -918,7 +933,8 @@ fn resolve_memory(opts: &EngineOptions, layers: usize) -> Result<EngineOptions> 
         (Some(f), false) => vec![f.clone()],
         // W4A4 prefill on top of quantized KV is worse still (KL 1.31-1.34x): only when both are asked for.
         _ if w4a4 => vec!["f16".into()],
-        _ if auto_ctx => vec![KV_COMPACT.into()],
+        // "As long as fits" must not cost quality nobody asked to give up.
+        _ if auto_ctx => vec!["f16".into()],
         _ => vec!["f16".into(), KV_COMPACT.into()],
     };
     if auto_ctx {
@@ -984,7 +1000,7 @@ pub fn sample(logits: &[f32], p: &SamplingParams, seed: u64, position: usize) ->
     if p.temperature <= 0.0 {
         return argmax(logits) as u32;
     }
-    let mut c: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &x)| (i as u32, x / p.temperature)).collect();
+    let mut c: Vec<(u32, f32)> = logits.iter().enumerate().map(|(i, &x)| (i as u32, x)).collect();
     let by = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
     if p.top_k > 0 && p.top_k < c.len() {
         c.select_nth_unstable_by(p.top_k - 1, by);
@@ -992,7 +1008,8 @@ pub fn sample(logits: &[f32], p: &SamplingParams, seed: u64, position: usize) ->
     }
     c.sort_unstable_by(by);
     let top = c[0].1;
-    let mut w: Vec<f64> = c.iter().map(|x| ((x.1 - top) as f64).exp()).collect();
+    // The difference first: it is 0 for the top token at any temperature, where `x / T` alone can overflow.
+    let mut w: Vec<f64> = c.iter().map(|x| ((x.1 - top) as f64 / p.temperature as f64).exp()).collect();
     let total: f64 = w.iter().sum();
     if p.top_p < 1.0 {
         // Keep the smallest prefix whose mass reaches top_p.
@@ -1062,6 +1079,33 @@ impl GlimmerModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An automatic context keeps f16 KV; only a context asked for by number may fall back to NVFP4.
+    #[test]
+    fn automatic_memory_choices() {
+        let auto = EngineOptions { max_seq: crate::qwen4::engine::MAX_SEQ_AUTO, ..Default::default() };
+        let get = |o: &EngineOptions, free: f64| resolve_in(o, LAYERS, 1024.0, &|| Ok(free));
+        let a = get(&auto, 6000.0).unwrap();
+        assert_eq!((a.kv.as_deref(), a.chunk), (Some("f16"), 2048));
+        assert!(a.max_seq > 100_000 && a.max_seq < 400_000, "{}", a.max_seq);
+        let n = get(&EngineOptions { kv: Some(KV_COMPACT.into()), ..auto.clone() }, 6000.0).unwrap();
+        assert!(n.kv.as_deref() == Some(KV_COMPACT) && n.max_seq > 3 * a.max_seq);
+        // The same room, a longer context by number.
+        let x = EngineOptions { max_seq: 2 * a.max_seq, ..auto };
+        assert_eq!(get(&x, 6000.0).unwrap().kv.as_deref(), Some(KV_COMPACT));
+        assert_eq!(get(&x, 20000.0).unwrap().kv.as_deref(), Some("f16"));
+        assert!(get(&EngineOptions { kv: Some("f16".into()), ..x }, 6000.0).is_err());
+    }
+
+    /// Any positive temperature is accepted by the server; tiny ones approach greedy.
+    #[test]
+    fn tiny_temperature_is_greedy() {
+        let logits = [1.0f32, 19.0, 2.0, 2.9, -5.0];
+        for t in [1e-3f32, 1e-30, 1e-37, 1e-38, 1e-40] {
+            let p = SamplingParams { temperature: t, top_k: 0, top_p: 0.95, min_p: 0.0, seed: None };
+            assert_eq!(sample(&logits, &p, 7, 3), 1, "T = {t:e}");
+        }
+    }
 
     #[test]
     fn host_sampler_truncates_and_is_seeded() {

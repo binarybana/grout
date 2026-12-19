@@ -24,20 +24,11 @@ use safetensors::SafeTensors;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-fn skip(what: &str) {
-    assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: {what}");
-    eprintln!("SKIP: {what}");
-}
-
 /// Checkpoint and prompt, or a skip.
 fn inputs() -> Result<Option<(PathBuf, Vec<u32>)>> {
-    let Some(dir) = weights::test_checkpoint() else {
-        skip("no checkpoint");
-        return Ok(None);
-    };
-    let r = std::env::var("GROUT_GLIMMER_REF").unwrap_or_else(|_| "../hf_models/muse_glimmer_ref".into());
-    let Ok(f) = std::fs::File::open(PathBuf::from(r).join("text/p9000.safetensors")) else {
-        skip("no reference prompt p9000");
+    let Some(dir) = weights::test_checkpoint().filter(|_| weights::fast_path()) else { return Ok(None) };
+    let Ok(f) = std::fs::File::open(weights::test_reference_dir().join("text/p9000.safetensors")) else {
+        weights::skip("no reference prompt p9000");
         return Ok(None);
     };
     let map = unsafe { memmap2::Mmap::map(&f) }?;

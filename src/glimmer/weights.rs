@@ -340,10 +340,32 @@ pub fn skip(why: &str) {
     eprintln!("SKIP: {why}");
 }
 
+/// The fast step path needs the cuda-oxide kernels; without them the engine quietly runs the reference kernels, and a
+/// test of the fast path would test nothing.
+pub fn fast_path() -> bool {
+    let on = crate::inkling::simt::ptx().is_some() && super::simt_gemv::simt_on();
+    if !on {
+        skip("the fast path is not active (no cuda-oxide PTX, or GROUT_GLIMMER_SIMT=0)");
+    }
+    on
+}
+
 /// Checkpoint directory for tests and examples: `$GROUT_GLIMMER_DIR` or `../hf_models/muse_glimmer_1_5_nvfp4`.
+pub fn test_dir() -> PathBuf {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hf_models/muse_glimmer_1_5_nvfp4");
+    std::env::var_os("GROUT_GLIMMER_DIR").map_or(d, PathBuf::from)
+}
+
+/// The reference dumps: `$GROUT_GLIMMER_REF` or `../hf_models/muse_glimmer_ref`.
+pub fn test_reference_dir() -> PathBuf {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hf_models/muse_glimmer_ref");
+    std::env::var_os("GROUT_GLIMMER_REF").map_or(d, PathBuf::from)
+}
+
+/// [`test_dir`].
 /// `None` (with a message) unless every shard is there and parses (a truncated shard does not).
 pub fn test_checkpoint() -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var("GROUT_GLIMMER_DIR").unwrap_or_else(|_| "../hf_models/muse_glimmer_1_5_nvfp4".into()));
+    let dir = test_dir();
     if let Err(e) = Checkpoint::open(&dir) {
         skip(&format!("no usable Muse Glimmer checkpoint at {}: {e:#}", dir.display()));
         return None;

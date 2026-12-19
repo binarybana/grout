@@ -190,7 +190,9 @@ images}`, already part of the plan.
 ### Latency
 - A remainder of up to 48 tokens runs as step blocks instead of a prefill block (which dequantizes all weights first): time
   to first token of a 7-token remainder 108 -> 47 ms.
-- `--max-seq-len auto`: 1048576 tokens with NVFP4 KV, chunk 8192: buffers planned 6710 MiB, used 6780 with the runtime, 7787 MiB
+- `--max-seq-len auto` is the longest context with f16 KV (NVFP4 costs +0.006-0.009 nats/token on long decodes, so it needs
+  `--kv-dtype nvfp4` or a context asked for by number that f16 cannot hold).
+- `--max-seq-len auto --kv-dtype nvfp4`: 1048576 tokens, chunk 8192: buffers planned 6710 MiB, used 6780 with the runtime, 7787 MiB
   free after warmup. A 9060-token prompt: 3754 tok/s. `--max-seq-len 1048576 --kv-dtype f16` is refused before the weights
   are read (544 MiB short; suggests 1005568 or auto). Contexts near 1M were planned and allocated, not filled.
 - Ready 5.2 s after process start (8.4 s the first time in a source tree: 13 kernels are compiled and recorded).

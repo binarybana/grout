@@ -7,14 +7,16 @@
 //!
 //! What gives way, in this order ([`plan`]): the prefill chunk (speed only: at most ~14%), then the global KV goes from
 //! f16 to NVFP4 (`nvfp4,own`), with the largest chunk again, then an optional drafter. Never the requested context, and
-//! never anything the user asked for by name. An automatic context is the largest that fits with [`AUTO_CHUNK`] rows.
+//! never anything the user asked for by name. An automatic context is the largest that fits with [`AUTO_CHUNK`] rows and
+//! f16 KV: NVFP4 costs quality on long decodes ([`super::engine::NVFP4_NOTE`]), so only a context asked for by number,
+//! or `--kv-dtype nvfp4`, gets it.
 
 use super::attn::AttnScratch;
 use super::config::*;
-use super::engine::{CHUNKS, activation_bytes, user_kv_format};
+use super::engine::{CHUNKS, LOGIT_ROWS, activation_bytes, user_kv_format};
 use super::kv::{KvConfig, LayerKind};
 use crate::qwen4::nbytes;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 
 const MIB: f64 = (1 << 20) as f64;
 /// Largest chunk an automatic context leaves room for.
@@ -161,11 +163,16 @@ pub fn plan(n: &Needs) -> Result<Plan> {
         ensure!(m >= 1 && m <= MAX_POSITIONS, "a context of {m} tokens (the model has {MAX_POSITIONS} positions)");
     }
     ensure!(n.chunk != Some(0), "a prefill chunk of 0 tokens");
-    let chunks: Vec<usize> = n.chunk.map_or(CHUNKS.to_vec(), |c| vec![c]);
+    let mut changes = Vec::new();
+    // Step blocks share the buffers.
+    if n.chunk.is_some_and(|c| c < LOGIT_ROWS) {
+        changes.push(format!("chunk raised to the minimum, {LOGIT_ROWS}"));
+    }
+    let chunks: Vec<usize> = n.chunk.map_or(CHUNKS.to_vec(), |c| vec![c.max(LOGIT_ROWS)]);
     let formats: Vec<String> = match (&n.kv, n.w4a4, n.max_seq) {
         (Some(f), ..) => vec![f.clone()],
         (None, true, _) => vec!["f16".into()],
-        (None, _, None) => vec![COMPACT.into()],
+        (None, _, None) => vec!["f16".into()],
         (None, _, Some(_)) => vec!["f16".into(), COMPACT.into()],
     };
     let drafters: &[bool] = match n.drafter {
@@ -173,11 +180,10 @@ pub fn plan(n: &Needs) -> Result<Plan> {
         Some(d) if d.required => &[true],
         Some(_) => &[true, false],
     };
-    let least_chunk = n.chunk.unwrap_or(CHUNKS[CHUNKS.len() - 1]);
-    let mut changes = Vec::new();
+    let least_chunk = chunks[chunks.len() - 1];
     for &d in drafters {
         if !d && n.drafter.is_some() {
-            changes = vec!["drafter off: it does not fit next to the context".to_string()];
+            changes.push("drafter off: it does not fit next to the context".to_string());
         }
         let max_seq = match n.max_seq {
             Some(m) => m,
@@ -218,8 +224,8 @@ fn refusal(n: &Needs, chunk: usize, kv: &str, drafter: bool) -> Result<anyhow::E
     if n.max_seq.is_some() && best > 0 {
         tips.push(format!("--max-seq-len {best}"));
     }
-    if n.kv.as_deref().is_some_and(|k| !k.starts_with("nvfp4")) {
-        tips.push("--kv-dtype auto".into());
+    if !kv.starts_with("nvfp4") && !n.w4a4 {
+        tips.push("--kv-dtype nvfp4".into());
     }
     if n.chunk.is_some_and(|c| c > CHUNKS[CHUNKS.len() - 1]) {
         tips.push("a smaller --prefill-chunk".into());
@@ -241,6 +247,23 @@ fn refusal(n: &Needs, chunk: usize, kv: &str, drafter: bool) -> Result<anyhow::E
         sum_text(&it, n.free),
         tips.join(", or ")
     ))
+}
+
+/// A size in MiB from the environment; `None` when it is not set.
+pub fn env_mib(name: &str) -> Result<Option<usize>> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        v => {
+            let v = v.with_context(|| name.to_string())?;
+            parse_mib(&v).with_context(|| format!("{name}={v:?}: expected whole MiB")).map(Some)
+        }
+    }
+}
+
+fn parse_mib(v: &str) -> Result<usize> {
+    let n: usize = v.trim().parse()?;
+    ensure!(n <= 1 << 20, "too large");
+    Ok(n)
 }
 
 /// Parses `--kv-dtype` (`auto` and nothing are the same; `nvfp4` is `nvfp4,own`, see [`user_kv_format`]).
@@ -347,17 +370,19 @@ mod tests {
     fn automatic_context() {
         let n = Needs { max_seq: None, ..needs(5000) };
         let p = plan(&n).unwrap();
-        assert_eq!((p.kv.as_str(), p.chunk, p.max_seq % 1024), (COMPACT, AUTO_CHUNK, 0));
-        assert!(p.total() <= p.free && cost(&n, p.max_seq + 1024, AUTO_CHUNK, COMPACT, false) > n.free);
-        // f16 by name: a shorter context.
-        let f = plan(&Needs { kv: Some("f16".into()), ..n.clone() }).unwrap();
-        assert!(f.max_seq < p.max_seq / 3 && f.kv == "f16");
+        assert_eq!((p.kv.as_str(), p.chunk, p.max_seq % 1024), ("f16", AUTO_CHUNK, 0));
+        assert!(p.total() <= p.free && cost(&n, p.max_seq + 1024, AUTO_CHUNK, "f16", false) > n.free);
+        // NVFP4 by name: a longer context. By number, the longer context gets it without being asked.
+        let f = plan(&Needs { kv: Some(COMPACT.into()), ..n.clone() }).unwrap();
+        assert!(f.max_seq > 3 * p.max_seq && f.kv == COMPACT);
+        let x = plan(&Needs { max_seq: Some(2 * p.max_seq), ..n.clone() }).unwrap();
+        assert!(x.kv == COMPACT && x.changes[0].contains("NVFP4"));
         // The model's limit: what is left goes to the chunk.
         let big = plan(&Needs { free: 25000 * M, ..n.clone() }).unwrap();
         assert_eq!((big.max_seq, big.chunk), (MAX_POSITIONS, 8192));
         // A drafter that would leave next to no context goes.
         let d = Some(DrafterBytes { fixed: 2000 * M, taps: 5, required: false });
-        let tight = cost(&Needs { drafter: d, ..n.clone() }, AUTO_MIN - 1024, AUTO_CHUNK, COMPACT, true);
+        let tight = cost(&Needs { drafter: d, ..n.clone() }, AUTO_MIN - 1024, AUTO_CHUNK, "f16", true);
         let t = plan(&Needs { free: tight, drafter: d, ..n }).unwrap();
         assert!(!t.drafter && t.max_seq > AUTO_MIN && t.changes[0].contains("drafter off"));
     }
@@ -366,6 +391,12 @@ mod tests {
     fn short_contexts_and_flags() {
         let p = plan(&Needs { max_seq: Some(100), ..needs(20000) }).unwrap();
         assert_eq!((p.max_seq, p.chunk), (100, 100));
+        for c in [1, 15, 16] {
+            let p = plan(&Needs { chunk: Some(c), ..needs(20000) }).unwrap();
+            assert_eq!((p.chunk, p.changes.len()), (16, (c < 16) as usize));
+        }
+        assert!(parse_mib("12G").is_err() && parse_mib("-1").is_err() && parse_mib("99999999999").is_err());
+        assert_eq!(parse_mib(" 700 ").unwrap(), 700);
         assert_eq!(kv_choice(Some(" Auto ")).unwrap(), None);
         assert_eq!(kv_choice(Some("F16")).unwrap().as_deref(), Some("f16"));
         assert!(kv_choice(Some("int8")).is_err());

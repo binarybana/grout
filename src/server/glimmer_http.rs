@@ -30,7 +30,15 @@
 //! Reply: reasoning in `reasoning_content`, text addressed to the user in
 //! `content` (commentary before tool calls included), calls in `tool_calls`.
 //! A call whose `arguments` are not valid JSON was cut off or malformed (see
-//! `glimmer_parse`); `finish_reason` is `length` if `max_tokens` did it.
+//! `glimmer_parse`); `finish_reason` is `length` if `max_tokens` or the end
+//! of the context did it.
+//!
+//! **Reasoning is long at the default effort.** At `xhigh` even a simple
+//! question can take 1500+ reasoning tokens, and `max_tokens` counts them: a
+//! reply that ends inside its reasoning has no `content`, `finish_reason`
+//! `length` and the reasoning so far. Ask for less with `reasoning_effort`
+//! (`low`, `medium`) in the request, or for every request with the server's
+//! `--reasoning-effort`.
 //! `usage` counts reasoning tokens and prompt tokens served from the cache.
 
 use crate::inkling::engine::SamplingParams;
@@ -322,7 +330,9 @@ fn prepare(st: &GlimmerState, req: &GlimmerRequest) -> Result<Prepared, Response
     let choice = tool_choice(req.tool_choice.as_ref(), tools).map_err(bad)?;
     let tools = if choice == ToolChoice::None { &[] } else { tools };
 
-    let messages = normalize_messages(&req.messages, st.image_probe.is_some()).map_err(|e| bad(e.0))?;
+    let mut messages = normalize_messages(&req.messages, st.image_probe.is_some()).map_err(|e| bad(e.0))?;
+    // Reordered tool results take their images along.
+    let image_order = glimmer_chat::take_image_order(&mut messages);
     let kwargs = template_kwargs(&req.chat_template_kwargs.clone().unwrap_or_default()).map_err(|e| bad(e.0))?;
     let effort = req.effort().map_err(bad)?.or_else(|| st.default_effort.clone());
     let opts =
@@ -333,6 +343,8 @@ fn prepare(st: &GlimmerState, req: &GlimmerRequest) -> Result<Prepared, Response
     let mut images = Vec::new();
     if let Some(probe) = &st.image_probe {
         let files = crate::server::image::collect_images(&req.messages).map_err(|e| bad(e.0))?;
+        let mut files: Vec<Option<Vec<u8>>> = files.into_iter().map(Some).collect();
+        let files: Vec<Vec<u8>> = image_order.iter().filter_map(|&i| files.get_mut(i)?.take()).collect();
         let tokens: Vec<usize> =
             files.iter().map(|b| probe(b)).collect::<Result<_>>().map_err(|e| bad(format!("image could not be read: {e:#}")))?;
         let (expanded, starts) = st.chat.expand_images(&ids, &tokens).map_err(|e| bad(e.0))?;
@@ -422,6 +434,7 @@ async fn chat_completions(State(st): State<Arc<GlimmerState>>, body: axum::body:
         st: st.clone(),
         events: ev_rx,
         bad_input: Arc::default(),
+        enough: Arc::default(),
         parser,
         stop: StopMatcher::new(p.stops),
         forced: p.forced.clone(),
@@ -443,6 +456,7 @@ async fn chat_completions(State(st): State<Arc<GlimmerState>>, body: axum::body:
         sampling: p.sampling,
         schemas: p.schemas,
         bad_input: g.bad_input.clone(),
+        enough: g.enough.clone(),
         events: ev_tx,
         queued: Instant::now(),
     };
@@ -486,6 +500,8 @@ struct Generation {
     events: mpsc::UnboundedReceiver<Event>,
     /// Whose fault an `Event::Error` is (see `GlimmerJob`).
     bad_input: Arc<AtomicBool>,
+    /// Tells the worker to stop generating.
+    enough: Arc<AtomicBool>,
     parser: GlimmerParser,
     stop: StopMatcher,
     forced: Vec<u32>,
@@ -560,9 +576,12 @@ impl Generation {
                 self.held(&mut tail);
             }
         }
+        // The end of the context. The worker's prompt can be longer than ours (the last reply as it was generated), so
+        // its count decides.
+        let full = stats.is_some_and(|s| s.prompt_tokens + s.completion_tokens >= self.st.max_seq);
         let finish_reason = if stop_string {
             "stop"
-        } else if !self.ended && self.n_tokens >= self.max_new_tokens {
+        } else if !self.ended && (self.n_tokens >= self.max_new_tokens || full) {
             "length" // Before tool_calls: the last one may be cut off.
         } else if self.parser.tool_calls() > 0 {
             "tool_calls"
@@ -600,9 +619,9 @@ impl Generation {
                 self.parse_secs += t0.elapsed().as_secs_f64();
                 self.ended |= self.parser.done();
                 if hit || (self.parser.done() && !self.st.special.is_stop(t)) {
-                    // Closing the channel stops the engine at its next token.
-                    // Wait for its statistics (the cached tokens).
-                    self.events.close();
+                    // Stops the engine at its next token; its statistics
+                    // (the cached tokens) come after that.
+                    self.enough.store(true, Ordering::Release);
                     let mut stats = None;
                     while let Some(e) = self.events.recv().await {
                         if let Event::Done(s) = e {
@@ -766,7 +785,7 @@ where
     let path = cfg.model_dir.join("tokenizer.json");
     let tokenizer = Arc::new(crate::tok::load(&path).map_err(|e| anyhow!("failed to load {}: {e}", path.display()))?);
     let special = GlimmerSpecial::from_tokenizer(&tokenizer)?;
-    let opts = WorkerOptions { prefix_cache: cfg.prefix_cache, snapshot_budget: glimmer_worker::snapshot_budget_from_env() };
+    let opts = WorkerOptions { prefix_cache: cfg.prefix_cache, snapshot_budget: glimmer_worker::snapshot_budget_from_env()? };
     let tok = tokenizer.clone();
     let pending = glimmer_worker::spawn(move || load(tok), tokenizer.clone(), special.clone(), opts)?;
     let chat = GlimmerChat::new(&cfg.model_dir, tokenizer.clone())?;
@@ -1253,5 +1272,88 @@ mod tests {
         assert_eq!(map_effort(&JsonValue::Null), Ok(None));
         // Null fields are unset ones.
         req(json!({"messages": [], "stream": null, "stop": null, "tools": null, "stream_options": null, "max_tokens": null}));
+    }
+
+    // ---- review repros (each asserts the CORRECT behaviour, so a failure confirms the finding) ----
+
+    /// A reply the server ends itself (stop string, `parallel_tool_calls: false`) must still report cached tokens.
+    #[test]
+    fn review_cached_tokens_of_replies_ended_by_the_server() {
+        let Some(s) = Server::start(false) else { return };
+        s.script.lock().unwrap().delay = Duration::from_millis(5);
+        let body = |extra: JsonValue| {
+            let mut b = json!({"messages": msgs("a longer question, so that there is something to cache"), "tools": [bash()]});
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let cached = |r: &JsonValue| r["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+        s.replies(&[CALL]);
+        s.post(body(json!({})));
+        let plain = cached(&s.post(body(json!({}))).2);
+        let one = cached(&s.post(body(json!({"parallel_tool_calls": false}))).2);
+        s.replies(&[" to=user<|message|>one two STOP three four five six<|eot|>"]);
+        let stop = cached(&s.post(body(json!({"stop": "STOP"}))).2);
+        eprintln!("cached tokens of the same prompt: plain {plain}, one call {one}, stop string {stop}");
+        assert!(plain > 0 && one > 0 && stop > 0, "plain {plain}, one call {one}, stop string {stop}");
+    }
+
+    /// Tool results are put in call order after which each picture must still be in its own result.
+    #[test]
+    fn review_images_follow_reordered_tool_results() {
+        use base64::Engine;
+        let Some(s) = Server::start(true) else { return };
+        s.replies(&[ANSWER]);
+        let url = |b: &[u8]| format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(b));
+        let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "bash", "arguments": "{}"}});
+        let result = |id: &str, b: &[u8]| json!({"role": "tool", "tool_call_id": id, "content": [
+            {"type": "text", "text": format!("picture of {id}: ")}, {"type": "image_url", "image_url": {"url": url(b)}}]});
+        let (st, _, r) = s.post(json!({"tools": [bash()], "messages": [
+            {"role": "user", "content": "two pictures"},
+            {"role": "assistant", "tool_calls": [call("c0"), call("c1")]},
+            result("c1", b"BBB"), result("c0", b"AAAAA")]}));
+        assert_eq!(st, 200, "{r}");
+        let p = s.prompt();
+        let patches = |id: &str| p.split(&format!("picture of {id}: ")).nth(1).unwrap().split("<|image_end|>").next().unwrap().matches("<|patch|>").count();
+        eprintln!("c0 (5-token picture) got {}, c1 (3-token picture) got {}", patches("c0"), patches("c1"));
+        assert_eq!((patches("c0"), patches("c1")), (5, 3));
+    }
+
+    /// A prompt that fits must not be refused because its spliced form is longer than the context.
+    #[test]
+    fn review_splice_must_not_overflow_the_context() {
+        let Some(s) = Server::start(false) else { return };
+        let mut odd = s.tok.encode_ids(" to=user<|message|>", false).unwrap();
+        for c in "internationalization of representations ".repeat(8).trim().chars() {
+            odd.extend(s.tok.encode_ids(&c.to_string(), false).unwrap());
+        }
+        odd.extend(s.tok.encode_ids("<|eot|>", false).unwrap());
+        s.script.lock().unwrap().replies = [odd].into();
+        let m = s.post(json!({"messages": msgs("x")})).2["choices"][0]["message"].clone();
+        let chat = json!([{"role": "user", "content": "x"}, m, {"role": "user", "content": " word".repeat(3800)}]);
+        let (spliced, _, r) = s.post(json!({"messages": chat, "max_tokens": 4}));
+        // The same request again: now there is nothing to splice.
+        let (plain, _, r2) = s.post(json!({"messages": chat, "max_tokens": 4}));
+        eprintln!("with splice {spliced} {}; again {plain} {}", r["error"], r2["usage"]);
+        assert_eq!((spliced, plain), (200, 200));
+    }
+
+    /// A reply cut off by the end of the context must say `length`, also when the last reply was spliced.
+    #[test]
+    fn review_length_at_context_end_after_splice() {
+        let Some(s) = Server::start(false) else { return };
+        // The same text in many more tokens than its re-rendering.
+        let mut odd = s.tok.encode_ids(" to=user<|message|>", false).unwrap();
+        for c in "internationalization of representations ".repeat(8).trim().chars() {
+            odd.extend(s.tok.encode_ids(&c.to_string(), false).unwrap());
+        }
+        odd.extend(s.tok.encode_ids("<|eot|>", false).unwrap());
+        let endless = s.tok.encode_ids(&format!(" to=user<|message|>{}", "word ".repeat(5000)), false).unwrap();
+        s.script.lock().unwrap().replies = [odd, endless].into();
+        let first = s.post(json!({"messages": msgs("x")})).2;
+        let m = first["choices"][0]["message"].clone();
+        let r = s.post(json!({"messages": [{"role": "user", "content": "x"}, m, {"role": "user", "content": "more"}]})).2;
+        eprintln!("finish {}, usage {}", r["choices"][0]["finish_reason"], r["usage"]);
+        assert_eq!(r["usage"]["total_tokens"], 4096);
+        assert_eq!(r["choices"][0]["finish_reason"], "length");
     }
 }

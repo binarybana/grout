@@ -25,7 +25,7 @@ const NEAR_TIE: f32 = 0.1;
 const LAYER_REL: f64 = 2e-2;
 
 fn ref_dir() -> PathBuf {
-    PathBuf::from(std::env::var("GROUT_GLIMMER_REF").unwrap_or_else(|_| "../hf_models/muse_glimmer_ref".into())).join("text")
+    grout::glimmer::weights::test_reference_dir().join("text")
 }
 
 struct Dump {
@@ -602,6 +602,9 @@ fn g3_fast() -> Result<()> {
     drop(e);
     for kv in ["f16", "nvfp4", "nvfp4,own"] {
         let mut e = Engine::new(stream.clone(), weights.clone(), &opts(policy, kv))?;
+        if !e.rows_independent() {
+            skip("the fast step path is not active");
+        }
         println!("==== fast, KV {kv}: rows_independent {}", e.rows_independent());
         bad.extend(partitioning(&mut e, &d, &format!("fast {kv}"))?);
         for (&at, want) in depths.iter().zip(&reference) {

@@ -89,13 +89,27 @@ pub fn template_kwargs(kw: &Map<String, Json>) -> Result<Map<String, Json>, BadR
     Ok(out)
 }
 
+/// Which image of the request a normalized image part is.
+const IMAGE_NUMBER: &str = "request_image";
+
+/// The request's images in the order the normalized messages show them (tool
+/// results may have changed places), as indices into
+/// `image::collect_images` of the request's messages.
+pub fn take_image_order(messages: &mut [Json]) -> Vec<usize> {
+    let parts = messages.iter_mut().filter_map(|m| m.get_mut("content")?.as_array_mut()).flatten();
+    parts.filter_map(|p| p.as_object_mut()?.remove(IMAGE_NUMBER)?.as_u64()).map(|n| n as usize).collect()
+}
+
 fn is_image(ty: &str) -> bool {
     matches!(ty, "image" | "input_image" | "image_url")
 }
 
 /// A content value the template can render: adjacent text parts merged
 /// (see the module docs), strings in part lists made text parts.
-fn normalize_content(v: Json, images: bool) -> Result<Json, BadRequest> {
+///
+/// `n_images` counts the image parts of the request so far: each keeps its
+/// number until [`take_image_order`].
+fn normalize_content(v: Json, images: bool, n_images: &mut usize) -> Result<Json, BadRequest> {
     let parts = match v {
         Json::String(_) => return Ok(v),
         Json::Array(parts) => parts,
@@ -125,7 +139,8 @@ fn normalize_content(v: Json, images: bool) -> Result<Json, BadRequest> {
             text.get_or_insert_default().push_str(s);
         } else if is_image(ty) && images {
             out.extend(text.take().map(|t| json!({"type": "text", "text": t})));
-            out.push(json!({"type": "image"})); // The bytes travel separately.
+            out.push(json!({"type": "image", IMAGE_NUMBER: *n_images})); // The bytes travel separately.
+            *n_images += 1;
         } else {
             let why = if is_image(ty) { "start grout-server with --image for image input" } else { "text and images only" };
             return bad(format!("content part type `{ty}` is not supported ({why})"));
@@ -164,6 +179,7 @@ pub fn normalize_messages(messages: &[Json], images: bool) -> Result<Vec<Json>, 
     // Tool-call id → function name; the last one wins, as in the template
     // (which searches every message for every tool result).
     let mut names: HashMap<String, String> = HashMap::new();
+    let mut n_images = 0;
     for m in messages {
         let Some(obj) = m.as_object() else { return bad("each message must be an object") };
         let mut obj: Map<String, Json> = obj.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -175,7 +191,7 @@ pub fn normalize_messages(messages: &[Json], images: bool) -> Result<Vec<Json>, 
             return bad(format!("unsupported message role `{role}`"));
         }
         if let Some(c) = obj.remove("content") {
-            obj.insert("content".into(), normalize_content(c, images)?);
+            obj.insert("content".into(), normalize_content(c, images, &mut n_images)?);
         } else if role != "assistant" {
             // `render_content(undefined)` is an error in the template.
             obj.insert("content".into(), "".into());
@@ -411,13 +427,11 @@ pub(crate) mod tests {
     use crate::tok::TokenizerExt;
 
     pub(crate) fn model_dir() -> Option<std::path::PathBuf> {
-        let dir = std::env::var("GROUT_GLIMMER_MODEL").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../hf_models/muse_glimmer_1_5_nvfp4")
-        });
+        let dir = crate::glimmer::weights::test_dir();
         if dir.join("tokenizer.json").exists() && dir.join("chat_template.jinja").exists() {
             return Some(dir);
         }
-        eprintln!("skipping: {} has no tokenizer.json / chat_template.jinja", dir.display());
+        crate::glimmer::weights::skip(&format!("{} has no tokenizer.json / chat_template.jinja", dir.display()));
         None
     }
 

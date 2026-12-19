@@ -300,10 +300,9 @@ mod tests {
 
     #[test]
     fn published_files_parse_if_present() {
-        let dir = std::env::var("GROUT_GLIMMER_DIR").unwrap_or_else(|_| "../hf_models/muse_glimmer_1_5_nvfp4".into());
-        let dir = Path::new(&dir);
+        let dir = &crate::glimmer::weights::test_dir();
         if !dir.join("config.json").exists() {
-            eprintln!("SKIP: no checkpoint at {}", dir.display());
+            crate::glimmer::weights::skip(&format!("no checkpoint at {}", dir.display()));
             return;
         }
         GlimmerConfig::load(dir).unwrap();

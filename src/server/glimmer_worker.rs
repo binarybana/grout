@@ -175,6 +175,9 @@ pub struct GlimmerJob {
     pub bad_input: Arc<AtomicBool>,
     /// Closing the receiver cancels the job.
     pub events: mpsc::UnboundedSender<Event>,
+    /// Set by the receiver when the reply is over for it (stop string, call limit): generation ends at the next token,
+    /// and `Event::Done` still arrives.
+    pub enough: Arc<AtomicBool>,
     pub queued: Instant,
 }
 
@@ -186,9 +189,8 @@ pub const SNAPSHOT_MIB_DEFAULT: usize = 320;
 pub const MIN_PIN: usize = 512;
 
 /// The snapshot memory budget in bytes (`GROUT_GLIMMER_SNAPSHOT_MIB`).
-pub fn snapshot_budget_from_env() -> usize {
-    let mib = std::env::var("GROUT_GLIMMER_SNAPSHOT_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(SNAPSHOT_MIB_DEFAULT);
-    mib << 20
+pub fn snapshot_budget_from_env() -> Result<usize> {
+    Ok(crate::glimmer::memplan::env_mib("GROUT_GLIMMER_SNAPSHOT_MIB")?.unwrap_or(SNAPSHOT_MIB_DEFAULT) << 20)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -469,7 +471,9 @@ impl Worker {
             let same = |a: &[u32], b: &[u32]| {
                 canonical(&parse_reply(&self.tok, &self.sp, &job.schemas, a)) == canonical(&parse_reply(&self.tok, &self.sp, &job.schemas, b))
             };
-            if let Some((spliced, at, shift)) = splice_reply(&ids, last, &self.sp, same) {
+            // The generated ids can be more than their re-rendering: then the prompt that was accepted must still fit.
+            let fits = |n: usize| n + forced.len() < engine.max_seq();
+            if let Some((spliced, at, shift)) = splice_reply(&ids, last, &self.sp, same).filter(|s| fits(s.0.len())) {
                 ids = spliced;
                 images.iter_mut().filter(|i| i.start >= at).for_each(|i| i.start = i.start.wrapping_add_signed(shift));
                 self.last_spliced = true;
@@ -546,9 +550,8 @@ impl Worker {
         let stops = self.sp.stops();
         engine.generate(job.sampling, room, &stops, &mut |t| {
             out.push(t);
-            // A closed channel: the client disconnected, or the reply is over
-            // for the HTTP side (stop string, call limit).
-            events.send(Event::Token(t)).is_ok()
+            // A closed channel: the client disconnected.
+            events.send(Event::Token(t)).is_ok() && !job.enough.load(Ordering::Acquire)
         })?;
         let pos = engine.pos();
         ensure!(
@@ -887,7 +890,7 @@ mod tests {
             let (events, rx) = mpsc::unbounded_channel();
             let schemas = Arc::new(ToolSchemas::default());
             let (forced, sampling) = (Vec::new(), None);
-            (GlimmerJob { ids, forced, images, max_new_tokens: 5000, sampling, schemas, bad_input: Default::default(), events, queued: Instant::now() }, rx)
+            (GlimmerJob { ids, forced, images, max_new_tokens: 5000, sampling, schemas, bad_input: Default::default(), enough: Default::default(), events, queued: Instant::now() }, rx)
         }
 
         /// Runs a prompt with a scripted reply; checks that the engine saw
@@ -1152,5 +1155,30 @@ mod tests {
         assert_eq!(system_prefix_len(&r.ids(&format!("{sys}{}", user("u"))), &r.sp), r.ids(&sys).len());
         assert_eq!(system_prefix_len(&r.ids(&user("u")), &r.sp), 0);
         assert_eq!(system_prefix_len(&r.ids("<|begin_of_text|><|start|>system<|message|>open"), &r.sp), 0);
+    }
+
+    /// Review repro: a snapshot is an optimization; failing to take one (device memory) must not fail the request.
+    #[test]
+    fn review_failed_snapshot_does_not_fail_the_request() {
+        struct NoRoom(FakeEngine);
+        impl GlimmerBackend for NoRoom {
+            fn max_seq(&self) -> usize { self.0.max_seq() }
+            fn pos(&self) -> usize { self.0.pos() }
+            fn reset(&mut self) -> Result<()> { self.0.reset() }
+            fn prefill_chunk(&self) -> usize { self.0.prefill_chunk() }
+            fn prefill(&mut self, ids: &[u32], images: &[PromptImage], rest: usize) -> Result<()> { self.0.prefill(ids, images, rest) }
+            fn generate(&mut self, s: Option<SamplingParams>, n: usize, stops: &[u32], emit: &mut dyn FnMut(u32) -> bool) -> Result<()> {
+                self.0.generate(s, n, stops, emit)
+            }
+            fn snapshot_bytes(&self) -> usize { self.0.snapshot_bytes() }
+            fn snapshot(&mut self) -> Result<SnapshotId> { Err(anyhow!("out of device memory")) }
+        }
+        let Some(mut r) = Rig::new(4) else { return };
+        r.script.lock().unwrap().replies = [vec![r.sp.eot]].into();
+        let (job, mut rx) = r.job(vec![7; 50], vec![]);
+        let mut e = NoRoom(FakeEngine::new(r.script.clone(), 8192, 100));
+        r.worker.run(&mut e, job);
+        let first = rx.try_recv().unwrap();
+        assert!(matches!(first, Event::Token(_)), "{}", match first { Event::Error(e) => e, _ => "done".into() });
     }
 }

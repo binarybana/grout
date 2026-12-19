@@ -84,8 +84,8 @@ const RUNTIME_MIB: usize = 512;
 /// Never planned for (`GROUT_GLIMMER_RESERVE_MB`): other programs come and go.
 const SPARE_MIB: usize = 512;
 
-fn spare_bytes() -> usize {
-    std::env::var("GROUT_GLIMMER_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(SPARE_MIB) << 20
+fn spare_bytes() -> Result<usize> {
+    Ok(memplan::env_mib("GROUT_GLIMMER_RESERVE_MB")?.unwrap_or(SPARE_MIB) << 20)
 }
 
 fn free_bytes() -> Result<usize> {
@@ -137,7 +137,7 @@ impl Backend {
             w4a4: opts.policy.mlp_prefill != MlpPrefill::W4A16,
             snapshots: opts.snapshots,
             runtime: RUNTIME_MIB << 20,
-            spare: spare_bytes(),
+            spare: spare_bytes()?,
             vision: opts.images.as_ref().map(|i| i.1),
             drafter: opts.drafter,
         };
@@ -147,6 +147,9 @@ impl Backend {
         (needs.weights, needs.free) = (0, free_bytes()?);
         let plan = memplan::plan(&needs)?;
         eprintln!("grout-server: memory: {}", plan.line());
+        if plan.kv != "f16" {
+            eprintln!("grout-server: note: {}", engine::NVFP4_NOTE);
+        }
         if plan.kv != "f16" && needs.w4a4 {
             eprintln!("grout-server: warning: W4A4 prefill on top of NVFP4 KV raises the KL against BF16 to 1.31-1.34x of W4A16's");
         }
@@ -294,7 +297,7 @@ impl GlimmerBackend for Backend {
         };
         if embeds.is_none() && ids.len() <= SHORT_PREFILL && self.engine.rows_independent() {
             ensure!(self.pos() + ids.len() <= self.max_seq(), "context overflow");
-            for c in ids.chunks(engine::LOGIT_ROWS) {
+            for c in ids.chunks(engine::LOGIT_ROWS.min(self.engine.chunk())) {
                 self.engine.forward_block(c, BlockKind::Step, &mut BlockOpts::default())?;
                 self.engine.commit(c.len())?;
             }

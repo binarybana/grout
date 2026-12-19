@@ -257,11 +257,11 @@ fn tensor(path: &std::path::Path, name: &str) -> Result<(Vec<f32>, usize)> {
 #[test]
 fn real_inputs_match_oracle() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
-    let dir = std::env::var("GLIMMER_REF_DIR").unwrap_or("../hf_models/muse_glimmer_ref".into());
+    let dir = grout::glimmer::weights::test_reference_dir();
     for (layer, l) in [(0, 0), (50, 0), (3, 1), (51, 1)] {
-        let file = std::path::PathBuf::from(&dir).join(format!("attn/p9000.L{layer}.safetensors"));
+        let file = dir.join(format!("attn/p9000.L{layer}.safetensors"));
         if !file.exists() {
-            println!("SKIPPED layer {layer}: no {}", file.display());
+            grout::glimmer::weights::skip(&format!("layer {layer}: no {}", file.display()));
             continue;
         }
         let (proj, w) = tensor(&file, "proj")?;

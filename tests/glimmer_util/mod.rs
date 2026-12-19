@@ -14,11 +14,17 @@ use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::Arc;
 
+/// The device, with the fast attention kernels: the tests compare them with the reference path.
 pub fn gpu() -> Option<Arc<Stream>> {
     match Context::device_count() {
-        Ok(n) if n > 0 => Some(Context::new(0).ok()?.new_stream().ok()?),
+        Ok(n) if n > 0 => {
+            if !grout::glimmer::weights::fast_path() {
+                return None;
+            }
+            Some(Context::new(0).expect("CUDA context").new_stream().expect("CUDA stream"))
+        }
         _ => {
-            eprintln!("skipping: no CUDA device");
+            grout::glimmer::weights::skip("no CUDA device");
             None
         }
     }

@@ -45,7 +45,8 @@ struct Args {
     /// `auto`: the largest multiple of 1024 that fits next to the reserve,
     /// up to 1M (`GROUT_QWEN4_AUTO_CAP` lowers the bound). Muse Glimmer:
     /// default 131072 (13 KiB per token with f16 KV, 3.7 with nvfp4), or
-    /// `auto`.
+    /// `auto`: the longest context that fits with f16 KV (with nvfp4 only
+    /// if `--kv-dtype nvfp4` asks for it).
     #[arg(long, value_parser = grout::qwen4::engine::parse_max_seq)]
     max_seq_len: Option<usize>,
 
@@ -59,7 +60,7 @@ struct Args {
     /// nvfp4 + fp8 indexer 608 B (the default), so `--max-seq-len auto`
     /// reaches ~2x (int8) / ~3.5x (nvfp4) the f16 context. Muse Glimmer:
     /// auto (default: f16 if the context fits with it, else nvfp4), f16, or
-    /// nvfp4 (each prefill chunk reads its own rows exactly).
+    /// nvfp4 (costs +0.006-0.009 nats/token on long decodes).
     #[arg(long)]
     kv_dtype: Option<String>,
 
@@ -172,7 +173,7 @@ async fn main() -> Result<()> {
     if model_type(&args.model)? == "qwen4_moe" {
         return run_qwen4(args).await;
     }
-    if matches!(model_type(&args.model)?.as_str(), "muse_glimmer" | "muse_glimmer_text") {
+    if matches!(model_type(&args.model)?.as_str(), "muse_glimmer") {
         return run_glimmer(args).await;
     }
     let template = ChatTemplate::from_model_dir(&args.model)?;
@@ -305,7 +306,7 @@ async fn run_glimmer(args: Args) -> Result<()> {
         chunk: args.prefill_chunk,
         kv: grout::glimmer::memplan::kv_choice(args.kv_dtype.as_deref())?,
         policy,
-        snapshots: if args.no_prefix_cache { 0 } else { grout::server::glimmer_worker::snapshot_budget_from_env() },
+        snapshots: if args.no_prefix_cache { 0 } else { grout::server::glimmer_worker::snapshot_budget_from_env()? },
         deterministic: args.deterministic,
         warmup: !args.skip_prefill_warmup,
         drafter: None,

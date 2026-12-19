@@ -44,6 +44,7 @@ use crate::server::qwen_parse::Reply;
 use crate::tok::{Tokenizer, TokenizerExt};
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value as Json};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -145,19 +146,27 @@ impl Types {
     /// The types a JSON schema allows: `type` (a name or a list), `enum` /
     /// `const` values, `anyOf` / `oneOf`, local `$ref`s, `nullable`.
     /// Anything it can't tell is [`Types::ANY`].
-    fn of_schema(s: &Json, root: &Json, depth: usize) -> Types {
-        if depth > 8 || !s.is_object() {
+    ///
+    /// `left` bounds the work: unions of references can multiply at every
+    /// level. Once it is used up, everything else is `ANY` (untyped).
+    fn of_schema(s: &Json, root: &Json, depth: usize, left: &Cell<usize>) -> Types {
+        if depth > 8 || !s.is_object() || left.get() == 0 {
             return Types::ANY;
         }
+        left.set(left.get() - 1);
         let union = |vs: &[Json], f: &dyn Fn(&Json) -> Types| Types(vs.iter().fold(0, |a, v| a | f(v).0));
-        let sub = |v: &Json| Types::of_schema(v, root, depth + 1);
+        let sub = |v: &Json| Types::of_schema(v, root, depth + 1, left);
+        // Lists of plain values cost too, when many references reach them.
+        let list = |vs: &[Json]| left.set(left.get().saturating_sub(vs.len() / 16));
         let mut t = if let Some(r) = s.get("$ref").and_then(Json::as_str) {
             r.strip_prefix('#').and_then(|p| root.pointer(p)).map_or(Types::ANY, sub)
         } else if let Some(Json::String(n)) = s.get("type") {
             Types::named(n)
         } else if let Some(Json::Array(ns)) = s.get("type") {
+            list(ns);
             union(ns, &|n| n.as_str().map_or(Types::ANY, Types::named))
         } else if let Some(Json::Array(vs)) = s.get("enum") {
+            list(vs);
             union(vs, &Types::of_value)
         } else if let Some(v) = s.get("const") {
             Types::of_value(v)
@@ -175,6 +184,9 @@ impl Types {
     }
 }
 
+/// Schema nodes looked at for all of a request's tools; real ones have a few per parameter.
+const SCHEMA_NODES: usize = 50_000;
+
 /// Declared parameter types per function.
 #[derive(Debug, Clone, Default)]
 pub struct ToolSchemas(HashMap<String, HashMap<String, Types>>);
@@ -186,12 +198,13 @@ fn json_str(s: &str) -> String {
 impl ToolSchemas {
     pub fn from_tools(tools: &[Json]) -> Self {
         let mut map = HashMap::new();
+        let left = Cell::new(SCHEMA_NODES);
         for (name, f) in functions(tools) {
             let mut params = HashMap::new();
             if let Some(schema) = f.get("parameters")
                 && let Some(Json::Object(props)) = schema.get("properties")
             {
-                params.extend(props.iter().map(|(k, v)| (k.clone(), Types::of_schema(v, schema, 0))));
+                params.extend(props.iter().map(|(k, v)| (k.clone(), Types::of_schema(v, schema, 0, &left))));
             }
             map.insert(name, params);
         }
@@ -1136,5 +1149,20 @@ mod tests {
         let b = parse_reply(&t.tok, &t.sp, &t.schemas, &t.ids(" to=user<|message|>a < | b <|eot|>"));
         assert_eq!(g.content, "a <| b");
         assert_eq!(canonical(&g), canonical(&b));
+    }
+
+    /// Review repro: a small recursive schema must not cost exponential time (`Types::of_schema`).
+    #[test]
+    fn review_recursive_schema_is_cheap() {
+        let mut last = 0.0;
+        for n in [10usize, 20, 40] {
+            let refs: Vec<Json> = (0..n).map(|_| json!({"$ref": "#/properties/x"})).collect();
+            let tools = [json!({"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"x": {"anyOf": refs}}}}})];
+            let t0 = std::time::Instant::now();
+            ToolSchemas::from_tools(&tools);
+            last = t0.elapsed().as_secs_f64();
+            eprintln!("anyOf of {n} refs ({} bytes of request): {last:.4} s", serde_json::to_string(&tools).unwrap().len());
+        }
+        assert!(last < 0.01, "{last} s");
     }
 }
