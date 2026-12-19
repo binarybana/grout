@@ -15,6 +15,10 @@
 //! used instead, at 0.43x the speed. A context longer than that scratch takes several passes over the keys, with the
 //! softmax state saved in between; its output has the bits of a single pass.
 //!
+//! Opt-in (`GROUT_GLIMMER_ATTN_FP8=1`), the same chunks attend in MXFP8 (`attend_fp8`, 2.4x as fast, lossy): `gl_kv_fp8` turns the
+//! committed NVFP4 rows and the chunk's exact ones into [`Fp8`], `gl_prep_q8` the queries, `gl_attend_fp8` runs both products on
+//! the block-scaled MMA. A V scale covers 32 positions, so there a row's bits depend on up to 31 later rows of its chunk.
+//!
 //! `AttnPath::Fast` runs blocks of up to 16 rows on the cuda-oxide kernels (`oxide-kernels/src/glimmer_attn.rs`): K / V
 //! streamed once per token and KV head, split over the keys.
 //!
@@ -28,7 +32,7 @@ use crate::qwen4::{Alloc, D, dptr, hint_free, nbytes};
 use anyhow::{Result, anyhow, ensure};
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
-use cutile::cuda_core::{Function, Stream};
+use cutile::cuda_core::{Function, Stream, f8e4m3fn, f8e8m0fnu};
 use cutile::tensor::Tensor;
 use cutile::tile_kernel::{CompileOptions, TileKernel};
 use std::sync::{Arc, OnceLock};
@@ -73,6 +77,22 @@ fn prefill_cfg() -> TileCfg {
         match v[..] {
             [bq, hq, bn, occ, lat] => TileCfg { bq, hq, bn, occ: occ as i32, lat },
             _ => TileCfg { bq: 64, hq: 1, bn: 64, occ: 2, lat: 2 },
+        }
+    })
+}
+/// Keys per step of the MXFP8 kernel (64 cost 7-9%); its passes start at multiples of it.
+pub const FP8_TILE: usize = 128;
+
+/// MXFP8 prefill chunks; `GROUT_GLIMMER_ATTN_FP8_TILE=<bq>,<bn>,<occ>,<lat>` overrides (tuning).
+fn fp8_cfg() -> TileCfg {
+    static C: OnceLock<TileCfg> = OnceLock::new();
+    *C.get_or_init(|| {
+        let v: Vec<usize> = std::env::var("GROUT_GLIMMER_ATTN_FP8_TILE")
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        match v[..] {
+            [bq, bn, occ, lat] => TileCfg { bq, hq: 1, bn, occ: occ as i32, lat },
+            _ => TileCfg { bq: 64, hq: 1, bn: FP8_TILE, occ: 2, lat: 2 },
         }
     })
 }
@@ -157,10 +177,68 @@ pub struct KvExpand {
     acc: [Tensor<f32>; 2],
     ml: [Tensor<f32>; 2],
     rows: usize,
-    /// Rows a pass may use, `<= rows`.
-    limit: usize,
+    /// The same memory for the MXFP8 path.
+    fp8: Option<Fp8>,
+    /// Cut passes to this many rows.
+    limit: Option<usize>,
     t_max: usize,
     _owned: Option<(D<f16>, D<f32>)>,
+}
+
+/// One layer's K / V window in MXFP8 (e4m3 codes, power-of-two e8m0 scales), 528 bytes per position for both heads, and
+/// the f16 rows it is quantized from where they are not whole committed tiles.
+pub struct Fp8 {
+    /// `[2, rows, 128]`
+    pub k8: Tensor<f8e4m3fn>,
+    /// Per (token, 32 channels), `[2, rows, 4]`.
+    pub ks: Tensor<f8e8m0fnu>,
+    /// `[2, rows, 128]`
+    pub v8: Tensor<f8e4m3fn>,
+    /// Per (32 tokens at absolute positions, channel), `[2, rows / 32, 128]`.
+    pub vs: Tensor<f8e8m0fnu>,
+    /// The block's exact rows behind the committed ones of the tile that holds `pos0`, `[4, R + 128, 128]`.
+    pub stage: Tensor<f16>,
+    pub rows: usize,
+}
+
+impl Fp8 {
+    /// Bytes of one position.
+    pub const ROW_BYTES: usize = NUM_KV_HEADS * 2 * (HEAD_DIM + HEAD_DIM / 32);
+    /// Windows are a multiple of this many rows, so that the kernels' specialization does not vary with the buffer.
+    const ROWS_ALIGN: usize = 512;
+
+    /// Bytes of the staging rows for blocks of `r` (a multiple of 64) rows.
+    fn stage_bytes(r: usize) -> usize {
+        (r + FP8_TILE) * KvExpand::ROW_BYTES
+    }
+
+    /// # Safety
+    /// As [`KvExpand::over`].
+    unsafe fn over(stream: &Arc<Stream>, x: (u64, usize), r: usize) -> Result<Self> {
+        let rows = (x.1.saturating_sub(Self::stage_bytes(r)) / Self::ROW_BYTES / Self::ROWS_ALIGN * Self::ROWS_ALIGN).min(1 << 21);
+        ensure!(rows >= r + FP8_TILE, "MXFP8 KV: {rows} rows for blocks of {r}");
+        let h = NUM_KV_HEADS;
+        let (code, ks) = (h * rows * HEAD_DIM, h * rows * HEAD_DIM / 32);
+        let at = [0, code, code + ks, 2 * code + ks, 2 * (code + ks)].map(|o| x.0 + o as u64);
+        // SAFETY: inside `x`, by the sizes above.
+        unsafe {
+            Ok(Self {
+                k8: view3(stream, at[0], [h, rows, HEAD_DIM]),
+                ks: view3(stream, at[1], [h, rows, HEAD_DIM / 32]),
+                v8: view3(stream, at[2], [h, rows, HEAD_DIM]),
+                vs: view3(stream, at[3], [h, rows / 32, HEAD_DIM]),
+                stage: view3(stream, at[4], [KV_BLOCKS, r + FP8_TILE, HEAD_DIM]),
+                rows,
+            })
+        }
+    }
+}
+
+/// # Safety
+/// `p` must point to `s` live elements that outlive the view.
+unsafe fn view3<T: cutile::DType>(stream: &Arc<Stream>, p: u64, s: [usize; 3]) -> Tensor<T> {
+    let strides = vec![(s[1] * s[2]) as i32, s[2] as i32, 1];
+    unsafe { Tensor::borrow_raw_parts(p, stream.context().clone(), s.map(|d| d as i32).to_vec(), strides) }
 }
 
 impl KvExpand {
@@ -175,10 +253,11 @@ impl KvExpand {
     }
 
     /// Over borrowed memory, `(device address, bytes)`: as many positions as `x` holds, and the state of `t_max` rows.
+    /// `fp8`: also for the MXFP8 path.
     ///
     /// # Safety
     /// Both regions must outlive the result and hold nothing live whenever [`attention`] runs.
-    pub unsafe fn over(stream: &Arc<Stream>, x: (u64, usize), state: (u64, usize), t_max: usize) -> Result<Self> {
+    pub unsafe fn over(stream: &Arc<Stream>, x: (u64, usize), state: (u64, usize), t_max: usize, fp8: bool) -> Result<Self> {
         let r = t_max.next_multiple_of(ROW_PAD);
         // i32 element offsets.
         let rows = Self::rows_in(x.1).min(1 << 21);
@@ -200,37 +279,53 @@ impl KvExpand {
             acc: [f(acc(0), Q_DIM), f(acc(1), Q_DIM)],
             ml: [f(ml(0), 2 * NUM_HEADS), f(ml(1), 2 * NUM_HEADS)],
             rows,
-            limit: rows,
+            fp8: if fp8 { Some(unsafe { Fp8::over(stream, x, r) }?) } else { None },
+            limit: None,
             t_max,
             _owned: None,
         })
     }
 
-    /// In its own memory, for callers without an engine.
-    pub fn new(stream: &Arc<Stream>, rows: usize, t_max: usize) -> Result<Self> {
+    /// In its own memory, for callers without an engine: room for `rows` positions on either path.
+    pub fn new(stream: &Arc<Stream>, rows: usize, t_max: usize, fp8: bool) -> Result<Self> {
         let r = t_max.next_multiple_of(ROW_PAD);
-        let rows = rows.next_multiple_of(KV_TILE).max(r + KV_TILE);
+        let mut rows = rows.next_multiple_of(KV_TILE).max(r + KV_TILE);
+        if fp8 {
+            let b = rows.max(r + FP8_TILE).next_multiple_of(Fp8::ROWS_ALIGN) * Fp8::ROW_BYTES + Fp8::stage_bytes(r);
+            rows = rows.max(b.div_ceil(Self::ROW_BYTES).next_multiple_of(KV_TILE));
+        }
         let mut a = Alloc::new(stream);
         let x = a.zeros::<f16>(&[KV_BLOCKS * rows * HEAD_DIM])?;
         let st = a.zeros::<f32>(&[r * Self::STATE_ROW_BYTES / 4])?;
         // SAFETY: owned below, never handed out for anything else.
-        let mut s = unsafe { Self::over(stream, (dptr(&x), rows * Self::ROW_BYTES), (dptr(&st), r * Self::STATE_ROW_BYTES), t_max) }?;
+        let mut s = unsafe { Self::over(stream, (dptr(&x), rows * Self::ROW_BYTES), (dptr(&st), r * Self::STATE_ROW_BYTES), t_max, fp8) }?;
         s._owned = Some((x, st));
         Ok(s)
     }
 
-    /// Positions one pass can hold.
+    /// Positions one pass can hold, at long context.
     pub fn rows(&self) -> usize {
-        self.rows
+        self.fp8.as_ref().map_or(self.rows, |f| f.rows)
     }
 
     /// Makes every pass use at most `rows` positions, to reach the segmented variant with a short context (warmup,
     /// tests); `None`: all there are.
     pub fn set_limit(&mut self, rows: Option<usize>) -> Result<()> {
-        let n = rows.unwrap_or(self.rows);
-        ensure!(n <= self.rows && n % KV_TILE == 0 && n >= KV_TILE, "expanded KV: passes of {n} rows, {} allocated", self.rows);
-        self.limit = n;
+        let most = self.rows.min(self.rows());
+        ensure!(rows.is_none_or(|n| n <= most && n % KV_TILE == 0 && n >= KV_TILE), "expanded KV: passes of {rows:?} rows, {most} allocated");
+        self.limit = rows;
         Ok(())
+    }
+
+    /// The MXFP8 window (tests).
+    pub fn fp8(&self) -> Option<&Fp8> {
+        self.fp8.as_ref()
+    }
+
+    /// Bytes the attention may write from the start of the borrowed `x` region on.
+    pub fn bytes(&self) -> usize {
+        let b = |f: &Fp8| f.rows * Fp8::ROW_BYTES + f.stage.shape()[1] as usize * Self::ROW_BYTES;
+        self.fp8.as_ref().map_or(0, b).max(self.rows * Self::ROW_BYTES)
     }
 
     /// The expanded positions (tests).
@@ -239,12 +334,12 @@ impl KvExpand {
     }
 }
 
-/// Key positions of each pass of a block `[pos0, pos0 + t)`, at most `limit` (a multiple of [`KV_TILE`]) rows each:
-/// consecutive, starting at multiples of [`KV_TILE`], as few as possible, the whole block in the last one. The last
+/// Key positions of each pass of a block `[pos0, pos0 + t)`, at most `limit` (a multiple of `tile`) rows each:
+/// consecutive, starting at multiples of `tile`, as few as possible, the whole block in the last one. The last
 /// range ends with the block.
-fn passes(pos0: usize, t: usize, limit: usize) -> Result<Vec<std::ops::Range<usize>>> {
+fn passes(pos0: usize, t: usize, limit: usize, tile: usize) -> Result<Vec<std::ops::Range<usize>>> {
     let end = pos0 + t;
-    let last = end.saturating_sub(limit).next_multiple_of(KV_TILE);
+    let last = end.saturating_sub(limit).next_multiple_of(tile);
     ensure!(last <= pos0, "expanded KV: a block of {t} rows at {pos0} in passes of {limit}");
     let mut v: Vec<_> = (0..last).step_by(limit).map(|a| a..(a + limit).min(last)).collect();
     v.push(last..end);
@@ -278,6 +373,9 @@ pub fn attention(
     ensure!(rows(proj.shape(), QKVG_ROWS) && rows(out.shape(), Q_DIM), "attention: proj {:?}, out {:?}", proj.shape(), out.shape());
     ensure!(layer < kv.layers.len(), "attention: layer {layer}");
     if expanded(kv, layer, t) {
+        if kv.config().fp8_prefill() {
+            return attend_fp8(ctx, sp, t, kv, layer, proj, sc, need(x)?, out);
+        }
         return attend_expanded(ctx, sp, t, kv, layer, proj, sc, need(x)?, out);
     }
     prep(ctx, sp, t, kv, layer, proj, sc, x)?;
@@ -312,17 +410,17 @@ fn attend_expanded(
 ) -> Result<()> {
     let (pos0, _) = kv.block().ok_or_else(|| anyhow!("attention outside a KV block"))?;
     ensure!(t <= x.t_max, "attention: {t} rows, expansion scratch for {}", x.t_max);
-    let ps = passes(pos0, t, x.limit)?;
+    let ps = passes(pos0, t, x.limit.unwrap_or(x.rows), KV_TILE)?;
     let (n, last) = (ps.len(), ps[ps.len() - 1].start);
     if n > 1 {
         // The queries alone: the block's K / V rows would be overwritten by the passes before the last.
-        prep_cols(ctx, sp, t, kv, layer, proj, sc, Some((x, last)), 0..NUM_HEADS)?;
+        prep_cols(ctx, sp, t, kv, layer, proj, sc, Some((&x.x, last)), 0..NUM_HEADS)?;
     }
     for (i, p) in ps.iter().enumerate() {
         expand(ctx, kv, layer, x, p.start, p.end.min(pos0))?;
         if i + 1 == n {
             let first = if n > 1 { NUM_HEADS } else { 0 };
-            prep_cols(ctx, sp, t, kv, layer, proj, sc, Some((x, last)), first..PREP_COLS)?;
+            prep_cols(ctx, sp, t, kv, layer, proj, sc, Some((&x.x, last)), first..PREP_COLS)?;
         }
         let pass = Pass { x, seg: (n > 1).then_some((i, p.clone())) };
         attend(ctx, sp, t, kv, layer, proj, sc, out, Some(pass))?;
@@ -330,16 +428,115 @@ fn attend_expanded(
     Ok(())
 }
 
+/// [`attend_expanded`] with MXFP8 operands ([`KvConfig::fp8`](super::kv::KvConfig::fp8)). Whole committed tiles go from NVFP4 straight to MXFP8. The
+/// tile that holds `pos0` and the block's rows behind it meet in f16 first, because a V scale covers 32 rows.
+/// The quantized queries lie in the memory of the f16 ones.
+#[allow(clippy::too_many_arguments)]
+fn attend_fp8(
+    ctx: &ExecutionContext,
+    sp: &Tensor<i32>,
+    t: usize,
+    kv: &GlimmerKv,
+    layer: usize,
+    proj: &Tensor<f32>,
+    sc: &AttnScratch,
+    x: &KvExpand,
+    out: &Tensor<f16>,
+) -> Result<()> {
+    let f = x.fp8.as_ref().ok_or_else(|| anyhow!("MXFP8 attention needs its scratch"))?;
+    let (pos0, _) = kv.block().ok_or_else(|| anyhow!("attention outside a KV block"))?;
+    ensure!(t <= x.t_max, "attention: {t} rows, expansion scratch for {}", x.t_max);
+    let c = fp8_cfg();
+    ensure!(FP8_TILE % c.bn == 0 && ROW_PAD % c.bq == 0, "MXFP8 tiles {c:?}");
+    // SAFETY: `[t_max, 4096]` f16 hold 4096 codes and 128 scales per row; nothing else is in there.
+    let (q8, qs): (Tensor<f8e4m3fn>, Tensor<f8e8m0fnu>) = unsafe {
+        let v = |off: usize, w: usize| (dptr(&sc.q) + off as u64, proj.context().clone(), vec![sc.t_max as i32, w as i32], vec![w as i32, 1]);
+        let (a, b) = (v(0, Q_DIM), v(sc.t_max * Q_DIM, Q_DIM / 32));
+        (Tensor::borrow_raw_parts(a.0, a.1, a.2, a.3), Tensor::borrow_raw_parts(b.0, b.1, b.2, b.3))
+    };
+    unsafe {
+        gl_prep_q8(&q8, &qs, proj)
+            .generics(vec![PREP_BT.to_string(), (PREP_BT * 4).to_string()])
+            .grid((t.div_ceil(PREP_BT) as u32, NUM_HEADS as u32, 1))
+            .execute(ctx)
+    }
+    .map_err(kerr("gl_prep_q8"))?;
+    // A limit fits blocks of `KV_TILE` less; here that takes another tile.
+    let limit = x.limit.map_or(f.rows, |n| (n + KV_TILE).next_multiple_of(FP8_TILE).min(f.rows));
+    let ps = passes(pos0, t, limit, FP8_TILE)?;
+    let mixed = pos0 / KV_TILE * KV_TILE;
+    for (i, p) in ps.iter().enumerate() {
+        quant_fp8(ctx, kv, layer, f, p.start, p.end.min(mixed))?;
+        if i + 1 == ps.len() {
+            expand_to(ctx, kv, layer, &f.stage, mixed, pos0)?;
+            prep_cols(ctx, sp, t, kv, layer, proj, sc, Some((&f.stage, mixed)), NUM_HEADS..PREP_COLS)?;
+            // Zeros up to the end of the last key tile.
+            let dst = mixed - p.start;
+            kv_fp8(ctx, kv, layer, f, Some(pos0 + t - mixed), 0, dst, (pos0 + t - p.start).next_multiple_of(FP8_TILE) - dst)?;
+        }
+        let gate = gate_view(proj);
+        let seg = ps.len() > 1;
+        // `gate` stands in for the unused state tensors of a single pass.
+        let (a0, ml0, a1, ml1) =
+            if seg { (&x.acc[i % 2], &x.ml[i % 2], &x.acc[(i + 1) % 2], &x.ml[(i + 1) % 2]) } else { (&gate, &gate, &gate, &gate) };
+        unsafe {
+            gl_attend_fp8(
+                out, &q8, &qs, &f.k8, &f.ks, &f.v8, &f.vs, &gate, sp, a0, ml0, a1, ml1,
+                softmax_scale(),
+                hint_free(p.start),
+                hint_free(p.end),
+            )
+            .generics([c.bq, c.bn, c.bn / 32, c.lat, seg as usize].iter().map(|x| x.to_string()).collect())
+            .compile_options(if c.occ > 0 { CompileOptions::default().occupancy(c.occ) } else { CompileOptions::default() })
+            .grid((t.div_ceil(c.bq) as u32, NUM_HEADS as u32, 1))
+            .execute(ctx)
+        }
+        .map_err(kerr("gl_attend_fp8"))?;
+    }
+    Ok(())
+}
+
+/// Committed rows `[from, to)`, both multiples of [`KV_TILE`], of a global NVFP4 layer as MXFP8 at the start of `f` (public
+/// for tests and the benchmark).
+pub fn quant_fp8(ctx: &ExecutionContext, kv: &GlimmerKv, layer: usize, f: &Fp8, from: usize, to: usize) -> Result<()> {
+    if to <= from { Ok(()) } else { kv_fp8(ctx, kv, layer, f, None, from, 0, to - from) }
+}
+
+/// `n` rows to MXFP8 at row `dst`: from row `src` of the NVFP4 cache, or of the staged rows, of which `live` count.
+#[allow(clippy::too_many_arguments)]
+fn kv_fp8(ctx: &ExecutionContext, kv: &GlimmerKv, layer: usize, f: &Fp8, live: Option<usize>, src: usize, dst: usize, n: usize) -> Result<()> {
+    let l = &kv.layers[layer];
+    ensure!(l.format == KvFormat::Nvfp4 && src % KV_TILE == 0 && dst % KV_TILE == 0, "MXFP8 KV: rows {src} -> {dst}");
+    ensure!(dst + n <= f.rows && (live.is_some() || src + n <= l.rows), "MXFP8 KV: {n} rows {src} -> {dst}");
+    unsafe {
+        gl_kv_fp8(
+            &f.k8, &f.ks, &f.v8, &f.vs, &*l.kv4, &*l.kv4s, &f.stage,
+            hint_free(src / KV_TILE),
+            hint_free(dst / KV_TILE),
+            hint_free(live.unwrap_or(0)),
+        )
+        .generics([KV_TILE, 4 * KV_TILE, KV_TILE / 32, live.is_some() as usize].iter().map(|x| x.to_string()).collect())
+        .grid((KV_BLOCKS as u32, n.div_ceil(KV_TILE) as u32, 1))
+        .execute(ctx)
+    }
+    .map_err(kerr("gl_kv_fp8"))?;
+    Ok(())
+}
+
 /// Decodes committed rows `[from, to)` of a global NVFP4 layer to the start of `x` (public for tests and the benchmark).
 /// `from` is a multiple of [`KV_TILE`]; whole tiles are written, so up to 63 rows past `to` hold junk.
 pub fn expand(ctx: &ExecutionContext, kv: &GlimmerKv, layer: usize, x: &KvExpand, from: usize, to: usize) -> Result<()> {
+    expand_to(ctx, kv, layer, &x.x, from, to)
+}
+
+fn expand_to(ctx: &ExecutionContext, kv: &GlimmerKv, layer: usize, x: &Tensor<f16>, from: usize, to: usize) -> Result<()> {
     let l = &kv.layers[layer];
     if to <= from {
         return Ok(());
     }
-    ensure!(l.format == KvFormat::Nvfp4 && from % KV_TILE == 0 && to <= l.rows && to - from <= x.rows, "expand: rows {from}..{to} of {}", l.rows);
+    ensure!(l.format == KvFormat::Nvfp4 && from % KV_TILE == 0 && to <= l.rows && to - from <= x.shape()[1] as usize, "expand: rows {from}..{to} of {}", l.rows);
     unsafe {
-        gl_expand(&x.x, &*l.kv4, &*l.kv4s, hint_free(from / KV_TILE))
+        gl_expand(x, &*l.kv4, &*l.kv4s, hint_free(from / KV_TILE))
             .generics(vec![KV_TILE.to_string()])
             .grid((KV_BLOCKS as u32, (to - from).div_ceil(KV_TILE) as u32, 1))
             .execute(ctx)
@@ -385,7 +582,7 @@ pub fn prep(
 ) -> Result<()> {
     let x = if expanded(kv, layer, t) {
         let (x, pos0) = (need(x)?, kv.block().map_or(0, |b| b.0));
-        Some((x, passes(pos0, t, x.limit)?.pop().map_or(0, |p| p.start)))
+        Some((&x.x, passes(pos0, t, x.limit.unwrap_or(x.rows), KV_TILE)?.pop().map_or(0, |p| p.start)))
     } else {
         None
     };
@@ -402,12 +599,12 @@ fn prep_cols(
     layer: usize,
     proj: &Tensor<f32>,
     sc: &AttnScratch,
-    x: Option<(&KvExpand, usize)>,
+    x: Option<(&Tensor<f16>, usize)>,
     cols: std::ops::Range<usize>,
 ) -> Result<()> {
     let l = &kv.layers[layer];
     let (local, nv, own) = variant(kv, layer, t);
-    let (f16_kv, x_rows, x_pos) = x.map_or((&*l.kv, 0, 0), |(x, p)| (&x.x, x.rows, p));
+    let (f16_kv, x_rows, x_pos) = x.map_or((&*l.kv, 0, 0), |(x, p)| (x, x.shape()[1] as usize, p));
     unsafe {
         gl_prep(
             &*sc.q,
@@ -494,6 +691,19 @@ fn pdl() -> bool {
     *P.get_or_init(|| std::env::var("GROUT_GLIMMER_PDL").map_or(true, |v| v != "0"))
 }
 
+/// The gate columns of `proj` as `[R, 4096]`.
+fn gate_view(proj: &Tensor<f32>) -> Tensor<f32> {
+    // SAFETY: a strided view inside `proj`, which outlives every launch that gets it.
+    unsafe {
+        Tensor::borrow_raw_parts(
+            dptr(proj) + nbytes::<f32>(QKVG_ROWS - Q_DIM) as u64,
+            proj.context().clone(),
+            vec![proj.shape()[0], Q_DIM as i32],
+            vec![QKVG_ROWS as i32, 1],
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attend(
     ctx: &ExecutionContext,
@@ -510,16 +720,7 @@ fn attend(
     // An expanded cache is an f16 one.
     let (local, nv, own) = if pass.is_some() { (0, 0, 0) } else { variant(kv, layer, t) };
     let TileCfg { bq, hq, bn, occ, lat } = if t <= BLOCK_MAX { SMALL } else { prefill_cfg() };
-    // The gate columns of `proj` as `[R, 4096]`.
-    // SAFETY: a strided view inside `proj`, which outlives it.
-    let gate: Tensor<f32> = unsafe {
-        Tensor::borrow_raw_parts(
-            dptr(proj) + nbytes::<f32>(QKVG_ROWS - Q_DIM) as u64,
-            proj.context().clone(),
-            vec![proj.shape()[0], Q_DIM as i32],
-            vec![QKVG_ROWS as i32, 1],
-        )
-    };
+    let gate = gate_view(proj);
     let f16_kv = pass.as_ref().map_or(&*l.kv, |p| &p.x.x);
     let seg = pass.as_ref().and_then(|p| p.seg.as_ref().map(|s| (p.x, s)));
     // `gate` stands in for the unused state tensors of a single pass.
@@ -556,7 +757,7 @@ fn attend(
     Ok(())
 }
 
-pub use glimmer_attn_kernels::{gl_attend, gl_expand, gl_prep};
+pub use glimmer_attn_kernels::{gl_attend, gl_attend_fp8, gl_expand, gl_kv_fp8, gl_prep, gl_prep_q8};
 
 #[cutile::module]
 pub mod glimmer_attn_kernels {
@@ -1043,6 +1244,242 @@ pub mod glimmer_attn_kernels {
         let mut op = unsafe { out.partition_full_mut(const_shape![BQ, HQD]) };
         op.store(y.reshape(const_shape![BQ, HQD]), [qb, hb]);
     }
+
+    /// e4m3 codes and e8m0 scales of `R` blocks of 32 values (one per row): `scale = 2^ceil(log2(amax / 448))`, the code
+    /// rounds `x / scale` to nearest even (`mx8_rows` of `nemotron_decision/fmha_fp8.rs`). The caller's generic must be
+    /// called `R` too, see `store_nvfp4`.
+    fn mx8_rows<const R: i32>(v: Tile<f32, { [R, 32] }>) -> (Tile<f8e4m3fn, { [R, 32] }>, Tile<f8e8m0fnu, { [R, 1] }>) {
+        let tiny: Tile<f32, { [R, 1] }> = constant(1.0e-30f32, const_shape![R, 1]);
+        let inv448: Tile<f32, { [R, 1] }> = constant(0.002232142857f32, const_shape![R, 1]);
+        let one: Tile<f32, { [R, 1] }> = constant(1.0f32, const_shape![R, 1]);
+        let lim: Tile<f32, { [R, 32] }> = constant(448.0f32, const_shape![R, 32]);
+        let nlim: Tile<f32, { [R, 32] }> = constant(-448.0f32, const_shape![R, 32]);
+        let am: Tile<f32, { [R] }> = reduce_max(absf(v), 1i32);
+        let am: Tile<f32, { [R, 1] }> = max_tile(am.reshape(const_shape![R, 1]), tiny);
+        let sc: Tile<f8e8m0fnu, { [R, 1] }> = ftof(am * inv448, rounding::PositiveInf);
+        let scf: Tile<f32, { [R, 1] }> = convert_tile(sc);
+        let inv: Tile<f32, { [R, 1] }> = one / scf;
+        let y: Tile<f32, { [R, 32] }> = v * inv.broadcast(const_shape![R, 32]);
+        let y: Tile<f32, { [R, 32] }> = min_tile(max_tile(y, nlim), lim);
+        let code: Tile<f8e4m3fn, { [R, 32] }> = convert_tile(y);
+        (code, sc)
+    }
+
+    /// Q heads of `BT` tokens, normed as in `gl_prep`, as MXFP8 (from f32, without its f16 rounding). Grid: (⌈t / BT⌉, 32). Global layers:
+    /// no RoPE. `R = 4 BT`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn gl_prep_q8<const BT: i32, const R: i32>(
+        q8: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        qs: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        proj: &Tensor<f32, { [-1, -1] }>,
+    ) {
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { q8.set_token(gtok); qs.set_token(gtok); proj.set_token(gtok); }
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let x: Tile<f32, { [BT, 128] }> = proj.partition(const_shape![BT, 128]).load([pid.0, pid.1]);
+        let x: Tile<f32, { [BT, 128] }> = rms_rows::<BT>(x);
+        let (c, s): (Tile<f8e4m3fn, { [R, 32] }>, Tile<f8e8m0fnu, { [R, 1] }>) = mx8_rows::<R>(x.reshape(const_shape![R, 32]));
+        let mut cp = unsafe { q8.partition_full_mut(const_shape![BT, 128]) };
+        cp.store(c.reshape(const_shape![BT, 128]), [pid.0, pid.1]);
+        let mut sp = unsafe { qs.partition_full_mut(const_shape![BT, 4]) };
+        sp.store(s.reshape(const_shape![BT, 4]), [pid.0, pid.1]);
+    }
+
+    /// K / V row tiles of one global layer to MXFP8: K scales per (token, 32 channels), V scales per (32 tokens, channel).
+    /// `OWN == 0`: tiles `src0..` of the NVFP4 cache, every row of them live. `OWN == 1`: tiles of the f16 rows `stage`, of
+    /// which those from `live` on count as zeros. Written from tile `dst0` on. Grid: (4 blocks, tiles). `R = 4 BT`, `VB = BT / 32`.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn gl_kv_fp8<const BT: i32, const R: i32, const VB: i32, const OWN: i32>(
+        k8: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        ks: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        v8: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        vs: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        kv4: &Tensor<u8, { [-1, -1, -1] }>,
+        kv4s: &Tensor<u8, { [-1, -1, -1] }>,
+        stage: &Tensor<f16, { [-1, -1, -1] }>,
+        src0: f32,
+        dst0: f32,
+        live: f32,
+    ) {
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { k8.set_token(gtok); ks.set_token(gtok); v8.set_token(gtok); vs.set_token(gtok); kv4.set_token(gtok); kv4s.set_token(gtok); stage.set_token(gtok); }
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let src0: i32 = convert_scalar(src0);
+        let dst0: i32 = convert_scalar(dst0);
+        let dst: i32 = pid.1 + dst0;
+        let x: Tile<f32, { [BT, 128] }> = if OWN == 0i32 {
+            let c: Tile<u8, { [1, BT, 64] }> = kv4.partition(const_shape![1, BT, 64]).load([pid.0, pid.1 + src0, 0i32]);
+            let s: Tile<u8, { [1, BT, 8] }> = kv4s.partition(const_shape![1, BT, 8]).load([pid.0, pid.1 + src0, 0i32]);
+            let h: Tile<f16, { [BT, 128] }> = nvfp4_decode::<BT>(c.reshape(const_shape![BT, 64]), s.reshape(const_shape![BT, 8]));
+            let f: Tile<f32, { [BT, 128] }> = convert_tile(h);
+            f
+        } else {
+            let h: Tile<f16, { [1, BT, 128] }> = stage.partition(const_shape![1, BT, 128]).load([pid.0, pid.1 + src0, 0i32]);
+            let f: Tile<f32, { [BT, 128] }> = convert_tile(h.reshape(const_shape![BT, 128]));
+            let live: i32 = convert_scalar(live);
+            let r: Tile<i32, { [BT] }> = iota(const_shape![BT]);
+            let r: Tile<i32, { [BT] }> = r + broadcast_scalar(pid.1 * BT, const_shape![BT]);
+            let ok: Tile<bool, { [BT] }> = lt_tile(r, broadcast_scalar(live, const_shape![BT]));
+            let ok2: Tile<bool, { [BT, 128] }> = ok.reshape(const_shape![BT, 1]).broadcast(const_shape![BT, 128]);
+            let z: Tile<f32, { [BT, 128] }> = constant(0.0f32, const_shape![BT, 128]);
+            let f: Tile<f32, { [BT, 128] }> = select(ok2, f, z);
+            f
+        };
+        // Not the bare `pid.0`: that would tie the grid's 4 blocks to the 2 heads of each tensor.
+        let head: i32 = pid.0 % 2i32;
+        if pid.0 < 2i32 {
+            let (c, s): (Tile<f8e4m3fn, { [R, 32] }>, Tile<f8e8m0fnu, { [R, 1] }>) = mx8_rows::<R>(x.reshape(const_shape![R, 32]));
+            let mut cp = unsafe { k8.partition_full_mut(const_shape![1, BT, 128]) };
+            cp.store(c.reshape(const_shape![1, BT, 128]), [head, dst, 0i32]);
+            let mut sp = unsafe { ks.partition_full_mut(const_shape![1, BT, 4]) };
+            sp.store(s.reshape(const_shape![1, BT, 4]), [head, dst, 0i32]);
+        } else {
+            let vf: Tile<f32, { [VB, 32, 128] }> = x.reshape(const_shape![VB, 32, 128]);
+            let tiny: Tile<f32, { [VB, 128] }> = constant(1.0e-30f32, const_shape![VB, 128]);
+            let inv448: Tile<f32, { [VB, 128] }> = constant(0.002232142857f32, const_shape![VB, 128]);
+            let one: Tile<f32, { [VB, 128] }> = constant(1.0f32, const_shape![VB, 128]);
+            let lim: Tile<f32, { [VB, 32, 128] }> = constant(448.0f32, const_shape![VB, 32, 128]);
+            let nlim: Tile<f32, { [VB, 32, 128] }> = constant(-448.0f32, const_shape![VB, 32, 128]);
+            let am: Tile<f32, { [VB, 128] }> = reduce_max(absf(vf), 1i32);
+            let am: Tile<f32, { [VB, 128] }> = max_tile(am, tiny);
+            let s: Tile<f8e8m0fnu, { [VB, 128] }> = ftof(am * inv448, rounding::PositiveInf);
+            let sf: Tile<f32, { [VB, 128] }> = convert_tile(s);
+            let inv: Tile<f32, { [VB, 128] }> = one / sf;
+            let y: Tile<f32, { [VB, 32, 128] }> = vf * inv.reshape(const_shape![VB, 1, 128]).broadcast(const_shape![VB, 32, 128]);
+            let y: Tile<f32, { [VB, 32, 128] }> = min_tile(max_tile(y, nlim), lim);
+            let c: Tile<f8e4m3fn, { [VB, 32, 128] }> = convert_tile(y);
+            let mut cp = unsafe { v8.partition_full_mut(const_shape![1, BT, 128]) };
+            cp.store(c.reshape(const_shape![1, BT, 128]), [head, dst, 0i32]);
+            let mut sp = unsafe { vs.partition_full_mut(const_shape![1, VB, 128]) };
+            sp.store(s.reshape(const_shape![1, VB, 128]), [head, dst, 0i32]);
+        }
+    }
+
+    /// `gl_attend` of a global layer with both products on MXFP8 operands: `P` as `e4m3(256 P)` at the constant scale 2^-8, its
+    /// row sum from the f32 values. One CTA: `BM` tokens of one head. `BNS = BN / 32`. Masks, state and passes as there.
+    #[cutile::entry(print_ir = false)]
+    unsafe fn gl_attend_fp8<const BM: i32, const BN: i32, const BNS: i32, const LAT: i32, const SEG: i32>(
+        out: &Tensor<f16, { [-1, -1] }>,
+        q8: &Tensor<f8e4m3fn, { [-1, -1] }>,
+        qs: &Tensor<f8e8m0fnu, { [-1, -1] }>,
+        k8: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        ks: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        v8: &Tensor<f8e4m3fn, { [-1, -1, -1] }>,
+        vs: &Tensor<f8e8m0fnu, { [-1, -1, -1] }>,
+        gate: &Tensor<f32, { [-1, -1] }>,
+        step: &Tensor<i32, { [-1] }>,
+        acc_in: &Tensor<f32, { [-1, -1] }>,
+        ml_in: &Tensor<f32, { [-1, -1] }>,
+        acc_out: &Tensor<f32, { [-1, -1] }>,
+        ml_out: &Tensor<f32, { [-1, -1] }>,
+        scale: f32,
+        seg0: f32,
+        seg1: f32,
+    ) {
+        let gtok: Token = unsafe { gdc_wait_tko(None) };
+        unsafe { out.set_token(gtok); q8.set_token(gtok); qs.set_token(gtok); k8.set_token(gtok); ks.set_token(gtok); v8.set_token(gtok); vs.set_token(gtok); gate.set_token(gtok); step.set_token(gtok); }
+        unsafe { acc_in.set_token(gtok); ml_in.set_token(gtok); acc_out.set_token(gtok); ml_out.set_token(gtok); }
+        let pos0: i32 = sp_get(step, 0i32);
+        let t_len: i32 = sp_get(step, 1i32);
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let qb: i32 = pid.0;
+        let h: i32 = pid.1;
+        let kvh: i32 = h / 16i32;
+        let mut p_first: i32 = pos0 + qb * BM;
+        let mut p_last: i32 = pos0 + imin(qb * BM + BM, t_len) - 1i32;
+        let seg0: i32 = convert_scalar(seg0);
+        let seg1: i32 = convert_scalar(seg1);
+        if SEG == 1i32 {
+            p_last = imin(p_last, seg1 - 1i32) - seg0;
+            p_first = p_first - seg0;
+        }
+        let end: i32 = p_last + 1i32;
+        let n_tiles: i32 = p_last / BN + 1i32;
+
+        let tq: Tile<f8e4m3fn, { [BM, 128] }> = q8.partition(const_shape![BM, 128]).load([qb, h]);
+        let tqs: Tile<f8e8m0fnu, { [BM, 4] }> = qs.partition(const_shape![BM, 4]).load([qb, h]);
+        let log2e: Tile<f32, { [] }> = constant(1.4426950f32, const_shape![]);
+        let log2e: f32 = tile_to_scalar(log2e);
+        let sc: Tile<f32, { [BM, BN] }> = broadcast_scalar(scale * log2e, const_shape![BM, BN]);
+        let zero_s: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
+        let p_mul: Tile<f32, { [BM, BN] }> = constant(256.0f32, const_shape![BM, BN]);
+        let ps_f: Tile<f32, { [BM, BNS] }> = constant(0.00390625f32, const_shape![BM, BNS]);
+        let ps: Tile<f8e8m0fnu, { [BM, BNS] }> = ftof(ps_f, rounding::PositiveInf);
+
+        let mut m: Tile<f32, { [BM, 1] }> = constant(-1.0e30f32, const_shape![BM, 1]);
+        let mut l: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]);
+        let mut acc: Tile<f32, { [BM, 128] }> = constant(0.0f32, const_shape![BM, 128]);
+        if SEG == 1i32 {
+            if seg0 > 0i32 {
+                acc = acc_in.partition(const_shape![BM, 128]).load([qb, h]);
+                m = ml_in.partition(const_shape![BM, 1]).load([qb, h]);
+                l = ml_in.partition(const_shape![BM, 1]).load([qb, h + 32i32]);
+            }
+        }
+        let kp_ = k8.partition(const_shape![1, BN, 128]);
+        let ksp = ks.partition(const_shape![1, BN, 4]);
+        let vp = v8.partition(const_shape![1, BN, 128]);
+        let vsp = vs.partition(const_shape![1, BNS, 128]);
+
+        for jt in 0i32..n_tiles {
+            let base: i32 = jt * BN;
+            // 0 when every row sees the whole tile.
+            let partial: i32 = imax(base + BN - 1i32 - p_first, base + BN - end);
+            let kt: Tile<f8e4m3fn, { [1, BN, 128] }> = kp_.load_pipelined::<LAT>([kvh, jt, 0i32]);
+            let kt: Tile<f8e4m3fn, { [BN, 128] }> = kt.reshape(const_shape![BN, 128]);
+            let kst: Tile<f8e8m0fnu, { [1, BN, 4] }> = ksp.load_pipelined::<LAT>([kvh, jt, 0i32]);
+            let kst: Tile<f8e8m0fnu, { [BN, 4] }> = kst.reshape(const_shape![BN, 4]);
+            let mut s: Tile<f32, { [BM, BN] }> = mmaf_scaled(tq, kt.transpose(), zero_s, tqs, kst.transpose());
+            s = s * sc;
+            if partial > 0i32 {
+                let rows: Tile<i32, { [BM] }> = iota(const_shape![BM]);
+                let rows: Tile<i32, { [BM] }> = rows + broadcast_scalar(p_first, const_shape![BM]);
+                let prow: Tile<i32, { [BM, BN] }> = rows.reshape(const_shape![BM, 1]).broadcast(const_shape![BM, BN]);
+                let neg_s: Tile<f32, { [BM, BN] }> = constant(-2.0e38f32, const_shape![BM, BN]);
+                let lane: Tile<i32, { [BN] }> = iota(const_shape![BN]);
+                let kpos: Tile<i32, { [BN] }> = lane + broadcast_scalar(base, const_shape![BN]);
+                let kp2: Tile<i32, { [BM, BN] }> = kpos.reshape(const_shape![1, BN]).broadcast(const_shape![BM, BN]);
+                let vis: Tile<bool, { [BM, BN] }> = le_tile(kp2, prow) & lt_tile(kp2, broadcast_scalar(end, const_shape![BM, BN]));
+                s = select(vis, s, neg_s);
+            }
+            let smax: Tile<f32, { [BM] }> = reduce_max(s, 1i32);
+            let m_new: Tile<f32, { [BM, 1] }> = max_tile(m, smax.reshape(const_shape![BM, 1]));
+            let pr: Tile<f32, { [BM, BN] }> = exp2(s - m_new.broadcast(const_shape![BM, BN]), ftz::Disabled);
+            let alpha: Tile<f32, { [BM, 1] }> = exp2(m - m_new, ftz::Disabled);
+            let psum: Tile<f32, { [BM] }> = reduce_sum(pr, 1i32);
+            l = l * alpha + psum.reshape(const_shape![BM, 1]);
+            acc = acc * alpha.broadcast(const_shape![BM, 128]);
+            // Every code in the window is finite (dead rows are quantized as zeros), so a key with P = 0 adds exactly 0.
+            let vt: Tile<f8e4m3fn, { [1, BN, 128] }> = vp.load_pipelined::<LAT>([kvh, jt, 0i32]);
+            let vt: Tile<f8e4m3fn, { [BN, 128] }> = vt.reshape(const_shape![BN, 128]);
+            let vst: Tile<f8e8m0fnu, { [1, BNS, 128] }> = vsp.load_pipelined::<LAT>([kvh, jt, 0i32]);
+            let vst: Tile<f8e8m0fnu, { [BNS, 128] }> = vst.reshape(const_shape![BNS, 128]);
+            let p8: Tile<f8e4m3fn, { [BM, BN] }> = convert_tile(pr * p_mul);
+            acc = mmaf_scaled(p8, vt, acc, ps, vst);
+            m = m_new;
+        }
+        if SEG == 1i32 {
+            if seg1 < pos0 + t_len {
+                let mut ap = unsafe { acc_out.partition_full_mut(const_shape![BM, 128]) };
+                ap.store(acc, [qb, h]);
+                let mut mp = unsafe { ml_out.partition_full_mut(const_shape![BM, 1]) };
+                mp.store(m, [qb, h]);
+                mp.store(l, [qb, h + 32i32]);
+            }
+        }
+
+        let zero_l: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]);
+        let one_l: Tile<f32, { [BM, 1] }> = constant(1.0f32, const_shape![BM, 1]);
+        let l: Tile<f32, { [BM, 1] }> = select(gt_tile(l, zero_l), l, one_l);
+        let o: Tile<f32, { [BM, 128] }> = true_div(acc, l.broadcast(const_shape![BM, 128]));
+        let gt: Tile<f32, { [BM, 128] }> = gate.partition(const_shape![BM, 128]).load([qb, h]);
+        let one: Tile<f32, { [BM, 128] }> = constant(1.0f32, const_shape![BM, 128]);
+        let zero: Tile<f32, { [BM, 128] }> = constant(0.0f32, const_shape![BM, 128]);
+        let sig: Tile<f32, { [BM, 128] }> = true_div(one, one + exp(zero - gt));
+        let y: Tile<f16, { [BM, 128] }> = convert_tile(o * sig);
+        let mut op = unsafe { out.partition_full_mut(const_shape![BM, 128]) };
+        op.store(y, [qb, h]);
+    }
 }
 
 #[cfg(test)]
@@ -1088,23 +1525,23 @@ mod tests {
     /// The passes tile `[0, pos0 + t)` in order, at most `limit` rows each, as few as possible, the block in the last.
     #[test]
     fn passes_cover_the_keys() {
-        for limit in [128usize, 192, 2112, 4096] {
+        for (tile, limit) in [(KV_TILE, 128usize), (KV_TILE, 192), (KV_TILE, 2112), (KV_TILE, 4096), (FP8_TILE, 256), (FP8_TILE, 2176)] {
             for t in [17usize, 64, 65, 100, 2047, 2048] {
                 for pos0 in [0usize, 1, 63, 64, 65, 127, 128, 129, 2000, 4095, 4096, 4097, 8191, 50_000, 50_001] {
-                    if t + KV_TILE > limit {
+                    if t + tile > limit {
                         continue;
                     }
-                    let v = passes(pos0, t, limit).unwrap();
+                    let v = passes(pos0, t, limit, tile).unwrap();
                     assert!(v[0].start == 0 && v[v.len() - 1].end == pos0 + t);
                     assert!(v.windows(2).all(|w| w[0].end == w[1].start));
-                    assert!(v.iter().all(|p| p.start % KV_TILE == 0 && !p.is_empty() && p.len() <= limit));
+                    assert!(v.iter().all(|p| p.start % tile == 0 && !p.is_empty() && p.len() <= limit));
                     assert!(v[v.len() - 1].start <= pos0);
                     assert_eq!(v.len(), (pos0 + t).div_ceil(limit), "{pos0} + {t} in {limit}");
                 }
             }
         }
-        assert!(passes(1, 128, 128).is_err(), "the block has to fit behind an unaligned start");
-        assert_eq!(passes(0, 128, 128).unwrap(), vec![0..128]);
+        assert!(passes(1, 128, 128, KV_TILE).is_err(), "the block has to fit behind an unaligned start");
+        assert_eq!(passes(0, 128, 128, KV_TILE).unwrap(), vec![0..128]);
     }
 
     /// Every specialization the engine can launch gets through the JIT compiler.
@@ -1136,6 +1573,30 @@ mod tests {
                     Ok(s) => println!("gl_attend {bq}x{hq} {bn} {local}{nv}{own}{seg}: {s:.1} s"),
                     Err(e) => failed.push(format!("{e:#}")),
                 }
+            }
+        }
+        let w = [("k8", vec![2, 4096, 128], 1), ("ks", vec![2, 4096, 4], 1), ("v8", vec![2, 4096, 128], 1), ("vs", vec![2, 128, 128], 1)];
+        let q = [("q8", vec![r, 4096], 1), ("qs", vec![r, 128], 1)];
+        let mut prep = q.to_vec();
+        prep.push(("proj", vec![r, 8704], 4));
+        let mut quant = w.to_vec();
+        quant.extend([("kv4", vec![4, 4096, 64], 1), ("kv4s", vec![4, 4096, 8], 1), ("stage", vec![4, r + 128, 128], 2)]);
+        let mut att = vec![("out", vec![r, 4096], 2)];
+        att.extend(q);
+        att.extend(w);
+        att.extend([("gate", vec![r, 4096], 4), ("step", vec![8], 4)]);
+        att.extend([("acc_in", vec![r, 4096], 4), ("ml_in", vec![r, 64], 4), ("acc_out", vec![r, 4096], 4), ("ml_out", vec![r, 64], 4)]);
+        let c = fp8_cfg();
+        for (name, generics, tensors, occ) in [
+            ("gl_prep_q8", vec![16, 64], &prep, 0),
+            ("gl_kv_fp8", vec![64, 256, 2, 0], &quant, 0),
+            ("gl_kv_fp8", vec![64, 256, 2, 1], &quant, 0),
+            ("gl_attend_fp8", vec![c.bq, c.bn, c.bn / 32, c.lat, 0], &att, c.occ),
+            ("gl_attend_fp8", vec![c.bq, c.bn, c.bn / 32, c.lat, 1], &att, c.occ),
+        ] {
+            match compile(name, &generics, tensors, occ) {
+                Ok(s) => println!("{name} {generics:?}: {s:.1} s"),
+                Err(e) => failed.push(format!("{e:#}")),
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));

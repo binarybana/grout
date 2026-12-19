@@ -37,7 +37,9 @@
 #      KV_DTYPE (nvfp4, the default, or f16), PREFILL_CHUNK (default: the
 #      largest of 8192 .. 1024 that fits), GROUT_GLIMMER_SNAPSHOT_MIB
 #      (prefix snapshots, default 320), GROUT_GLIMMER_RESERVE_MB (device memory
-#      left to other programs, default 512).
+#      left to other programs, default 512), GROUT_GLIMMER_ATTN_FP8=1 (lossy,
+#      off by default: faster prefill of long prompts by MXFP8 attention; NVFP4
+#      KV only).
 # Reasoning: the model's default effort is xhigh, which can spend 1500+ tokens on
 # a simple question, and max_tokens counts them: a client that allows ~1000 may
 # get finish_reason "length" and no content. Lower it for all requests with

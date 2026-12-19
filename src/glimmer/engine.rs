@@ -304,11 +304,11 @@ impl Arena {
     ///
     /// Room for 148 positions per arena row and 113,152 more: 416K at chunk 2048, 720K at 4096, more than the model has at
     /// 8192. Longer contexts take several passes.
-    fn kv_expand(&self, stream: &Arc<Stream>) -> Result<KvExpand> {
+    fn kv_expand(&self, stream: &Arc<Stream>, fp8: bool) -> Result<KvExpand> {
         let off = self.cap * QKVG_ROWS * 4;
         let len = self.slab.shape()[0] as usize * 4 - off;
         // SAFETY: the arena is never reallocated and is dropped with the engine; see above for what is live.
-        unsafe { KvExpand::over(stream, (dptr(&self.slab) + off as u64, len), (dptr(&self.swiglu), self.cap * INTER * 2), self.cap) }
+        unsafe { KvExpand::over(stream, (dptr(&self.slab) + off as u64, len), (dptr(&self.swiglu), self.cap * INTER * 2), self.cap, fp8) }
     }
 
     fn bytes(chunk: usize, w4a4: bool) -> usize {
@@ -410,6 +410,10 @@ impl Engine {
             kc = kc.with_format(f)?;
         }
         kc.kinds.truncate(weights.layers.len());
+        if kc.fp8 {
+            let what = if kc.fp8_prefill() { "on: prefill chunks read the global layers in MXFP8" } else { "has no effect: it needs the nvfp4 KV format" };
+            eprintln!("glimmer engine: GROUT_GLIMMER_ATTN_FP8 {what}");
+        }
         let (kv_bytes, w4a4) = (kc.bytes(), opts.policy.mlp_prefill.one_term());
         let kv = GlimmerKv::new(&stream, kc)?;
         if opts.policy.step == StepPath::Simt && simt_gemv::simt_on() {
@@ -419,7 +423,7 @@ impl Engine {
         let step = StepBuf::new(&stream)?;
         let attn = AttnScratch::new(&stream, chunk)?;
         let a = Arena::new(&stream, chunk, w4a4)?;
-        let expand = if kv.config().expands() { Some(a.kv_expand(&stream)?) } else { None };
+        let expand = if kv.config().expands() { Some(a.kv_expand(&stream, kv.config().fp8_prefill())?) } else { None };
         memlog::mark("engine ready");
         if memlog::enabled() {
             let m = |b: usize| b as f64 / (1 << 20) as f64;
@@ -470,6 +474,11 @@ impl Engine {
     /// Contexts of more than this many tokens are prefilled with several attention passes (NVFP4 KV). `None`: never.
     pub fn one_pass_rows(&self) -> Option<usize> {
         self.expand.as_ref().map(|x| x.rows())
+    }
+
+    /// Bytes of the arena the prefill attention uses as scratch, from behind its q|k|v|gate input on (tests).
+    pub fn expansion_bytes(&self) -> usize {
+        self.expand.as_ref().map_or(0, |x| x.bytes())
     }
 
     /// Cuts those passes to `rows` positions (a multiple of 64, at least the block + 64), to reach that variant with a short

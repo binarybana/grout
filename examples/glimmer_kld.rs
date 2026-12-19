@@ -61,9 +61,11 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     block: usize,
     /// Mode `kv`: compares KV formats in the engine itself (no reference): prefills `depths` tokens of this text, then
-    /// feeds `decode-n` more in step blocks; KL(f16 || --kv-dtype) over those rows.
+    /// feeds `decode-n` more in step blocks; KL(--kv-base || --kv-dtype) over those rows.
     #[arg(long)]
     text: Option<PathBuf>,
+    #[arg(long, default_value = "f16")]
+    kv_base: String,
     #[arg(long, value_delimiter = ',', default_value = "16384,65536,131072")]
     depths: Vec<usize>,
 }
@@ -161,7 +163,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
     ensure!(ids.len() > max, "{} has {} tokens, {} needed", path.display(), ids.len(), max + 1);
     let opts = |kv: &str| EngineOptions { max_seq: max, chunk: args.chunk, policy, kv: Some(kv.into()), ..Default::default() };
     let other = args.kv_dtype.clone().unwrap_or_else(|| "nvfp4,own".into());
-    let mut e = Engine::load(&args.model, &opts("f16"))?;
+    let mut e = Engine::load(&args.model, &opts(&args.kv_base))?;
     let (stream, weights) = (e.stream().clone(), e.weights.clone());
     let run = |e: &mut Engine, d: usize| -> Result<Vec<f32>> {
         e.reset();
@@ -174,7 +176,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
         }
         Ok(out)
     };
-    println!("mode kv: KL(f16 || {other}) of {} decoded rows per depth, prefill chunk {}, policy {policy:?}", args.decode_n, args.chunk);
+    println!("mode kv: KL({} || {other}) of {} decoded rows per depth, prefill chunk {}, policy {policy:?}", args.kv_base, args.decode_n, args.chunk);
     let mut all = Vec::new();
     // One depth at a time: the logits of all rows are kept on the host.
     for &d in &args.depths {
@@ -207,7 +209,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
         let diff: Vec<f64> = part.iter().map(|s| s.loss - s.ref_loss).collect();
         println!("  loss delta {}", mean_se(&diff));
         all.extend(diff);
-        e = Engine::new(stream.clone(), weights.clone(), &opts("f16"))?;
+        e = Engine::new(stream.clone(), weights.clone(), &opts(&args.kv_base))?;
     }
     println!("all depths: {} tokens, loss delta {}", all.len(), mean_se(&all));
     Ok(())

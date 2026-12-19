@@ -230,7 +230,7 @@ impl Rig {
         Ok(Self {
             stream: stream.clone(),
             sc: AttnScratch::new(stream, c.t_max)?,
-            x: if c.expands() { Some(KvExpand::new(stream, c.max_seq, c.t_max)?) } else { None },
+            x: if c.expands() { Some(KvExpand::new(stream, c.max_seq, c.t_max, c.fp8_prefill())?) } else { None },
             kv: GlimmerKv::new(stream, c)?,
             step: StepBuf::new(stream)?,
             proj: a.zeros(&[r, QKVG_ROWS])?,

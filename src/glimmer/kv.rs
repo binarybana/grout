@@ -84,6 +84,19 @@ pub struct KvConfig {
     /// once per layer) or decode every tile where it is used, with the block's rows in [`GlimmerKv::own`]: the slower
     /// older path, kept for comparisons. `GROUT_GLIMMER_KV_EXPAND=0` picks it.
     pub expand: bool,
+    /// Opt-in: those chunks attend with MXFP8 operands instead of f16 ones (`attn::Fp8`): 2.4x as fast, at some more
+    /// quantization error. Format `nvfp4,own,fp8`, or `GROUT_GLIMMER_ATTN_FP8=1` for every `nvfp4,own`.
+    pub fp8: bool,
+}
+
+/// `GROUT_GLIMMER_ATTN_FP8`: 1 or 0 (default).
+fn fp8_default() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("GROUT_GLIMMER_ATTN_FP8").as_deref() {
+        Err(_) | Ok("" | "0") => false,
+        Ok("1") => true,
+        Ok(v) => panic!("GROUT_GLIMMER_ATTN_FP8={v:?}: expected 0 or 1"),
+    })
 }
 
 fn expand_default() -> bool {
@@ -95,7 +108,7 @@ impl KvConfig {
     /// The text model: 13 x [local, local, local, global], f16.
     pub fn glimmer(max_seq: usize, t_max: usize) -> Self {
         let kinds = (0..52).map(|l| if l % 4 == 3 { LayerKind::Global } else { LayerKind::Local }).collect();
-        Self { kinds, window: WINDOW, max_seq, t_max, format: KvFormat::F16, own: OwnBlock::Quantized, expand: expand_default() }
+        Self { kinds, window: WINDOW, max_seq, t_max, format: KvFormat::F16, own: OwnBlock::Quantized, expand: expand_default(), fp8: fp8_default() }
     }
 
     /// `f16`, `nvfp4` or `nvfp4,own` (the block's own keys exact).
@@ -104,6 +117,10 @@ impl KvConfig {
             "f16" => (KvFormat::F16, OwnBlock::Quantized),
             "nvfp4" => (KvFormat::Nvfp4, OwnBlock::Quantized),
             "nvfp4,own" => (KvFormat::Nvfp4, OwnBlock::Exact),
+            "nvfp4,own,fp8" => {
+                self.fp8 = true;
+                (KvFormat::Nvfp4, OwnBlock::Exact)
+            }
             _ => bail!("KV format {s:?}: expected f16, nvfp4 or nvfp4,own"),
         };
         Ok(self)
@@ -126,6 +143,11 @@ impl KvConfig {
     /// Whether prefill attention needs an `attn::KvExpand`.
     pub fn expands(&self) -> bool {
         self.format == KvFormat::Nvfp4 && self.own == OwnBlock::Exact && self.expand
+    }
+
+    /// Whether prefill chunks attend to the global layers in MXFP8.
+    pub fn fp8_prefill(&self) -> bool {
+        self.expands() && self.fp8
     }
 
     fn has_own(&self) -> bool {
