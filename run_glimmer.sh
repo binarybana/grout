@@ -22,8 +22,9 @@
 #   ./run_glimmer.sh --arith fast             # W4A16 prefill: slower, closer to the checkpoint
 #   ./run_glimmer.sh --no-image               # text only: 2.4 GiB less memory planned
 #   ./run_glimmer.sh --no-mtp                 # plain decoding: same text, slower, 3 GiB less memory
-#   ./run_glimmer.sh --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r6.trellis
-#                                             # opt-in: 3 GiB less memory, faster decoding, lower quality;
+#   ./run_glimmer.sh --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r7_hm.trellis
+#                                             # opt-in: 1.8 GiB less memory, faster decoding, KL as NVFP4
+#                                             # (mlp_l16_r6_hm: 3 GiB less, lower quality; TRELLIS.md §5e);
 #                                             # a relative path starts at this script's directory
 #   ./run_glimmer.sh --reasoning-effort low   # default effort (low, medium, high, xhigh)
 #   ./run_glimmer.sh --help                   # this text and the server's options

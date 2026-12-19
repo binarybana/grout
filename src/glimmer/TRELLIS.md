@@ -315,10 +315,25 @@ R5 0.1470 -> 0.1174; draft acceptance vs NVFP4 R6 0.980 -> 0.998, R5 0.973 -> 0.
 
 **Mixed bitrates.** `glimmer_trellis --splice BASE --take FILE@gate_up|down|mlp:LAYERS --out NEW` copies matrices byte for byte into a
 `GRTREL03` file; `glimmer_kld --splices LIST` scores allocations in one run without writing files. Layers 0-19 are a third as sensitive as 20-51, and
-`gate_up` and `down` cost the same KL per byte. `mlp_mix_8.28g.trellis` (R5 `gate_up` + R6 `down` in layers 0-19, R7 after) and `mlp_mix_7.38g.trellis`
-(R5 in 0-19, R6 after) sit below the line between the uniform files. The memory plan takes the file's exact size; the engine preloads the kernels
+`gate_up` and `down` cost the same KL per byte. `mlp_mix_8.28g` (R5 `gate_up` + R6 `down` in layers 0-19, R7 after) and `mlp_mix_7.38g`
+(R5 in 0-19, R6 after) sit below the line between the uniform files. The files kept are the importance-weighted splices of these
+(`mlp_mix_8.28g_hm.trellis`, `mlp_mix_7.38g_hm.trellis`, made from the `_hm` files on 2026-12-21); the unweighted ones were deleted. The memory plan takes the file's exact size; the engine preloads the kernels
 of every format in the file (GEMV, unpacking and fused), and `real_no_compilation_after_warmup` (`tests/glimmer_fp4x2.rs`, `GLIMMER_TRELLIS`) checks
 that nothing compiles or is looked up after the warmup. Both the fused and the staged prefill pick each matrix's own `(L, R)`.
+
+**Options** (2026-12-21, the files kept; main-workspace build; KL / loss vs BF16 `--arith w4a4x2` chunk 128 as above; speed `glimmer_bench` and
+DFlash as below, 2 mirrored rounds, logs `~/.cache/grout-glimmer/trellis/final`). DFlash speeds include each format's own text and acceptance.
+
+| MLPs | MLP GiB | KL | loss delta | tg128 tok/s | 16-row block ms | DFlash greedy / sampled tok/s | prefill 48 / 512 / 2048 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| NVFP4 (checkpoint) | 10.86 | 0.0676 | +0.037 | 95.0 | 12.93 | 281 / 241 | 21.0 / 66.3 / 235 |
+| `mlp_l16_r7_hm` | 9.05 | 0.0644 | +0.030 | 106.1 | 11.16 | 311 / 265 | 22.5 / 76.0 / 249 |
+| `mlp_mix_8.28g_hm` | 8.28 | 0.0761 | +0.038 | 111.0 | 10.99 | 305 / 276 | 22.3 / 75.5 / 248 |
+| `mlp_l16_r6_hm` | 7.84 | 0.0827 | +0.032 | 114.6 | 10.62 | 323 / 264 | 21.6 / 74.8 / 249 |
+| `mlp_mix_7.38g_hm` | 7.38 | 0.0901 | +0.032 | 117.2 | 10.58 | 318 / 286 | 21.5 / 74.8 / 247 |
+| `mlp_l14_r5_hm` | 6.64 | 0.1228 | +0.054 | 121.8 | 10.32 | 326 / 287 | 21.7 / 75.0 / 247 |
+
+The two mixed `_hm` files are new splices: KL, speed and the DFlash plain-text test only (no fixed-text acceptance or server run yet).
 
 **FP8 prefill path** (`fp8.rs`, `engine.rs::linear_fp8`):
 - *Unpacking* (0a): hardware e4m3 conversion and `evict_last` stores; the same codes bit for bit (`tests/glimmer_trellis_fp8.rs` checks every codebook
@@ -378,10 +393,15 @@ runs, so DFlash speeds compare builds of one format, not formats (§5b, fixed-te
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
 ### Workspace & rules
-- **Workspace:** `/home/jason/src/grout-trellis` (jj change `lonwtywz`, parent `sytvytwv`). Do not touch `/home/jason/src/grout` (other agents may be active there).
+- **Workspace:** merged into `/home/jason/src/grout` (2026-12-21, `rtpotykk`); the agent workspaces are gone. The text below the file list is the
+  original handoff and names old paths.
 - **GPU lock:** Run all GPU binaries under `scripts/gpu-run` (exclusive `/tmp/gpu.lock`) and hold `systemd-inhibit --what=sleep` for multi-minute quantization runs.
-- **Files on disk** (packed `GRTREL02`, §5d), in `../hf_models/muse_glimmer_trellis`: `mlp_l16_r7.trellis`, `mlp_l16_r6.trellis`, `mlp_l14_r5.trellis`.
-  The `GRTREL01` originals (`mlp_*_3inst.bin`) were deleted on 2026-12-20, `L=12, R=6` with them; `--quantize-all` makes them again.
+- **Files on disk** in `../hf_models/muse_glimmer_trellis`, all importance-weighted (§5e table "Options"): `mlp_l16_r7_hm.trellis`,
+  `mlp_mix_8.28g_hm.trellis`, `mlp_l16_r6_hm.trellis`, `mlp_mix_7.38g_hm.trellis`, `mlp_l14_r5_hm.trellis`. The unweighted files (strictly worse at
+  the same size) and the `GRTREL01` originals were deleted; `--quantize-all` (with or without `--importance`) and `--splice` make them again.
+  The attention/head trellis experiment (track 5, `GRTREL04`, `--trellis-proj`) was not merged and its files were deleted: `attn.qkvg` and
+  `lm_head` at R7 passed the prefill KL gates, but decode-mode KL rose 13% for 0.37 GiB and +2.7% decode; `attn.o` failed at R7 and R6
+  (the most sensitive projection, not the least). Change `ukposons` (abandoned) has the code.
 - **Key files modified/added in `lonwtywz`:**
   - `src/glimmer/trellis.rs` — cuTile Viterbi quantizer, `3inst` codebook, RHT, `trellis_3inst_to_f16` staged dequant, `TrellisMlpWeights`, `PackedTrellisWeight` (`pack_block_3inst`, `project`).
   - `oxide-kernels/src/glimmer.rs` — `trellis_body` + `glm_t3_l{14_r5,12_r6,16_r7}_{plain,swiglu}_*` PTX kernels (compiled automatically by `build.rs` via `cargo oxide build`).
@@ -401,7 +421,7 @@ scripts/gpu-run -m "trellis bench" -M 12 -- target/release/examples/glimmer_trel
 # 3. Full 52L KL/NLL vs BF16:
 scripts/gpu-run -m "trellis kld" -M 20 -- target/release/examples/glimmer_kld \
   --reference bf16 --arith reference --kv-dtype f16 \
-  --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r7.trellis
+  --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r7_hm.trellis
 ```
 
 ### Concrete Next Steps (in priority order)

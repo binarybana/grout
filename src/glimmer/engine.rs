@@ -188,11 +188,11 @@ pub fn trellis_note(t: &TrellisInfo) -> String {
         let parts: Vec<String> = [7, 6, 5].into_iter().filter(|&r| of(r) > 0).map(|r| format!("{} at R={r}", of(r))).collect();
         return format!("note: trellis MLPs of mixed bitrates (matrices: {}; {:.2} GiB) instead of the checkpoint's", parts.join(", "), t.bytes() as f64 / (1u64 << 30) as f64);
     };
+    // Measured for the importance-weighted files (`--importance`, the `_hm` ones), `--arith w4a4x2`, chunk 128 (TRELLIS.md §5e).
     let measured = match (s.l, s.r) {
-        (16, 7) => "KL against BF16 0.080, NLL +0.029",
-        (16, 6) => "KL against BF16 0.095, NLL +0.032",
-        (12, 6) => "KL against BF16 0.105, NLL +0.044 (f16 arithmetic)",
-        (14, 5) => "KL against BF16 0.150, NLL +0.062",
+        (16, 7) => "KL against BF16 0.064, NLL +0.030 (importance-weighted file)",
+        (16, 6) => "KL against BF16 0.083, NLL +0.032 (importance-weighted file)",
+        (14, 5) => "KL against BF16 0.123, NLL +0.054 (importance-weighted file)",
         _ => "KL against BF16 not measured",
     };
     format!("note: trellis MLPs (L={}, R={}) instead of the checkpoint's: {measured}; the NVFP4 ones have 0.068 and +0.037", s.l, s.r)
