@@ -131,6 +131,7 @@ struct Args {
 
     /// Qwen4: largest image in LM tokens (32 x 32 pixels each); larger
     /// images are downscaled. Default 1024.
+    /// Muse-Glimmer: the same in tokens of 28 x 28 pixels, at most 4096 (the default).
     #[arg(long)]
     image_max_tokens: Option<usize>,
 }
@@ -298,18 +299,23 @@ fn run_qwen4(args: &Args) -> Result<()> {
 
 fn run_glimmer(args: &Args) -> Result<()> {
     use grout::glimmer::engine::{CHUNK_AUTO, DEFAULT_MAX_SEQ, EngineOptions, GlimmerModel, Policy};
+    use grout::glimmer::vision::MAX_IMAGE_TOKENS;
     for (on, flag) in [(args.device_argmax, "--device-argmax"), (args.profile, "--profile"), (args.mtp, "--mtp")] {
         if on {
             eprintln!("note: {flag} is not supported for Muse Glimmer here; ignored");
         }
     }
+    let image_cap = args.image_max_tokens.unwrap_or(MAX_IMAGE_TOKENS);
+    anyhow::ensure!(
+        (1..=MAX_IMAGE_TOKENS).contains(&image_cap),
+        "--image-max-tokens {image_cap}: Muse-Glimmer takes 1 to {MAX_IMAGE_TOKENS} tokens per image"
+    );
     let images = args
         .image
         .iter()
         .map(|p| {
             let bytes = std::fs::read(p).with_context(|| format!("failed to read image {}", p.display()))?;
-            let cap = args.image_max_tokens.unwrap_or(grout::glimmer::vision::MAX_IMAGE_TOKENS);
-            grout::glimmer::vision::prepare_image(&bytes, cap).with_context(|| format!("image {}", p.display()))
+            grout::glimmer::vision::prepare_image(&bytes, image_cap).with_context(|| format!("image {}", p.display()))
         })
         .collect::<Result<Vec<_>>>()?;
     let grids: Vec<_> = images.iter().map(|i| i.grid).collect();

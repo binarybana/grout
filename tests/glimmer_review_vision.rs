@@ -69,7 +69,8 @@ fn repro_token_cap_holds_for_extreme_aspect_ratios() {
     let mut bad = vec![];
     for (h, w) in [(1, 100_000_000), (100_000_000, 1), (1, 120_000), (28, 120_000), (10, 10_000_000), (1000, 100_000), (14, 60_000)] {
         for cap in [MAX_IMAGE_TOKENS, 64] {
-            let (r, c) = vision::smart_resize(h, w, cap).unwrap();
+            // Refusing the image respects the cap too.
+            let Ok((r, c)) = vision::smart_resize(h, w, cap) else { continue };
             if r * c > cap {
                 let g = ImageGrid { gh: 2 * r, gw: 2 * c, hash: 0 };
                 let rgb = g.patches() * 588;

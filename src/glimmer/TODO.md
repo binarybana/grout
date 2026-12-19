@@ -138,11 +138,15 @@ Weights: 1655.8 MiB while loaded, load 0.4-1.5 s.
 | miss | measured | worst of 4 (limit is 1.5x) | 16 more floor samples, added later as an explanation, not a pass |
 |---|---|---|---|
 | small, fc2 peak | 4.88e-4 | 1.36e-4 | 4.1e-5 to 4.4e-4: just outside |
-| white, layer 49 | 3.63e-2 | 1.50e-2 | 5.3e-3 to 1.5e-2: far outside, **unexplained** |
+| white, layer 49 | 3.63e-2 | 1.50e-2 | 5.3e-3 to 1.5e-2: far outside; explained below, still FAILED |
 | checker, fc2 peak | 1.02e-3 | 6.02e-4 | 3.3e-5 to 3.9e-3: inside |
 
   Extra samples were also drawn for noise, wide and max (which missed before the fix), not for square, tall, tiny, photo, black and red. White's
   final LayerNorm and embeddings are within the limit.
+- White, layer 49 (found by the review): one patch (row 22, col 37) carries 95% of the squared error; without it the relative L2 is 7.8e-3.
+  The engine's error after block 48 at that patch is about 1.9 standard deviations out. Where that error comes from is not shown, so the
+  miss stays FAILED.
+- A listed miss that is back within the limit fails the test until its entry is removed. `GLIMMER_REQUIRE=1` turns skips into failures.
 - Found on the way: the folded patch-embedding weight was rounded to f16 a second time (error before block 0: 4.6e-4, now 1.6e-6).
 
 ### Position order (`use_ij_pos_encoding`)
@@ -151,6 +155,16 @@ lookup, rotary angles, windows and token order with the vendor's on wide, tall a
 differs by a relative L2 of 1. The vendor interpolates in the table's bf16, 4-5% (relative L2) away from f32; we use f32 as transformers does.
 Measurements do NOT support `ij`: transcription loss of `xy` minus `ij` is -0.0004 +- 0.0021 nats/token on 32 tables and -0.0064 +- 0.0036 on 16
 harder ones; on tall images alone -0.0024 +- 0.0012 and -0.0125 +- 0.0055, i.e. about 2 standard errors in favour of `xy`.
+
+### Input limits and deviations from upstream
+- Images too elongated for any grid under the token cap are an error (upstream's fallback exceeds the cap: 35,714 tokens for a 4.7 KB PNG of
+  1,000,000 x 1). Decided from the header, before decoding.
+- Limits: 100 megapixels, and 400 MB decoded in the file's own pixel format (`MAX_INPUT_PIXELS`, `MAX_DECODED_BYTES`).
+- Truncated files are refused as by Pillow (`truncated_files_like_pillow`). Two deviations: a JPEG without an end marker but with other bytes
+  after its data is refused here, while Pillow accepts it; a GIF that lacks only the bytes after its last pixel is accepted here.
+- **16-bit gray PNGs differ from Pillow on purpose**: Pillow clips them at 255, so upstream sees a nearly white image; we scale to 8 bits.
+- The server never unloads the tower. Device memory of a dropped tower comes back later, on cuda-core's retirement thread, with no way to wait
+  for it (see `VisionEncoder::load`).
 
 ### JPEG (open)
 zune-jpeg is at most 4 levels (mean 0.23, 17% of values) from libjpeg-turbo on `photo.jpg`, nearly all of it from chroma upsampling. The

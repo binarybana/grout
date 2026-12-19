@@ -688,7 +688,11 @@ pub struct VisionEncoder {
 }
 
 impl VisionEncoder {
-    /// Loads the tower. Meant to be called on the first image; dropping it returns all device memory.
+    /// Loads the tower. Meant to be called on the first image and kept, as the server does (it never unloads the tower).
+    ///
+    /// Dropping it returns all device memory, but **not at once**: cuda-core frees on its retirement thread and offers no way
+    /// to wait for it. A reading of free memory, or a large allocation, right after the drop may still find the 1.7 GB taken.
+    /// Code that starts to unload the tower has to poll the free memory until `WEIGHT_BYTES` are back.
     pub fn load(model_dir: &Path, stream: &Arc<Stream>) -> Result<Self> {
         Ok(Self { stream: stream.clone(), w: load_weights(model_dir, stream)? })
     }

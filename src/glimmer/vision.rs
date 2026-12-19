@@ -43,6 +43,9 @@ pub const ROW_ALIGN: usize = 64;
 pub const MAX_IMAGE_TOKENS: usize = 4096;
 /// Larger images are refused before decoding (about 300 MB of RGB).
 pub const MAX_INPUT_PIXELS: u64 = 100_000_000;
+/// Largest decoded size in the file's own pixel format (100 megapixels of RGBA8, 50 of 16-bit RGBA). An EXIF rotation holds
+/// two copies.
+pub const MAX_DECODED_BYTES: u64 = 400_000_000;
 
 /// `<|image_start|>`, `<|image_end|>` and the per-token placeholder `<|patch|>`. The chat template emits one `<|patch|>`
 /// per image; the processor replaces it with `START PATCH*tokens END`.
@@ -135,6 +138,9 @@ fn py_set_order(items: &[(u64, u64)]) -> Vec<(u64, u64)> {
 }
 
 /// Upstream `smart_resize`: the merged-token grid (rows, cols) for an `h` x `w` image under `max_tokens`.
+///
+/// Deviation: upstream falls back to `1 x round(w)` (or the transpose) when no grid near the aspect ratio fits, which can
+/// be far over the cap (1,000,000 x 1 pixels: 35,714 tokens). That is an error here.
 pub fn smart_resize(h: usize, w: usize, max_tokens: usize) -> Result<(usize, usize)> {
     ensure!(h > 0 && w > 0, "image has zero size ({w}x{h})");
     ensure!(max_tokens > 0, "image token cap is zero");
@@ -158,6 +164,11 @@ pub fn smart_resize(h: usize, w: usize, max_tokens: usize) -> Result<(usize, usi
         }
     }
     let (a, b) = best.map(|b| b.0).unwrap_or((py_round(ih).max(1.0) as u64, py_round(iw).max(1.0) as u64));
+    ensure!(
+        a.saturating_mul(b) <= max_tokens as u64,
+        "image of {w}x{h} is too elongated: it would take {} tokens, the limit is {max_tokens}",
+        a.saturating_mul(b)
+    );
     Ok((a as usize, b as usize))
 }
 
@@ -273,19 +284,46 @@ fn hash_image(bytes: &[u8], gh: usize, gw: usize) -> u64 {
     h
 }
 
+/// Whether the first image of a JPEG file has its end-of-image marker. Segments are skipped by their length, so the markers of
+/// an embedded thumbnail do not count; bytes after the marker do not matter.
+fn jpeg_has_end(b: &[u8]) -> bool {
+    let mut i = 2;
+    while i + 1 < b.len() {
+        match (b[i], b[i + 1]) {
+            (0xFF, 0xD9) => return true,
+            // Stuffed byte, TEM, restart markers, a second start marker: no length field.
+            (0xFF, 0x00 | 0x01 | 0xD0..=0xD8) => i += 2,
+            // Fill byte before a marker, or entropy-coded data.
+            (0xFF, 0xFF) => i += 1,
+            (0xFF, _) if i + 3 < b.len() => i += 2 + u16::from_be_bytes([b[i + 2], b[i + 3]]) as usize,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn open(bytes: &[u8]) -> Result<(impl ImageDecoder + '_, image::metadata::Orientation)> {
     ensure!(!bytes.is_empty(), "image bytes are empty");
-    let mut d = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .context("failed to read image header")?
-        .into_decoder()
-        .context("failed to read image header")?;
+    let reader =
+        image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().context("failed to read image header")?;
+    // These decoders accept files that end early (JPEG: the rest is flat colour); Pillow refuses them.
+    match reader.format() {
+        Some(image::ImageFormat::Jpeg) => ensure!(jpeg_has_end(bytes), "JPEG file is truncated"),
+        Some(image::ImageFormat::WebP) => {
+            let riff = bytes.get(4..8).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64);
+            ensure!(bytes.len() as u64 >= riff + 8, "WebP file is truncated");
+        }
+        _ => {}
+    }
+    let mut d = reader.into_decoder().context("failed to read image header")?;
     let (w, h) = d.dimensions();
     ensure!(w > 0 && h > 0, "image has zero size ({w}x{h})");
     ensure!(
         w as u64 * h as u64 <= MAX_INPUT_PIXELS,
         "image of {w}x{h} exceeds the input limit of {MAX_INPUT_PIXELS} pixels"
     );
+    let size = d.total_bytes();
+    ensure!(size <= MAX_DECODED_BYTES, "image of {w}x{h} decodes to {size} bytes, the limit is {MAX_DECODED_BYTES}");
     // Broken EXIF is ignored, as Pillow does.
     let o = d.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     Ok((d, o))
@@ -336,11 +374,12 @@ pub fn decode_rgb(bytes: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
 
 /// The resized RGB8 image the tower sees, `[gh * 14, gw * 14, 3]`.
 pub fn resized_rgb(bytes: &[u8], max_tokens: usize) -> Result<(Vec<u8>, ImageGrid)> {
+    // The header alone decides whether the image is accepted: nothing is decoded before that.
+    let grid = probe_image(bytes, max_tokens)?;
+    let (gh, gw) = (grid.gh, grid.gw);
     let (rgb, w, h) = decode_rgb(bytes)?;
-    let (r, c) = smart_resize(h, w, max_tokens)?;
-    let (gh, gw) = (r * MERGE, c * MERGE);
     let rgb = if (h, w) == (gh * PATCH, gw * PATCH) { rgb } else { resize_lanczos(&rgb, w, h, gw * PATCH, gh * PATCH) };
-    Ok((rgb, ImageGrid { gh, gw, hash: hash_image(bytes, gh, gw) }))
+    Ok((rgb, grid))
 }
 
 /// Decode, resize and patchify.

@@ -1,13 +1,16 @@
 //! Muse-Glimmer-1.5 image input: preprocessing against Pillow / transformers (committed fixtures, no GPU) and Gate 4
 //! against `scripts/glimmer_vision_reference.py tower` (needs the checkpoint, the dumps and a GPU; skipped with a message
-//! when the files are missing).
+//! when the files are missing, or failed with `GLIMMER_REQUIRE=1`).
 //!
-//! Paths: `GROUT_HF_MODELS` (default `../hf_models`).
+//! Limits are written `!(x <= limit)`, so that NaN fails. Paths: `GROUT_HF_MODELS` (default `../hf_models`).
+
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use anyhow::{Result, ensure};
 use cutile::cuda_core::Context as CudaContext;
 use grout::glimmer::vision::{self, ImageGrid, PreparedImage};
 use grout::glimmer::vision_encoder::{OUT_HIDDEN, VHIDDEN, VisionDump, VisionEncoder};
+use grout::glimmer::weights::skip;
 use safetensors::SafeTensors;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -64,11 +67,20 @@ fn smart_resize_matches_upstream() {
     let c = cases();
     let list = c["smart_resize"].as_array().unwrap();
     assert!(list.len() >= 50);
+    let mut over = 0;
     for t in list {
         let v: Vec<usize> = t.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
-        let (r, c) = vision::smart_resize(v[0], v[1], v[2]).unwrap();
+        let got = vision::smart_resize(v[0], v[1], v[2]);
+        if v[3] / 28 * (v[4] / 28) > v[2] {
+            // Upstream's fallback exceeds the cap; refused here.
+            over += 1;
+            assert!(got.is_err(), "h {} w {} cap {}", v[0], v[1], v[2]);
+            continue;
+        }
+        let (r, c) = got.unwrap();
         assert_eq!((r * 28, c * 28), (v[3], v[4]), "h {} w {} cap {}", v[0], v[1], v[2]);
     }
+    assert_eq!(over, 3);
 }
 
 #[test]
@@ -131,6 +143,43 @@ fn bad_images_are_errors() {
     assert!(vision::probe_image(&read("corrupt.png"), 4096).is_ok());
 }
 
+/// Files cut short: what Pillow 12.3.0 refuses is refused. `true` = Pillow accepts (a GIF whose first frame is complete).
+#[test]
+fn truncated_files_like_pillow() {
+    let dir = fixtures().join("../vision_review");
+    let mut bad = vec![];
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        let name = p.file_name().unwrap().to_str().unwrap().to_string();
+        if name.ends_with(".rgb") || name.ends_with(".json") {
+            continue;
+        }
+        let full = std::fs::read(&p).unwrap();
+        let n = full.len();
+        for (cut, len) in [("25%", n / 4), ("50%", n / 2), ("75%", n * 3 / 4), ("95%", n * 95 / 100), ("-3", n - 3), ("-1", n - 1)] {
+            let pillow = match name.as_str() {
+                "anim.gif" => matches!(cut, "75%" | "95%" | "-3" | "-1"),
+                "static.gif" | "trans.gif" => cut == "-1",
+                s if s.ends_with(".png") => matches!(cut, "-3" | "-1"),
+                _ => false,
+            };
+            let ours = vision::decode_rgb(&full[..len]);
+            // Pillow also refuses a GIF that lacks only the bytes after its last pixel; ours returns the whole picture.
+            if cut == "-3" && matches!(name.as_str(), "static.gif" | "trans.gif") {
+                assert_eq!(ours.unwrap(), vision::decode_rgb(&full).unwrap(), "{name} cut to {cut}");
+                continue;
+            }
+            if ours.is_ok() != pillow {
+                bad.push(format!("{name} cut to {cut}: Pillow accepts {pillow}, ours {:?}", ours.map(|r| (r.1, r.2))));
+            }
+        }
+        // Bytes after the end are ignored.
+        let more = [&full[..], b"trailing \xff bytes"].concat();
+        assert_eq!(vision::decode_rgb(&more).unwrap(), vision::decode_rgb(&full).unwrap(), "{name} with trailing bytes");
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
 // ---- Gate 4 ----------------------------------------------------------------
 
 struct Dump {
@@ -140,7 +189,7 @@ struct Dump {
 impl Dump {
     fn open(name: &str) -> Option<Self> {
         let p = models().join(format!("muse_glimmer_ref/vision/{name}.safetensors"));
-        std::fs::read(&p).map_err(|e| println!("SKIP {name}: {} ({e})", p.display())).ok().map(|bytes| Self { bytes })
+        std::fs::read(&p).map_err(|e| skip(&format!("{name}: {} ({e})", p.display()))).ok().map(|bytes| Self { bytes })
     }
     fn raw(&self, t: &str) -> Vec<u8> {
         SafeTensors::deserialize(&self.bytes).unwrap().tensor(t).unwrap().data().to_vec()
@@ -196,7 +245,7 @@ const IMAGES: [(&str, &str); 12] = [
 fn encoder() -> Result<Option<VisionEncoder>> {
     let dir = models().join("muse_glimmer_1_5_nvfp4");
     if !dir.join("model.safetensors.index.json").exists() {
-        println!("SKIP: no checkpoint at {}", dir.display());
+        skip(&format!("no checkpoint at {}", dir.display()));
         return Ok(None);
     }
     let stream = CudaContext::new(0).map_err(|e| anyhow::anyhow!("no CUDA device: {e:?}"))?.new_stream().map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -208,7 +257,8 @@ fn encoder() -> Result<Option<VisionEncoder>> {
 }
 
 /// Post-projection embeddings against the f32 reference on the reference's own pixels (every image) and from the image
-/// files through our preprocessing: relative L2 <= 2e-2, every token's cosine >= 0.999.
+/// files through our preprocessing. Gated: relative L2 <= [`FLOOR_MARGIN`] x the f16 floor, except for JPEG files. The plan's
+/// limits (relative L2 <= 2e-2, every token's cosine >= 0.999) are NOT met by most images and are only printed (TODO.md).
 #[test]
 fn gate4_embeddings() -> Result<()> {
     let Some(enc) = encoder()? else { return Ok(()) };
@@ -246,7 +296,7 @@ fn gate4_embeddings() -> Result<()> {
                 plan.push(format!("{name} ({what}): rel L2 {l2:.2e}, min cosine {cos:.6}"));
             }
             // The tower amplifies JPEG decoder differences far beyond its own error (the reference does the same).
-            if l2 as f64 > FLOOR_MARGIN * fl && !(what == "from file" && file.ends_with(".jpg")) {
+            if !(l2 <= FLOOR_MARGIN * fl) && !(what == "from file" && file.ends_with(".jpg")) {
                 failed.push(format!("{name} ({what}): rel L2 {l2:.2e}, floor {fl:.2e}"));
             }
         }
@@ -303,7 +353,8 @@ fn f16_range() -> Result<()> {
 }
 
 /// Comparisons of `last_block` that FAIL its limit, with the measured value (rounded up) as their own upper bound: known
-/// failures, not passes (TODO.md). Everything else is held to the limit, and these may not get worse.
+/// failures, not passes (TODO.md). Everything else is held to the limit; these may not get worse, and one that is back within
+/// the limit fails until it is removed here.
 const KNOWN_MISSES: [(&str, &str, f64); 3] =
     [("small", "last fc2 max", 4.89e-4), ("white", "layer.49", 3.64e-2), ("checker", "last fc2 max", 1.03e-3)];
 
@@ -314,10 +365,14 @@ fn last_block() -> Result<()> {
     let Some(enc) = encoder()? else { return Ok(()) };
     let mut failed = vec![];
     let mut check = |name: &str, what: &str, v: f64, fl: f64| {
+        let known = KNOWN_MISSES.iter().find(|k| (k.0, k.1) == (name, what));
         if v <= FLOOR_MARGIN * fl {
+            if known.is_some() {
+                failed.push(format!("{name} {what}: {v:.2e} is within the limit again, remove it from KNOWN_MISSES"));
+            }
             return;
         }
-        match KNOWN_MISSES.iter().find(|k| (k.0, k.1) == (name, what)) {
+        match known {
             Some(k) if v <= k.2 => println!("  KNOWN MISS: {name} {what} {v:.2e} is {:.1}x the floor, limit {FLOOR_MARGIN}x", v / fl),
             _ => failed.push(format!("{name} {what}: {v:.2e}, floor {fl:.2e}")),
         }
@@ -351,7 +406,7 @@ fn multimodal_end_to_end() -> Result<()> {
     let cases: Vec<(&str, Dump)> =
         ["square", "wide", "two", "max"].iter().filter_map(|n| Some((*n, Dump::open(&format!("multi_{n}"))?))).collect();
     if cases.is_empty() || !dir.join("model.safetensors.index.json").exists() {
-        println!("SKIP: no checkpoint or multimodal dumps");
+        skip("no checkpoint or multimodal dumps");
         return Ok(());
     }
     let grids = ["tall", "wide", "max"].map(|n| Dump::open(n).map(|d| d.i64s("grid"))).into_iter().flatten();
@@ -414,7 +469,7 @@ fn multimodal_end_to_end() -> Result<()> {
             }
             kl /= toks.len() as f64;
             println!("{name} ({source}): T {} + {} tokens, mean KL {kl:.2e}, max {worst:.2e}, top-1 differs at (step, oracle gap) {differ:?}", ids.len(), toks.len());
-            if kl > 1e-3 || differ.iter().any(|d| d.1 >= 0.1) {
+            if !(kl <= 1e-3) || differ.iter().any(|d| !(d.1 < 0.1)) {
                 failed.push(format!("{name} ({source}): mean KL {kl:.2e}, differs {differ:?}"));
             }
         }
