@@ -15,6 +15,8 @@ mod attn_mt;
 mod far;
 mod draft;
 mod gemv;
+mod glimmer;
+mod glimmer_attn;
 mod moe_mma;
 mod verify;
 mod q8d;

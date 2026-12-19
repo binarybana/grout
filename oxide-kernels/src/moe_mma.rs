@@ -65,7 +65,7 @@ fn hmul2(a: u32, b: u32) -> u32 {
 /// `(v0, v4), (v1, v5), (v2, v6), (v3, v7)`, each times `2^-14 * s` with
 /// `s` (f16x2, both halves equal) the block scale times 64.
 #[inline(always)]
-fn e2m1_pairs(w: u32, s: u32) -> [u32; 4] {
+pub(crate) fn e2m1_pairs(w: u32, s: u32) -> [u32; 4] {
     const M: u32 = 0x0e00_0e00;
     const S: u32 = 0x8000_8000;
     [
@@ -78,7 +78,7 @@ fn e2m1_pairs(w: u32, s: u32) -> [u32; 4] {
 
 /// An e4m3 scale byte as an f16x2 of (64 s, 64 s).
 #[inline(always)]
-fn scale64(sb: u32) -> u32 {
+pub(crate) fn scale64(sb: u32) -> u32 {
     let sb = sb & 0xff;
     hmul2(cvt_rn_f16x2_e4m3x2((sb | (sb << 8)) as u16), 0x5400_5400)
 }
@@ -86,7 +86,7 @@ fn scale64(sb: u32) -> u32 {
 /// Activation pairs matching `e2m1_pairs` for 8 f16 values `x` (4 words):
 /// `[(x0, x4), (x1, x5)]` and `[(x2, x6), (x3, x7)]`.
 #[inline(always)]
-fn x_pairs(x: [u32; 4]) -> [[u32; 2]; 2] {
+pub(crate) fn x_pairs(x: [u32; 4]) -> [[u32; 2]; 2] {
     [[prmt(x[0], x[2], 0x5410), prmt(x[0], x[2], 0x7632)], [prmt(x[1], x[3], 0x5410), prmt(x[1], x[3], 0x7632)]]
 }
 
@@ -372,7 +372,7 @@ unsafe fn ldg_w4(p: *const u8) -> [u32; 4] {
 }
 
 #[inline(always)]
-unsafe fn ldg_u16(p: *const u8) -> u32 {
+pub(crate) unsafe fn ldg_u16(p: *const u8) -> u32 {
     let v: u16;
     unsafe {
         ptx_asm!("ld.global.nc.u16 %0, [%1];", out("=h") v, in("l") p as u64);

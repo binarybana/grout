@@ -8,7 +8,7 @@ use grout::qwen4::Qwen4Engine;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
-#[command(author, version, about = "Qwen3, Inkling-2-Mini and Qwen4 inference engine on cutile-rs")]
+#[command(author, version, about = "Qwen3, Inkling-2-Mini, Qwen4 and Muse Glimmer inference engine on cutile-rs")]
 struct Args {
     /// Checkpoint directory, or a Hugging Face repo id (e.g.
     /// thinkingmachines/Inkling-2-Mini) already in the HF cache.
@@ -31,7 +31,9 @@ struct Args {
 
     /// Qwen4 QSA K/V cache: f16, int8 or nvfp4, optionally `:own` (the
     /// chunk's own rows also read back quantized). Default:
-    /// `GROUT_QWEN4_KV`, else nvfp4.
+    /// `GROUT_QWEN4_KV`, else nvfp4. Muse Glimmer: format of the global
+    /// layers' KV cache: auto (default: f16 if the context fits, else
+    /// nvfp4), f16, or nvfp4 (each prefill chunk reads its own rows exactly).
     #[arg(long)]
     kv_dtype: Option<String>,
 
@@ -113,6 +115,14 @@ struct Args {
     /// `GROUT_INKLING_DETERMINISTIC=1`.
     #[arg(long)]
     deterministic: bool,
+
+    /// Muse Glimmer: `fast` (default, W4A16), `reference` (W4A16 through
+    /// plain kernels; what correctness is judged on), or `w4a4` (opt-in:
+    /// W4A4 MLPs in prefill, which fails the quality gate: KL against BF16
+    /// 1.28x / 1.23x W4A16's with static / dynamic activation scales, loss
+    /// +0.0079 / +0.0051 nats/token; the limits are 1.15x and 0.005).
+    #[arg(long, default_value = "fast")]
+    arith: String,
 
     /// Qwen4: an image file (PNG, JPEG, GIF, WebP) placed before the
     /// prompt text; repeatable. Loads the vision tower (~1.3 GiB).
@@ -286,6 +296,59 @@ fn run_qwen4(args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn run_glimmer(args: &Args) -> Result<()> {
+    use grout::glimmer::engine::{CHUNK_AUTO, DEFAULT_MAX_SEQ, EngineOptions, GlimmerModel, Policy};
+    for (on, flag) in [(args.device_argmax, "--device-argmax"), (args.profile, "--profile"), (args.mtp, "--mtp"), (!args.image.is_empty(), "--image")] {
+        if on {
+            eprintln!("note: {flag} is not supported for Muse Glimmer here; ignored");
+        }
+    }
+    let opts = EngineOptions {
+        max_seq: args.max_seq_len.unwrap_or(DEFAULT_MAX_SEQ),
+        chunk: args.prefill_chunk.unwrap_or(CHUNK_AUTO),
+        policy: Policy::parse(&args.arith)?,
+        kv: args.kv_dtype.as_deref().map(grout::glimmer::engine::user_kv_format).transpose()?,
+        ..Default::default()
+    };
+    if opts.policy.mlp_prefill != grout::glimmer::engine::MlpPrefill::W4A16 {
+        eprintln!("warning: {}", grout::glimmer::engine::W4A4_HELP);
+    }
+    let mut m = GlimmerModel::load(&args.model, &opts)?;
+    let prompt = if args.raw_prompt { args.prompt.clone() } else { m.render_user_prompt(&args.prompt, &args.reasoning_effort)? };
+    let ids = m.encode(&prompt)?;
+    // With --sample: the CLI's values, where the checkpoint's generation_config.json fills in unset cutoffs.
+    let sampling = args.sample.then(|| SamplingParams {
+        temperature: args.temperature,
+        top_k: if args.top_k == 0 { m.generation.top_k } else { args.top_k },
+        top_p: if args.top_p >= 1.0 { m.generation.top_p } else { args.top_p },
+        min_p: args.min_p,
+        seed: args.seed.or(args.deterministic.then_some(0)),
+    });
+    println!("Loaded Muse Glimmer from {} (arith {}, max_seq {})", m.dir.display(), args.arith, m.engine.max_seq());
+    println!("Prompt: {}", short_prompt(&args.prompt));
+    println!("Generating {} tokens...", args.max_new_tokens);
+    let stop = m.generation.eos_token_id.clone();
+    for _ in 0..args.warmup_reps {
+        m.engine.reset();
+        m.engine.generate(&ids, args.max_new_tokens.min(8), sampling.as_ref(), &stop, &mut |_| true)?;
+    }
+    m.engine.reset();
+    let out = m.engine.generate(&ids, args.max_new_tokens, sampling.as_ref(), &stop, &mut |_| true)?;
+    println!();
+    // Special tokens stay visible: they carry the recipient headers (`to=self`, `to=user`).
+    println!("{}", m.decode_text(&out.tokens, false)?);
+    println!(
+        "t/s: {:.2} prompt, {:.2} decode (prompt_tokens={}, generated_tokens={}, prompt_s={:.3}, decode_s={:.3})",
+        out.prompt_tps(),
+        out.decode_tps(),
+        out.prompt_tokens,
+        out.tokens.len(),
+        out.prompt.as_secs_f64(),
+        out.decode.as_secs_f64(),
+    );
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = Args::parse();
@@ -296,8 +359,9 @@ async fn main() -> Result<()> {
     match model_type(&args.model)?.as_str() {
         "inkling2_loop" => return run_inkling(&args),
         "qwen4_moe" => return run_qwen4(&args),
+        "muse_glimmer" => return run_glimmer(&args),
         "qwen3" | "" => {}
-        other => bail!("unsupported model_type `{other}` (expected qwen3, inkling2_loop or qwen4_moe)"),
+        other => bail!("unsupported model_type `{other}` (expected qwen3, inkling2_loop, qwen4_moe or muse_glimmer)"),
     }
     let mut engine = Qwen3Engine::load(&args.model, args.max_seq_len).await?;
     engine.set_sampling_enabled(args.sample);
