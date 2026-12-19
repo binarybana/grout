@@ -15,20 +15,54 @@ Code: `config.rs`, `weights.rs`, `kernels.rs`, `engine.rs`; tests `tests/glimmer
   prefill speed of W4A16 at 2048-row chunks. Static is ~1% faster than dynamic, hence the default scale.
 - Debug: `GROUT_GLIMMER_CHECK_FINITE=1` (every layer's output), `GROUT_GLIMMER_PROFILE=1` (synchronized stage times), `GROUT_MEMLOG=1`.
 
-### G1 (Reference vs the f32 W4A16 oracle; prompts of 23 to 8999 tokens, chunk 2048, commit ad3423b9)
-- Logits pass: mean KL per prompt <= 3.4e-5 (limit 1e-3), max 7.0e-4, top-1 100%, prefill and 16 teacher-forced steps.
-- **The original per-layer limit (every row <= 2e-2) fails** at p2600 row 2045 (5.2e-2), p5000 4093 and 2825, p9000 8998. Cause:
-  a few rows amplify f16 activation rounding by two orders of magnitude over layers 17-50. Evidence (`GLIMMER_DRIFT=1`,
-  `rounding_or_edge`): the error stays with the token when chunk edges move, is unchanged with a ring that never wraps, is there in
-  one-shot prefill, and the oracle with f16 casts (no chunks, no ring) has 4.5e-2 at the same row and layers.
-  Replacement rule: `compare_with_casts`.
-- One row of the G2 tool-chat set has KL 0.32 against the W4A16 oracle (set mean 7.3e-4); see the open items.
+### Gates (base commit of change wwulompr, real weights, chunks 8192 and 2048)
+- **G1** (Reference vs the f32 W4A16 oracle, prompts of 23 to 8999 tokens). Logits pass: mean KL per prompt <= 8.6e-5 (limit 1e-3),
+  worst row 3.3e-3, top-1 100%, prefill and 16 teacher-forced steps.
+- **The original per-layer limit (every row <= 2e-2) is not met** on p2600, p5000 and p9000 (6 rows; worst 4.6e-2). A few rows
+  amplify f16 activation rounding by two orders of magnitude over layers 17-50: the error stays with the token when chunk edges
+  move, is unchanged with a ring that never wraps, and the oracle with f16 casts shows the same (`GLIMMER_DRIFT=1`, `rounding_or_edge`).
+  Replacement rule (`compare_with_casts`): median, p90 and max of the row errors <= 1.5x the largest of three f16-cast oracle runs,
+  and rows near a multiple of 2048 no worse than others. Passes: 0.26 to 0.57 of the limits.
+- **G3** (partitioning, rollback, snapshots) passes for Reference and for Fast with every KV format. In Fast, step blocks of 1..16
+  rows equal serial decoding bit for bit, and graph replay equals eager.
+- **NVFP4 chunk splits** (`nvfp4_splits`): `nvfp4,own` passes (top-1 98.8%, split KL 1.96e-2 <= 2.12e-2 against f16). Plain `nvfp4`
+  **fails** by one row (97.9% < 98%), so it is for experiments only (`GROUT_GLIMMER_KV_PLAIN=1`) and this test fails as a whole.
 
-### Speed (W4A16)
-- Prefill pp8192: 3219 / 3418 / 3621 / 3895 tok/s with chunks of 1024 / 2048 / 4096 / 8192. At 2048 rows: cuBLAS 82%, dequant 9% (a
-  fixed ~55 ms per chunk), attention 3.5% (17% at depth 32K), norms 3%, SwiGLU 2%. cuBLAS is at its peak: only fewer dequants
-  (larger chunks) helped.
-- Decode: 13 tok/s staged -> 95 tok/s fast (depth 0), 93 at depth 8192; first integration, SIMT geometry not final.
+### Quality of `nvfp4,own` KV (G2 limits: KL <= 1.15x that of f16 KV, loss <= +0.005 nats/token)
+| KL against BF16 | f16 KV | nvfp4,own | plain nvfp4 |
+|---|---|---|---|
+| prefill, 4179 rows | 0.0659 | 0.0665 (1.01x), loss -0.00002 | 0.0675 (1.02x), loss +0.0031 |
+| decode (prompt 2048, then up to 10K tokens in step blocks), 2736 rows | 0.0541 | 0.0607 (1.12x), loss +0.0029 | - |
+
+- Decode is the real mix (prompt chunks read themselves exactly, generated rows are read back quantized): it passes, with less
+  margin than the prefill figure suggests.
+- Plain `nvfp4` has 3x the KL of `nvfp4,own` **against f16 KV** (prefill 2.1e-2 vs 7.0e-3) but only 1.5% more against BF16: the first
+  isolates the KV rounding, the second is dominated by the W4A16 weights (0.066). 86% of the 2.1e-2 is the tool-chat set, where a few
+  rows amplify any perturbation. The cause is the current chunk's own rows, which plain reads quantized and `own` exactly.
+- Long context, KL(f16 || nvfp4,own) over 512 decoded rows: 6.0e-3 / 3.3e-3 / 2.3e-3 at 16K / 64K / 128K tokens of source code.
+- **Decode at 16K to 27K tokens misses the loss limit.** Against f16 KV, 5 stretches of 2048 decoded tokens per text: +0.0061 +- 0.0013
+  nats/token on source code and +0.0088 +- 0.0018 on technical prose (paired standard error, tokens taken as independent), KL 4.4e-3
+  and 8.5e-3. All 10 stretches are worse than f16. Not explained: the G2 sets (up to 12K tokens) show +0.0029. Prefer f16 KV
+  whenever it fits; `--kv-dtype auto` does so for a given context length, but `--max-seq-len auto` picks nvfp4,own.
+- Needles (`examples/glimmer_needle.rs`, documents of 33K and 131K tokens, depths 2% to 97%): 5 of 5 with f16 and with nvfp4,own.
+
+### Speed (W4A16, PDL off; f16 / nvfp4,own KV, ABBA, chunk 8192)
+| depth | prefill from empty, tok/s | decode, tok/s | step of M = 1 / 2 / 4 / 8 / 16 rows, ms (f16) |
+|---|---|---|---|
+| 0 | - | 94.9 / 94.9 | 10.55 / 10.80 / 10.89 / 11.11 / 13.00 |
+| 2K | 3512 / 3505 | 92.9 / 92.8 | 10.77 / 11.00 / 11.09 / 11.33 / 13.29 |
+| 32K | 3700 / 3473 | 90.5 / 90.8 | 11.04 / 11.30 / 11.44 / 12.05 / 14.49 |
+| 128K | 3090 / 2453 | 83.7 / 87.7 | 11.94 / 12.19 / 12.73 / 14.09 / 17.79 |
+
+- nvfp4,own steps are 0 to 5% faster than f16 at 32K and beyond; its prefill is 6% slower at 32K and 21% slower at 128K.
+- pp8192 from empty by chunk 1024 / 2048 / 4096 / 8192: 3219 / 3418 / 3621 / 3895 tok/s. At 2048 rows: cuBLAS 82% (at its peak), dequant
+  9% (a fixed ~55 ms per chunk, why larger chunks help), attention 3.5% (17% at depth 32K).
+
+### Open
+- Why nvfp4,own costs more loss at 16K to 27K than on the G2 sets, and whether keeping the most recent generated rows in f16 removes it.
+- Tool-chat position 4120: KL against the W4A16 oracle 0.07 to 0.22 depending on the chunk size (0.32 with an earlier attention
+  kernel). f16 casts alone give 0.007 / 0.092 / 0.059 there, so the row is sensitive, but the largest values are not proven to be rounding.
+- Context beyond 131K tokens was allocated, never run.
 
 ## Attention and KV (`attn.rs`, `kv.rs`, `oxide-kernels/src/glimmer_attn.rs`)
 
