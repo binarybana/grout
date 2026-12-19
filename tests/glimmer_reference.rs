@@ -8,7 +8,7 @@
 
 use anyhow::{Context as _, Result, ensure};
 use grout::glimmer::config::*;
-use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, ProbeT, argmax, read_into};
+use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, Policy, ProbeT, argmax, read_into};
 use grout::glimmer::weights::test_checkpoint;
 use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
@@ -521,10 +521,24 @@ fn rounding_or_edge() -> Result<()> {
     Ok(())
 }
 
-/// K / V rows of the positions `ps` of layer `l` (f16 format; `[4, rows, 128]`: K0, K1, V0, V1), as f32.
+/// K / V rows of the positions `ps` of layer `l` (`[4, rows, ..]`: K0, K1, V0, V1) as f32: the values of an f16 layer,
+/// the raw code and scale bytes of an NVFP4 one (to compare, not to compute with).
 fn kv_rows(e: &Engine, l: usize, ps: &[usize]) -> Result<Vec<f32>> {
     let lk = &e.kv().layers[l];
     let w = 2 * KV_WIDTH;
+    if lk.format == grout::glimmer::kv::KvFormat::Nvfp4 {
+        let mut out = Vec::new();
+        for &p in ps {
+            for b in 0..4 {
+                for (t, n) in [(&lk.kv4, HEAD_DIM / 2), (&lk.kv4s, HEAD_DIM / 16)] {
+                    let mut h = vec![0u8; n];
+                    read_into(e.stream(), t, (b * lk.rows + p % lk.rows) * n, &mut h)?;
+                    out.extend(h.iter().map(|&x| x as f32));
+                }
+            }
+        }
+        return Ok(out);
+    }
     let mut out = vec![0f32; ps.len() * w];
     for (o, &p) in out.chunks_mut(w).zip(ps) {
         let mut h = vec![cutile::core::f16::ZERO; w];
@@ -542,13 +556,76 @@ fn kv_rows(e: &Engine, l: usize, ps: &[usize]) -> Result<Vec<f32>> {
 /// is held to G1's KL.
 #[test]
 fn g3_partitioning() -> Result<()> {
-    use grout::glimmer::kv::{Place, Scope};
     let Some(dir) = test_checkpoint() else { return Ok(()) };
     let Some(d) = Dump::open("p5000") else { return Ok(()) };
+    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 8192, kv: Some("f16".into()), ..Default::default() })?;
+    let bad = partitioning(&mut e, &d, "reference")?;
+    assert!(bad.is_empty(), "G3 failures:\n{}", bad.join("\n"));
+    Ok(())
+}
+
+/// The same for `--arith fast` with each KV format. Where the engine claims that rows do not depend on the block
+/// (`rows_independent`), serial vs block is held to equal bits (logits and K / V). Then graph replay vs eager launches
+/// (bitwise), and fast vs reference logits of the same tokens (G1's KL).
+#[test]
+fn g3_fast() -> Result<()> {
+    let Some(dir) = test_checkpoint() else { return Ok(()) };
+    let Some(d) = Dump::open("p5000") else { return Ok(()) };
+    let policy = Policy::parse("fast")?;
     let ids = d.ids("input_ids")?;
-    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 8192, ..Default::default() })?;
+    let opts = |policy, kv: &str| EngineOptions { max_seq: 8192, policy, kv: Some(kv.into()), ..Default::default() };
+    let mut e = Engine::load(&dir, &opts(Policy::reference(), "f16"))?;
+    let steps = 24;
+    let decode = |e: &mut Engine, at: usize| -> Result<Vec<f32>> {
+        e.reset();
+        e.prefill(&ids[..at])?;
+        let mut v = Vec::new();
+        for p in at..at + steps {
+            e.decode(ids[p])?;
+            v.extend(e.last_logits()?);
+        }
+        Ok(v)
+    };
+    let mut bad = Vec::new();
+    let depths = [37usize, 2040, 4090];
+    let reference: Vec<Vec<f32>> = depths.iter().map(|&at| decode(&mut e, at)).collect::<Result<_>>()?;
+    let (stream, weights) = (e.stream().clone(), e.weights.clone());
+    drop(e);
+    for kv in ["f16", "nvfp4", "nvfp4,own"] {
+        let mut e = Engine::new(stream.clone(), weights.clone(), &opts(policy, kv))?;
+        println!("==== fast, KV {kv}: rows_independent {}", e.rows_independent());
+        bad.extend(partitioning(&mut e, &d, &format!("fast {kv}"))?);
+        for (&at, want) in depths.iter().zip(&reference) {
+            let replay = decode(&mut e, at)?;
+            e.use_graphs(false)?;
+            let eager = decode(&mut e, at)?;
+            e.use_graphs(true)?;
+            if !same_bits(&replay, &eager) {
+                bad.push(format!("fast {kv}: graph replay differs from eager launches at {at}"));
+            }
+            let mut st = LogitStats::default();
+            want.chunks(VOCAB).zip(eager.chunks(VOCAB)).for_each(|(a, b)| st.add(a, b));
+            let r = st.report(&format!("fast {kv} vs reference at {at}"));
+            // NVFP4 KV is another arithmetic, judged by G2: reported only.
+            if kv == "f16" {
+                bad.extend(r);
+            }
+        }
+    }
+    assert!(bad.is_empty(), "G3 failures:\n{}", bad.join("\n"));
+    Ok(())
+}
+
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+fn partitioning(e: &mut Engine, d: &Dump, what: &str) -> Result<Vec<String>> {
+    use grout::glimmer::kv::{Place, Scope};
+    let ids = d.ids("input_ids")?;
     let layers = e.weights.layers.len();
     let stream = e.stream().clone();
+    let exact = e.rows_independent();
     let mut bad = Vec::new();
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     for depth in [37usize, 2040, 4090] {
@@ -577,6 +654,9 @@ fn g3_partitioning() -> Result<()> {
             let g = e.read_logits(0, m)?;
             e.commit(m)?;
             g.chunks(VOCAB).zip(&serial).for_each(|(a, b)| st.add(b, a));
+            if exact && !g.chunks(VOCAB).zip(&serial).all(|(a, b)| same_bits(a, b)) {
+                bad.push(format!("depth {depth}: logits of a {m}-row block differ in bits from serial decode"));
+            }
             if m == 1 && bits(&g) != bits(&serial[0]) {
                 bad.push(format!("depth {depth}: a one-row block after restore + rejection differs in bits from decode"));
             }
@@ -588,6 +668,9 @@ fn g3_partitioning() -> Result<()> {
                 }
             }
             kv_worst = kv_worst.max(first_l);
+            if exact && first_l != 0.0 {
+                bad.push(format!("depth {depth}: K/V of a {m}-row block differ from serial decode"));
+            }
             e.decode(ids[depth + m])?;
             next.add(&serial[m], &e.last_logits()?);
         }
@@ -625,6 +708,6 @@ fn g3_partitioning() -> Result<()> {
     let mut st = LogitStats::default();
     st.add(&cold, &e.last_logits()?);
     bad.extend(st.report("2500 + 500 vs 2048 + 952"));
-    assert!(bad.is_empty(), "G3 failures:\n{}", bad.join("\n"));
-    Ok(())
+    println!("{what}: {} failures", bad.len());
+    Ok(bad.into_iter().map(|b| format!("{what}: {b}")).collect())
 }

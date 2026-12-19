@@ -22,9 +22,12 @@ use super::kv::{GlimmerKv, KvConfig};
 use super::weights::{self, GlimmerWeights, LoadOptions, NvLinear, alloc, dptr};
 use crate::cublas::gemm_f16_f32out_ldbc_raw;
 use crate::dense_fp4::{Nvfp4Weight, RowLimit, gemm_nvfp4_lim, unbounded_d_t};
-use crate::inkling::engine::SamplingParams;
+use crate::inkling::engine::{RawGraph, SamplingParams};
 use crate::nemotron_decision::dequant::nvfp4_to_f16;
 use crate::qwen4::{StepBuf, memlog};
+use super::simt_gemv::{self, Out, W4};
+use super::kv::{KvFormat, OwnBlock};
+use std::cell::Cell;
 use crate::tok::{Tokenizer, TokenizerExt};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use cutile::core::f16;
@@ -68,23 +71,49 @@ impl MlpPrefill {
 pub struct Policy {
     pub mlp_prefill: MlpPrefill,
     pub attn: AttnPath,
+    pub step: StepPath,
+}
+
+/// Projections of step blocks (decode, verify; at most [`LOGIT_ROWS`] rows) and of logits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepPath {
+    /// Staged f16 weights + cuBLAS, as in prefill. A row's bits depend on the block's row count.
+    Staged,
+    /// Native NVFP4 cuda-oxide kernels and fused residual glue, replayed from a CUDA graph per row count. A row's bits
+    /// do not depend on the block's row count. Needs the PTX (`simt_gemv::simt_on`), else staged.
+    Simt,
 }
 
 impl Policy {
     pub fn reference() -> Self {
-        Self { mlp_prefill: MlpPrefill::W4A16, attn: AttnPath::Reference }
+        Self { mlp_prefill: MlpPrefill::W4A16, attn: AttnPath::Reference, step: StepPath::Staged }
+    }
+
+    /// `fast`; its axes can be set one by one: `GROUT_GLIMMER_ATTN=reference|fast`, `GROUT_GLIMMER_STEP=staged|simt`.
+    fn fast() -> Result<Self> {
+        let axis = |name: &str, slow: &str, quick: &str| match std::env::var(name).ok().as_deref() {
+            None => Ok(true),
+            Some(v) if v == quick => Ok(true),
+            Some(v) if v == slow => Ok(false),
+            Some(v) => Err(anyhow!("{name}={v} (expected {slow} or {quick})")),
+        };
+        Ok(Self {
+            mlp_prefill: MlpPrefill::W4A16,
+            attn: if axis("GROUT_GLIMMER_ATTN", "reference", "fast")? { AttnPath::Fast } else { AttnPath::Reference },
+            step: if axis("GROUT_GLIMMER_STEP", "staged", "simt")? { StepPath::Simt } else { StepPath::Staged },
+        })
     }
 
     /// `--arith`: `reference`, `fast` or `w4a4`. `GROUT_GLIMMER_W4A4_SCALE=static|dynamic` picks the latter's scale.
     pub fn parse(arith: &str) -> Result<Self> {
         match arith {
             "reference" => Ok(Self::reference()),
-            "fast" => Ok(Self { mlp_prefill: MlpPrefill::W4A16, attn: AttnPath::Fast }),
+            "fast" => Self::fast(),
             "w4a4" => {
                 let scale = std::env::var("GROUT_GLIMMER_W4A4_SCALE").ok();
                 let mlp_prefill = scale.as_deref().map_or(Ok(W4A4_SCALE), MlpPrefill::parse)?;
                 ensure!(mlp_prefill != MlpPrefill::W4A16, "GROUT_GLIMMER_W4A4_SCALE: expected static or dynamic");
-                Ok(Self { mlp_prefill, attn: AttnPath::Fast })
+                Ok(Self { mlp_prefill, ..Self::fast()? })
             }
             o => bail!("--arith `{o}` (expected reference, fast or w4a4)"),
         }
@@ -253,6 +282,11 @@ pub struct Engine {
     /// Rows of the last block (its final-normed rows are in `a.x`).
     last_t: usize,
     taps: Vec<(usize, Tensor<f32>)>,
+    /// Step graphs by (rows, taps); `None` with `GROUT_GLIMMER_GRAPH=0`. They hold raw pointers into `weights`, `a`,
+    /// `kv`, `attn`, `step` and `taps`, none of which is ever reallocated while the engine lives.
+    graphs: Option<std::collections::HashMap<(usize, Vec<usize>), RawGraph>>,
+    /// Whether `a.logits[1]` holds the logits of all rows of the last block.
+    step_logits: Cell<bool>,
     /// `GROUT_GLIMMER_CHECK_FINITE=1`: every layer's output residual and next norm output must be finite (slow: host
     /// readback). The f16 activation range was audited on a sample of text (largest value 1459), which is no bound.
     check_finite: bool,
@@ -291,6 +325,10 @@ impl Engine {
         kc.kinds.truncate(weights.layers.len());
         let (kv_bytes, w4a4) = (kc.bytes(), opts.policy.mlp_prefill != MlpPrefill::W4A16);
         let kv = GlimmerKv::new(&stream, kc)?;
+        if opts.policy.step == StepPath::Simt && simt_gemv::simt_on() {
+            simt_gemv::preload()?;
+            attn::preload()?;
+        }
         let step = StepBuf::new(&stream)?;
         let attn = AttnScratch::new(&stream, chunk)?;
         let a = Arena::new(&stream, chunk, w4a4)?;
@@ -305,7 +343,10 @@ impl Engine {
                 m(AttnScratch::bytes(chunk))
             );
         }
-        Ok(Self { weights, policy: opts.policy, stream, kv, step, attn, a, chunk, max_seq: opts.max_seq, last_t: 0, taps: Vec::new(), check_finite: std::env::var("GROUT_GLIMMER_CHECK_FINITE").is_ok_and(|v| v == "1"),
+        Ok(Self { weights, policy: opts.policy, stream, kv, step, attn, a, chunk, max_seq: opts.max_seq, last_t: 0, taps: Vec::new(),
+            graphs: (!std::env::var("GROUT_GLIMMER_GRAPH").is_ok_and(|v| v == "0")).then(Default::default),
+            step_logits: Cell::new(false),
+            check_finite: std::env::var("GROUT_GLIMMER_CHECK_FINITE").is_ok_and(|v| v == "1"),
             prof: std::env::var("GROUT_GLIMMER_PROFILE")
                 .is_ok_and(|v| v == "1")
                 .then(|| std::cell::RefCell::new(Prof { last: Instant::now(), stages: Default::default() })),
@@ -451,7 +492,8 @@ impl Engine {
             }
         }
         let pos0 = self.kv.begin_block(t)?;
-        let r = self.run_layers(ids, pos0, kind, opts);
+        self.step_logits.set(false);
+        let r = if kind == BlockKind::Step && self.simt_step(t) { self.run_step(ids, pos0, opts) } else { self.run_layers(ids, pos0, kind, opts) };
         let r = r.and_then(|()| self.sync());
         if let Err(e) = r {
             let _ = self.sync();
@@ -460,6 +502,131 @@ impl Engine {
         }
         self.last_t = t;
         Ok(pos0)
+    }
+
+    /// Turns step graphs on (empty) or off (every step launches its kernels one by one). Same results either way.
+    pub fn use_graphs(&mut self, on: bool) -> Result<()> {
+        self.sync()?;
+        self.graphs = on.then(Default::default);
+        Ok(())
+    }
+
+    fn simt_step(&self, t: usize) -> bool {
+        self.policy.step == StepPath::Simt && t <= LOGIT_ROWS && simt_gemv::simt_on()
+    }
+
+    /// Whether the rows of a step block get the same bits (residuals, K/V, logits) for every block row count and
+    /// position in the block. An exact own block differs by design: a row reads the block's other rows unquantized.
+    pub fn rows_independent(&self) -> bool {
+        let kc = self.kv.config();
+        let exact_own = kc.format == KvFormat::Nvfp4 && kc.own == OwnBlock::Exact;
+        self.simt_step(1) && self.policy.attn == AttnPath::Fast && !exact_own
+    }
+
+    /// A step block through the SIMT kernels, its logits included: replayed from a graph, or launched one by one when
+    /// something has to happen in between (probes, overrides, the debug switches).
+    fn run_step(&mut self, ids: &[u32], pos0: usize, opts: &mut BlockOpts) -> Result<()> {
+        let t = ids.len();
+        self.step.set_chunk(&self.stream, pos0, t)?;
+        unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&self.a.ids), ids.as_ptr(), t, &self.stream) }
+            .map_err(|e| anyhow!("ids H2D: {e:?}"))?;
+        let mut taps = opts.taps.to_vec();
+        taps.sort_unstable();
+        taps.dedup();
+        let graph = self.graphs.is_some() && opts.probe.is_none() && opts.embeds.is_none() && !self.check_finite && self.prof.is_none();
+        let key = (t, taps);
+        if graph && let Some(g) = self.graphs.as_ref().and_then(|g| g.get(&key)) {
+            // SAFETY: see `graphs`.
+            unsafe { g.launch(&self.stream)? };
+            self.step_logits.set(true);
+            return Ok(());
+        }
+        // Also before a capture: the cuTile kernels are compiled on their first launch, which must not happen in one.
+        // This run's results stand.
+        let ctx = ExecutionContext::new(self.stream.clone());
+        let r = self.record_step(&ctx, pos0, t, &key.1, opts);
+        // The context is dropped with an idle stream (releases its leases).
+        self.sync()?;
+        drop(ctx);
+        r?;
+        if graph {
+            let g = RawGraph::capture(&self.stream, |ctx| self.record_step(ctx, pos0, t, &key.1, &mut BlockOpts::default()))?;
+            self.graphs.as_mut().context("step graphs")?.insert(key, g);
+        }
+        self.step_logits.set(true);
+        Ok(())
+    }
+
+    fn w4(w: &NvLinear) -> Result<W4<'_>> {
+        Ok(W4 { codes: &w.w.codes, scales: &w.w.scales, g2: w.uniform_scale().context("SIMT projection without one weight_scale_2")? })
+    }
+
+    /// Launches a step block on `ctx`: embedding to logits. Everything that depends on the position is read from
+    /// `step.dev`.
+    fn record_step(&self, ctx: &ExecutionContext, pos0: usize, t: usize, taps: &[usize], opts: &mut BlockOpts) -> Result<()> {
+        let (w, a) = (&*self.weights, &self.a);
+        let h = &a.resid[0];
+        let embeds = opts.embeds;
+        let mut probe = |l: usize, name: &str, p: ProbeT| -> Result<()> {
+            if let Some(f) = opts.probe.as_mut() {
+                self.sync()?;
+                f(l, name, p)?;
+            }
+            Ok(())
+        };
+        self.tick("between blocks")?;
+        k::embed(ctx, h, &a.ids, &w.embed, t, true)?;
+        if let Some(o) = embeds {
+            self.apply_override(o, pos0, t)?;
+        }
+        self.tick("embed")?;
+        probe(0, "embed_norm", ProbeT::F32(h))?;
+        // SAFETY: an arena view, used by this block's launches only.
+        let qkvg = unsafe { view::<f32, f32>(&a.proj, 0, &[a.cap, QKVG_ROWS], &[QKVG_ROWS, 1]) };
+        // `glue` reads `h` early under PDL: not right after the embedding, which writes it.
+        simt_gemv::glue(ctx, h, &a.x, None, &w.layers[0].pre_attn, RMS_EPS, t, false)?;
+        self.tick("glue")?;
+        let mut pdl = true;
+        for (i, l) in w.layers.iter().enumerate() {
+            probe(i, "input_norm", ProbeT::F16(&a.x))?;
+            simt_gemv::project(ctx, Self::w4(&l.qkvg)?, &a.x, t, Out::Plain(&qkvg), pdl)?;
+            self.tick("qkvg")?;
+            probe(i, "qkvg", ProbeT::F32(&qkvg))?;
+            attn::attention(ctx, &self.step.dev, t, &self.kv, i, &qkvg, &self.attn, &a.attn, self.policy.attn)?;
+            self.tick(if is_global(i) { "attention global" } else { "attention local" })?;
+            probe(i, "attn_gated", ProbeT::F16(&a.attn))?;
+            simt_gemv::project(ctx, Self::w4(&l.o)?, &a.attn, t, Out::Plain(&a.y), true)?;
+            self.tick("o")?;
+            probe(i, "o", ProbeT::F32(&a.y))?;
+            simt_gemv::glue(ctx, h, &a.x, Some((&a.y, &l.post_attn, POST_NORM_EPS)), &l.pre_ff, RMS_EPS, t, true)?;
+            self.tick("glue")?;
+            probe(i, "resid_mid", ProbeT::F32(h))?;
+            probe(i, "pre_ff_norm", ProbeT::F16(&a.x))?;
+            simt_gemv::project(ctx, Self::w4(&l.gate_up)?, &a.x, t, Out::SwiGlu(&a.swiglu), true)?;
+            self.tick("gate|up")?;
+            probe(i, "down_in", ProbeT::F16(&a.swiglu))?;
+            simt_gemv::project(ctx, Self::w4(&l.down)?, &a.swiglu, t, Out::Plain(&a.y), true)?;
+            self.tick("down")?;
+            probe(i, "down", ProbeT::F32(&a.y))?;
+            let next = w.layers.get(i + 1).map_or(&w.final_norm, |n| &n.pre_attn);
+            simt_gemv::glue(ctx, h, &a.x, Some((&a.y, &l.post_ff, POST_NORM_EPS)), next, RMS_EPS, t, true)?;
+            self.tick("glue")?;
+            probe(i, "hidden", ProbeT::F32(h))?;
+            if self.check_finite {
+                self.assert_finite(i, pos0, t, h)?;
+            }
+            // No programmatic dependency on a copy node.
+            pdl = !taps.contains(&i);
+            if !pdl {
+                self.copy_f32(dptr(self.tap(i).context("tap buffer")?), dptr(h), t * HIDDEN)?;
+            }
+        }
+        simt_gemv::project(ctx, Self::w4(&w.lm_head)?, &a.x, t, self.logit_out(), pdl)?;
+        self.tick("lm_head")
+    }
+
+    fn logit_out(&self) -> Out<'_> {
+        Out::Logits { out: &self.a.logits[1], mult: self.weights.cfg.output_multiplier(), cap: SOFTCAP }
     }
 
     fn run_layers(&mut self, ids: &[u32], pos0: usize, kind: BlockKind, opts: &mut BlockOpts) -> Result<()> {
@@ -588,7 +755,19 @@ impl Engine {
     /// `0..n` of the returned `[LOGIT_ROWS, VOCAB]` tensor, valid until the next call.
     pub fn logits(&self, r0: usize, n: usize) -> Result<&Tensor<f32>> {
         ensure!(n >= 1 && n <= LOGIT_ROWS && r0 + n <= self.last_t, "logits of rows {r0}+{n} of {}", self.last_t);
+        if self.step_logits.get() && r0 == 0 {
+            return Ok(&self.a.logits[1]);
+        }
         let ctx = ExecutionContext::new(self.stream.clone());
+        if self.simt_step(n) {
+            // Overwrites the block's own logits, if they were there.
+            self.step_logits.set(false);
+            // SAFETY: an arena view.
+            let x = unsafe { view::<f16, f16>(&self.a.x, r0 * HIDDEN * 2, &[n, HIDDEN], &[HIDDEN, 1]) };
+            simt_gemv::project(&ctx, Self::w4(&self.weights.lm_head)?, &x, n, self.logit_out(), false)?;
+            self.sync()?;
+            return Ok(&self.a.logits[1]);
+        }
         let x = dptr(&self.a.x) + (r0 * HIDDEN * 2) as u64;
         self.linear_staged(&ctx, &self.weights.lm_head, x, n, dptr(&self.a.logits[0]), VOCAB)?;
         k::softcap(&ctx, &self.a.logits[1], &self.a.logits[0], self.weights.cfg.output_multiplier(), n)?;
