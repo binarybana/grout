@@ -43,19 +43,21 @@ pub const BLOCK_MAX: usize = 16;
 
 /// Token rows per `gl_prep` CTA.
 const PREP_BT: usize = 16;
-/// Tiles of `gl_attend`: `bq` tokens x `hq` heads per CTA, `bn` keys per step, occupancy hint (0: none).
+/// Tiles of `gl_attend`: `bq` tokens x `hq` heads per CTA, `bn` keys per step, `occ`upancy hint (0: none).
 #[derive(Debug, Clone, Copy)]
 struct TileCfg {
     bq: usize,
     hq: usize,
     bn: usize,
     occ: i32,
+    /// Latency hint of the K / V loads.
+    lat: usize,
 }
 
 /// Blocks of up to [`BLOCK_MAX`] rows.
-const SMALL: TileCfg = TileCfg { bq: 16, hq: 1, bn: 64, occ: 2 };
+const SMALL: TileCfg = TileCfg { bq: 16, hq: 1, bn: 64, occ: 2, lat: 2 };
 
-/// Prefill chunks; `GROUT_GLIMMER_ATTN_TILE=<bq>,<hq>,<bn>,<occ>` overrides (tuning).
+/// Prefill chunks; `GROUT_GLIMMER_ATTN_TILE=<bq>,<hq>,<bn>,<occ>,<lat>` overrides (tuning).
 fn prefill_cfg() -> TileCfg {
     static C: OnceLock<TileCfg> = OnceLock::new();
     *C.get_or_init(|| {
@@ -63,8 +65,8 @@ fn prefill_cfg() -> TileCfg {
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_default();
         match v[..] {
-            [bq, hq, bn, occ] => TileCfg { bq, hq, bn, occ: occ as i32 },
-            _ => TileCfg { bq: 64, hq: 1, bn: 64, occ: 2 },
+            [bq, hq, bn, occ, lat] => TileCfg { bq, hq, bn, occ: occ as i32, lat },
+            _ => TileCfg { bq: 64, hq: 1, bn: 64, occ: 2, lat: 2 },
         }
     })
 }
@@ -165,23 +167,24 @@ pub fn attention(
     ensure!(rows(proj.shape(), QKVG_ROWS) && rows(out.shape(), Q_DIM), "attention: proj {:?}, out {:?}", proj.shape(), out.shape());
     ensure!(layer < kv.layers.len(), "attention: layer {layer}");
     prep(ctx, sp, t, kv, layer, proj, sc)?;
-    if path == AttnPath::Fast && t <= BLOCK_MAX && block_kernels(kv) {
+    if path == AttnPath::Fast && t <= BLOCK_MAX && crate::inkling::simt::ptx().is_some() {
         return attend_block(ctx, sp, t, kv, layer, proj, sc, out);
     }
     attend(ctx, sp, t, kv, layer, proj, sc, out)
 }
 
-/// Generics shared by the kernels: local, KV format code, exact own block.
-fn variant(kv: &GlimmerKv, layer: usize) -> (i32, i32, i32) {
+/// Generics shared by the kernels: local, KV format code, exact own block. Only prefill chunks get exact own keys:
+/// blocks of up to [`BLOCK_MAX`] rows read their own keys quantized, or a verified row would not equal a decoded one.
+fn variant(kv: &GlimmerKv, layer: usize, t: usize) -> (i32, i32, i32) {
     let l = &kv.layers[layer];
     let nv = l.format == KvFormat::Nvfp4;
-    ((l.kind == LayerKind::Local) as i32, nv as i32, (nv && kv.config().own == OwnBlock::Exact) as i32)
+    ((l.kind == LayerKind::Local) as i32, nv as i32, (nv && t > BLOCK_MAX && kv.config().own == OwnBlock::Exact) as i32)
 }
 
-/// Norm, RoPE and the cache write.
-fn prep(ctx: &ExecutionContext, sp: &Tensor<i32>, t: usize, kv: &GlimmerKv, layer: usize, proj: &Tensor<f32>, sc: &AttnScratch) -> Result<()> {
+/// Norm, RoPE and the cache write: the first half of [`attention`] (public for the benchmark).
+pub fn prep(ctx: &ExecutionContext, sp: &Tensor<i32>, t: usize, kv: &GlimmerKv, layer: usize, proj: &Tensor<f32>, sc: &AttnScratch) -> Result<()> {
     let l = &kv.layers[layer];
-    let (local, nv, own) = variant(kv, layer);
+    let (local, nv, own) = variant(kv, layer, t);
     unsafe {
         gl_prep(&*sc.q, &*l.kv, &*l.kv4, &*l.kv4s, &*kv.own, proj, &*sc.inv_freq, sp, hint_free(l.rows), 0i32)
             .generics(vec![PREP_BT.to_string(), local.to_string(), nv.to_string(), own.to_string()])
@@ -190,12 +193,6 @@ fn prep(ctx: &ExecutionContext, sp: &Tensor<i32>, t: usize, kv: &GlimmerKv, laye
     }
     .map_err(kerr("gl_prep"))?;
     Ok(())
-}
-
-/// Whether blocks of up to [`BLOCK_MAX`] rows can take the cuda-oxide kernels: they need the PTX, and have no exact
-/// own-block path.
-fn block_kernels(kv: &GlimmerKv) -> bool {
-    crate::inkling::simt::ptx().is_some() && !(kv.config().format == KvFormat::Nvfp4 && kv.config().own == OwnBlock::Exact)
 }
 
 struct Simt {
@@ -273,8 +270,8 @@ fn attend(
     out: &Tensor<f16>,
 ) -> Result<()> {
     let l = &kv.layers[layer];
-    let (local, nv, own) = variant(kv, layer);
-    let TileCfg { bq, hq, bn, occ } = if t <= BLOCK_MAX { SMALL } else { prefill_cfg() };
+    let (local, nv, own) = variant(kv, layer, t);
+    let TileCfg { bq, hq, bn, occ, lat } = if t <= BLOCK_MAX { SMALL } else { prefill_cfg() };
     // The gate columns of `proj` as `[R, 4096]`.
     // SAFETY: a strided view inside `proj`, which outlives it.
     let gate: Tensor<f32> = unsafe {
@@ -299,7 +296,7 @@ fn attend(
             hint_free(kv.config().window),
             softmax_scale(),
         )
-        .generics([bq, hq, hq * HEAD_DIM, bq * hq, bn, local as usize, nv as usize, own as usize].iter().map(|x| x.to_string()).collect())
+        .generics([bq, hq, hq * HEAD_DIM, bq * hq, bn, local as usize, nv as usize, own as usize, lat].iter().map(|x| x.to_string()).collect())
         .compile_options(if occ > 0 { CompileOptions::default().occupancy(occ) } else { CompileOptions::default() })
         .grid((t.div_ceil(bq) as u32, (NUM_HEADS / hq) as u32, 1))
         .execute(ctx)
@@ -414,29 +411,24 @@ pub mod glimmer_attn_kernels {
 
     /// Packed e2m1 pairs times their e4m3 block scales, exact in f16.
     fn nvfp4_decode<const R: i32>(c: Tile<u8, { [R, 64] }>, sb: Tile<u8, { [R, 8] }>) -> Tile<f16, { [R, 128] }> {
+        // The 3 magnitude bits at f16 bit 9 are the e2m1 value times 2^-14, subnormals included.
         let x: Tile<i32, { [R, 64] }> = exti(c);
-        let c15: Tile<i32, { [R, 64] }> = constant(15i32, const_shape![R, 64]);
-        let c4: Tile<i32, { [R, 64] }> = constant(4i32, const_shape![R, 64]);
-        let lo: Tile<i32, { [R, 64] }> = x & c15;
-        let hi: Tile<i32, { [R, 64] }> = (x >> c4) & c15;
-        let n: Tile<i32, { [R, 64, 2] }> = cat(lo.reshape(const_shape![R, 64, 1]), hi.reshape(const_shape![R, 64, 1]), 2i32);
-        let n: Tile<i32, { [R, 128] }> = n.reshape(const_shape![R, 128]);
-        let k1: Tile<i32, { [R, 128] }> = constant(1i32, const_shape![R, 128]);
-        let k2: Tile<i32, { [R, 128] }> = constant(2i32, const_shape![R, 128]);
-        let k7: Tile<i32, { [R, 128] }> = constant(7i32, const_shape![R, 128]);
-        let k8: Tile<i32, { [R, 128] }> = constant(8i32, const_shape![R, 128]);
-        let k9: Tile<i32, { [R, 128] }> = constant(9i32, const_shape![R, 128]);
-        let k10: Tile<i32, { [R, 128] }> = constant(10i32, const_shape![R, 128]);
-        let k12: Tile<i32, { [R, 128] }> = constant(12i32, const_shape![R, 128]);
-        let k14: Tile<i32, { [R, 128] }> = constant(14i32, const_shape![R, 128]);
-        let half: Tile<i32, { [R, 128] }> = constant(14336i32, const_shape![R, 128]);
-        let z: Tile<i32, { [R, 128] }> = constant(0i32, const_shape![R, 128]);
-        let m: Tile<i32, { [R, 128] }> = n & k7;
-        let norm: Tile<i32, { [R, 128] }> = (((m >> k1) + k14) << k10) + ((m & k1) << k9);
-        let mag: Tile<i32, { [R, 128] }> = select(ge_tile(m, k2), norm, select(eq_tile(m, k1), half, z));
-        let bits: Tile<i32, { [R, 128] }> = mag + ((n & k8) << k12);
-        let b16: Tile<i16, { [R, 128] }> = trunci(bits, overflow::NoUnsignedWrap);
-        let cf: Tile<f16, { [R, 128] }> = bitcast(b16);
+        let lm: Tile<i32, { [R, 64] }> = constant(7i32, const_shape![R, 64]);
+        let ls: Tile<i32, { [R, 64] }> = constant(8i32, const_shape![R, 64]);
+        let hm: Tile<i32, { [R, 64] }> = constant(112i32, const_shape![R, 64]);
+        let hs: Tile<i32, { [R, 64] }> = constant(128i32, const_shape![R, 64]);
+        let s5: Tile<i32, { [R, 64] }> = constant(5i32, const_shape![R, 64]);
+        let s9: Tile<i32, { [R, 64] }> = constant(9i32, const_shape![R, 64]);
+        let s12: Tile<i32, { [R, 64] }> = constant(12i32, const_shape![R, 64]);
+        let lo: Tile<i32, { [R, 64] }> = ((x & lm) << s9) | ((x & ls) << s12);
+        let hi: Tile<i32, { [R, 64] }> = ((x & hm) << s5) | ((x & hs) << ls);
+        let lo: Tile<i16, { [R, 64] }> = trunci(lo, overflow::NoUnsignedWrap);
+        let hi: Tile<i16, { [R, 64] }> = trunci(hi, overflow::NoUnsignedWrap);
+        let n: Tile<i16, { [R, 64, 2] }> = cat(lo.reshape(const_shape![R, 64, 1]), hi.reshape(const_shape![R, 64, 1]), 2i32);
+        let cf: Tile<f16, { [R, 128] }> = bitcast(n.reshape(const_shape![R, 128]));
+        let up: Tile<f32, { [R, 128] }> = constant(16384.0f32, const_shape![R, 128]);
+        let up: Tile<f16, { [R, 128] }> = convert_tile(up);
+        let cf: Tile<f16, { [R, 128] }> = cf * up;
         let s8: Tile<f8e4m3fn, { [R, 8] }> = bitcast(sb);
         let sf: Tile<f16, { [R, 8] }> = convert_tile(s8);
         let v: Tile<f16, { [R, 8, 16] }> =
@@ -533,34 +525,28 @@ pub mod glimmer_attn_kernels {
         }
     }
 
-    /// K or V tile: `BN` rows of block `blk` at row tile `jt` of the cache, or (`from_own`) of the block's exact copy.
-    fn load_tile<const BN: i32, const NV: i32, const OWN: i32>(
+    /// K or V tile: `BN` rows of block `blk` at row tile `jt` of the cache.
+    fn load_tile<const BN: i32, const NV: i32, const LAT: i32>(
         kv: &Tensor<f16, { [-1, -1, -1] }>,
         kv4: &Tensor<u8, { [-1, -1, -1] }>,
         kv4s: &Tensor<u8, { [-1, -1, -1] }>,
-        own: &Tensor<f16, { [-1, -1, -1] }>,
         blk: i32,
         jt: i32,
-        from_own: i32,
     ) -> Tile<f16, { [BN, 128] }> {
-        let zf: Tile<f32, { [BN, 128] }> = constant(0.0f32, const_shape![BN, 128]);
-        let mut x: Tile<f16, { [BN, 128] }> = convert_tile(zf);
         if NV == 0i32 {
-            let x3: Tile<f16, { [1, BN, 128] }> = kv.partition(const_shape![1, BN, 128]).load([blk, jt, 0i32]);
-            x = x3.reshape(const_shape![BN, 128]);
+            let x3: Tile<f16, { [1, BN, 128] }> = kv.partition(const_shape![1, BN, 128]).load_pipelined::<LAT>([blk, jt, 0i32]);
+            x3.reshape(const_shape![BN, 128])
         } else {
-            if from_own == 0i32 {
-                let c: Tile<u8, { [1, BN, 64] }> = kv4.partition(const_shape![1, BN, 64]).load([blk, jt, 0i32]);
-                let s: Tile<u8, { [1, BN, 8] }> = kv4s.partition(const_shape![1, BN, 8]).load([blk, jt, 0i32]);
-                x = nvfp4_decode::<BN>(c.reshape(const_shape![BN, 64]), s.reshape(const_shape![BN, 8]));
-            } else {
-                if OWN == 1i32 {
-                    let x3: Tile<f16, { [1, BN, 128] }> = own.partition(const_shape![1, BN, 128]).load([blk, jt, 0i32]);
-                    x = x3.reshape(const_shape![BN, 128]);
-                }
-            }
+            let c: Tile<u8, { [1, BN, 64] }> = kv4.partition(const_shape![1, BN, 64]).load_pipelined::<LAT>([blk, jt, 0i32]);
+            let s: Tile<u8, { [1, BN, 8] }> = kv4s.partition(const_shape![1, BN, 8]).load_pipelined::<LAT>([blk, jt, 0i32]);
+            nvfp4_decode::<BN>(c.reshape(const_shape![BN, 64]), s.reshape(const_shape![BN, 8]))
         }
-        x
+    }
+
+    /// K or V tile `jt` of the block's exact copy.
+    fn load_own<const BN: i32, const LAT: i32>(own: &Tensor<f16, { [-1, -1, -1] }>, blk: i32, jt: i32) -> Tile<f16, { [BN, 128] }> {
+        let x3: Tile<f16, { [1, BN, 128] }> = own.partition(const_shape![1, BN, 128]).load_pipelined::<LAT>([blk, jt, 0i32]);
+        x3.reshape(const_shape![BN, 128])
     }
 
     /// Attention of `BM = BQ * HQ` query rows (`BQ` tokens x `HQ` heads of one KV head, token-major) over committed +
@@ -576,6 +562,7 @@ pub mod glimmer_attn_kernels {
         const LOCAL: i32,
         const NV: i32,
         const OWN: i32,
+        const LAT: i32,
     >(
         out: &Tensor<f16, { [-1, -1] }>,
         q: &Tensor<f16, { [-1, -1] }>,
@@ -621,21 +608,10 @@ pub mod glimmer_attn_kernels {
 
         let q2: Tile<f16, { [BQ, HQD] }> = q.partition(const_shape![BQ, HQD]).load([qb, hb]);
         let qm: Tile<f16, { [BM, 128] }> = q2.reshape(const_shape![BM, 128]);
-        let rows: Tile<i32, { [BQ] }> = iota(const_shape![BQ]);
-        let rows: Tile<i32, { [BQ] }> = rows + broadcast_scalar(p_first, const_shape![BQ]);
-        let rows: Tile<i32, { [BM] }> =
-            rows.reshape(const_shape![BQ, 1]).broadcast(const_shape![BQ, HQ]).reshape(const_shape![BM]);
-        let prow: Tile<i32, { [BM, BN] }> = rows.reshape(const_shape![BM, 1]).broadcast(const_shape![BM, BN]);
-        let lane: Tile<i32, { [BN] }> = iota(const_shape![BN]);
-        let win2: Tile<i32, { [BM, BN] }> = broadcast_scalar(window, const_shape![BM, BN]);
-
         let log2e: Tile<f32, { [] }> = constant(1.4426950f32, const_shape![]);
         let log2e: f32 = tile_to_scalar(log2e);
         let sc: Tile<f32, { [BM, BN] }> = broadcast_scalar(scale * log2e, const_shape![BM, BN]);
         let zero_s: Tile<f32, { [BM, BN] }> = constant(0.0f32, const_shape![BM, BN]);
-        let neg_s: Tile<f32, { [BM, BN] }> = constant(-1.0e30f32, const_shape![BM, BN]);
-        let zf: Tile<f32, { [BN, 128] }> = constant(0.0f32, const_shape![BN, 128]);
-        let z16: Tile<f16, { [BN, 128] }> = convert_tile(zf);
 
         let mut m: Tile<f32, { [BM, 1] }> = constant(-1.0e30f32, const_shape![BM, 1]);
         let mut l: Tile<f32, { [BM, 1] }> = constant(0.0f32, const_shape![BM, 1]);
@@ -662,14 +638,29 @@ pub mod glimmer_attn_kernels {
             if LOCAL == 1i32 {
                 partial = imax(partial, p_last - window + 1i32 - base);
             }
-            let kt: Tile<f16, { [BN, 128] }> = load_tile::<BN, NV, OWN>(kv, kv4, kv4s, own, kvh, jt, from_own);
-            let mut s: Tile<f32, { [BM, BN] }> = mma(qm, kt.transpose(), zero_s);
+            let mut s: Tile<f32, { [BM, BN] }> = zero_s;
+            if from_own == 0i32 {
+                let kt: Tile<f16, { [BN, 128] }> = load_tile::<BN, NV, LAT>(kv, kv4, kv4s, kvh, jt);
+                s = mma(qm, kt.transpose(), zero_s);
+            } else {
+                if OWN == 1i32 {
+                    let kt: Tile<f16, { [BN, 128] }> = load_own::<BN, LAT>(own, kvh, jt);
+                    s = mma(qm, kt.transpose(), zero_s);
+                }
+            }
             s = s * sc;
-            let mut vis: Tile<bool, { [BM, BN] }> = constant(true, const_shape![BM, BN]);
             if partial > 0i32 {
+                let rows: Tile<i32, { [BQ] }> = iota(const_shape![BQ]);
+                let rows: Tile<i32, { [BQ] }> = rows + broadcast_scalar(p_first, const_shape![BQ]);
+                let rows: Tile<i32, { [BM] }> =
+                    rows.reshape(const_shape![BQ, 1]).broadcast(const_shape![BQ, HQ]).reshape(const_shape![BM]);
+                let prow: Tile<i32, { [BM, BN] }> = rows.reshape(const_shape![BM, 1]).broadcast(const_shape![BM, BN]);
+                let win2: Tile<i32, { [BM, BN] }> = broadcast_scalar(window, const_shape![BM, BN]);
+                let neg_s: Tile<f32, { [BM, BN] }> = constant(-2.0e38f32, const_shape![BM, BN]);
+                let lane: Tile<i32, { [BN] }> = iota(const_shape![BN]);
                 let kp: Tile<i32, { [BN] }> = lane + broadcast_scalar(base, const_shape![BN]);
                 let kp2: Tile<i32, { [BM, BN] }> = kp.reshape(const_shape![1, BN]).broadcast(const_shape![BM, BN]);
-                vis = le_tile(kp2, prow) & lt_tile(kp2, broadcast_scalar(end, const_shape![BM, BN]));
+                let mut vis: Tile<bool, { [BM, BN] }> = le_tile(kp2, prow) & lt_tile(kp2, broadcast_scalar(end, const_shape![BM, BN]));
                 if LOCAL == 1i32 {
                     vis = vis & lt_tile(prow - kp2, win2);
                 }
@@ -677,24 +668,42 @@ pub mod glimmer_attn_kernels {
             }
             let smax: Tile<f32, { [BM] }> = reduce_max(s, 1i32);
             let m_new: Tile<f32, { [BM, 1] }> = max_tile(m, smax.reshape(const_shape![BM, 1]));
-            let mut pr: Tile<f32, { [BM, BN] }> = exp2(s - m_new.broadcast(const_shape![BM, BN]), ftz::Disabled);
-            if partial > 0i32 {
-                pr = select(vis, pr, zero_s);
-            }
+            // Masked scores lie 2e38 below even the initial maximum: P = 0 also in rows that have seen no key yet.
+            let pr: Tile<f32, { [BM, BN] }> = exp2(s - m_new.broadcast(const_shape![BM, BN]), ftz::Disabled);
             let alpha: Tile<f32, { [BM, 1] }> = exp2(m - m_new, ftz::Disabled);
             let psum: Tile<f32, { [BM] }> = reduce_sum(pr, 1i32);
             l = l * alpha + psum.reshape(const_shape![BM, 1]);
             let p16: Tile<f16, { [BM, BN] }> = convert_tile(pr);
             acc = acc * alpha.broadcast(const_shape![BM, 128]);
-            let mut vt: Tile<f16, { [BN, 128] }> = load_tile::<BN, NV, OWN>(kv, kv4, kv4s, own, 2i32 + kvh, jt, from_own);
+            // V's load and MMA sit in each branch: a `select` result merging into the common path costs every tile ~25%.
             if partial > 0i32 {
+                let mut vt: Tile<f16, { [BN, 128] }> = constant(f16::ZERO, const_shape![BN, 128]);
+                if from_own == 0i32 {
+                    vt = load_tile::<BN, NV, LAT>(kv, kv4, kv4s, 2i32 + kvh, jt);
+                } else {
+                    if OWN == 1i32 {
+                        vt = load_own::<BN, LAT>(own, 2i32 + kvh, jt);
+                    }
+                }
+                let lane: Tile<i32, { [BN] }> = iota(const_shape![BN]);
                 let kp: Tile<i32, { [BN] }> = lane + broadcast_scalar(base, const_shape![BN]);
                 let ok: Tile<bool, { [BN] }> =
                     ge_tile(kp, broadcast_scalar(k_first, const_shape![BN])) & lt_tile(kp, broadcast_scalar(end, const_shape![BN]));
                 let ok2: Tile<bool, { [BN, 128] }> = ok.reshape(const_shape![BN, 1]).broadcast(const_shape![BN, 128]);
-                vt = select(ok2, vt, z16);
+                let z16: Tile<f16, { [BN, 128] }> = constant(f16::ZERO, const_shape![BN, 128]);
+                let vz: Tile<f16, { [BN, 128] }> = select(ok2, vt, z16);
+                acc = mma(p16, vz, acc);
+            } else {
+                if from_own == 0i32 {
+                    let vt: Tile<f16, { [BN, 128] }> = load_tile::<BN, NV, LAT>(kv, kv4, kv4s, 2i32 + kvh, jt);
+                    acc = mma(p16, vt, acc);
+                } else {
+                    if OWN == 1i32 {
+                        let vt: Tile<f16, { [BN, 128] }> = load_own::<BN, LAT>(own, 2i32 + kvh, jt);
+                        acc = mma(p16, vt, acc);
+                    }
+                }
             }
-            acc = mma(p16, vt, acc);
             m = m_new;
         }
 
@@ -771,8 +780,8 @@ mod tests {
                 Ok(s) => println!("gl_prep {local}{nv}{own}: {s:.1} s"),
                 Err(e) => failed.push(format!("{e:#}")),
             }
-            for TileCfg { bq, hq, bn, occ } in [SMALL, prefill_cfg()] {
-                match compile("gl_attend", &[bq, hq, hq * HEAD_DIM, bq * hq, bn, local, nv, own], &att, occ) {
+            for TileCfg { bq, hq, bn, occ, lat } in [SMALL, prefill_cfg()] {
+                match compile("gl_attend", &[bq, hq, hq * HEAD_DIM, bq * hq, bn, local, nv, own, lat], &att, occ) {
                     Ok(s) => println!("gl_attend {bq}x{hq} {bn} {local}{nv}{own}: {s:.1} s"),
                     Err(e) => failed.push(format!("{e:#}")),
                 }

@@ -26,7 +26,6 @@ use crate::inkling::engine::{RawGraph, SamplingParams};
 use crate::nemotron_decision::dequant::nvfp4_to_f16;
 use crate::qwen4::{StepBuf, memlog};
 use super::simt_gemv::{self, Out, W4};
-use super::kv::{KvFormat, OwnBlock};
 use std::cell::Cell;
 use crate::tok::{Tokenizer, TokenizerExt};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -43,7 +42,12 @@ use std::time::{Duration, Instant};
 pub const STAGE_ELEMS: usize = QKVG_ROWS * HIDDEN;
 /// Rows per logits batch.
 pub const LOGIT_ROWS: usize = 16;
-pub const DEFAULT_CHUNK: usize = 2048;
+/// `EngineOptions::chunk`: the largest of [`CHUNKS`] that fits, see `resolve_memory`.
+pub const CHUNK_AUTO: usize = 0;
+/// Prefill chunk sizes tried by `CHUNK_AUTO`. One weight dequantization (~55 ms over all layers) serves a whole chunk:
+/// measured at pp8192, 8192 rows are 14% and 4096 rows 6% faster than 2048. They cost 3.2 / 1.6 / 0.8 / 0.4 GB of
+/// activations, plus as many more rows in each local KV ring.
+pub const CHUNKS: [usize; 4] = [8192, 4096, 2048, 1024];
 pub const DEFAULT_MAX_SEQ: usize = 32768;
 
 /// MLP arithmetic of prefill blocks.
@@ -134,8 +138,10 @@ const KV_COMPACT: &str = "nvfp4,own";
 pub struct EngineOptions {
     /// Context length; `qwen4::engine::MAX_SEQ_AUTO` = the largest that fits (see `auto_max_seq`).
     pub max_seq: usize,
-    /// Most rows in one block.
+    /// Most rows in one block, or [`CHUNK_AUTO`].
     pub chunk: usize,
+    /// Device bytes to leave for what is loaded later (drafter, image encoder) when anything here is automatic.
+    pub reserve: usize,
     pub policy: Policy,
     pub layers: Option<std::ops::Range<usize>>,
     /// Global layers' KV: a `KvConfig::with_format` string, or `None` / [`KV_AUTO`].
@@ -144,7 +150,7 @@ pub struct EngineOptions {
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { max_seq: DEFAULT_MAX_SEQ, chunk: DEFAULT_CHUNK, policy: Policy::reference(), layers: None, kv: None }
+        Self { max_seq: DEFAULT_MAX_SEQ, chunk: CHUNK_AUTO, reserve: 0, policy: Policy::reference(), layers: None, kv: None }
     }
 }
 
@@ -516,11 +522,10 @@ impl Engine {
     }
 
     /// Whether the rows of a step block get the same bits (residuals, K/V, logits) for every block row count and
-    /// position in the block. An exact own block differs by design: a row reads the block's other rows unquantized.
+    /// position in the block. Holds for every KV format: blocks of up to 16 rows read their own keys as decode would (the
+    /// exact own block of `nvfp4,own` is for larger prefill chunks only).
     pub fn rows_independent(&self) -> bool {
-        let kc = self.kv.config();
-        let exact_own = kc.format == KvFormat::Nvfp4 && kc.own == OwnBlock::Exact;
-        self.simt_step(1) && self.policy.attn == AttnPath::Fast && !exact_own
+        self.simt_step(1) && self.policy.attn == AttnPath::Fast
     }
 
     /// A step block through the SIMT kernels, its logits included: replayed from a graph, or launched one by one when
@@ -859,45 +864,58 @@ fn kv_bytes(opts: &EngineOptions, max_seq: usize, format: &str, layers: usize) -
     Ok(kc.bytes())
 }
 
-/// Resolves `--kv-dtype auto` and `--max-seq-len auto` against the free device memory, less the activations and a
-/// reserve (`GROUT_GLIMMER_RESERVE_MB`, default 1024: cuBLAS workspaces, JIT modules, the desktop). The result has both
-/// set. `auto` context means the largest (multiple of 1024) that fits: with `auto` format too, the compact one wins.
+/// Resolves the automatic ones of chunk, KV format and context length against the free device memory, less
+/// `opts.reserve` and a margin (`GROUT_GLIMMER_RESERVE_MB`, default 1024: cuBLAS workspaces, JIT modules, the desktop).
+/// Under memory pressure the chunk shrinks first, then the global KV goes from f16 to NVFP4 (own block exact), which then
+/// gets the largest chunk that fits. An automatic context is the largest multiple of 1024 that fits with 2048-row
+/// chunks and, unless the format is given, NVFP4 KV.
 fn resolve_memory(opts: &EngineOptions, layers: usize) -> Result<EngineOptions> {
     let mut o = opts.clone();
     let auto_ctx = o.max_seq == crate::qwen4::engine::MAX_SEQ_AUTO;
     let auto_kv = o.kv.as_deref().is_none_or(|k| k.trim().eq_ignore_ascii_case(KV_AUTO));
-    if !auto_ctx && !auto_kv {
+    let auto_chunk = o.chunk == CHUNK_AUTO;
+    if !auto_ctx && !auto_kv && !auto_chunk {
         return Ok(o);
     }
     let mib = (1 << 20) as f64;
-    let free = memlog::free_mib().context("device memory query failed")?;
-    let reserve = std::env::var("GROUT_GLIMMER_RESERVE_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1024.0);
-    let fixed = (Arena::bytes(o.chunk, o.policy.mlp_prefill != MlpPrefill::W4A16) + AttnScratch::bytes(o.chunk)) as f64 / mib;
-    let room = free - reserve - fixed;
-    let need = |n: usize, f: &str| -> Result<f64> { Ok(kv_bytes(opts, n, f, layers)? as f64 / mib) };
-    let format: String = match (auto_kv, auto_ctx) {
-        (false, _) => o.kv.clone().unwrap_or_default(),
-        (true, true) => KV_COMPACT.into(),
-        (true, false) => {
-            let (full, compact) = (need(o.max_seq, "f16")?, need(o.max_seq, KV_COMPACT)?);
-            let f = if full <= room { "f16" } else { KV_COMPACT };
-            eprintln!("glimmer: KV cache {f} (auto): {} tokens take {full:.0} MiB in f16, {compact:.0} MiB in {KV_COMPACT}; {room:.0} MiB available", o.max_seq);
-            ensure!(compact <= room || full <= room, "a context of {} tokens does not fit: {compact:.0} MiB of KV, {room:.0} MiB available", o.max_seq);
-            f.into()
-        }
+    let w4a4 = o.policy.mlp_prefill != MlpPrefill::W4A16;
+    let margin = std::env::var("GROUT_GLIMMER_RESERVE_MB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1024.0);
+    let room = memlog::free_mib().context("device memory query failed")? - margin - o.reserve as f64 / mib;
+    // KV + activations, MiB.
+    let need = |n: usize, f: &str, chunk: usize| -> Result<f64> {
+        let o = EngineOptions { chunk: chunk.min(n), ..opts.clone() };
+        Ok((kv_bytes(&o, n, f, layers)? + Arena::bytes(o.chunk, w4a4) + AttnScratch::bytes(o.chunk)) as f64 / mib)
+    };
+    let formats: Vec<String> = match (&o.kv, auto_kv) {
+        (Some(f), false) => vec![f.clone()],
+        // W4A4 prefill on top of quantized KV is worse still (KL 1.31-1.34x): only when both are asked for.
+        _ if w4a4 => vec!["f16".into()],
+        _ if auto_ctx => vec![KV_COMPACT.into()],
+        _ => vec!["f16".into(), KV_COMPACT.into()],
     };
     if auto_ctx {
+        let chunk = if auto_chunk { 2048 } else { o.chunk };
         let (mut lo, mut hi) = (0, MAX_POSITIONS / 1024);
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            if need(mid * 1024, &format)? <= room { lo = mid } else { hi = mid - 1 }
+            if need(mid * 1024, &formats[0], chunk)? <= room { lo = mid } else { hi = mid - 1 }
         }
-        ensure!(lo > 0, "no room for a KV cache: {free:.0} MiB free");
-        eprintln!("glimmer: context {} tokens (auto), KV cache {format}, {room:.0} MiB available", lo * 1024);
+        ensure!(lo > 0, "no room for a KV cache: {room:.0} MiB available");
         o.max_seq = lo * 1024;
     }
-    o.kv = Some(format);
-    Ok(o)
+    let chunks: Vec<usize> = if auto_chunk { CHUNKS.to_vec() } else { vec![o.chunk] };
+    for f in &formats {
+        for &c in &chunks {
+            let n = need(o.max_seq, f, c)?;
+            if n <= room {
+                (o.kv, o.chunk) = (Some(f.clone()), c.min(o.max_seq));
+                eprintln!("glimmer: {} tokens of context, global KV {f}, chunk {}: {n:.0} of {room:.0} MiB available", o.max_seq, o.chunk);
+                return Ok(o);
+            }
+        }
+    }
+    let least = need(o.max_seq, &formats[formats.len() - 1], chunks[chunks.len() - 1])?;
+    bail!("a context of {} tokens does not fit: {least:.0} MiB of KV and activations, {room:.0} MiB available", o.max_seq)
 }
 
 pub struct Generated {

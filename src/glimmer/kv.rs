@@ -60,7 +60,8 @@ impl KvFormat {
     }
 }
 
-/// What a block's queries read for the block's own keys (NVFP4 only).
+/// What a prefill chunk's queries read for the chunk's own keys (NVFP4 only; blocks of <= 16 rows always read them
+/// quantized, so that verify rows equal decode rows).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnBlock {
     /// The quantized rows, as every later query will. Independent of the block size.

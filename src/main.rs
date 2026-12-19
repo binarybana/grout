@@ -297,7 +297,7 @@ fn run_qwen4(args: &Args) -> Result<()> {
 }
 
 fn run_glimmer(args: &Args) -> Result<()> {
-    use grout::glimmer::engine::{DEFAULT_CHUNK, DEFAULT_MAX_SEQ, EngineOptions, GlimmerModel, Policy};
+    use grout::glimmer::engine::{CHUNK_AUTO, DEFAULT_MAX_SEQ, EngineOptions, GlimmerModel, Policy};
     for (on, flag) in [(args.device_argmax, "--device-argmax"), (args.profile, "--profile"), (args.mtp, "--mtp"), (!args.image.is_empty(), "--image")] {
         if on {
             eprintln!("note: {flag} is not supported for Muse Glimmer here; ignored");
@@ -305,7 +305,7 @@ fn run_glimmer(args: &Args) -> Result<()> {
     }
     let opts = EngineOptions {
         max_seq: args.max_seq_len.unwrap_or(DEFAULT_MAX_SEQ),
-        chunk: args.prefill_chunk.unwrap_or(DEFAULT_CHUNK),
+        chunk: args.prefill_chunk.unwrap_or(CHUNK_AUTO),
         policy: Policy::parse(&args.arith)?,
         kv: args.kv_dtype.clone(),
         ..Default::default()

@@ -14,6 +14,11 @@ use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 use std::path::PathBuf;
 
+/// Prefill chunk of the gates (`GLIMMER_CHUNK`): every size the engine may pick has to pass.
+fn test_chunk() -> usize {
+    std::env::var("GLIMMER_CHUNK").map_or(2048, |v| v.parse().expect("GLIMMER_CHUNK"))
+}
+
 const KL_MEAN: f64 = 1e-3;
 const TOP1: f64 = 0.99;
 const NEAR_TIE: f32 = 0.1;
@@ -356,7 +361,7 @@ fn g1_reference_mode() -> Result<()> {
     if Dump::open("short").is_none() {
         return Ok(());
     }
-    let opts = EngineOptions { max_seq: 12288, ..Default::default() };
+    let opts = EngineOptions { max_seq: 12288, chunk: test_chunk(), kv: Some("f16".into()), ..Default::default() };
     let mut e = Engine::load(&dir, &opts)?;
     println!("{}", e.weights.stats.summary());
     let mut bad = Vec::new();
@@ -471,7 +476,7 @@ fn rounding_or_edge() -> Result<()> {
         return Ok(());
     }
     let Some(dir) = test_checkpoint() else { return Ok(()) };
-    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 9216, ..Default::default() })?;
+    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 9216, chunk: 2048, ..Default::default() })?;
     let layers = e.weights.layers.len();
     for name in ["p2600", "p5000", "p9000"] {
         let Some(d) = Dump::open(name) else { continue };
@@ -558,7 +563,7 @@ fn kv_rows(e: &Engine, l: usize, ps: &[usize]) -> Result<Vec<f32>> {
 fn g3_partitioning() -> Result<()> {
     let Some(dir) = test_checkpoint() else { return Ok(()) };
     let Some(d) = Dump::open("p5000") else { return Ok(()) };
-    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 8192, kv: Some("f16".into()), ..Default::default() })?;
+    let mut e = Engine::load(&dir, &EngineOptions { max_seq: 8192, chunk: test_chunk(), kv: Some("f16".into()), ..Default::default() })?;
     let bad = partitioning(&mut e, &d, "reference")?;
     assert!(bad.is_empty(), "G3 failures:\n{}", bad.join("\n"));
     Ok(())
@@ -573,7 +578,7 @@ fn g3_fast() -> Result<()> {
     let Some(d) = Dump::open("p5000") else { return Ok(()) };
     let policy = Policy::parse("fast")?;
     let ids = d.ids("input_ids")?;
-    let opts = |policy, kv: &str| EngineOptions { max_seq: 8192, policy, kv: Some(kv.into()), ..Default::default() };
+    let opts = |policy, kv: &str| EngineOptions { max_seq: 8192, chunk: test_chunk(), policy, kv: Some(kv.into()), ..Default::default() };
     let mut e = Engine::load(&dir, &opts(Policy::reference(), "f16"))?;
     let steps = 24;
     let decode = |e: &mut Engine, at: usize| -> Result<Vec<f32>> {
@@ -707,7 +712,61 @@ fn partitioning(e: &mut Engine, d: &Dump, what: &str) -> Result<Vec<String>> {
     e.prefill(&ids[..3000])?;
     let mut st = LogitStats::default();
     st.add(&cold, &e.last_logits()?);
-    bad.extend(st.report("2500 + 500 vs 2048 + 952"));
+    let r = st.report("2500 + 500 vs another split");
+    // Quantized KV: one row decides nothing, `nvfp4_splits` does.
+    if e.kv().config().format == grout::glimmer::kv::KvFormat::F16 {
+        bad.extend(r);
+    }
     println!("{what}: {} failures", bad.len());
     Ok(bad.into_iter().map(|b| format!("{what}: {b}")).collect())
+}
+
+/// Chunk splits under NVFP4 KV, where rounding can flip codes: over >= 200 rows of 3 prompts, the mean KL between two
+/// splits is at most the mean KL of NVFP4 against f16 KV on the same rows, and top-1 agrees on >= 98%.
+#[test]
+fn nvfp4_splits() -> Result<()> {
+    let Some(dir) = test_checkpoint() else { return Ok(()) };
+    let prompts: Vec<Dump> = ["p2600", "p5000", "p9000"].iter().filter_map(|n| Dump::open(n)).collect();
+    if prompts.len() < 3 {
+        return Ok(());
+    }
+    let policy = Policy::parse("fast")?;
+    let opts = |kv: &str| EngineOptions { max_seq: 9216, chunk: test_chunk(), policy, kv: Some(kv.into()), ..Default::default() };
+    let run = |e: &mut Engine, ids: &[u32], chunk: usize| -> Result<Vec<Vec<f32>>> {
+        e.reset();
+        let every = ids.len() / 80;
+        let mut out = Vec::new();
+        for c in ids.chunks(chunk) {
+            let pos0 = e.forward_block(c, BlockKind::Prefill, &mut BlockOpts::default())?;
+            e.commit(c.len())?;
+            for p in (pos0..pos0 + c.len()).filter(|p| p % every == every - 1) {
+                out.push(e.read_logits(p - pos0, 1)?);
+            }
+        }
+        Ok(out)
+    };
+    let ids: Vec<Vec<u32>> = prompts.iter().map(|d| d.ids("input_ids")).collect::<Result<_>>()?;
+    let mut e = Engine::load(&dir, &opts("f16"))?;
+    let (stream, weights) = (e.stream().clone(), e.weights.clone());
+    let f16_rows: Vec<_> = ids.iter().map(|i| run(&mut e, i, test_chunk())).collect::<Result<_>>()?;
+    drop(e);
+    let mut bad = Vec::new();
+    for kv in ["nvfp4", "nvfp4,own"] {
+        let mut e = Engine::new(stream.clone(), weights.clone(), &opts(kv))?;
+        let (mut split, mut floor) = (LogitStats::default(), LogitStats::default());
+        for (i, f) in ids.iter().zip(&f16_rows) {
+            let (a, b) = (run(&mut e, i, test_chunk())?, run(&mut e, i, 1500)?);
+            a.iter().zip(&b).for_each(|(a, b)| split.add(a, b));
+            f.iter().zip(&a).for_each(|(f, a)| floor.add(f, a));
+        }
+        split.report(&format!("{kv}: chunks of {} vs 1500", test_chunk()));
+        floor.report(&format!("{kv} vs f16 KV"));
+        let agree = 1.0 - split.miss.len() as f64 / split.kl.len() as f64;
+        ensure!(split.kl.len() >= 200, "only {} rows", split.kl.len());
+        if !(split.mean() <= floor.mean()) || agree < 0.98 {
+            bad.push(format!("{kv}: split KL {:.2e} (NVFP4 vs f16 {:.2e}), top-1 agreement {agree:.4}", split.mean(), floor.mean()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    Ok(())
 }

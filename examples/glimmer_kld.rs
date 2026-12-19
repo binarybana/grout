@@ -44,6 +44,9 @@ struct Args {
     kv_dtype: Option<String>,
     #[arg(long, default_value_t = 2048)]
     chunk: usize,
+    /// Also list this many rows with the largest KL per set.
+    #[arg(long, default_value_t = 0)]
+    worst: usize,
     #[arg(long, default_value_t = 1024)]
     decode_from: usize,
     #[arg(long, default_value_t = 256)]
@@ -88,6 +91,8 @@ fn lse(v: &[f32]) -> f64 {
 #[derive(Default, Clone)]
 struct Stats {
     kl: Vec<f64>,
+    /// (KL, position) of every row.
+    at: Vec<(f64, usize)>,
     miss: usize,
     loss: f64,
     ref_loss: f64,
@@ -116,6 +121,7 @@ impl Stats {
 
     fn merge(&mut self, o: &Stats) {
         self.kl.extend(&o.kl);
+        self.at.extend(&o.at);
         self.miss += o.miss;
         self.loss += o.loss;
         self.ref_loss += o.ref_loss;
@@ -188,6 +194,7 @@ fn main() -> Result<()> {
                             let zf = lse(&f);
                             let kl = f.iter().zip(q).map(|(&a, &b)| (a as f64 - zf).exp() * ((a as f64 - zf) - (b as f64 - zq))).sum();
                             s.kl.push(kl);
+                            s.at.push((kl, p));
                             s.miss = (argmax(&f) != argmax(q)) as usize;
                         }
                         Ok(s)
@@ -210,6 +217,11 @@ fn main() -> Result<()> {
             e.prefill_with(&ids, None, &[], &mut |e, pos0, t| score(e, pos0, t, &mut st))?;
         }
         println!("{}", st.line(name));
+        if args.worst > 0 {
+            st.at.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let v: Vec<String> = st.at.iter().take(args.worst).map(|(k, p)| format!("{p}: {k:.2e}")).collect();
+            println!("  worst rows {}", v.join("  "));
+        }
         total.merge(&st);
     }
     println!("{}", total.line("TOTAL"));

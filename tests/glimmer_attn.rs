@@ -9,8 +9,10 @@ use glimmer_util::*;
 use grout::cuda_graph_cond::PlainGraph;
 use grout::glimmer::attn::*;
 
-/// Relative L2 allowed against the f64 reference: P is rounded to f16 and the output is f16 (measured <= 4e-4).
+/// Relative L2 allowed against the f64 reference: P is rounded to f16 and the output is f16 (measured <= 2.7e-4).
 const TOL: f64 = 1e-3;
+/// Against the oracle on real inputs (f32 arithmetic there).
+const TOL_REAL: f64 = 2e-3;
 const FORMATS: [&str; 3] = ["f16", "nvfp4", "nvfp4,own"];
 
 fn check(r: &HostRef, out: &[Vec<f16>], first: usize, ps: &[usize], nv: bool, exact_from: impl Fn(usize) -> usize, what: &str) {
@@ -58,7 +60,7 @@ fn paths() -> Vec<AttnPath> {
 fn rows_do_not_depend_on_block_size() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     for path in paths() {
-        for fmt in ["f16", "nvfp4"] {
+        for fmt in FORMATS {
             for base in [0, 1, 50, 2040, 4090, 8180] {
                 let mut rig = Rig::new(&s, cfg(8400, 2048, fmt), 2, path)?;
                 rig.feed(base, 2048)?;
@@ -109,7 +111,7 @@ fn blocks_match_reference() -> Result<()> {
                 rig.feed(base, 2048)?;
                 let out = rig.block(m, m)?;
                 let ps: Vec<usize> = (base..base + m).collect();
-                let own = move |_| if fmt == "nvfp4,own" { base } else { usize::MAX };
+                let own = |_| usize::MAX; // <= 16 rows: own keys quantized in every mode
                 check(&hosts[0], &out[0], base, &ps, false, own, &format!("{path:?} local {fmt} {base}+{m}"));
                 check(&hosts[1], &out[1], base, &ps, fmt != "f16", own, &format!("{path:?} global {fmt} {base}+{m}"));
             }
@@ -208,6 +210,9 @@ fn one_million_positions() -> Result<()> {
                     needle[Q_DIM + h * 128..][..128].copy_from_slice(&pat);
                     needle[Q_DIM + 256 + h * 128..][..128].fill(2.0);
                 }
+                // What the cache holds for V (the needle is always in an earlier block).
+                let (code, scale) = nvfp4_group(&[2.0; 16]);
+                let want = if fmt == "f16" { 2.0 } else { nvfp4_value(code[0], scale) };
                 for at in [0, n - t - 1] {
                     rig.kv.reset();
                     zero_cache(&rig, 1)?;
@@ -225,11 +230,83 @@ fn one_million_positions() -> Result<()> {
                     let out = rig.raw_block(1, &row.repeat(t))?;
                     // Score of the needle: 3.87 * sqrt(128) = 43.8 nats against 1M zeros (13.9): weight 1 - 1e-13.
                     for (r, o) in out.iter().enumerate() {
-                        assert!(o.iter().all(|x| (x.to_f32() - 2.0).abs() < 0.01), "{path:?} {fmt} t {t}: needle at {at}, row {r}: {:?}", &o[..4]);
+                        assert!(o.iter().all(|x| (x.to_f64() - want).abs() < 0.01), "{path:?} {fmt} t {t}: needle at {at}, row {r}: {:?}", &o[..4]);
                     }
                 }
             }
             println!("{path:?} {fmt}: needles at 0 and 1M found");
+        }
+    }
+    Ok(())
+}
+
+/// Tensor `name` (f32, 2-d) of a safetensors file: (data, columns).
+fn tensor(path: &std::path::Path, name: &str) -> Result<(Vec<f32>, usize)> {
+    let b = std::fs::read(path)?;
+    let n = u64::from_le_bytes(b[..8].try_into()?) as usize;
+    let h: serde_json::Value = serde_json::from_slice(&b[8..8 + n])?;
+    let t = &h[name];
+    assert_eq!(t["dtype"], "F32", "{name}");
+    let at = |i: usize| t["data_offsets"][i].as_u64().unwrap() as usize;
+    let d = b[8 + n..][at(0)..at(1)].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    Ok((d, t["shape"][1].as_u64().unwrap() as usize))
+}
+
+/// The model's own projections (9000 tokens; scripts/glimmer_attn_inputs.py) against the oracle's gated attention:
+/// prefill in chunks of 2048, then the last 200 rows again as decode steps and blocks of 2..16 rows on both paths.
+#[test]
+fn real_inputs_match_oracle() -> Result<()> {
+    let Some(s) = gpu() else { return Ok(()) };
+    let dir = std::env::var("GLIMMER_REF_DIR").unwrap_or("../hf_models/muse_glimmer_ref".into());
+    for (layer, l) in [(0, 0), (50, 0), (3, 1), (51, 1)] {
+        let file = std::path::PathBuf::from(&dir).join(format!("attn/p9000.L{layer}.safetensors"));
+        if !file.exists() {
+            println!("SKIPPED layer {layer}: no {}", file.display());
+            continue;
+        }
+        let (proj, w) = tensor(&file, "proj")?;
+        let (want, _) = tensor(&file, "gated")?;
+        assert_eq!(w, QKVG_ROWS);
+        let n = proj.len() / w;
+        let errs = |got: &[Vec<f16>], from: usize| -> (f64, f64, usize) {
+            let mut e: Vec<(f64, usize)> = got
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let x: Vec<f64> = want[(from + i) * Q_DIM..][..Q_DIM].iter().map(|&v| v as f64).collect();
+                    (rel_l2(r, &x), from + i)
+                })
+                .collect();
+            e.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (m, p) = e[e.len() - 1];
+            (e[e.len() / 2].0, m, p)
+        };
+        for fmt in if l == 0 { &["f16"][..] } else { &["f16", "nvfp4", "nvfp4,own"][..] } {
+            for path in paths() {
+                let mut rig = Rig::new(&s, cfg(n, 2048, fmt), 0, path)?;
+                let mut got = vec![];
+                while got.len() < n {
+                    let t = 2048.min(n - got.len());
+                    got.extend(rig.raw_block(l, &proj[got.len() * w..][..t * w])?);
+                }
+                let pre = errs(&got, 0);
+                let from = n - 200;
+                rig.kv.truncate(from)?;
+                let (mut tail, mut m) = (vec![], 1);
+                while tail.len() < 200 {
+                    let t = m.min(200 - tail.len());
+                    tail.extend(rig.raw_block(l, &proj[(from + tail.len()) * w..][..t * w])?);
+                    m = m % 16 + 1;
+                }
+                let dec = errs(&tail, from);
+                println!(
+                    "layer {layer} {fmt} {path:?}: rel L2 vs oracle, prefill median {:.1e} max {:.1e} (row {}), blocks median {:.1e} max {:.1e} (row {})",
+                    pre.0, pre.1, pre.2, dec.0, dec.1, dec.2
+                );
+                if *fmt == "f16" {
+                    assert!(pre.1 < TOL_REAL && dec.1 < TOL_REAL);
+                }
+            }
         }
     }
     Ok(())

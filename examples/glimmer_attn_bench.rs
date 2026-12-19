@@ -2,7 +2,7 @@
 //! global layers' caches (so the L2 holds none of them at long context).
 //!
 //! `gpu-run -m "glimmer attn bench" -M 8 -- glimmer_attn_bench [--fmt f16|nvfp4] [--ctx 2048,32768,..] [--t 1,16,2048]
-//! [--path fast|reference] [--reps N] [--graph 1]`
+//! [--path fast|reference] [--reps N] [--graph 1] [--prep 1 (QK norm + cache write only)]`
 //!
 //! Prints us per layer (wall time of a stream-ordered run of every layer of the kind / layers), for prefill blocks the
 //! ideal QK + PV rate in TFLOP/s, and for small blocks the cache bytes one pass reads / time.
@@ -31,6 +31,7 @@ fn main() -> Result<()> {
     let ts = list(&arg("--t", "1,2,4,8,16,2048"));
     let reps: usize = arg("--reps", "5").parse()?;
     let graphs = arg("--graph", "0") != "0";
+    let prep_only = arg("--prep", "0") != "0";
     let path = if arg("--path", "fast") == "reference" { AttnPath::Reference } else { AttnPath::Fast };
     let stream = Context::new(0).map_err(|e| anyhow!("{e:?}"))?.new_stream().map_err(|e| anyhow!("{e:?}"))?;
     #[allow(unused_unsafe)]
@@ -59,7 +60,7 @@ fn main() -> Result<()> {
                 let layers: Vec<usize> = (0..kv.layers.len()).filter(|&l| kv.layers[l].kind == kind).collect();
                 let mut best = f64::MAX;
                 let record = |kv: &GlimmerKv, ctx: &ExecutionContext| -> Result<()> {
-                    layers.iter().try_for_each(|&l| attention(ctx, &step.dev, t, kv, l, &proj, &sc, &out, path))
+                    layers.iter().try_for_each(|&l| if prep_only { prep(ctx, &step.dev, t, kv, l, &proj, &sc) } else { attention(ctx, &step.dev, t, kv, l, &proj, &sc, &out, path) })
                 };
                 let graph = if graphs {
                     kv.begin_block(t)?;

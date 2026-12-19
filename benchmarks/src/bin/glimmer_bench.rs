@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use grout::glimmer::engine::{DEFAULT_CHUNK, Engine, EngineOptions, MlpPrefill, Policy};
+use grout::glimmer::engine::{Engine, EngineOptions, MlpPrefill, Policy};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -28,7 +28,7 @@ struct Args {
     /// (w4a16, static, dynamic) on top of `fast`.
     #[arg(long, value_delimiter = ',', default_value = "w4a16")]
     policy: Vec<String>,
-    #[arg(long, default_value_t = DEFAULT_CHUNK)]
+    #[arg(long, default_value_t = 2048)]
     chunk: usize,
     #[arg(long)]
     kv_dtype: Option<String>,
