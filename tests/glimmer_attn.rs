@@ -189,15 +189,19 @@ fn graph_replay_equals_eager() -> Result<()> {
 }
 
 /// The last rows of a 1M-token global cache (element offsets past 2^29, bytes past 2^30 per layer): a needle at the
-/// far end and one at position 0 are both found, on both paths and formats.
+/// far end and one at position 0 are both found, on both paths and all formats; `nvfp4,own` prefill in one and in five
+/// passes over the keys.
 #[test]
 fn one_million_positions() -> Result<()> {
     let Some(s) = gpu() else { return Ok(()) };
     let n = 1 << 20;
     for path in paths() {
-        for fmt in ["f16", "nvfp4"] {
-            for t in [1, 16, 64] {
+        for (fmt, pass, ts) in [("f16", None, &[1, 16, 64][..]), ("nvfp4", None, &[1, 16, 64]), ("nvfp4,own", None, &[64]), ("nvfp4,own", Some(249_856), &[64])] {
+            for &t in ts {
                 let mut rig = Rig::new(&s, cfg(n, 2048, fmt), 8, path)?;
+                if let Some(x) = &mut rig.x {
+                    x.set_limit(pass)?;
+                }
                 // Zero K and V everywhere except one needle: K = +-1 pattern, V = 2.
                 let pat: Vec<f32> = (0..128).map(|i| if (i * 7) % 5 < 2 { 1.0 } else { -1.0 }).collect();
                 let mut row = vec![0.0f32; QKVG_ROWS];
@@ -234,7 +238,7 @@ fn one_million_positions() -> Result<()> {
                     }
                 }
             }
-            println!("{path:?} {fmt}: needles at 0 and 1M found");
+            println!("{path:?} {fmt} passes of {pass:?}: needles at 0 and 1M found");
         }
     }
     Ok(())

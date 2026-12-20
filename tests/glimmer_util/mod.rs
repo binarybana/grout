@@ -209,6 +209,7 @@ pub struct Rig {
     pub stream: Arc<Stream>,
     pub kv: GlimmerKv,
     pub sc: AttnScratch,
+    pub x: Option<KvExpand>,
     pub step: StepBuf,
     proj: D<f32>,
     pub out: D<f16>,
@@ -229,6 +230,7 @@ impl Rig {
         Ok(Self {
             stream: stream.clone(),
             sc: AttnScratch::new(stream, c.t_max)?,
+            x: if c.expands() { Some(KvExpand::new(stream, c.max_seq, c.t_max, c.fp8_prefill())?) } else { None },
             kv: GlimmerKv::new(stream, c)?,
             step: StepBuf::new(stream)?,
             proj: a.zeros(&[r, QKVG_ROWS])?,
@@ -246,7 +248,7 @@ impl Rig {
 
     /// Records one layer's attention into `ctx` (inputs loaded, block open).
     pub fn record(&self, ctx: &ExecutionContext, layer: usize, t: usize) -> Result<()> {
-        attention(ctx, &self.step.dev, t, &self.kv, layer, &self.proj, &self.sc, &self.out, self.path)
+        attention(ctx, &self.step.dev, t, &self.kv, layer, &self.proj, &self.sc, self.x.as_ref(), &self.out, self.path)
     }
 
     pub fn out_rows(&self, t: usize) -> Result<Vec<Vec<f16>>> {

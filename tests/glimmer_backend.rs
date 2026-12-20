@@ -13,11 +13,11 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use cutile::cuda_async::device_operation::ExecutionContext;
 use cutile::cuda_core::Stream;
 use cutile::tensor::Tensor;
-use grout::glimmer::backend::{Backend, BackendOptions, ImageRows, draft_choice};
+use grout::glimmer::backend::{Backend, BackendOptions, ImageRows, draft_choice, short_prefill};
 use grout::glimmer::spec::{self, Mode};
 use grout::inkling::engine::SamplingParams;
 use grout::glimmer::config::*;
-use grout::glimmer::engine::{Policy, argmax, read_into};
+use grout::glimmer::engine::{MlpPrefill, Policy, argmax, read_into};
 use grout::glimmer::memplan::{VisionBytes, kv_choice, weight_bytes_with};
 use grout::glimmer::trellis::{PackedTrellisReader, packed_words_per_block};
 use grout::glimmer::{dflash, images, kernels, vision, weights};
@@ -43,11 +43,16 @@ fn inputs() -> Result<Option<(PathBuf, Vec<u32>)>> {
     Ok(Some((dir, t.data().chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u32).collect())))
 }
 
+/// `fast`, or `GLIMMER_ARITH`, spelled as for `--arith`.
+fn arith() -> Result<Policy> {
+    Policy::parse(std::env::var("GLIMMER_ARITH").as_deref().unwrap_or("fast"))
+}
+
 /// Drafts verified per round of the last reply. The text must not depend on them, so a test that compares texts has to
 /// show that they did differ between the modes.
 /// The default global KV format, or the one in `GLIMMER_KV`, spelled as for `--kv-dtype`.
 fn kv() -> Option<String> {
-    let kv = kv_choice(std::env::var("GLIMMER_KV").ok().as_deref()).expect("GLIMMER_KV");
+    let kv = kv_choice(std::env::var("GLIMMER_KV").ok().as_deref(), &arith().expect("GLIMMER_ARITH")).expect("GLIMMER_KV");
     println!("global KV {}", kv.as_deref().unwrap_or("default"));
     kv
 }
@@ -145,6 +150,7 @@ fn unload(b: Backend) -> Result<()> {
 struct Cases {
     kv: &'static str,
     same: usize,
+    seen: usize,
     bad: Vec<String>,
 }
 
@@ -152,6 +158,7 @@ impl Cases {
     fn check(&mut self, what: String, want: &[Vec<f32>], got: &[Vec<f32>]) {
         let eq = want.iter().zip(got).filter(|(a, b)| same_bits(a, b)).count();
         self.same += eq;
+        self.seen += want.len();
         if eq != want.len() {
             let k = want.iter().zip(got).map(|(a, b)| kl(a, b)).fold(0f64, f64::max);
             self.bad.push(format!("{} {what}: {eq} of {} rows bit-identical, worst KL {k:.2e}", self.kv, want.len()));
@@ -164,7 +171,7 @@ fn resume_cases(kv: &'static str, ids: &[u32], dir: &Path) -> Result<Vec<String>
         max_seq: Some(12288),
         chunk: Some(2048),
         kv: Some(kv.into()),
-        policy: Policy::parse("fast")?,
+        policy: arith()?,
         snapshots: 320 << 20,
         warmup: true,
         trellis_mlp: trellis(), ..Default::default()
@@ -174,7 +181,7 @@ fn resume_cases(kv: &'static str, ids: &[u32], dir: &Path) -> Result<Vec<String>
     let packed = trellis().map(|p| PackedTrellisReader::probe(&p).and_then(packed_words_per_block)).transpose()?;
     let planned = weight_bytes_with(packed.map(|w| 4 * w));
     ensure!(loaded == planned, "weight bytes: planned {planned}, loaded {loaded}");
-    let mut c = Cases { kv, same: 0, bad: Vec::new() };
+    let mut c = Cases { kv, same: 0, seen: 0, bad: Vec::new() };
     let (mut kls, mut misses) = (Vec::new(), Vec::new());
     let junk: Vec<u32> = ids.iter().rev().copied().collect();
     for cut in [500, 2047, 2048, 2049, 4095, 4096, 4097, 6100] {
@@ -211,7 +218,8 @@ fn resume_cases(kv: &'static str, ids: &[u32], dir: &Path) -> Result<Vec<String>
         b.free_snapshot(id);
 
         // A short remainder runs as step blocks, whose rows do not depend on the partition: one by one gives its bits.
-        for n in [1, 7, 16, 17, 40] {
+        let short = short_prefill(&b.engine().policy, b.engine().trellis());
+        for n in [1, 7, 16, 17, 40].into_iter().filter(|&n| n <= short) {
             b.truncate(cut)?;
             let got = finish(&mut b, &suffix[..n])?;
             b.truncate(cut)?;
@@ -241,11 +249,18 @@ fn resume_cases(kv: &'static str, ids: &[u32], dir: &Path) -> Result<Vec<String>
             }
             println!("{kv} cut {cut}: {what} vs one shot: KL {k:.2e}, top-1 equal {}", argmax(&shot) == argmax(l));
         }
+        // Two-term FP4 rows do not depend on the block they are in (cuBLAS's do): bits, while no remainder runs as step blocks.
+        let blocks = !(1..=short).contains(&(cut % b.prefill_chunk()));
+        if kv == "f16" && b.engine().policy.mlp_prefill == MlpPrefill::W4A4x2 && blocks && !same_bits(&shot, &cold[0]) {
+            c.bad.push(format!("{kv} cut {cut}: the split changes bits"));
+        }
     }
     let mean = kls.iter().sum::<f64>() / kls.len() as f64;
-    println!("{kv}: {} of {} resumed rows bit-identical to cold", c.same, 8 * (4 * (STEPS + 1) + 5));
+    println!("{kv}: {} of {} resumed rows bit-identical to cold", c.same, c.seen);
     println!("{kv}: other partitions: mean KL {mean:.2e} over {} rows, top-1 misses at gaps {misses:?}", kls.len());
-    if kv == "f16" && !(mean <= 1e-3 && misses.iter().all(|&g| g < 0.1)) {
+    // FP4 prefill (GLIMMER_ARITH) and step blocks are two arithmetics, so a partition that moves rows between them is judged by
+    // G2 (KL between the two: 3.3e-3 over 4179 rows): reported only.
+    if kv == "f16" && arith()?.mlp_prefill == MlpPrefill::W4A16 && !(mean <= 1e-3 && misses.iter().all(|&g| g < 0.1)) {
         c.bad.push(format!("{kv}: mean KL {mean:.2e}, misses {misses:?}"));
     }
     unload(b)?;
@@ -287,7 +302,7 @@ fn adaptive_drafter_resumes_nvfp4() -> Result<()> {
 
 fn resumed_text_with_drafter(kv: &str, drafted: &[Mode]) -> Result<()> {
     let Some((dir, ids)) = inputs()? else { return Ok(()) };
-    let policy = Policy::parse("fast")?;
+    let policy = arith()?;
     let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: Some(11) };
     let junk: Vec<u32> = ids.iter().rev().copied().collect();
     const CUTS: [usize; 4] = [500, 2048, 4097, 6100];
@@ -359,7 +374,7 @@ fn resumed_text_with_drafter(kv: &str, drafted: &[Mode]) -> Result<()> {
 #[test]
 fn replies_ending_inside_a_round() -> Result<()> {
     let Some((dir, ids)) = inputs()? else { return Ok(()) };
-    let policy = Policy::parse("fast")?;
+    let policy = arith()?;
     let drafter = draft_choice(&dir, Some(true), None, policy)?;
     let opts = BackendOptions { max_seq: Some(4096), chunk: Some(1024), kv: kv(), policy, warmup: true, drafter, trellis_mlp: trellis(), ..Default::default() };
     let mut b = Backend::load(&dir, opts)?;
@@ -433,7 +448,7 @@ impl ImageRows for Echo {
 #[test]
 fn drafter_on_image_prompts() -> Result<()> {
     let Some((dir, _)) = inputs()? else { return Ok(()) };
-    let policy = Policy::parse("fast")?;
+    let policy = arith()?;
     let (tok, template) = (grout::tok::load(&dir.join("tokenizer.json")).map_err(|e| anyhow!("tokenizer: {e}"))?, ChatTemplate::from_model_dir(&dir)?);
     let encode = |t: &str| tok.encode_ids(t, false).map_err(|e| anyhow!("tokenizer: {e}"));
     let next = encode("<|eot|><|start|>user<|message|>And what is at its left edge?<|eot|><|start|>assistant")?;
@@ -516,7 +531,7 @@ fn image_rows_replace_embeddings() -> Result<()> {
         max_seq: Some(8192),
         chunk: Some(1024),
         kv: Some("f16".into()),
-        policy: Policy::parse("fast")?,
+        policy: arith()?,
         images: Some((Box::new(Echo(rows.clone())), VisionBytes { resident: 0, peak: 256 << 20 })),
         trellis_mlp: trellis(), ..Default::default()
     };

@@ -13,7 +13,7 @@
 
 use super::config::*;
 use super::dflash::{self, DraftSnapshot};
-use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, MlpPrefill, Policy};
+use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, Policy};
 use super::kv::{KvSnapshot, Place, Scope};
 use super::memplan::{self, DrafterBytes, Needs, Plan, VisionBytes};
 use super::sample::Sampler;
@@ -95,7 +95,7 @@ pub fn draft_choice(target: &Path, mtp: Option<bool>, model: Option<PathBuf>, po
         Some(d) if named && !d.join("config.json").is_file() => Some(format!("no drafter checkpoint in {}", d.display())),
         Some(_) if !dflash::available() => Some("the drafter's kernels are not in this build (cuda-oxide), or are switched off".into()),
         Some(_) if policy.step != engine::StepPath::Simt || policy.attn != super::attn::AttnPath::Fast => {
-            Some("drafts need --arith fast: without it a verified token can differ from a decoded one".into())
+            Some("drafts do not work with --arith reference: there a verified token can differ from a decoded one".into())
         }
         Some(_) => None,
     };
@@ -185,7 +185,7 @@ impl Backend {
     fn load_now(dir: &Path, opts: BackendOptions) -> Result<Self> {
         let t0 = Instant::now();
         let trellis = opts.trellis_mlp.as_deref().map(PackedTrellisReader::probe).transpose().context("--trellis-mlp")?;
-        ensure!(trellis.is_none() || opts.policy.mlp_prefill == MlpPrefill::W4A16, "--trellis-mlp has no W4A4 prefill: use --arith fast");
+        ensure!(trellis.is_none() || !opts.policy.mlp_prefill.one_term(), "--trellis-mlp and --arith w4a4 do not go together");
         memlog::mark_start();
         crate::jit_prewarm::start(crate::jit_prewarm::Model::MuseGlimmer);
         let stream = Context::new(0).and_then(|c| c.new_stream()).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
@@ -194,8 +194,8 @@ impl Backend {
             weights: memplan::weight_bytes_with(trellis.map(packed_words_per_block).transpose()?.map(|w| 4 * w)),
             max_seq: opts.max_seq,
             chunk: opts.chunk,
-            kv: opts.kv,
-            w4a4: opts.policy.mlp_prefill != MlpPrefill::W4A16,
+            kv: Some(opts.kv.unwrap_or_else(|| engine::kv_default(&opts.policy).into())),
+            w4a4: opts.policy.mlp_prefill.one_term(),
             snapshots: opts.snapshots,
             runtime: (RUNTIME_MIB << 20) + Sampler::bytes(),
             spare: spare_bytes()?,
@@ -325,7 +325,22 @@ impl Backend {
             let s = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: Some(0) };
             self.generate(Some(s), 3, &[], &mut |_| true)?;
             mark(&format!("prefill {n}"));
+            if n > SHORT_PREFILL && 2 * n + 4 <= self.plan.max_seq {
+                // Behind committed tokens: the global KV is decoded first.
+                self.prefill(&ids, &[], 0)?;
+                mark(&format!("prefill +{n}"));
+                if self.engine.one_pass_rows().is_some_and(|r| r < self.plan.max_seq) && 3 * n + 4 <= self.plan.max_seq {
+                    // As in contexts longer than one attention pass.
+                    self.engine.limit_pass(Some((n + 64).next_multiple_of(64)))?;
+                    let r = self.prefill(&ids, &[], 0);
+                    self.engine.limit_pass(None)?;
+                    r?;
+                    mark(&format!("prefill ++{n}"));
+                }
+            }
         }
+        self.engine.warm_prefill_tiles()?;
+        mark("prefill tiles");
         // A graph per block length: rounds use any of them, and so do short prompts.
         if self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX && self.pos() + spec::ROWS_MAX <= self.plan.max_seq {
             let taps: &[usize] = if self.draft.is_some() { &dflash::TAPS } else { &[] };
@@ -383,12 +398,19 @@ impl Backend {
 }
 
 /// Prefill lengths of the warmup: step blocks, the cuBLAS path with the small-block attention (a last chunk of up to 16
-/// rows after a full one is the only way there, so it is not warmed), and with the large one. A full chunk adds neither
-/// kernels nor memory (measured at 8192 rows) and takes 2 s.
+/// rows after a full one is the only way there, so it is not warmed), and with the large one, also behind committed
+/// tokens. A full chunk adds neither kernels nor memory (measured at 8192 rows) and takes 2 s.
 const WARM_PREFILLS: [usize; 3] = [1, 16, 100];
 /// A text prompt's remainder of up to this many tokens runs as step blocks: a prefill block dequantizes all weights first,
 /// about 55 ms however few rows it has. Both are W4A16.
 const SHORT_PREFILL: usize = 3 * engine::LOGIT_ROWS;
+/// The same for two-term FP4 prefill, which stages no weights: 17..64 rows take 21 ms, step blocks 13 ms per 16 rows.
+const SHORT_PREFILL_X2: usize = engine::LOGIT_ROWS;
+
+/// Most tokens of a text remainder that run as step blocks under `p`; trellis MLPs are always unpacked first.
+pub fn short_prefill(p: &Policy, trellis: bool) -> usize {
+    if p.mlp_prefill == engine::MlpPrefill::W4A4x2 && !trellis { SHORT_PREFILL_X2 } else { SHORT_PREFILL }
+}
 
 impl GlimmerBackend for Backend {
     fn max_seq(&self) -> usize {
@@ -426,7 +448,7 @@ impl GlimmerBackend for Backend {
             let positions = images.iter().flat_map(|i| base + i.start..base + i.start + i.tokens).collect();
             Some(EmbedOverride { positions, rows })
         };
-        let short = embeds.is_none() && ids.len() <= SHORT_PREFILL && self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX;
+        let short = embeds.is_none() && ids.len() <= short_prefill(&self.engine.policy, self.engine.trellis()) && self.engine.rows_independent() && self.engine.chunk() >= spec::ROWS_MAX;
         self.feed(ids, embeds.as_ref(), short, rest)
     }
 

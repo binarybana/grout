@@ -12,7 +12,7 @@
 
 use super::attn::AttnScratch;
 use super::config::*;
-use super::engine::{CHUNKS, KV_DEFAULT, LOGIT_ROWS, activation_bytes, user_kv_format};
+use super::engine::{CHUNKS, KV_DEFAULT, LOGIT_ROWS, Policy, activation_bytes, user_kv_format};
 use super::dflash::ring_for;
 use super::kv::{KvConfig, LayerKind};
 use crate::qwen4::nbytes;
@@ -264,9 +264,9 @@ fn parse_mib(v: &str) -> Result<usize> {
     Ok(n)
 }
 
-/// Parses `--kv-dtype` (`auto` and nothing are the same; `nvfp4` is `nvfp4,own`, see [`user_kv_format`]).
-pub fn kv_choice(s: Option<&str>) -> Result<Option<String>> {
-    Ok(s.map(user_kv_format).transpose()?.filter(|f| f != "auto"))
+/// Parses `--kv-dtype` (`auto` and nothing are the same; `nvfp4` is the default format, see [`user_kv_format`]).
+pub fn kv_choice(s: Option<&str>, p: &Policy) -> Result<Option<String>> {
+    Ok(s.map(|s| user_kv_format(s, p)).transpose()?.filter(|f| f != "auto"))
 }
 
 #[cfg(test)]
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(p.item("global KV"), 468 * M);
         let f16 = plan(&Needs { kv: Some("f16".into()), ..needs(20000) }).unwrap();
         assert_eq!((f16.kv.as_str(), f16.item("global KV")), ("f16", 1664 * M));
-        assert!(f16.item("local rings") / M == 390 && p.item("local rings") / M == 398);
+        assert!(f16.item("local rings") / M == 390 && p.item("local rings") / M == 390);
         assert_eq!(p.total(), p.items.iter().map(|i| i.1).sum::<usize>());
         assert_eq!(snapshot_bytes(), 39 * 2047 * 1024);
         // 4.5 bits per weight.
@@ -401,9 +401,9 @@ mod tests {
         }
         assert!(parse_mib("12G").is_err() && parse_mib("-1").is_err() && parse_mib("99999999999").is_err());
         assert_eq!(parse_mib(" 700 ").unwrap(), 700);
-        assert_eq!(kv_choice(Some(" Auto ")).unwrap(), None);
-        assert_eq!(kv_choice(Some("F16")).unwrap().as_deref(), Some("f16"));
-        assert!(kv_choice(Some("int8")).is_err());
-        assert_eq!(kv_choice(Some("nvfp4")).unwrap().as_deref(), Some(KV_DEFAULT));
+        assert_eq!(kv_choice(Some(" Auto "), &Policy::reference()).unwrap(), None);
+        assert_eq!(kv_choice(Some("F16"), &Policy::reference()).unwrap().as_deref(), Some("f16"));
+        assert!(kv_choice(Some("int8"), &Policy::reference()).is_err());
+        assert_eq!(kv_choice(Some("nvfp4"), &Policy::reference()).unwrap().as_deref(), Some(KV_DEFAULT));
     }
 }

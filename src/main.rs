@@ -118,12 +118,15 @@ struct Args {
     #[arg(long)]
     deterministic: bool,
 
-    /// Muse Glimmer: `fast` (default, W4A16), `reference` (W4A16 through
-    /// plain kernels; what correctness is judged on), or `w4a4` (opt-in:
+    /// Muse Glimmer: `w4a4x2` (default: prefill with activations as a sum
+    /// of two FP4 terms and MXFP8 attention over NVFP4 KV, 2-3x as fast as
+    /// W4A16 and within the quality gate), `fast` (W4A16 and f16 attention),
+    /// `reference` (W4A16 through plain kernels; what correctness is judged
+    /// on), or `w4a4` (opt-in:
     /// W4A4 MLPs in prefill, which fails the quality gate: KL against BF16
     /// 1.28x / 1.23x W4A16's with static / dynamic activation scales, loss
     /// +0.0079 / +0.0051 nats/token; the limits are 1.15x and 0.005).
-    #[arg(long, default_value = "fast")]
+    #[arg(long, default_value = grout::glimmer::engine::ARITH_DEFAULT)]
     arith: String,
 
     /// Qwen4: an image file (PNG, JPEG, GIF, WebP) placed before the
@@ -321,15 +324,16 @@ fn run_glimmer(args: &Args) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     let grids: Vec<_> = images.iter().map(|i| i.grid).collect();
+    let policy = Policy::parse(&args.arith)?;
     let opts = EngineOptions {
         max_seq: args.max_seq_len.unwrap_or(DEFAULT_MAX_SEQ),
         chunk: args.prefill_chunk.unwrap_or(CHUNK_AUTO),
-        policy: Policy::parse(&args.arith)?,
-        kv: args.kv_dtype.as_deref().map(grout::glimmer::engine::user_kv_format).transpose()?,
+        policy,
+        kv: args.kv_dtype.as_deref().map(|k| grout::glimmer::engine::user_kv_format(k, &policy)).transpose()?,
         reserve: grout::glimmer::vision_encoder::VisionEncoder::total_bytes(&grids),
         ..Default::default()
     };
-    if opts.policy.mlp_prefill != grout::glimmer::engine::MlpPrefill::W4A16 {
+    if opts.policy.mlp_prefill.one_term() {
         eprintln!("warning: {}", grout::glimmer::engine::W4A4_HELP);
     }
     let mut m = GlimmerModel::load(&args.model, &opts)?;

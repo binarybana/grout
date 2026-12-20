@@ -28,6 +28,8 @@ struct Args {
     kv: Vec<String>,
     #[arg(long, default_value_t = 400)]
     max_new: usize,
+    #[arg(long, default_value = grout::glimmer::engine::ARITH_DEFAULT)]
+    arith: String,
     #[arg(long, default_value = "low")]
     effort: String,
     #[arg(long, default_value_t = 0)]
@@ -48,7 +50,7 @@ fn main() -> Result<()> {
     let max = a.tokens.iter().max().context("--tokens")? + 1024 + a.max_new;
     let mut short = false;
     for kv in &a.kv {
-        let opts = EngineOptions { max_seq: max, chunk: CHUNK_AUTO, policy: Policy::parse("fast")?, kv: Some(user_kv_format(kv)?), ..Default::default() };
+        let opts = EngineOptions { max_seq: max, chunk: CHUNK_AUTO, policy: Policy::parse(&a.arith)?, kv: Some(user_kv_format(kv, &Policy::parse(&a.arith)?)?), ..Default::default() };
         let mut m = GlimmerModel::load(&a.model, &opts)?;
         let doc = m.encode(&text)?;
         let stop = m.generation.eos_token_id.clone();

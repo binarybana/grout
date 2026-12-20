@@ -29,7 +29,7 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
 - 2026-12-18 22:25 Local KV: one ring of R >= 2047 + t_max rows with the current block staged in the spare rows (no separate buffer).
 - 2026-12-18 22:30 Final norm uncentered (measured loss + both checkpoints).
 - 2026-12-18 ~23:20 G2 result (33,429 positions, full-vocab KL vs BF16): W4A16 0.0630; W4A4 static 1.28x / NLL +0.0079 FAIL; W4A4 dynamic 1.23x / +0.0051 FAIL; NVFP4 global KV 1.10x (own chunk quantized) and 1.01x (own chunk exact) PASS.
-  - **MLP: W4A16 is the default everywhere**, prefill included. W4A4 prefill is an explicit opt-in (`--arith w4a4`), help text quotes these numbers. Limits were fixed before measuring and are not being moved. The plan's >= 7000 tok/s prefill target assumed W4A4; report W4A16 and W4A4 prefill speeds separately.
+  - **MLP: W4A16 is the default everywhere**, prefill included (replaced on 2026-12-19, below). W4A4 prefill is an explicit opt-in (`--arith w4a4`), help text quotes these numbers. Limits were fixed before measuring and are not being moved. The plan's >= 7000 tok/s prefill target assumed W4A4; report W4A16 and W4A4 prefill speeds separately.
   - **KV: `--kv-dtype auto` (default)** = f16 while the requested context fits next to the enabled components, else NVFP4 with own chunk exact; explicit `f16` / `nvfp4` override. Log which one was chosen.
   - W4A4 + NVFP4 KV together (1.31-1.34x): allowed only when both are requested explicitly, with a warning.
   - Caveats: the checkpoint was QAT-trained with quantized MLP activations, so KL vs BF16 is not a direct quality measure; nothing beyond 12K tokens or on generated text was tested.
@@ -51,7 +51,54 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
 - 2026-12-19 VISION frozen: tower qpquvuno f1867cb2, wiring twkxmnlu 6d9f8648. Position order ij settled by element-wise match with the vendor's code (statistics lean the other way by ~2 SE on tall images; documented). JPEG end-to-end gate FAILED (6.0e-3 vs 1e-3; zune-jpeg vs libjpeg-turbo, max 4 levels; a bf16 tower has 6.6e-3 on the same image): accepted and documented, no C decoder. White layer-49 miss unexplained; given to REVIEW.
 - 2026-12-19 **USER DECISION: NVFP4 global KV is the default.** It replaces three rulings above: `auto` = f16 while it fits, `--max-seq-len auto` = the largest f16 context, and W4A4 + NVFP4 KV only when both are asked for. `--kv-dtype auto` or no flag is now `nvfp4,own` (own prefill chunk exact) whatever the free memory; `--kv-dtype f16` is the opt-out; a format is never replaced by another (f16 that does not fit is refused, with a tip); plain nvfp4 stays behind `GROUT_GLIMMER_KV_PLAIN=1`. W4A4 stays opt-in and now meets NVFP4 KV by default, so the warning fires for it and names `--kv-dtype f16`.
   - **The cost was known when this was decided and is still a missed limit:** +0.006 to +0.009 nats/token on long decodes against f16, over the +0.005 fixed before the measurement. Missed, accepted by the user.
-  - **Split gate (`nvfp4_splits`): top-1 limit 98% -> 97.9%, relaxed after the measurement** (plain nvfp4: 236 of 241 = 97.93%, which failed the original limit). `nvfp4,own`, the default, met the original limit (98.76%). The KL condition is unchanged.
+  - **Split gate (`nvfp4_splits`): top-1 limit 98% -> 97.9%, relaxed after the measurement; since replaced by a relative limit, see below** (plain nvfp4: 236 of 241 = 97.93%, which failed the original limit). `nvfp4,own`, the default, met the original limit (98.76%). The KL condition is unchanged.
+  - **USER DECISION, split gate KL limit** (the top-1 limit stays 97.9%): the split KL may be at most the KL that quantizing *every* row of the cache
+    costs (plain `nvfp4` against f16 KV, same rows and split, ~0.06 at every chunk size), no longer the format's own KL to f16 KV. That one goes to 0
+    as the chunks grow, because a chunk reads its own rows exactly, so the gate failed at 2560, 4096, 6144 and 8192 before any change, and at 2048 with
+    the expanded KV (2.27e-2 > 2.20e-2; the old path 1.96e-2 <= 2.12e-2). **This loosens the gate after the measurement**: the worst split KL
+    seen is 3.5e-2 (chunk 8192).
+  - **USER DECISION: the top-1 limit is relaxed too.** It was 97.9%; now a split may miss no more top-1 tokens than plain `nvfp4` misses against f16 KV on the same
+    rows. The test now runs at 2048 and at 8192, which the server picks when memory allows. **This loosens the gate after the measurement**: at 8192 both
+    defaults failed 97.9%, and the larger run below was undecided. 241 rows, against chunks of 1500 (bold = below the old limit):
+
+    | arithmetic, KV | 2048: KL, top-1 | 8192: KL, top-1 |
+    |---|---|---|
+    | w4a4x2, nvfp4,own,fp8 (default) | 1.00e-2, 99.17% | 3.39e-2, **97.51%** |
+    | w4a4x2, nvfp4,own | 2.04e-2, 97.93% | 2.71e-2, **97.51%** |
+    | fast, nvfp4,own (previous default) | 2.27e-2, 99.17% | 3.53e-2, **97.10%** |
+    | fast, nvfp4,own,fp8 | 1.88e-2, 97.93% | 3.38e-2, **95.44%** |
+
+    The previous default failed it there too, before any of this work (97.10%). A larger chunk reads more rows exactly, so the two splits differ more.
+
+    **Larger run, 2026-12-19 (`examples/glimmer_splits.rs`, rules fixed before it): UNDECIDED.** 7700 rows of 18 new documents (<= 9000 tokens), 95% intervals from
+    resampling documents. It reproduces the gate's 97.51% and 3.39e-2 on the gate's own prompts.
+
+    | 8192 against 1500 | top-1 | KL | KL of plain nvfp4 to f16 |
+    |---|---|---|---|
+    | w4a4x2, nvfp4,own,fp8 (default) | 98.14% [97.69, 98.56] | 5.2e-3 | 1.02e-2 |
+    | w4a4x2, nvfp4,own | 98.22% [97.73, 98.68] | 5.6e-3 | 1.02e-2 |
+    | fast, nvfp4,own (previous default) | 98.44% [98.02, 98.81] | 3.8e-3 | 9.6e-3 |
+    | w4a4x2, f16 KV | 100%, same logits | 0 | |
+
+    Default minus previous default, paired: +0.30 points of misses [-0.01, 0.60], KL +1.5e-3 [0.3e-3, 3.0e-3]. 64% of the default's misses have a top-2 gap below 0.1.
+    With the relative limits `nvfp4_splits` passes at 2048 and 8192 for `w4a4x2` and `fast`; closest: fast with nvfp4,own,fp8 at 8192, 11 misses of 13 allowed.
+    The top-1 figure depends on the text: the first 1500 tokens agree by construction (1350 rows); without them the default is at 97.75%. Documents range
+    from 95.9% (tool chat) to 99.8% (Rust).
+- 2026-12-19 **USER DECISION: two-term FP4 prefill and MXFP8 prefill attention are the default** (`--arith w4a4x2`, KV `nvfp4,own,fp8`). `--arith fast` is the
+  previous default, W4A16 with f16 attention; `GROUT_GLIMMER_ATTN_FP8=0|1` sets the attention alone. Decode and verify are W4A16 as before. Evidence, whole stack
+  (real weights, 4179 rows): KL against BF16 0.98x W4A16's (1.04x without tool chat), loss -0.0012 nats/token; 4096 tokens decoded after 128K of prompt, MXFP8 on
+  against off: +0.0031 (code) and -0.0029 (prose), each +- 0.0015; needles 5 of 5 at 300K, twice. Not tested: task accuracy of sampled replies.
+  Image gate (`multimodal_end_to_end`, limit 1e-3 unchanged, `GLIMMER_ARITH`): **fails 11 of 12 cases** with the new default against 9 of 12 with `nvfp4,own`
+  in W4A16; mean over the 12 cases 1.75e-3 against 1.71e-3, worst 2.56e-3 against 2.74e-3 (the two new misses are `square`, 1.04e-3). With f16 KV the new
+  prefill passes all 12. So it is still the NVFP4 KV that misses the limit.
+
+  | prefill, tok/s (mean of two runs) | before | W4A4x2 + expanded KV | + MXFP8 attention |
+  |---|---|---|---|
+  | 2048 rows, depth 0 | 3486 | 8556 | 8122 (noisy) |
+  | 2048 rows, depth 32K | 2647 | 6346 | 6622 |
+  | 2048 rows, depth 128K | 1539 | 3496 | 4855 |
+  | 8192 rows, depth 128K | 1736 | 3810 | 5114 |
+  | 300,224 tokens from empty | 187 s | 86 s | 59 s |
 
 - 2026-12-19 Other models (REGRESS): 57 of 57 requests identical for Inkling, Qwen4 and Nemotron, speed and memory unchanged.
   Accepted side effect: `tojson` (`src/server/template.rs`) prints floats below 1e-4 as Python's `json.dumps` does (`1e-05`,
@@ -105,9 +152,10 @@ Code: `config.rs`, `weights.rs`, `kernels.rs`, `engine.rs`; tests `tests/glimmer
 ### Arithmetic
 - `--arith reference`: staged f16 weights (`nvfp4_to_f16`) + cuBLAS f16 -> f32, cuTile attention, eager. The yardstick; do not
   optimize it.
-- `--arith fast` (default): the same GEMMs in prefill; steps of 1..16 rows (decode, verify) use the cuda-oxide NVFP4
+- `--arith fast`: the same GEMMs in prefill; steps of 1..16 rows (decode, verify) use the cuda-oxide NVFP4
   projections, fused glue and split / merge attention, replayed from one CUDA graph per (row count, taps). Axes:
   `GROUT_GLIMMER_{ATTN=reference|fast, STEP=staged|simt, GRAPH=0}`.
+- `--arith w4a4x2` (default, with MXFP8 attention over NVFP4 KV): two-term FP4 activations in prefill blocks (own section below). Passes G2; 2.1-2.8x the prefill speed of W4A16.
 - `--arith w4a4`: opt-in, W4A4 MLPs in prefill blocks. Fails G2 (KL 1.28x static / 1.23x dynamic, loss +0.0079 / +0.0051). 2.3x the
   prefill speed of W4A16 at 2048-row chunks. Static is ~1% faster than dynamic, hence the default scale.
 - Debug: `GROUT_GLIMMER_CHECK_FINITE=1` (every layer's output), `GROUT_GLIMMER_PROFILE=1` (synchronized stage times), `GROUT_MEMLOG=1`.
@@ -127,6 +175,79 @@ Code: `config.rs`, `weights.rs`, `kernels.rs`, `engine.rs`; tests `tests/glimmer
   (larger chunks) helped.
 - Decode: 13 tok/s staged -> 95 tok/s fast (depth 0), 93 at depth 8192; first integration, SIMT geometry not final.
 
+## Two-term FP4 prefill (`--arith w4a4x2`, `fp4x2.rs`)
+
+Opt-in (2026-12-19). Prefill blocks multiply the packed NVFP4 weights of all four projections natively (`mmaf_scaled`) by `a ~= g (c1 S1 + c2 S2)`:
+the input's NVFP4 rounding plus the NVFP4 rounding of what is left, **one** row scale `g` for both terms, so one weight load and one
+f32 accumulator serve both (recipe in the module docs, the same as `fp4x2_shared_fake_quant`). No weight staging. Step blocks
+(decode, verify) are those of `fast`, bit for bit; `fast`, `w4a4` and `reference` keep the base's bits (hashes of logits and cache).
+
+### GEMM rate (`glimmer_fp4x2_bench`, synthetic, TFLOP/s of the W4A16 product; staged = dequantization + cuBLAS)
+
+| rows | | qkvg 8704 x 6656 | o 6656 x 4096 | gate_up 39936 x 6656 | down 6656 x 19968 |
+|---|---|---|---|---|---|
+| 512 | cuBLAS / staged | 191 / 134 | 229 / 197 | 194 / 139 | 209 / 150 |
+| | two launches of `gemm_nvfp4` | 325 | 330 | 381 | 363 |
+| | one kernel | 503 | 430 | 497 | 448 |
+| 2048 | cuBLAS / staged | 205 / 185 | 231 / 222 | 207 / 187 | 221 / 201 |
+| | two launches | 371 | 393 | 422 | 387 |
+| | one kernel | 555 | 547 | 548 | 628 |
+| 8192 | cuBLAS / staged | 237 / 230 | 234 / 231 | 237 / 230 | 219 / 214 |
+| | two launches | 415 | 409 | 432 | 431 |
+| | one kernel | 571 | 530 | 543 | 615 |
+
+- The K tile decides: 256 beats 128 (470-515) by 10-20%; 512 falls to 200-220, so do 256 rows or 256 weight rows per tile. At K 64: 260-285.
+- Row groups (`gm`) matter for gate|up only (465 -> 560); one setting, 16, for all.
+- At most 1024 rows: 64 x 128 or 64 x 64 tiles when they need fewer waves of CTAs (`fp4x2::tiles`). All tiles give the same bits.
+- Error against the f64 product of the same operands: at most 8.6e-6 of the sum of magnitudes (K 19968), 1.8-2.0x that of the one-term
+  kernel, whose accumulation chain is half as long.
+
+### Quantizers
+- 780-900 GB/s of f16 input at 8192 rows. The norm writes the codes itself (`post_add_pre_quantize`): 715 against 896 us at 8192 rows,
+  level at 2048, 5% of the whole prefill at 64 rows. Same bits as norm + quantizer.
+- **A fused SwiGLU quantizer does not pay**: the row scale needs the whole row, so gate|up (1.3 GB at 8192 rows) is read twice. Best of 12 tile / occupancy
+  choices 1471 us, SwiGLU + quantizer 1457; 89 against 50 at 512 rows. Removed.
+
+### Memory
+None of its own: the plan is that of `fast`. Codes (9/8 byte per value) live in `swiglu`, or in `proj` for the down input, once the SwiGLU has read it.
+Between blocks of use both are free, so **attention may use both as scratch** (beyond the qkvg columns of `proj`); only `rs` (4 bytes per row) is extra state.
+`stage` is not used in prefill at all.
+
+### Quality (real weights, `glimmer_kld`, chunk 2048, 4179 sampled rows, ratios to W4A16 with f16 KV, paired s.e.)
+
+| prefill, global KV | KL ratio | without tool chat | NLL minus W4A16 | G2 | emulation (REFERENCE.md, 33,429 rows) |
+|---|---|---|---|---|---|
+| w4a4x2, f16 | 1.027 ± 0.020 | 1.017 ± 0.005 | +0.0011 | pass | 1.014 / 1.010 / +0.0007 |
+| W4A16, nvfp4,own | 1.010 ± 0.022 | 1.040 ± 0.015 | +0.0000 | pass | 1.009 / 1.024 / +0.0003 |
+| w4a4x2, nvfp4,own | 1.033 ± 0.026 | 1.033 ± 0.007 | +0.0003 | **pass** | 1.021 / 1.038 / +0.0004 |
+
+Relative input error on one prompt: 0.0079 (q k v gate), 0.0073 (o), 0.0085 (gate up), 0.0063 (down). With f16 KV the logits did not depend on how a prompt was cut into
+prefill blocks (12 of 12 cuts bit-identical, blocks of 17 to 4096 rows); cuBLAS does not have this property.
+Directly against W4A16 (same rows, f16 KV): KL 3.3e-3, 3.4e-4 without tool chat, NLL +0.0011.
+Resume from a truncation or snapshot gives the cold run's bits with both KV formats (184 of 184 rows each). A partition that moves rows between
+prefill and step blocks mixes two arithmetics (as a decoded reply in a W4A16 / FP4 context always does): mean KL 5.1e-3 over 16 rows (one
+row 7.6e-2), 4.6e-3 for 24 steps at 4090 against `reference`. Both exceed the 1e-3 the tests hold W4A16 to, so with `GLIMMER_ARITH=w4a4x2` they only report it.
+Step blocks on a cache that an FP4 prefill wrote (`--mode decode`, 1024 tokens, then up to 11K in step blocks, nvfp4,own, 3411 rows): KL 0.991 ± 0.071 of
+the same after a W4A16 prefill, 0.976 ± 0.010 without tool chat, NLL +0.0019. (The tool's default of 192 rows says 1.26 ± 0.27: one tool-chat row.)
+Not tested: prompts over 12K tokens, image quality.
+
+### Speed (tok/s, ABBA against the untouched base, chunk 8192, default KV; mean of the two medians)
+
+| | W4A16 base | W4A16 here | w4a4 base | w4a4 here | **w4a4x2** | vs W4A16 base |
+|---|---|---|---|---|---|---|
+| pp512 | 2724 | 2745 | 6856 | 6969 | **7602** | 2.79x |
+| pp2048 | 3479 | 3447 | 8169 | 8163 | **8494** | 2.44x |
+| pp8192 | 3874 | 3864 | 8191 | 8167 | **8067** | 2.08x |
+| pp2048 at 32K | 2651 | 2577 | 4654 | 4579 | **4676** | 1.76x |
+
+(The second pass at 32K ran about 5% slower for all three modes of this build; the first pass: 2662 / 4704 / 4801.)
+Synchronized stages, w4a4x2, pp2048: GEMM 73%, norms 10%, attention 7%, SwiGLU 6%, quantize 3.5%. pp8192: GEMM 72%, attention 11.5%,
+norms 8%, SwiGLU 5%, quantize 3%. At 32K attention is the largest stage (47%, 202 ms), the GEMMs 42%.
+
+### Short prompts
+17 to 64 rows take 21 ms (logits included), step blocks 13 ms per 16 rows: here remainders of up to 16 tokens, not 48, run as step blocks (`short_prefill`).
+The GEMM tile depends on the row count, so the warmup launches all three (`warm_prefill_tiles`); from an empty manifest, 60 requests of 1 to 8192 tokens compiled nothing.
+
 ## Attention and KV (`attn.rs`, `kv.rs`, `oxide-kernels/src/glimmer_attn.rs`)
 
 **Layout.** Local layers: one f16 ring per layer, `R = round_up(2047 + t_max, 64)` rows (4096 at chunk 2048), the open
@@ -135,13 +256,59 @@ block staged in its spare rows; commit = a host-side length change, rollback = n
 plan's 2048-row ring (its first rows would lose keys they need).
 
 **Kernels.** `gl_prep` (QK norm, RoPE, cache write) then
-- prefill (t > 16): `gl_attend`, cuTile, 64 queries x 64 keys, gate fused;
+- prefill (t > 16): `gl_attend`, cuTile, 64 queries x 64 keys, gate fused; over NVFP4 KV see "Expanded KV" below;
 - blocks of 1..16 rows: `glm_attn_split_*` + `glm_attn_merge` (cuda-oxide): the 16 heads of a KV head share one CTA, so
   K / V are read once per token; split over the keys (local 8; global 16 / 32 / 64 by the token's position).
 Every choice depends on absolute positions only: a row has the same bits in any block of 1..16 rows.
 
 **NVFP4 "own chunk exact"** applies to prefill chunks only. Blocks of <= 16 rows read their own keys quantized, or a
 verified row would differ from a decoded one. So does a last prefill chunk of <= 16 rows.
+
+**Expanded KV** (prefill chunks, `nvfp4,own`, both paths). `gl_expand` decodes the layer's committed rows once to f16, `gl_prep`
+puts the chunk's exact K / V behind them, `gl_attend` runs its f16 form. Decoding every tile in the inner loop had cost 57% of
+the speed (the pass over the exact own rows cost nothing).
+- No memory of its own: the f16 copy lies in the arena behind the q|k|v|gate columns (previous layer's gate|up, `y`, staged
+  weights), the softmax state in `swiglu`, all dead during attention. `engine_scratch_is_dead_memory` fills them with NaN before every
+  layer: same logits. The old own-rows buffer is gone (8 MiB at chunk 8192).
+- One pass holds 416,256 positions at chunk 2048, 719,360 at 4096, and more than the model has at 8192. Longer contexts take
+  several passes with the softmax state saved in between; the bits are those of one pass.
+- The several-pass variant (`SEG = 1`) is slower, 155 against 192 TFLOP/s: any load or store of the accumulator tile makes tileiras
+  choose 4 warps per CTA instead of 8. Forcing 8 (`num_worker_warps_per_cta`) gave 88. Not solved.
+- Plain `nvfp4` (experiments) and `GROUT_GLIMMER_KV_EXPAND=0` (comparisons) use the old path. Not the bits of the old path: the
+  keys are summed in other tiles. Error against an f64 reference: 1.0002x the old one (1248 rows).
+
+**MXFP8 prefill attention** (KV format `nvfp4,own,fp8`: the default with `--arith w4a4x2`; `GROUT_GLIMMER_ATTN_FP8=0|1` overrides; lossy). Same
+chunks as the expanded KV, global layers only; local layers, decode and verify do not change. Switched off, every bit is as before.
+- Format: Q, K e4m3 with a power-of-two scale per (token, 32 channels), V per (32 absolute positions, channel), P `e4m3(256 P)` at
+  2^-8, the weight sum from the f32 P. No rotation. `REFERENCE.md` §9 has the emulation behind it.
+- `gl_kv_fp8` quantizes whole committed tiles straight from NVFP4. The tile that holds `pos0` and the chunk's rows are first merged
+  in f16 (`Fp8::stage`), rows past the chunk count as zeros. So a V scale depends on up to 31 later rows of the chunk, never on stale ones.
+- No memory of its own: 528 bytes per position in the region of the f16 copy, Q in the memory of the f16 Q. One pass holds about
+  803K positions at chunk 2048, more than the model has from 4096 on. Several passes give the bits of one.
+- Tiles: 64 queries x 128 keys, occupancy 2. 64 keys cost 7-9%, no occupancy hint 1.3-2x, 128 queries 3x.
+- Attention with its preparation, K / V zero-filled, us/layer, same session: 2048 rows at 32K / 128K keys 2529 / 9722 against 5964 / 23268 (456 against 190
+  TFLOP/s), 8192 rows 9355 / 33870 against 22806 / 83428 (536 against 217). Faster at every size from 64 rows at depth 0 on, so there is no length threshold.
+  Several passes: 336 / 399 TFLOP/s.
+- Whole prefill, tok/s of one more chunk at that depth (ABBA against the build without it, both runs):
+
+| chunk, depth | off | on |
+|---|---|---|
+| 2048, 0 | 3500, 3512 | 3352, 3550 |
+| 2048, 32K | 3030, 3079 | 3250, 3301 |
+| 2048, 128K | 2252, 2277 | 2787, 2784 |
+| 8192, 0 | 3935, 3903 | 3968, 4008 |
+| 8192, 128K | 2508, 2537 | 3085, 3100 |
+| 8192, 300,224 tokens from empty | 123.6, 123.1 s | 100.3, 101.3 s |
+
+- KL of prefill against bf16, 4179 rows, same session, as a ratio to f16 KV (W4A16): 1.011 (1.041 without `tools`), with the switch off 1.020 (1.048);
+  loss 1.2674, 1.2676, f16 KV 1.2679. Emulated: 1.023 (1.045). Against w4a16: 1.31e-2, off 7.49e-3.
+- Operands equal a host quantizer bit for bit, outputs an f64 model of the same arithmetic to 2.4e-4 (`tests/glimmer_expand.rs`). On real Q / K / V
+  of layers 3, 15, 27, 39, 51 at 8K-295K keys the errors are the emulated ones (0.0598 / 0.0461 / 0.0430 pooled at 32K / 131K / 287K).
+- Decode after a long prefill (4096 tokens of text through step blocks, two texts, 32K and 128K deep, chunk 8192): loss on minus off -0.0009, +0.0000,
+  -0.0001, -0.0001 nats/token, each +- 0.0011 to 0.0017; KL(off || on) 1.9e-3 to 2.5e-3. Not tested: sampled generations, task accuracy.
+- Five facts in 300K tokens all found. Chunk-split gate (`nvfp4_splits`) with the switch on: passes, split KL 1.88e-2, top-1 97.93% against the limit of 97.9%
+  (off: fails at 2.27e-2, see the open item above; both numbers hang on a few rows).
+- The warmup compiles all of it, the several-pass variant included where the context needs one: no compile in the first multi-chunk requests.
 
 **Tuning notes**
 - A `select` on the V tile that merges back into the common path costs every tile (f16 global 165 -> 192 TFLOP/s by
@@ -157,9 +324,9 @@ verified row would differ from a decoded one. So does a last prefill chunk of <=
 
 | context | local M=1 / 16 | global f16 M=1 / 16 | global NVFP4 M=1 / 16 | prefill 2048 rows: local f16 | global f16 | global NVFP4 (own exact) |
 |---|---|---|---|---|---|---|
-| 2K | 13.6 / 18.8 | 11.3 / 25.0 | 11.0 / 24.4 | 441 (156 TFLOP/s) | 598 (172) | 1142 (90) |
-| 32K | 13.6 / 18.8 | 33.0 / 118 | 28.8 / 102 | 440 (156) | 5857 (194) | 13608 (83) |
-| 128K | | | | 530 (130) | 22905 (194) | 53352 (83) |
+| 2K | 13.6 / 18.8 | 11.3 / 25.0 | 11.0 / 24.4 | 441 (156 TFLOP/s) | 598 (172) | 1142 (90; before the expansion) |
+| 32K | 13.6 / 18.8 | 33.0 / 118 | 28.8 / 102 | 440 (156) | 5857 (194) | 5930 (was 13658) |
+| 128K | | | | 530 (130) | 22905 (194) | 23063 (was 53680) |
 | 256K | 17.0 / 21.9 | 174 / 656 | 89 / 568 | | | |
 
 Times include `gl_prep` (53 us local / 26 us global for 2048 rows). f16 decode at 256K streams K + V at 1.55 TB/s.
@@ -170,9 +337,6 @@ quality or latency measurement.
 **Open**
 - Local layers get ~3.5 us (M = 1) / 90 us (2048 rows) slower per layer past ~105K positions. Probably the slow range
   reduction of sin / cos for arguments above 105615 in `gl_prep` (not confirmed); a Cody-Waite reduction would avoid it.
-- NVFP4 prefill decodes every K / V tile once per query tile. A decoded f16 copy per layer would fix that but needs the
-  memory NVFP4 is meant to save.
-- `glimmer_attn_kernels` is not in the JIT prewarm table (`src/jit_prewarm.rs`).
 - `attn::tests::kernels_compile` compiles every specialization on the CPU without a CUDA context: run it before queueing
   for the GPU.
 
@@ -222,12 +386,12 @@ the cache and the drafter together, and any error resets both.
 ### Memory plan
 - On what CUDA reports as free, before the weights are read (fail early) and again after them. Order of concessions: prefill
   chunk, optional drafter; never the requested context, the KV format or anything set by a flag. One log line says what was chosen and why; a refusal names the shortfall and what would fit.
-- Default (NVFP4 KV, 131072 tokens, drafter, images): planned 10305 of 14591 MiB (global KV 468, rings 398, activations
+- Default (NVFP4 KV, 131072 tokens, drafter, images): planned 10297 of 14591 MiB (global KV 468, rings 390, activations
   2568, snapshots 320, drafter 3089 of which 1 GiB are the five taps at chunk 8192, image encoder 2437, runtime 514, spare
   512). With f16 the global KV takes 1664. Everything that is not a planned buffer (cuBLAS, modules, step graphs of 1..16
   rows with the taps) took 25-126 MiB of the 512 reserved; 512 more stay unplanned (`GROUT_GLIMMER_RESERVE_MB`).
-- `--max-seq-len auto --image` with the drafter: 1048576 tokens, all the model has, at chunk 8192 (13581 of 14591 MiB planned,
-  4715 free after warmup, before the encoder loads). With `--kv-dtype f16`: 606208 tokens, chunk 2048. An automatic
+- `--max-seq-len auto --image` with the drafter: 1048576 tokens, all the model has, at chunk 8192 (13573 MiB planned,
+  4307 of 14104 free after warmup, before the encoder loads). With `--kv-dtype f16`: 606208 tokens, chunk 2048. An automatic
   drafter is dropped last, so memory pressure costs the prefill chunk first.
 - Snapshots: at most 78 MiB each, `GROUT_GLIMMER_SNAPSHOT_MIB` (320) in the plan.
 
@@ -249,8 +413,20 @@ Commit b94977cd. Default KV (NVFP4), plain against drafter, equal texts; then f1
 | source code, explain | 30190 | 91.0 | 179.1 | 1.97 | 90.6 | 8.20 | 8.71 |
 | source code, explain | 97959 | 89.5 | 194.9 | 2.18 | 86.4 | 21.96 | 27.59 |
 
-NVFP4 decodes long contexts a little faster and prefills them slower (every K / V tile is decoded once per query tile):
-300,224 tokens in 183.9 s (1633 tok/s) against 124.8 s (2407 tok/s) with f16; decode there 81 against 74 tok/s. Five
+The NVFP4 first-token times are from before the expanded KV.
+
+Prefill with the expanded KV (ABBA against the build before it, tok/s of one more chunk at that depth):
+
+| chunk, depth | NVFP4 before | NVFP4 now | f16 |
+|---|---|---|---|
+| 2048, 0 | 3505 | 3512 | not comparable (noisy run) |
+| 2048, 32K | 2668 | 3075 | 3013 |
+| 2048, 128K | 1494 | 2281 | 2267 |
+| 8192, 128K | 1738 | 2535 | |
+| 8192, 300,224 tokens from empty | 187 s | 125 s | 125 s |
+
+KL of prefill, 4179 rows, before / now: against bf16 6.65e-2 / 6.72e-2, against w4a16 (f16 KV) 6.98e-3 / 7.49e-3; loss 1.2679 / 1.2676.
+Five
 facts hidden at 6K, 75K, 150K, 225K and 291K tokens were all found with both formats (`examples/glimmer_needle.rs`).
 
 ### Images
@@ -260,7 +436,7 @@ the scratch of the largest image and the rows of a full chunk and one image more
 it on four image prompts (greedy, sampled, next turn after a cut and after a restore).
 
 ### Latency
-- A remainder of up to 48 tokens runs as step blocks instead of a prefill block (which dequantizes all weights first): time
+- A remainder of up to 48 tokens (16 with `--arith w4a4x2`) runs as step blocks instead of a prefill block (which dequantizes all weights first): time
   to first token of a 7-token remainder 108 -> 47 ms.
 - 1048576 tokens, NVFP4, no drafter, chunk 8192: a 9060-token prompt runs at 3754 tok/s. `--max-seq-len 1048576 --kv-dtype f16` is refused before the weights
   are read (522 MiB short; suggests 1006592, or nvfp4). Contexts near 1M were planned and allocated, not filled.

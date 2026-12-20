@@ -42,7 +42,7 @@ fn model(max_seq: usize, chunk: usize) -> Result<Option<GlimmerModel>> {
     };
     let arith = std::env::var("GLIMMER_ARITH").unwrap_or_else(|_| "reference".into());
     // `GLIMMER_KV`, spelled as for `--kv-dtype`: another format than the default.
-    let kv = grout::glimmer::memplan::kv_choice(std::env::var("GLIMMER_KV").ok().as_deref())?;
+    let kv = grout::glimmer::memplan::kv_choice(std::env::var("GLIMMER_KV").ok().as_deref(), &Arith::parse(&arith)?)?;
     println!("global KV {}", kv.as_deref().unwrap_or("default"));
     // `GLIMMER_TRELLIS`: a packed trellis file for the MLPs.
     let trellis_mlp = std::env::var_os("GLIMMER_TRELLIS").map(std::path::PathBuf::from);

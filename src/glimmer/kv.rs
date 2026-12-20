@@ -80,22 +80,50 @@ pub struct KvConfig {
     pub t_max: usize,
     pub format: KvFormat,
     pub own: OwnBlock,
+    /// Whether prefill chunks over an NVFP4 cache with exact own rows read it through `attn::KvExpand` (f16, decoded
+    /// once per layer) or decode every tile where it is used, with the block's rows in [`GlimmerKv::own`]: the slower
+    /// older path, kept for comparisons. `GROUT_GLIMMER_KV_EXPAND=0` picks it.
+    pub expand: bool,
+    /// Those chunks attend with MXFP8 operands instead of f16 ones (`attn::Fp8`): 2.4x as fast, at some more quantization
+    /// error. Format `nvfp4,own,fp8` (`engine::kv_default`); `GROUT_GLIMMER_ATTN_FP8` = 1 or 0 turns it on or off for
+    /// `nvfp4,own` and `nvfp4,own,fp8` alike.
+    pub fp8: bool,
+}
+
+/// `GROUT_GLIMMER_ATTN_FP8`: 1, 0, or unset (the format decides).
+pub fn fp8_env() -> Option<bool> {
+    static F: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("GROUT_GLIMMER_ATTN_FP8").as_deref() {
+        Err(_) | Ok("") => None,
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        Ok(v) => panic!("GROUT_GLIMMER_ATTN_FP8={v:?}: expected 0 or 1"),
+    })
+}
+
+fn expand_default() -> bool {
+    static E: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *E.get_or_init(|| std::env::var("GROUT_GLIMMER_KV_EXPAND").map_or(true, |v| v != "0"))
 }
 
 impl KvConfig {
     /// The text model: 13 x [local, local, local, global], f16.
     pub fn glimmer(max_seq: usize, t_max: usize) -> Self {
         let kinds = (0..52).map(|l| if l % 4 == 3 { LayerKind::Global } else { LayerKind::Local }).collect();
-        Self { kinds, window: WINDOW, max_seq, t_max, format: KvFormat::F16, own: OwnBlock::Quantized }
+        Self { kinds, window: WINDOW, max_seq, t_max, format: KvFormat::F16, own: OwnBlock::Quantized, expand: expand_default(), fp8: fp8_env() == Some(true) }
     }
 
-    /// `f16`, `nvfp4` or `nvfp4,own` (the block's own keys exact).
+    /// `f16`, `nvfp4`, `nvfp4,own` (the block's own keys exact) or `nvfp4,own,fp8` (and read in MXFP8).
     pub fn with_format(mut self, s: &str) -> Result<Self> {
         (self.format, self.own) = match s.trim().to_ascii_lowercase().as_str() {
             "f16" => (KvFormat::F16, OwnBlock::Quantized),
             "nvfp4" => (KvFormat::Nvfp4, OwnBlock::Quantized),
             "nvfp4,own" => (KvFormat::Nvfp4, OwnBlock::Exact),
-            _ => bail!("KV format {s:?}: expected f16, nvfp4 or nvfp4,own"),
+            "nvfp4,own,fp8" => {
+                self.fp8 = fp8_env() != Some(false);
+                (KvFormat::Nvfp4, OwnBlock::Exact)
+            }
+            _ => bail!("KV format {s:?}: expected f16, nvfp4, nvfp4,own or nvfp4,own,fp8"),
         };
         Ok(self)
     }
@@ -114,8 +142,18 @@ impl KvConfig {
         self.kinds.iter().filter(|&&x| x == k).count()
     }
 
+    /// Whether prefill attention needs an `attn::KvExpand`.
+    pub fn expands(&self) -> bool {
+        self.format == KvFormat::Nvfp4 && self.own == OwnBlock::Exact && self.expand
+    }
+
+    /// Whether prefill chunks attend to the global layers in MXFP8.
+    pub fn fp8_prefill(&self) -> bool {
+        self.expands() && self.fp8
+    }
+
     fn has_own(&self) -> bool {
-        self.format == KvFormat::Nvfp4 && self.own == OwnBlock::Exact
+        self.format == KvFormat::Nvfp4 && self.own == OwnBlock::Exact && !self.expand
     }
 
     fn own_rows(&self) -> usize {
@@ -326,8 +364,8 @@ pub struct GlimmerKv {
     cfg: KvConfig,
     state: KvState,
     pub layers: Vec<LayerKv>,
-    /// Exact f16 copy of the open block's K / V `[4, t_max, 128]` ([`OwnBlock::Exact`]), one for all global layers:
-    /// a layer writes and reads it within its own attention. A dummy otherwise.
+    /// Exact f16 copy of the open block's K / V `[4, t_max, 128]` ([`OwnBlock::Exact`] without [`KvConfig::expand`]), one
+    /// for all global layers: a layer writes and reads it within its own attention. A dummy otherwise.
     pub own: D<f16>,
 }
 
@@ -635,5 +673,10 @@ mod tests {
         // 39 rings of 4096 KiB plus 13 x 288 B x 1M, dummies < 4 KiB.
         let want = 39 * 4096 * 1024 + 13 * 288 * (1 << 20);
         assert!(c.bytes() >= want && c.bytes() < want + 4096);
+        // The exact own rows live in the engine's scratch, or (older path) in a buffer here.
+        let own = KvConfig { expand: true, ..c.clone().with_format("nvfp4,own").unwrap() };
+        assert!(own.expands() && own.bytes() == c.bytes());
+        let old = KvConfig { expand: false, ..own.clone() };
+        assert!(!old.expands() && old.bytes() == c.bytes() + 2047 * 1024);
     }
 }

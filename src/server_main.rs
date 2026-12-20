@@ -146,10 +146,12 @@ struct Args {
     #[arg(long)]
     reasoning_effort: Option<String>,
 
-    /// Muse Glimmer only: `fast` (W4A16 everywhere), `reference` (W4A16
-    /// through the slow reference kernels) or `w4a4` (opt-in: NVFP4
-    /// activations in the prefill MLPs, faster but measurably worse).
-    #[arg(long, default_value = "fast")]
+    /// Muse Glimmer only: `w4a4x2` (default: prefill with two-term FP4
+    /// activations and MXFP8 attention over NVFP4 KV, 2-3x as fast as W4A16
+    /// and within the quality gate), `fast` (W4A16 and f16 attention),
+    /// `reference` (W4A16 through the slow reference kernels) or `w4a4` (opt-in: NVFP4 activations in the prefill MLPs,
+    /// no faster and measurably worse).
+    #[arg(long, default_value = grout::glimmer::engine::ARITH_DEFAULT)]
     arith: String,
 
     /// Muse Glimmer only, opt-in: a trellis file (`GRTREL01`, written by
@@ -304,14 +306,14 @@ async fn run_qwen4(args: Args) -> Result<()> {
 /// `glimmer::backend`).
 async fn run_glimmer(args: Args) -> Result<()> {
     use grout::glimmer::backend::{Backend, BackendOptions, DEFAULT_CONTEXT, draft_choice};
-    use grout::glimmer::engine::{CHUNKS, MlpPrefill, Policy, W4A4_HELP};
+    use grout::glimmer::engine::{CHUNKS, Policy, W4A4_HELP};
     use grout::glimmer::images;
     use grout::server::glimmer_http::{GlimmerServeConfig, SamplingOverrides, serve};
     if args.presence_penalty.is_some() {
         eprintln!("grout-server: --presence-penalty has no effect for Muse-Glimmer");
     }
     let policy = Policy::parse(&args.arith)?;
-    if policy.mlp_prefill != MlpPrefill::W4A16 {
+    if policy.mlp_prefill.one_term() {
         eprintln!("grout-server: warning: {W4A4_HELP}");
     }
     let draft_model = args.draft_model.as_deref().map(grout::hf_cache::resolve_model_arg).transpose()?;
@@ -322,7 +324,7 @@ async fn run_glimmer(args: Args) -> Result<()> {
             n => n,
         },
         chunk: args.prefill_chunk,
-        kv: grout::glimmer::memplan::kv_choice(args.kv_dtype.as_deref())?,
+        kv: grout::glimmer::memplan::kv_choice(args.kv_dtype.as_deref(), &policy)?,
         policy,
         trellis_mlp: args.trellis_mlp,
         snapshots: if args.no_prefix_cache { 0 } else { grout::server::glimmer_worker::snapshot_budget_from_env()? },

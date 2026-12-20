@@ -38,7 +38,7 @@ struct Args {
     /// reference | fast
     #[arg(long, default_value = "reference")]
     arith: String,
-    /// Prefill MLP arithmetic on top of --arith: w4a16 | static | dynamic.
+    /// Prefill arithmetic on top of --arith: w4a16 | static | dynamic (MLPs only) | w4a4x2 (all projections).
     #[arg(long)]
     mlp: Option<String>,
     /// Global KV format; f16 unless given, so that a run measures the arithmetic alone (`decode` mode: the format compared).
@@ -49,6 +49,9 @@ struct Args {
     /// Also list this many rows with the largest KL per set.
     #[arg(long, default_value_t = 0)]
     worst: usize,
+    /// Writes `set position KL` of every row here, for paired comparisons of two runs.
+    #[arg(long)]
+    dump_rows: Option<PathBuf>,
     #[arg(long, default_value_t = 1024)]
     decode_from: usize,
     #[arg(long, default_value_t = 256)]
@@ -58,9 +61,11 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     block: usize,
     /// Mode `kv`: compares KV formats in the engine itself (no reference): prefills `depths` tokens of this text, then
-    /// feeds `decode-n` more in step blocks; KL(f16 || --kv-dtype) over those rows.
+    /// feeds `decode-n` more in step blocks; KL(--kv-base || --kv-dtype) over those rows.
     #[arg(long)]
     text: Option<PathBuf>,
+    #[arg(long, default_value = "f16")]
+    kv_base: String,
     #[arg(long, value_delimiter = ',', default_value = "16384,65536,131072")]
     depths: Vec<usize>,
     /// Optional 3inst trellis MLP weight file (replaces the NVFP4 MLPs, which are not loaded).
@@ -161,7 +166,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
     ensure!(ids.len() > max, "{} has {} tokens, {} needed", path.display(), ids.len(), max + 1);
     let opts = |kv: &str| EngineOptions { max_seq: max, chunk: args.chunk, policy, kv: Some(kv.into()), ..Default::default() };
     let other = args.kv_dtype.clone().unwrap_or_else(|| "nvfp4,own".into());
-    let mut e = Engine::load(&args.model, &opts("f16"))?;
+    let mut e = Engine::load(&args.model, &opts(&args.kv_base))?;
     let (stream, weights) = (e.stream().clone(), e.weights.clone());
     let run = |e: &mut Engine, d: usize| -> Result<Vec<f32>> {
         e.reset();
@@ -174,7 +179,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
         }
         Ok(out)
     };
-    println!("mode kv: KL(f16 || {other}) of {} decoded rows per depth, prefill chunk {}, policy {policy:?}", args.decode_n, args.chunk);
+    println!("mode kv: KL({} || {other}) of {} decoded rows per depth, prefill chunk {}, policy {policy:?}", args.kv_base, args.decode_n, args.chunk);
     let mut all = Vec::new();
     // One depth at a time: the logits of all rows are kept on the host.
     for &d in &args.depths {
@@ -207,7 +212,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
         let diff: Vec<f64> = part.iter().map(|s| s.loss - s.ref_loss).collect();
         println!("  loss delta {}", mean_se(&diff));
         all.extend(diff);
-        e = Engine::new(stream.clone(), weights.clone(), &opts("f16"))?;
+        e = Engine::new(stream.clone(), weights.clone(), &opts(&args.kv_base))?;
     }
     println!("all depths: {} tokens, loss delta {}", all.len(), mean_se(&all));
     Ok(())
@@ -256,6 +261,7 @@ fn main() -> Result<()> {
         m => anyhow::bail!("--mode {m}"),
     };
     let mut total = Stats::default();
+    let mut dump = String::new();
     for (name, set) in &sets {
         let ids: Vec<u32> = set.ints("input_ids")?.into_iter().map(|x| x as u32).collect();
         let mut row_at = vec![usize::MAX; ids.len()];
@@ -310,12 +316,16 @@ fn main() -> Result<()> {
             e.prefill_with(&ids, None, &[], &mut |e, pos0, t| score(e, pos0, t, &mut st))?;
         }
         println!("{}", st.line(name));
+        st.at.iter().for_each(|(k, p)| dump.push_str(&format!("{name} {p} {k:e}\n")));
         if args.worst > 0 {
             st.at.sort_by(|a, b| b.0.total_cmp(&a.0));
             let v: Vec<String> = st.at.iter().take(args.worst).map(|(k, p)| format!("{p}: {k:.2e}")).collect();
             println!("  worst rows {}", v.join("  "));
         }
         total.merge(&st);
+    }
+    if let Some(p) = &args.dump_rows {
+        std::fs::write(p, dump)?;
     }
     println!("{}", total.line("TOTAL"));
     Ok(())
