@@ -87,11 +87,16 @@ All trellis runs replace all 52 layers' MLP `gate_up` + `down` (`20.73B` weights
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **BF16 reference** | 16.000 | 38.61 | ∞ | — | 0.0000 | 0.00% | **1.2322** | +0.0000 |
 | **Trellis `3inst` `L=16, R=7` (`3.5` bpw)** | **3.695** | **8.92** | 20.5 dB | 52.4 min | 0.0795 | 6.22% | **1.2568** | **+0.0246** |
+| **Trellis `3inst` `L=16, R=6` (`3.0` bpw)** | **3.203** | **7.73** | 17.6 dB | 53.4 min | 0.0906 | 7.08% | **1.2638** | **+0.0317** |
 | **Official Meta QAT NVFP4 (`W4A16`)** | 4.500 | 10.86 | 20.5 dB | QAT | 0.0630 | 5.85% | **1.2677** | +0.0355 |
 | **Trellis `3inst` `L=12, R=6` (`3.0` bpw)** | **3.172** | **7.65** | 17.0 dB | 10.4 min | 0.1052 | 7.75% | **1.2764** | +0.0442 |
 | **Trellis `3inst` `L=14, R=5` (`2.5` bpw)** | **2.695** | **6.50** | 14.6 dB | 15.0 min | 0.1470 | 9.91% | **1.2904** | +0.0582 |
 
-Per-set breakdown (`KL mean` / `top-1 miss` / `ΔNLL vs BF16`):
+`L=16, R=6` (KL / top-1 miss / ΔNLL): code 3.34e-2 / 4.88% / +0.0355; tools 3.73e-1 / 13.97% / +0.0322; prose 6.42e-2 / 8.40% / +0.0388;
+multilingual 1.05e-1 / 11.47% / +0.0474; repeat 2.61e-2 / 2.46% / +0.0213; long 2.49e-2 / 3.78% / +0.0223. Decode, fast arithmetic
+(§5b's 384 rows): KL 0.0748, ΔNLL +0.0058. Same packed size as `L=12, R=6` (7.84 GiB) and better on every total: use it instead.
+
+Per-set breakdown of the others (`KL mean` / `top-1 miss` / `ΔNLL vs BF16`):
 
 | Set | `L=16, R=7` (3.5 bpw) | `L=12, R=6` (3.0 bpw) | `L=14, R=5` (2.5 bpw) |
 |---|---|---|---|
@@ -102,7 +107,7 @@ Per-set breakdown (`KL mean` / `top-1 miss` / `ΔNLL vs BF16`):
 | `repeat` (2599 tok) | `2.05e-2` / 1.54% / `+0.0011` | `3.38e-2` / 1.85% / `+0.0241` | `5.78e-2` / 3.08% / `+0.0483` |
 | `long` (12287 tok) | `1.59e-2` / 2.99% / `+0.0110` | `2.86e-2` / 3.84% / `+0.0232` | `4.62e-2` / 5.40% / `+0.0407` |
 
-**Headline result:** Data-free, RHT-free, Hessian-free, LUT-free `3inst` trellis at `3.695` eff bpw (`L=16, R=7`) **beats Meta's QAT-trained 4.5 bpw NVFP4 checkpoint in NLL** (`1.2568` vs `1.2677`, -31% NLL degradation vs BF16) while using **18% fewer bits/weight** (-1.94 GiB).
+**Result, mixed:** `L=16, R=7` has a *worse* KL against BF16 than NVFP4 (0.0795 vs 0.0630) and more top-1 misses (6.22% vs 5.85%), but a better NLL. Data-free, RHT-free, Hessian-free, LUT-free `3inst` trellis at `3.695` eff bpw (`L=16, R=7`) beats Meta's QAT-trained 4.5 bpw NVFP4 checkpoint in NLL (`1.2568` vs `1.2677`, -31% NLL degradation vs BF16) while using **18% fewer bits/weight** (-1.94 GiB).
 
 ## 5. Parameterized `oxide-kernels` Register-Level `3inst` MMA GEMV (`R ∈ {5, 6, 7}`)
 
@@ -160,12 +165,48 @@ pp512 at R = 7; other row orders, loads issued early and L1 caching did not reco
 ### Verification & RTX 5090 Speed Benchmark (`glimmer_trellis_bench`)
 All 3 configs verified (`rel_l2 < 1e-3`) in both `Plain` and `SwiGlu` modes across `nr = 1, 4, 8, 16`.
 
-| Format | Packed bpw | 52L MLP GiB | NLL (33k tok) | `gate_up` `nr=1` | `gate_up` `nr=8` | `gate_up` `nr=16` | `down` `nr=1` | `down` `nr=8` | `down` `nr=16` | **52L MLP `nr=1`** | **Speedup vs NVFP4** |
+| Format | Packed bpw | 52L MLP GiB | NLL (33k tok) | `gate_up` `nr=1` | `gate_up` `nr=8` | `gate_up` `nr=16` | `down` `nr=1` | `down` `nr=8` | `down` `nr=16` | **52L MLP `nr=1`** | **Microbenchmark speedup vs NVFP4 (zero weights; not seen end to end, §5b)** |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **NVFP4 (`W4A16`, QAT)** | 4.500 | 10.86 | 1.2677 | 95.2 µs (1570 GB/s) | 97.4 µs | 113.0 µs | 49.5 µs (1509 GB/s) | 55.3 µs | 56.8 µs | **7.52 ms** | 1.00× |
 | **Trellis `3inst` `L=16, R=7`** | **3.750** | **9.05** | **1.2568** | 98.2 µs (1269 GB/s) | 105.8 µs | 119.0 µs | 50.5 µs (1233 GB/s) | **46.1 µs** | 70.6 µs | **7.73 ms** | 0.97× (`nr=8`: 1.01×) |
 | **Trellis `3inst` `L=12, R=6`** | **3.250** | **7.84** | 1.2764 | **83.2 µs** (1297 GB/s) | **88.9 µs** | **106.2 µs** | **43.8 µs** (1231 GB/s) | **41.6 µs** | 66.2 µs | **6.60 ms** | **1.14×** (`nr=8`: 1.17×) |
 | **Trellis `3inst` `L=14, R=5`** | **2.750** | **6.64** | 1.2904 | **68.3 µs** (1337 GB/s) | **85.0 µs** | **93.7 µs** | **40.8 µs** (1120 GB/s) | **46.9 µs** | 66.3 µs | **5.67 ms** | **1.33×** (`nr=8`: 1.16×) |
+
+## 5b. End to end in the engine (2026-12-19, step 1 done)
+
+`EngineOptions::trellis_mlp` / `LoadOptions::trellis_mlp` (`--trellis-mlp` in `glimmer_kld` and `glimmer_bench`, `GLIMMER_TRELLIS` in
+`tests/glimmer_spec_model.rs`) loads a `GRTREL01` file *instead of* the NVFP4 MLPs. Both step blocks (`PackedTrellisWeight::project`)
+and prefill (`glm_t3_*_dequant` into the staging buffer, then cuBLAS) read the packed form; no unpacked copy is on the device. No W4A4 prefill.
+Not wired into `grout-server` or its memory plan.
+
+**Correctness.** Packed dequant is bit-equal to `trellis_3inst_to_f16`; prefill reproduces every TOTAL of the §4 table. `glimmer_trellis_bench`
+now also checks K = 6656 and 19968 (the W=8 `down` kernels were untested before) and that row 0 has the same bits for nr = 1, 4, 8, 9, 16.
+`blocks_match_serial_decoding` passes strictly for all formats; DFlash text equals plain text in 48 of 48 runs per format.
+Decode KL against BF16 (`--mode decode --decode-n 512`, 384 KL rows), fast / reference arithmetic:
+
+| | NVFP4 | L16 R7 | L12 R6 | L14 R5 |
+|---|---:|---:|---:|---:|
+| KL fast | 0.0311 | 0.0641 | 0.0928 | 0.1469 |
+| KL reference | 0.0309 | 0.0639 | 0.0928 | 0.1466 |
+
+**Memory and speed.** `glimmer_bench`, default KV, chunk 2048, depth 0, two runs per format in mirrored order, mean of the run medians.
+Steps flip between two speeds 8-10% apart within a process (cause unknown), so differences under ~5% mean nothing here.
+
+| | NVFP4 | L16 R7 | L12 R6 | L14 R5 |
+|---|---:|---:|---:|---:|
+| Weights, GiB | 14.60 | 12.79 | 11.58 | 10.37 |
+| GPU peak, MiB (desktop included) | 19327 | 17495 | 16255 | 15007 |
+| Prefill 8192, tok/s | 3157 | 3138 | 3159 | 3177 |
+| Plain decode, tok/s | 86.8 | 84.8 | 86.6 | 89.9 |
+| Block of 1 / 4 rows, ms | 11.08 / 11.93 | 11.53 / 12.29 | 11.25 / 11.88 | 11.17 / 11.57 |
+| Block of 8 / 16 rows, ms | 11.61 / 14.06 | 13.33 / 15.60 | 12.90 / 15.42 | 12.56 / 14.42 |
+| DFlash adaptive, greedy, tok/s | 272 | 236 | 242 | 242 |
+| DFlash adaptive, sampled, tok/s | 231 | 207 | 203 | 213 |
+
+(DFlash: harmonic mean of 12 prompts x 256 tokens, one run; texts differ between formats, accepted tokens per round 3.9-5.0.)
+
+**Reading:** the trellis saves 1.8-4.2 GiB but does not speed up the model. Plain decoding is level within noise (R=5 perhaps +3-4%), and
+DFlash, the default, is 8-13% slower because verify blocks are. The §5 microbenchmark speedups (zero-filled weights) do not carry over.
 
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
@@ -180,7 +221,7 @@ All 3 configs verified (`rel_l2 < 1e-3`) in both `Plain` and `SwiGlu` modes acro
   - `src/glimmer/trellis.rs` — cuTile Viterbi quantizer, `3inst` codebook, RHT, `trellis_3inst_to_f16` staged dequant, `TrellisMlpWeights`, `PackedTrellisWeight` (`pack_block_3inst`, `project`).
   - `oxide-kernels/src/glimmer.rs` — `trellis_body` + `glm_t3_l{14_r5,12_r6,16_r7}_{plain,swiglu}_*` PTX kernels (compiled automatically by `build.rs` via `cargo oxide build`).
   - `src/glimmer/simt_gemv.rs` — `launch_trellis_raw`.
-  - `src/glimmer/engine.rs` — `Engine::set_trellis_mlp` + `linear_trellis_staged` (currently only hooked into `Reference` staged path).
+  - `src/glimmer/engine.rs` — `mlp_staged` (prefill) and `mlp_step` (decode, verify); `weights.rs` — `MlpWeight`.
   - `examples/glimmer_trellis.rs` — `--selftest`, `--sweep`, `--quantize-all`.
   - `examples/glimmer_trellis_bench.rs` — correctness verification + RTX 5090 speed benchmark vs NVFP4.
   - `examples/glimmer_kld.rs` — `--trellis-mlp <PATH>` full 52L KLD harness.
@@ -199,13 +240,13 @@ scripts/gpu-run -m "trellis kld" -M 20 -- target/release/examples/glimmer_kld \
 ```
 
 ### Concrete Next Steps (in priority order)
-1. **Wire `PackedTrellisWeight` into `Engine`'s `Fast` decode/verify path (`src/glimmer/engine.rs`):**
+1. **DONE, see §5b.** Wire `PackedTrellisWeight` into `Engine`'s `Fast` decode/verify path (`src/glimmer/engine.rs`):
    - Add `PackedTrellisMlpLayer { gate_up: PackedTrellisWeight, down: PackedTrellisWeight }` and `PackedTrellisMlpWeights::load(path, stream)` in `src/glimmer/trellis.rs` (streaming `GRTREL01` from disk and packing each matrix on host with `PackedTrellisWeight::from_host_unpacked` before H2D so device VRAM stays at `6.64 / 7.84 / 9.05 GiB`).
    - Add `Engine::set_packed_trellis_mlp(&mut self, ...)` (and optionally drop or skip loading NVFP4 MLP `gate_up`/`down` weights so total VRAM actually shrinks by `1.8–4.2 GiB`).
    - In `Engine::step_fast` (where `simt_gemv::project` is called for `l.gate_up` with `Out::SwiGlu` and `l.down` with `Out::Plain`, `nr <= 16`, `pdl = true`), dispatch to `tm.layers[i].gate_up.project(&ctx, &a.x, t, Out::SwiGlu(&a.swiglu), pdl)` and `tm.layers[i].down.project(&ctx, &a.swiglu, t, Out::Plain(&a.y), pdl)`.
    - Preload the `glm_t3_*` kernels before CUDA graph capture (mirroring `simt_gemv::preload()`).
    - Verify end-to-end 52-layer KLD in `--mode decode --arith fast` matches `--arith reference` within f16 MMA tolerance, and measure full-model decode tok/s + DFlash verify tok/s + peak VRAM for `R = 5, 6, 7` vs NVFP4.
-2. **Optional `L=16, R=6` (`3.0` bpw) checkpoint:**
+2. **DONE (§4; `mlp_l16_r6_3inst.bin`, 53 min). Full-engine speed not measured yet.** `L=16, R=6` (`3.0` bpw) checkpoint:
    - Currently the 3.0 bpw checkpoint is `L=12, R=6` (NLL `1.2764`, SNR `17.0 dB`). Layer-0 sweep showed `L=16, R=6` gains `+0.66 dB` SNR (`17.66 dB`) at the exact same `3.250` packed bpw and identical decode kernel speed (`+14%` faster than NVFP4). Note: `L=16, R=6` has `L - R = 10` bits (`394` bits total, still fits in `13` `u32`s with `f16` scale in top 16 bits!).
 3. **Optional further kernel speedup / extra projections:**
    - Check if 16-byte `v4` loads (`48 B` for `R=5`, `64 B` for `R=7`) push effective BW from `1230–1340 GB/s` up to NVFP4's `1570 GB/s` (especially for `nr=16` verify on `mlp.down`).
