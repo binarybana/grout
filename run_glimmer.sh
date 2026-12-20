@@ -19,6 +19,9 @@
 #   KV_DTYPE=f16 ./run_glimmer.sh             # f16 KV: more exact, shorter contexts
 #   ./run_glimmer.sh --no-image               # text only: 2.4 GiB less memory planned
 #   ./run_glimmer.sh --no-mtp                 # plain decoding: same text, slower, 3 GiB less memory
+#   ./run_glimmer.sh --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r6_3inst.bin
+#                                             # opt-in: 3 GiB less memory, faster decoding, lower quality;
+#                                             # a relative path starts at this script's directory
 #   ./run_glimmer.sh --reasoning-effort low   # default effort (low, medium, high, xhigh)
 #   ./run_glimmer.sh --help                   # this text and the server's options
 # Ctrl-C ends running replies and stops the server; a second one exits at once.

@@ -17,6 +17,7 @@ use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOpt
 use super::kv::{KvSnapshot, Place, Scope};
 use super::memplan::{self, DrafterBytes, Needs, Plan, VisionBytes};
 use super::sample::Sampler;
+use super::trellis::{PackedTrellisReader, packed_words_per_block};
 use super::spec::{self, DflashDrafter, EngineTarget, Limits, Mode, RandomDrafter, SpecStats};
 use super::weights;
 use crate::inkling::engine::SamplingParams;
@@ -53,6 +54,8 @@ pub struct BackendOptions {
     /// See [`memplan::kv_choice`].
     pub kv: Option<String>,
     pub policy: Policy,
+    /// A trellis file whose MLPs replace the checkpoint's ([`weights::LoadOptions::trellis_mlp`]).
+    pub trellis_mlp: Option<PathBuf>,
     /// Device bytes the worker may spend on snapshots (0: none are taken).
     pub snapshots: usize,
     /// Requests without a seed use seed 0.
@@ -113,6 +116,7 @@ impl Default for BackendOptions {
             chunk: None,
             kv: None,
             policy: Policy::reference(),
+            trellis_mlp: None,
             snapshots: 0,
             deterministic: false,
             warmup: false,
@@ -180,12 +184,14 @@ impl Backend {
 
     fn load_now(dir: &Path, opts: BackendOptions) -> Result<Self> {
         let t0 = Instant::now();
+        let trellis = opts.trellis_mlp.as_deref().map(PackedTrellisReader::probe).transpose().context("--trellis-mlp")?;
+        ensure!(trellis.is_none() || opts.policy.mlp_prefill == MlpPrefill::W4A16, "--trellis-mlp has no W4A4 prefill: use --arith fast");
         memlog::mark_start();
         crate::jit_prewarm::start(crate::jit_prewarm::Model::MuseGlimmer);
         let stream = Context::new(0).and_then(|c| c.new_stream()).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
         let mut needs = Needs {
             free: free_bytes()?,
-            weights: memplan::weight_bytes(),
+            weights: memplan::weight_bytes_with(trellis.map(packed_words_per_block).transpose()?.map(|w| 4 * w)),
             max_seq: opts.max_seq,
             chunk: opts.chunk,
             kv: opts.kv,
@@ -206,12 +212,15 @@ impl Backend {
         };
         // A request that cannot fit fails here, not after reading the weights.
         memplan::plan(&needs)?;
-        let w = weights::load_with(dir, &stream, &Default::default())?;
+        let w = weights::load_with(dir, &stream, &weights::LoadOptions { trellis_mlp: opts.trellis_mlp.clone(), ..Default::default() })?;
         (needs.weights, needs.free) = (0, free_bytes()?);
         let plan = memplan::plan(&needs)?;
         eprintln!("grout-server: memory: {}", plan.line());
         for l in engine::quality_notes(&plan.kv, opts.policy.mlp_prefill) {
             eprintln!("grout-server: {l}");
+        }
+        if let Some(t) = trellis {
+            eprintln!("grout-server: {}", engine::trellis_note(t.l, t.r));
         }
         let load_s = t0.elapsed().as_secs_f64();
         let o = EngineOptions { max_seq: plan.max_seq, chunk: plan.chunk, reserve: 0, policy: opts.policy, layers: None, kv: Some(plan.kv.clone()), trellis_mlp: None };

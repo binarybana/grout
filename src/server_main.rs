@@ -152,6 +152,15 @@ struct Args {
     #[arg(long, default_value = "fast")]
     arith: String,
 
+    /// Muse Glimmer only, opt-in: a trellis file (`GRTREL01`, written by
+    /// `examples/glimmer_trellis --quantize-all`) whose MLPs replace the
+    /// checkpoint's NVFP4 ones. Saves 1.8 (L16 R7), 3.0 (L16 R6) or 4.2 GiB
+    /// (L14 R5) of device memory and decodes faster, but is further from the
+    /// unquantized model (KL 0.079, 0.091 and 0.147 against 0.063). Not with
+    /// `--arith w4a4`.
+    #[arg(long, value_name = "FILE")]
+    trellis_mlp: Option<PathBuf>,
+
     /// Re-prefill the whole prompt on every request.
     #[arg(long, default_value_t = false)]
     no_prefix_cache: bool,
@@ -180,6 +189,7 @@ struct Args {
 async fn main() -> Result<()> {
     let mut args = Args::parse();
     args.model = grout::hf_cache::resolve_model_arg(&args.model)?;
+    anyhow::ensure!(args.trellis_mlp.is_none() || model_type(&args.model)? == "muse_glimmer", "--trellis-mlp is for Muse Glimmer only");
     if model_type(&args.model)? == "qwen4_moe" {
         return run_qwen4(args).await;
     }
@@ -314,6 +324,7 @@ async fn run_glimmer(args: Args) -> Result<()> {
         chunk: args.prefill_chunk,
         kv: grout::glimmer::memplan::kv_choice(args.kv_dtype.as_deref())?,
         policy,
+        trellis_mlp: args.trellis_mlp,
         snapshots: if args.no_prefix_cache { 0 } else { grout::server::glimmer_worker::snapshot_budget_from_env()? },
         deterministic: args.deterministic,
         warmup: !args.skip_prefill_warmup,

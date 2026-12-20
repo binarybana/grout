@@ -18,7 +18,8 @@ use grout::glimmer::spec::{self, Mode};
 use grout::inkling::engine::SamplingParams;
 use grout::glimmer::config::*;
 use grout::glimmer::engine::{Policy, argmax, read_into};
-use grout::glimmer::memplan::{VisionBytes, kv_choice, weight_bytes};
+use grout::glimmer::memplan::{VisionBytes, kv_choice, weight_bytes_with};
+use grout::glimmer::trellis::{PackedTrellisReader, packed_words_per_block};
 use grout::glimmer::{dflash, images, kernels, vision, weights};
 use grout::qwen4::{Alloc, memlog};
 use grout::server::glimmer_worker::{GlimmerBackend, PromptImage};
@@ -49,6 +50,11 @@ fn kv() -> Option<String> {
     let kv = kv_choice(std::env::var("GLIMMER_KV").ok().as_deref()).expect("GLIMMER_KV");
     println!("global KV {}", kv.as_deref().unwrap_or("default"));
     kv
+}
+
+/// `GLIMMER_TRELLIS`: a packed trellis file for the MLPs, as for `--trellis-mlp`.
+fn trellis() -> Option<PathBuf> {
+    std::env::var_os("GLIMMER_TRELLIS").map(PathBuf::from)
 }
 
 fn verified(b: &Backend) -> f64 {
@@ -122,7 +128,7 @@ fn feed(b: &mut Backend, ids: &[u32]) -> Result<()> {
 fn unload(b: Backend) -> Result<()> {
     let stream = b.engine().stream().clone();
     let free = || memlog::free_mib().context("free device memory");
-    let want = free()? + (weight_bytes() >> 20) as f64 * 0.98;
+    let want = free()? + (b.engine().weights.stats.device_bytes() >> 20) as f64 * 0.98;
     drop(b);
     let t = Instant::now();
     loop {
@@ -161,11 +167,13 @@ fn resume_cases(kv: &'static str, ids: &[u32], dir: &Path) -> Result<Vec<String>
         policy: Policy::parse("fast")?,
         snapshots: 320 << 20,
         warmup: true,
-        ..Default::default()
+        trellis_mlp: trellis(), ..Default::default()
     };
     let mut b = Backend::load(dir, opts)?;
     let loaded = b.engine().weights.stats.device_bytes();
-    ensure!(loaded == weight_bytes(), "weight bytes: planned {}, loaded {loaded}", weight_bytes());
+    let packed = trellis().map(|p| PackedTrellisReader::probe(&p).and_then(packed_words_per_block)).transpose()?;
+    let planned = weight_bytes_with(packed.map(|w| 4 * w));
+    ensure!(loaded == planned, "weight bytes: planned {planned}, loaded {loaded}");
     let mut c = Cases { kv, same: 0, bad: Vec::new() };
     let (mut kls, mut misses) = (Vec::new(), Vec::new());
     let junk: Vec<u32> = ids.iter().rev().copied().collect();
@@ -287,7 +295,7 @@ fn resumed_text_with_drafter(kv: &str, drafted: &[Mode]) -> Result<()> {
     let mut plain: Vec<Vec<u32>> = Vec::new();
     for with in [false, true] {
         let drafter = if with { draft_choice(&dir, Some(true), None, policy)? } else { None };
-        let opts = BackendOptions { max_seq: Some(12288), chunk: Some(2048), kv: Some(kv.into()), policy, snapshots: 320 << 20, warmup: true, drafter, ..Default::default() };
+        let opts = BackendOptions { max_seq: Some(12288), chunk: Some(2048), kv: Some(kv.into()), policy, snapshots: 320 << 20, warmup: true, drafter, trellis_mlp: trellis(), ..Default::default() };
         let mut b = Backend::load(&dir, opts)?;
         ensure!(b.drafter().is_some() == with, "drafter");
         if let Some(d) = b.drafter() {
@@ -353,7 +361,7 @@ fn replies_ending_inside_a_round() -> Result<()> {
     let Some((dir, ids)) = inputs()? else { return Ok(()) };
     let policy = Policy::parse("fast")?;
     let drafter = draft_choice(&dir, Some(true), None, policy)?;
-    let opts = BackendOptions { max_seq: Some(4096), chunk: Some(1024), kv: kv(), policy, warmup: true, drafter, ..Default::default() };
+    let opts = BackendOptions { max_seq: Some(4096), chunk: Some(1024), kv: kv(), policy, warmup: true, drafter, trellis_mlp: trellis(), ..Default::default() };
     let mut b = Backend::load(&dir, opts)?;
     const CUT: usize = 1000;
     feed(&mut b, &ids[..CUT])?;
@@ -450,7 +458,7 @@ fn drafter_on_image_prompts() -> Result<()> {
     for with in [false, true] {
         let drafter = if with { draft_choice(&dir, Some(true), None, policy)? } else { None };
         let images: Option<(Box<dyn ImageRows + Send>, _)> = Some((Box::new(images::Tower::new(dir.clone())), images::bytes(8192)));
-        let mut b = Backend::load(&dir, BackendOptions { max_seq: Some(16384), chunk: Some(8192), kv: kv(), policy, snapshots: 320 << 20, drafter, images, ..Default::default() })?;
+        let mut b = Backend::load(&dir, BackendOptions { max_seq: Some(16384), chunk: Some(8192), kv: kv(), policy, snapshots: 320 << 20, drafter, images, trellis_mlp: trellis(), ..Default::default() })?;
         let modes: &[Mode] = if with { &[Mode::Plain, Mode::Fixed(15), Mode::Adaptive] } else { &[Mode::Plain] };
         for &mode in modes {
             let (mut i, mut checked) = (0, Vec::new());
@@ -510,7 +518,7 @@ fn image_rows_replace_embeddings() -> Result<()> {
         kv: Some("f16".into()),
         policy: Policy::parse("fast")?,
         images: Some((Box::new(Echo(rows.clone())), VisionBytes { resident: 0, peak: 256 << 20 })),
-        ..Default::default()
+        trellis_mlp: trellis(), ..Default::default()
     };
     let mut b = Backend::load(&dir, opts)?;
     let (head, body) = (&ids[..700], &ids[700..3700]);

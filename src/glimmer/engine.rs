@@ -152,6 +152,18 @@ pub fn quality_notes(format: &str, mlp: MlpPrefill) -> Vec<String> {
     v
 }
 
+/// What to tell the user about trellis MLPs of `L`, `R` (TRELLIS.md: 33423 tokens against BF16).
+pub fn trellis_note(l: usize, r: usize) -> String {
+    let measured = match (l, r) {
+        (16, 7) => "KL against BF16 0.079, NLL +0.025",
+        (16, 6) => "KL against BF16 0.091, NLL +0.032",
+        (12, 6) => "KL against BF16 0.105, NLL +0.044",
+        (14, 5) => "KL against BF16 0.147, NLL +0.058",
+        _ => "KL against BF16 not measured",
+    };
+    format!("note: trellis MLPs (L={l}, R={r}) instead of the checkpoint's: {measured}; the NVFP4 ones have 0.063 and +0.036")
+}
+
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
     /// Context length; `qwen4::engine::MAX_SEQ_AUTO` = the largest that fits (see `auto_max_seq`).

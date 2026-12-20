@@ -1279,6 +1279,19 @@ impl PackedTrellisReader {
         Ok(Self { r, spec, layers })
     }
 
+    /// The format of a file that holds all MLPs of the model: header and length are checked, nothing else is read.
+    pub fn probe(path: &Path) -> Result<TrellisSpec> {
+        use super::config::{HIDDEN, INTER, LAYERS};
+        let t = Self::open(path)?;
+        let blocks = [(2 * INTER, HIDDEN), (HIDDEN, INTER)].iter().map(|(n, k)| n * (k / BLOCK_LEN)).sum::<usize>();
+        // Per block: its symbols, the initial state (u16) and the scale (f16). Two matrices with an 8-byte header each.
+        let want = 20 + LAYERS * (2 * 8 + blocks * (STEPS + 4));
+        let have = std::fs::metadata(path)?.len();
+        ensure!(t.layers == LAYERS, "{}: trellis file with {} layers, the model has {LAYERS}", path.display(), t.layers);
+        ensure!(have == want as u64, "{}: {have} bytes, a complete trellis file has {want}", path.display());
+        Ok(t.spec)
+    }
+
     /// The next matrix, which must be `[n, k]`.
     pub fn next(&mut self, stream: &Arc<Stream>, n: usize, k: usize) -> Result<PackedTrellisWeight> {
         let m = read_matrix(&mut self.r).context("trellis file")?;

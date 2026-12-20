@@ -119,8 +119,14 @@ fn sum_text(items: &[(&'static str, usize)], free: usize) -> String {
 
 /// Device bytes of the text model's weights (all NVFP4: 4 bits and a scale byte per 16 values; f32 norms).
 pub fn weight_bytes() -> usize {
+    weight_bytes_with(None)
+}
+
+/// [`weight_bytes`] with the MLPs in a packed trellis format instead, of `trellis` bytes per 128 weights.
+pub fn weight_bytes_with(trellis: Option<usize>) -> usize {
     let w = |n: usize, k: usize| n * (k / 2 + k / 16);
-    LAYERS * (w(QKVG_ROWS, HIDDEN) + w(HIDDEN, Q_WIDTH) + w(2 * INTER, HIDDEN) + w(HIDDEN, INTER))
+    let m = |n: usize, k: usize| trellis.map_or(w(n, k), |b| n * (k / 128) * b);
+    LAYERS * (w(QKVG_ROWS, HIDDEN) + w(HIDDEN, Q_WIDTH) + m(2 * INTER, HIDDEN) + m(HIDDEN, INTER))
         + 2 * w(VOCAB, HIDDEN)
         + (4 * LAYERS + 1) * HIDDEN * 4
 }
@@ -302,6 +308,8 @@ mod tests {
         assert_eq!(snapshot_bytes(), 39 * 2047 * 1024);
         // 4.5 bits per weight.
         assert_eq!(weight_bytes() / M, 14947);
+        // Trellis MLPs at 3.75, 3.25 and 2.75 bits per weight, in 1/100 GiB (rounded down).
+        assert_eq!([60, 52, 44].map(|b| weight_bytes_with(Some(b)) * 100 / (1 << 30)), [1278, 1157, 1037]);
         assert!(p.line().contains("of 20000 free"), "{}", p.line());
     }
 

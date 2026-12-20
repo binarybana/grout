@@ -217,7 +217,7 @@ text in 48 of 48 comparisons per run. `L=12, R=6` was not rerun (superseded).
 `EngineOptions::trellis_mlp` / `LoadOptions::trellis_mlp` (`--trellis-mlp` in `glimmer_kld` and `glimmer_bench`, `GLIMMER_TRELLIS` in
 `tests/glimmer_spec_model.rs`) loads a `GRTREL01` file *instead of* the NVFP4 MLPs. Both step blocks (`PackedTrellisWeight::project`)
 and prefill (`glm_t3_*_dequant` into the staging buffer, then cuBLAS) read the packed form; no unpacked copy is on the device. No W4A4 prefill.
-Not wired into `grout-server` or its memory plan.
+`grout-server --trellis-mlp FILE`: §5c.
 
 **Correctness.** Packed dequant is bit-equal to `trellis_3inst_to_f16`; prefill reproduces every TOTAL of the §4 table. `glimmer_trellis_bench`
 now also checks K = 6656 and 19968 (the W=8 `down` kernels were untested before) and that row 0 has the same bits for nr = 1, 4, 8, 9, 16.
@@ -247,6 +247,20 @@ Steps flip between two speeds 8-10% apart within a process (cause unknown), so d
 
 **Reading (old kernels only):** the trellis saves 1.8-4.2 GiB but does not speed up the model. Plain decoding is level within noise (R=5 perhaps +3-4%), and
 DFlash, the default, is 8-13% slower because verify blocks are. The §5 microbenchmark speedups (zero-filled weights) do not carry over.
+
+## 5c. `grout-server --trellis-mlp FILE` (2026-12-20)
+
+Opt-in; NVFP4 stays the default. The file replaces the NVFP4 MLPs, which are not loaded, and the memory plan counts the packed size, so the
+saved memory goes to a longer `--max-seq-len auto` or a larger chunk. Header and length are checked before anything is loaded; `--arith w4a4`
+and other models are refused. The file does not say which checkpoint it was made from. `GLIMMER_TRELLIS=FILE` runs `tests/glimmer_backend.rs`
+with it.
+
+Checked: six backend tests (resume, drafter, replies ending inside a round, images) with L16 R6 and L14 R5; a real server per format (chat, second
+turn from the prefix cache, tool call, 18K-token prompt, streaming). Device memory in use with the defaults and `--image`: NVFP4 24162,
+R7 22242, R6 21045, R5 19780 MiB. Loading takes 8-10 s instead of 5: the file is packed on the host. Logs: `~/.cache/grout-glimmer/trellis/server`.
+
+**When merging with the W4A4x2 prefill default** (`d6435e9b` and later): trellis MLPs have only the W4A16 prefill, so the server must pick it
+when the flag is given.
 
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
