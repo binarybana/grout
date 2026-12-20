@@ -728,8 +728,9 @@ fn partitioning(e: &mut Engine, d: &Dump, what: &str) -> Result<Vec<String>> {
     Ok(bad.into_iter().map(|b| format!("{what}: {b}")).collect())
 }
 
-/// Chunk splits under NVFP4 KV, where rounding can flip codes: over >= 200 rows of 3 prompts, the mean KL between two
-/// splits is at most the mean KL of NVFP4 against f16 KV on the same rows, and top-1 agrees on >= 97.9% (was 98%, see below).
+/// Chunk splits under NVFP4 KV, where rounding can flip codes: over >= 200 rows of 3 prompts, two splits differ by at most
+/// as much as fully quantized NVFP4 KV (plain `nvfp4`) differs from f16 KV on the same rows, in mean KL and in top-1
+/// misses. At chunks of 2048 and 8192 (the server's usual one) against 1500; `GLIMMER_CHUNK` runs one size.
 #[test]
 fn nvfp4_splits() -> Result<()> {
     let Some(dir) = test_checkpoint() else { return Ok(()) };
@@ -738,7 +739,8 @@ fn nvfp4_splits() -> Result<()> {
         return Ok(());
     }
     let policy = Policy::parse(std::env::var("GLIMMER_ARITH").as_deref().unwrap_or("fast"))?;
-    let opts = |kv: &str| EngineOptions { max_seq: 9216, chunk: test_chunk(), policy, kv: Some(kv.into()), ..Default::default() };
+    let chunks = if std::env::var_os("GLIMMER_CHUNK").is_some() { vec![test_chunk()] } else { vec![2048, 8192] };
+    let opts = |kv: &str, chunk: usize| EngineOptions { max_seq: 9216, chunk, policy, kv: Some(kv.into()), ..Default::default() };
     let run = |e: &mut Engine, ids: &[u32], chunk: usize| -> Result<Vec<Vec<f32>>> {
         e.reset();
         let every = ids.len() / 80;
@@ -753,31 +755,39 @@ fn nvfp4_splits() -> Result<()> {
         Ok(out)
     };
     let ids: Vec<Vec<u32>> = prompts.iter().map(|d| d.ids("input_ids")).collect::<Result<_>>()?;
-    let mut e = Engine::load(&dir, &opts("f16"))?;
-    let (stream, weights) = (e.stream().clone(), e.weights.clone());
-    let f16_rows: Vec<_> = ids.iter().map(|i| run(&mut e, i, test_chunk())).collect::<Result<_>>()?;
-    drop(e);
-    let mut bad = Vec::new();
-    // KL to f16 KV when every row is quantized: plain `nvfp4`, the first format. The limit for all (user decision of
-    // 2026-12-19). It was each format's own KL to f16 KV, which for exact own rows goes to 0 as the chunks grow.
-    let mut limit = None;
-    for kv in ["nvfp4", "nvfp4,own", "nvfp4,own,fp8"] {
-        let mut e = Engine::new(stream.clone(), weights.clone(), &opts(kv))?;
-        let (mut split, mut floor) = (LogitStats::default(), LogitStats::default());
-        for (i, f) in ids.iter().zip(&f16_rows) {
-            let (a, b) = (run(&mut e, i, test_chunk())?, run(&mut e, i, 1500)?);
-            a.iter().zip(&b).for_each(|(a, b)| split.add(a, b));
-            f.iter().zip(&a).for_each(|(f, a)| floor.add(f, a));
-        }
-        split.report(&format!("{kv}: chunks of {} vs 1500", test_chunk()));
-        floor.report(&format!("{kv} vs f16 KV"));
-        let agree = 1.0 - split.miss.len() as f64 / split.kl.len() as f64;
-        ensure!(split.kl.len() >= 200, "only {} rows", split.kl.len());
-        // The limit was 0.98, fixed before the measurement. Plain `nvfp4` then measured 236 of 241 = 0.9793 and failed; the
-        // user relaxed the limit to 0.979 after that, on 2026-12-19. `nvfp4,own`, the default, met the original (0.9876).
-        let limit = *limit.get_or_insert(floor.mean());
-        if !(split.mean() <= limit) || agree < 0.979 {
-            bad.push(format!("{kv}: split KL {:.2e} (plain NVFP4 vs f16 {limit:.2e}), top-1 agreement {agree:.4}", split.mean()));
+    let (mut shared, mut bad) = (None, Vec::new());
+    for chunk in chunks {
+        let mut e = match &shared {
+            None => Engine::load(&dir, &opts("f16", chunk))?,
+            Some((s, w)) => Engine::new(std::sync::Arc::clone(s), std::sync::Arc::clone(w), &opts("f16", chunk))?,
+        };
+        let (stream, weights) = shared.get_or_insert_with(|| (e.stream().clone(), e.weights.clone())).clone();
+        let f16_rows: Vec<_> = ids.iter().map(|i| run(&mut e, i, chunk)).collect::<Result<_>>()?;
+        drop(e);
+        // (KL, top-1 misses) against f16 KV when every row is quantized: plain `nvfp4`, the first format. The limit for all.
+        // User decisions of 2026-12-19, both after measurements that failed the old limits: the KL limit was each format's
+        // own KL to f16 KV (which for exact own rows goes to 0 as the chunks grow); top-1 was 98%, then 97.9%.
+        let mut limit = None;
+        for kv in ["nvfp4", "nvfp4,own", "nvfp4,own,fp8"] {
+            let mut e = Engine::new(stream.clone(), weights.clone(), &opts(kv, chunk))?;
+            let (mut split, mut floor) = (LogitStats::default(), LogitStats::default());
+            for (i, f) in ids.iter().zip(&f16_rows) {
+                let (a, b) = (run(&mut e, i, chunk)?, run(&mut e, i, 1500)?);
+                a.iter().zip(&b).for_each(|(a, b)| split.add(a, b));
+                f.iter().zip(&a).for_each(|(f, a)| floor.add(f, a));
+            }
+            split.report(&format!("{kv}: chunks of {chunk} vs 1500"));
+            floor.report(&format!("{kv} vs f16 KV, chunks of {chunk}"));
+            ensure!(split.kl.len() >= 200, "only {} rows", split.kl.len());
+            let (kl, miss) = *limit.get_or_insert((floor.mean(), floor.miss.len()));
+            if !(split.mean() <= kl) || split.miss.len() > miss {
+                bad.push(format!(
+                    "{kv}, chunk {chunk}: split KL {:.2e} (limit {kl:.2e}), top-1 misses {} (limit {miss}) of {}",
+                    split.mean(),
+                    split.miss.len(),
+                    split.kl.len()
+                ));
+            }
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));

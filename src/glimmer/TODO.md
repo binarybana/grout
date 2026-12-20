@@ -51,14 +51,15 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
 - 2026-12-19 VISION frozen: tower qpquvuno f1867cb2, wiring twkxmnlu 6d9f8648. Position order ij settled by element-wise match with the vendor's code (statistics lean the other way by ~2 SE on tall images; documented). JPEG end-to-end gate FAILED (6.0e-3 vs 1e-3; zune-jpeg vs libjpeg-turbo, max 4 levels; a bf16 tower has 6.6e-3 on the same image): accepted and documented, no C decoder. White layer-49 miss unexplained; given to REVIEW.
 - 2026-12-19 **USER DECISION: NVFP4 global KV is the default.** It replaces three rulings above: `auto` = f16 while it fits, `--max-seq-len auto` = the largest f16 context, and W4A4 + NVFP4 KV only when both are asked for. `--kv-dtype auto` or no flag is now `nvfp4,own` (own prefill chunk exact) whatever the free memory; `--kv-dtype f16` is the opt-out; a format is never replaced by another (f16 that does not fit is refused, with a tip); plain nvfp4 stays behind `GROUT_GLIMMER_KV_PLAIN=1`. W4A4 stays opt-in and now meets NVFP4 KV by default, so the warning fires for it and names `--kv-dtype f16`.
   - **The cost was known when this was decided and is still a missed limit:** +0.006 to +0.009 nats/token on long decodes against f16, over the +0.005 fixed before the measurement. Missed, accepted by the user.
-  - **Split gate (`nvfp4_splits`): top-1 limit 98% -> 97.9%, relaxed after the measurement** (plain nvfp4: 236 of 241 = 97.93%, which failed the original limit). `nvfp4,own`, the default, met the original limit (98.76%). The KL condition is unchanged.
+  - **Split gate (`nvfp4_splits`): top-1 limit 98% -> 97.9%, relaxed after the measurement; since replaced by a relative limit, see below** (plain nvfp4: 236 of 241 = 97.93%, which failed the original limit). `nvfp4,own`, the default, met the original limit (98.76%). The KL condition is unchanged.
   - **USER DECISION, split gate KL limit** (the top-1 limit stays 97.9%): the split KL may be at most the KL that quantizing *every* row of the cache
     costs (plain `nvfp4` against f16 KV, same rows and split, ~0.06 at every chunk size), no longer the format's own KL to f16 KV. That one goes to 0
     as the chunks grow, because a chunk reads its own rows exactly, so the gate failed at 2560, 4096, 6144 and 8192 before any change, and at 2048 with
     the expanded KV (2.27e-2 > 2.20e-2; the old path 1.96e-2 <= 2.12e-2). **This loosens the gate after the measurement**: the worst split KL
     seen is 3.5e-2 (chunk 8192).
-  - **Open: the gate still fails at chunk 8192, which the server picks when memory allows, on the top-1 limit** (97.9%, not touched). The test runs at
-    2048 unless `GLIMMER_CHUNK` says otherwise, and passes there. 241 rows, against chunks of 1500:
+  - **USER DECISION: the top-1 limit is relaxed too.** It was 97.9%; now a split may miss no more top-1 tokens than plain `nvfp4` misses against f16 KV on the same
+    rows. The test now runs at 2048 and at 8192, which the server picks when memory allows. **This loosens the gate after the measurement**: at 8192 both
+    defaults failed 97.9%, and the larger run below was undecided. 241 rows, against chunks of 1500 (bold = below the old limit):
 
     | arithmetic, KV | 2048: KL, top-1 | 8192: KL, top-1 |
     |---|---|---|
@@ -80,6 +81,7 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
     | w4a4x2, f16 KV | 100%, same logits | 0 | |
 
     Default minus previous default, paired: +0.30 points of misses [-0.01, 0.60], KL +1.5e-3 [0.3e-3, 3.0e-3]. 64% of the default's misses have a top-2 gap below 0.1.
+    With the relative limits `nvfp4_splits` passes at 2048 and 8192 for `w4a4x2` and `fast`; closest: fast with nvfp4,own,fp8 at 8192, 11 misses of 13 allowed.
     The top-1 figure depends on the text: the first 1500 tokens agree by construction (1350 rows); without them the default is at 97.75%. Documents range
     from 95.9% (tool chat) to 99.8% (Rust).
 - 2026-12-19 **USER DECISION: two-term FP4 prefill and MXFP8 prefill attention are the default** (`--arith w4a4x2`, KV `nvfp4,own,fp8`). `--arith fast` is the
