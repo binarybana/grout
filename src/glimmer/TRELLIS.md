@@ -257,20 +257,49 @@ with it.
 
 Checked: six backend tests (resume, drafter, replies ending inside a round, images) with L16 R6 and L14 R5; a real server per format (chat, second
 turn from the prefix cache, tool call, 18K-token prompt, streaming). Device memory in use with the defaults and `--image`: NVFP4 24162,
-R7 22242, R6 21045, R5 19780 MiB. Loading takes 8-10 s instead of 5: the file is packed on the host. Logs: `~/.cache/grout-glimmer/trellis/server`.
+R7 22242, R6 21045, R5 19780 MiB. (Before §5d; loading then took 8-10 s, the file being packed on the host.) Logs: `~/.cache/grout-glimmer/trellis/server`.
 
-**When merging with the W4A4x2 prefill default** (`d6435e9b` and later): trellis MLPs have only the W4A16 prefill, so the server must pick it
-when the flag is given.
+## 5d. Packed files and FP8 prefill (2026-12-20)
+
+**Packed files** (`GRTREL02`, `mlp_*.trellis`): the device format, read straight into device memory. `glimmer_trellis --pack OLD --out NEW` converts a
+`--quantize-all` file without requantizing (10-14 s, no GPU); both formats load. R7 / R6 / R5: 9.7 / 8.4 / 7.1 GB instead of 11.0. Weights
+load in 3.6 s instead of 10.0 (R6); all KL output is identical between the two files.
+
+**Prefill.** With the W4A4x2 default the attention projections run in two-term FP4 and attention in MXFP8, as with NVFP4 MLPs. FP4 cannot hold the
+decoded weights, so trellis MLPs run in FP8 (`fp8.rs`): each slice is unpacked to e4m3 with one scale per matrix, activations are e4m3 with one scale per
+token. `GROUT_GLIMMER_TRELLIS_FP8=0` unpacks to f16 for cuBLAS instead. tok/s, chunk 8192, default KV:
+
+| Tokens | NVFP4 | R6, f16 MLPs | R6, FP8 MLPs |
+|---|---:|---:|---:|
+| 48 / 128 | 2288 / 4750 | 734 / 1787 | 1264 / 2971 |
+| 512 / 2048 | 7531 / 8546 | 3136 / 3892 | 5966 / 7630 |
+| 8192 | 8180 | 4196 | 8149 |
+
+8192 tokens at depth 0 / 131072 in a later run: NVFP4 8305 / 5182, R7 8089 / 5077, R6 8137 / 5121, R5 8077 / 5066. A 300K read: 61.1 s NVFP4, 62.3 s R6.
+Unpacking takes 16-19 ms per block, and up to 48 tokens the GEMM needs another 13 ms, mostly to read the unpacked weights back (profiled, R6).
+A kernel that decodes and multiplies in one go is planned in `PLAN_GLIMMER_TRELLIS_FUSED_PREFILL.md`, not built.
+
+KL / loss against BF16 (33,423 tokens, f16 KV, `--arith w4a4x2`):
+
+| | NVFP4 | R7 | R6 | R5 |
+|---|---:|---:|---:|---:|
+| f16 MLPs | - | 0.0778 / 1.2564 | 0.0890 / 1.2635 | 0.1474 / 1.2906 |
+| FP8 MLPs | - | 0.0801 / 1.2608 | 0.0950 / 1.2641 | 0.1495 / 1.2940 |
+| NVFP4 (two-term FP4) | 0.0676 / 1.2690 | | | |
+
+Checked after the merge: the six backend tests with NVFP4 and with R6, the `glimmer_fp4x2` tests, kernel tests against a host reference
+(`tests/glimmer_trellis_fp8.rs`), real-server runs with NVFP4, R7 and R6.
+
+FP8 adds 1.5-6.7% KL and at most 0.0044 nats/token, inside the limits for a default (1.15x, 0.005), so it is the default.
+Logs: `~/.cache/grout-glimmer/trellis/fp8`.
 
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
 ### Workspace & rules
 - **Workspace:** `/home/jason/src/grout-trellis` (jj change `lonwtywz`, parent `sytvytwv`). Do not touch `/home/jason/src/grout` (other agents may be active there).
 - **GPU lock:** Run all GPU binaries under `scripts/gpu-run` (exclusive `/tmp/gpu.lock`) and hold `systemd-inhibit --what=sleep` for multi-minute quantization runs.
-- **Checkpoints on disk** (`GRTREL01` unpacked format: `u8` syms + `u16` init states + `f16` scales, ~10.3 GiB each):
-  - `../hf_models/muse_glimmer_trellis/mlp_l14_r5_3inst.bin` (`L=14, R=5`, 2.5 bpw codes / 2.750 packed)
-  - `../hf_models/muse_glimmer_trellis/mlp_l12_r6_3inst.bin` (`L=12, R=6`, 3.0 bpw codes / 3.250 packed)
-  - `../hf_models/muse_glimmer_trellis/mlp_l16_r7_3inst.bin` (`L=16, R=7`, 3.5 bpw codes / 3.750 packed)
+- **Files on disk** (packed `GRTREL02`, §5d), in `../hf_models/muse_glimmer_trellis`: `mlp_l16_r7.trellis`, `mlp_l16_r6.trellis`, `mlp_l14_r5.trellis`.
+  The `GRTREL01` originals (`mlp_*_3inst.bin`) were deleted on 2026-12-20, `L=12, R=6` with them; `--quantize-all` makes them again.
 - **Key files modified/added in `lonwtywz`:**
   - `src/glimmer/trellis.rs` — cuTile Viterbi quantizer, `3inst` codebook, RHT, `trellis_3inst_to_f16` staged dequant, `TrellisMlpWeights`, `PackedTrellisWeight` (`pack_block_3inst`, `project`).
   - `oxide-kernels/src/glimmer.rs` — `trellis_body` + `glm_t3_l{14_r5,12_r6,16_r7}_{plain,swiglu}_*` PTX kernels (compiled automatically by `build.rs` via `cargo oxide build`).
@@ -290,7 +319,7 @@ scripts/gpu-run -m "trellis bench" -M 12 -- target/release/examples/glimmer_trel
 # 3. Full 52L KL/NLL vs BF16:
 scripts/gpu-run -m "trellis kld" -M 20 -- target/release/examples/glimmer_kld \
   --reference bf16 --arith reference --kv-dtype f16 \
-  --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r7_3inst.bin
+  --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r7.trellis
 ```
 
 ### Concrete Next Steps (in priority order)
@@ -300,7 +329,7 @@ scripts/gpu-run -m "trellis kld" -M 20 -- target/release/examples/glimmer_kld \
    - In `Engine::step_fast` (where `simt_gemv::project` is called for `l.gate_up` with `Out::SwiGlu` and `l.down` with `Out::Plain`, `nr <= 16`, `pdl = true`), dispatch to `tm.layers[i].gate_up.project(&ctx, &a.x, t, Out::SwiGlu(&a.swiglu), pdl)` and `tm.layers[i].down.project(&ctx, &a.swiglu, t, Out::Plain(&a.y), pdl)`.
    - Preload the `glm_t3_*` kernels before CUDA graph capture (mirroring `simt_gemv::preload()`).
    - Verify end-to-end 52-layer KLD in `--mode decode --arith fast` matches `--arith reference` within f16 MMA tolerance, and measure full-model decode tok/s + DFlash verify tok/s + peak VRAM for `R = 5, 6, 7` vs NVFP4.
-2. **DONE (§4; `mlp_l16_r6_3inst.bin`, 53 min), speed in §5b.** `L=16, R=6` (`3.0` bpw) checkpoint:
+2. **DONE (§4; `mlp_l16_r6.trellis`, 53 min), speed in §5b.** `L=16, R=6` (`3.0` bpw) checkpoint:
    - Currently the 3.0 bpw checkpoint is `L=12, R=6` (NLL `1.2764`, SNR `17.0 dB`). Layer-0 sweep showed `L=16, R=6` gains `+0.66 dB` SNR (`17.66 dB`) at the exact same `3.250` packed bpw and identical decode kernel speed (`+14%` faster than NVFP4). Note: `L=16, R=6` has `L - R = 10` bits (`394` bits total, still fits in `13` `u32`s with `f16` scale in top 16 bits!).
 3. **Kernel speedup DONE (§5); attention not started.**
    - (done another way) Check if 16-byte `v4` loads (`48 B` for `R=5`, `64 B` for `R=7`) push effective BW from `1230–1340 GB/s` up to NVFP4's `1570 GB/s` (especially for `nr=16` verify on `mlp.down`).

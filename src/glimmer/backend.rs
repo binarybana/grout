@@ -407,7 +407,8 @@ const SHORT_PREFILL: usize = 3 * engine::LOGIT_ROWS;
 /// The same for two-term FP4 prefill, which stages no weights: 17..64 rows take 21 ms, step blocks 13 ms per 16 rows.
 const SHORT_PREFILL_X2: usize = engine::LOGIT_ROWS;
 
-/// Most tokens of a text remainder that run as step blocks under `p`; trellis MLPs are always unpacked first.
+/// Most tokens of a text remainder that run as step blocks under `p`; trellis MLPs are always unpacked first (48 rows in
+/// FP8 take 38 ms, three step blocks about 39).
 pub fn short_prefill(p: &Policy, trellis: bool) -> usize {
     if p.mlp_prefill == engine::MlpPrefill::W4A4x2 && !trellis { SHORT_PREFILL_X2 } else { SHORT_PREFILL }
 }

@@ -19,10 +19,11 @@
 
 use super::attn::{self, AttnPath, AttnScratch, KvExpand};
 use super::config::*;
-use super::fp4x2;
+use super::{fp4x2, fp8};
+use super::trellis::PackedTrellisWeight;
 use super::kernels::{self as k, ROWS_PAD};
 use super::kv::{GlimmerKv, KvConfig};
-use super::weights::{self, GlimmerWeights, LoadOptions, MlpWeight, NvLinear, alloc, dptr};
+use super::weights::{self, GlimmerWeights, LayerWeights, LoadOptions, MlpWeight, NvLinear, alloc, dptr};
 use crate::cublas::gemm_f16_f32out_ldbc_raw;
 use crate::dense_fp4::{Nvfp4Weight, RowLimit, gemm_nvfp4_lim, unbounded_d_t};
 use crate::inkling::engine::{RawGraph, SamplingParams};
@@ -145,6 +146,13 @@ of W4A16's and the loss by 0.0079 / 0.0051 nats/token; the limits for a default 
 /// `--arith` without a flag: two-term FP4 prefill. The user's decision of 2026-12-19, see TODO.md; `fast` is W4A16.
 pub const ARITH_DEFAULT: &str = "w4a4x2";
 
+/// Trellis MLPs in FP8 where prefill is [`MlpPrefill::W4A4x2`]; `GROUT_GLIMMER_TRELLIS_FP8=0`: in f16 (half the
+/// speed, KL against BF16 1.5-6.7% lower).
+pub fn trellis_fp8() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("GROUT_GLIMMER_TRELLIS_FP8").map_or(true, |v| v != "0"))
+}
+
 /// `--kv-dtype auto` and no flag: [`kv_default`].
 pub const KV_AUTO: &str = "auto";
 /// NVFP4 global layers with the prefill chunk's own rows exact, whatever the free memory. The user's decision of
@@ -173,16 +181,16 @@ pub fn quality_notes(format: &str, mlp: MlpPrefill) -> Vec<String> {
     v
 }
 
-/// What to tell the user about trellis MLPs of `L`, `R` (TRELLIS.md: 33423 tokens against BF16).
+/// What to tell the user about trellis MLPs of `L`, `R` (TRELLIS.md §5d: default prefill arithmetic, 33423 tokens).
 pub fn trellis_note(l: usize, r: usize) -> String {
     let measured = match (l, r) {
-        (16, 7) => "KL against BF16 0.079, NLL +0.025",
-        (16, 6) => "KL against BF16 0.091, NLL +0.032",
-        (12, 6) => "KL against BF16 0.105, NLL +0.044",
-        (14, 5) => "KL against BF16 0.147, NLL +0.058",
+        (16, 7) => "KL against BF16 0.080, NLL +0.029",
+        (16, 6) => "KL against BF16 0.095, NLL +0.032",
+        (12, 6) => "KL against BF16 0.105, NLL +0.044 (f16 arithmetic)",
+        (14, 5) => "KL against BF16 0.150, NLL +0.062",
         _ => "KL against BF16 not measured",
     };
-    format!("note: trellis MLPs (L={l}, R={r}) instead of the checkpoint's: {measured}; the NVFP4 ones have 0.063 and +0.036")
+    format!("note: trellis MLPs (L={l}, R={r}) instead of the checkpoint's: {measured}; the NVFP4 ones have 0.068 and +0.037")
 }
 
 #[derive(Clone, Debug)]
@@ -621,6 +629,42 @@ impl Engine {
         Ok(())
     }
 
+    /// A trellis MLP projection in FP8 ([`fp8`]) of f16 `x [cap, K]`, whose codes go to `buf` (as in [`Self::linear_x2`]);
+    /// `out [cap, n]`. `tiles`: not the automatic ones.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_fp8<T: cutile::DType>(
+        &self,
+        ctx: &ExecutionContext,
+        w: &PackedTrellisWeight,
+        x: &Tensor<f16>,
+        buf: &Tensor<T>,
+        t: usize,
+        out: &Tensor<f32>,
+        tiles: Option<fp8::Tiles>,
+    ) -> Result<()> {
+        let cap = self.a.cap;
+        // SAFETY: the callers pass a buffer that is dead until the next stage.
+        let q = unsafe { fp8::Codes { codes: view(buf, 0, &[cap, w.k], &[w.k, 1]), gs: view(&self.a.rs, 0, &[cap], &[1]), cap, k: w.k } };
+        fp8::quantize(ctx, &q, x, t)?;
+        self.tick("quantize")?;
+        // Equal slices that fit the staging memory.
+        let parts = w.n.div_ceil(2 * STAGE_ELEMS / w.k / 128 * 128);
+        let step = w.n.div_ceil(parts).next_multiple_of(128);
+        for r0 in (0..w.n).step_by(step) {
+            let n = step.min(w.n - r0);
+            // SAFETY: as in `linear_staged`; `n * k` bytes.
+            unsafe {
+                let st = view::<f16, f8e4m3fn>(&self.a.stage, 0, &[n, w.k], &[w.k, 1]);
+                w.dequant_rows_fp8(ctx, dptr(&st), r0, n)?;
+                self.tick("dequant")?;
+                let o = view::<f32, f32>(out, r0 * 4, &[cap, n], &[w.n, 1]);
+                fp8::gemm(ctx, &o, &q, &st, w.fp8_alpha(), t, tiles.unwrap_or_else(|| fp8::tiles(t, n)))?;
+                self.tick("gemm fp8")?;
+            }
+        }
+        Ok(())
+    }
+
     /// An MLP projection of a step block.
     fn mlp_step(ctx: &ExecutionContext, w: &MlpWeight, x: &Tensor<f16>, t: usize, out: Out) -> Result<()> {
         match w {
@@ -708,6 +752,15 @@ impl Engine {
                     let (q, out) = unsafe { (self.x2_codes(&self.a.swiglu, w.k), view::<f32, f32>(&self.a.proj, 0, &[self.a.cap, w.n], &[w.n, 1])) };
                     self.gemm_x2(&ctx, w, &q, 1, &out, Some(tl))?;
                 }
+            }
+        }
+        // All layers are alike.
+        if let Some(LayerWeights { gate_up: MlpWeight::Trellis(g), down: MlpWeight::Trellis(d), .. }) = self.weights.layers.first().filter(|_| trellis_fp8()) {
+            for tl in fp8::SMALL.iter().map(|x| x.0).chain([fp8::LARGE]) {
+                // SAFETY: as above.
+                let out = unsafe { view::<f32, f32>(&self.a.proj, 0, &[self.a.cap, g.n], &[g.n, 1]) };
+                self.linear_fp8(&ctx, g, &self.a.x, &self.a.swiglu, 1, &out, Some(tl))?;
+                self.linear_fp8(&ctx, d, &self.a.swiglu, &self.a.proj, 1, &self.a.y, Some(tl))?;
             }
         }
         self.sync()
@@ -949,6 +1002,8 @@ impl Engine {
                 } else {
                     this.linear_x2(&ctx, w, &a.x, &a.swiglu, t, &gate_up)?;
                 }
+            } else if let (true, MlpWeight::Trellis(w)) = (x2 && trellis_fp8(), &l.gate_up) {
+                this.linear_fp8(&ctx, w, &a.x, &a.swiglu, t, &gate_up, None)?;
             } else {
                 this.mlp_staged(&ctx, &l.gate_up, dptr(&a.x), t, dptr(&gate_up))?;
             }
@@ -961,6 +1016,8 @@ impl Engine {
             } else if let (true, MlpWeight::Nvfp4(w)) = (x2, &l.down) {
                 // `proj` (gate|up) was read by the SwiGLU.
                 this.linear_x2(&ctx, w, &a.swiglu, &a.proj, t, &a.y)?;
+            } else if let (true, MlpWeight::Trellis(w)) = (x2 && trellis_fp8(), &l.down) {
+                this.linear_fp8(&ctx, w, &a.swiglu, &a.proj, t, &a.y, None)?;
             } else {
                 this.mlp_staged(&ctx, &l.down, dptr(&a.swiglu), t, dptr(&a.y))?;
             }

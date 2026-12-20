@@ -940,6 +940,70 @@ unsafe fn t3_dequant_body<const L: usize, const RBITS: usize>(out: *mut u32, w: 
     }
 }
 
+/// e4m3 code of `v`, nearest, ties to even; `|v| <= 448`.
+#[inline(always)]
+fn to_e4m3(v: f32) -> u32 {
+    let b = v.to_bits();
+    let a = b & 0x7fff_ffff;
+    // Rebias 127 -> 7 and round away 20 mantissa bits.
+    let normal = (a.wrapping_add(0x7_ffff).wrapping_add((a >> 20) & 1) >> 20).wrapping_sub(960);
+    // Below 2^-6: units of 2^-9, the last mantissa bit at 2^14.
+    let sub = (f32::from_bits(a) + 16384.0).to_bits() & 0xf;
+    (if a < 0x3c80_0000 { sub } else { normal }) | (b >> 24 & 0x80)
+}
+
+/// [`t3_dequant_body`] to e4m3: byte `[b, j] = e4m3(q[b, j] * (f * scale[b]))`.
+#[device]
+unsafe fn t3_dequant8_body<const L: usize, const RBITS: usize>(out: *mut u32, w: *const u32, row0: u32, bpr: u32, nrows: u32, f: f32) {
+    let tid = thread::threadIdx_x() as usize;
+    let (wid, lane) = (tid / 32, tid % 32);
+    let warps = (thread::blockDim_x() / 32) as usize;
+    let group = (thread::blockIdx_x() as usize * warps + wid) as u32;
+    let (tr, ds) = (group / bpr, group % bpr);
+    let (gq, t) = (lane as u32 / 4, lane % 4);
+    let r = (tr * 8 + gq) as i32 - (row0 % 8) as i32;
+    if tr * 8 < row0 % 8 + nrows {
+        let tile = w as u64 + ((row0 / 8 + tr) * bpr + ds) as u64 * (64 * RBITS as u64 + 32);
+        let q = unsafe { t3_load::<RBITS>(&t3_ptrs::<RBITS>(tile, lane as u64), 0, 1) };
+        let next = shfl_idx_u32(q[0], (lane as u32 + 1) & 31);
+        let (win, sc) = t3_window::<RBITS>(q, next, t == 3);
+        let mult = f * sc;
+        let ok = (r >= 0 && r < nrows as i32) as u32;
+        let dst = (out as u64).wrapping_add(((r as i64 * bpr as i64 + ds as i64) * 128 + 32 * (3 - t as i64)) as u64);
+        #[unroll]
+        for v4 in 0..2usize {
+            let mut o = [0u32; 4];
+            #[unroll]
+            for j in 0..8usize {
+                let off = (15 - (8 * v4 + j)) * RBITS;
+                let word = |i: usize| match i { 0 => win[0], 1 => win[1], 2 => win[2], 3 => win[3], _ => 0 };
+                let edge = shf_r_wrap(word(off / 32), word(off / 32 + 1), (off % 32) as u32) & ((1u32 << L) - 1);
+                let h = edge.wrapping_mul(0x27D4_EB2D).wrapping_add(0x1656_67B1);
+                let a = (h & 0x0F0F_0F0F).wrapping_add((h >> 4) & 0x0F0F_0F0F);
+                let c = (a & 0x00FF_00FF).wrapping_add((a >> 8) & 0x00FF_00FF);
+                let q0 = ((c & 0xFFFF) as i32 - 30) as f32;
+                let q1 = ((c >> 16) as i32 - 30) as f32;
+                o[j / 2] |= (to_e4m3(q0 * mult) | to_e4m3(q1 * mult) << 8) << (16 * (j % 2));
+            }
+            unsafe { st_v4(dst + 16 * v4 as u64, o, ok) };
+        }
+    }
+}
+
+macro_rules! t3_dequant8 {
+    ($name:ident, $l:literal, $rbits:literal) => {
+        #[kernel]
+        pub unsafe fn $name(out: *mut u32, w: *const u32, row0: u32, bpr: u32, nrows: u32, f: f32) {
+            unsafe { t3_dequant8_body::<$l, $rbits>(out, w, row0, bpr, nrows, f) }
+        }
+    };
+}
+
+t3_dequant8!(glm_t3_l14_r5_dequant8, 14, 5);
+t3_dequant8!(glm_t3_l12_r6_dequant8, 12, 6);
+t3_dequant8!(glm_t3_l16_r6_dequant8, 16, 6);
+t3_dequant8!(glm_t3_l16_r7_dequant8, 16, 7);
+
 macro_rules! t3_dequant {
     ($name:ident, $l:literal, $rbits:literal) => {
         #[kernel]

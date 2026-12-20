@@ -20,6 +20,7 @@ pub mod config;
 pub mod dflash;
 pub mod engine;
 pub mod fp4x2;
+pub mod fp8;
 pub mod kernels;
 pub mod kv;
 pub mod memplan;

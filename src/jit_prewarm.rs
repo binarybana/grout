@@ -68,7 +68,7 @@ use std::time::Instant;
 /// so each kernel module needs its own unique name — e.g. the vision encoder's
 /// module must not share a name with the root `kernels` module or the manifest
 /// entries for one would record/prewarm against the other.
-fn modules() -> [(&'static str, ModuleAstFn, &'static str); 33] {
+fn modules() -> [(&'static str, ModuleAstFn, &'static str); 34] {
     use crate::inkling::dspark_kernels::dspark_kernels as dk;
     use crate::inkling::kernels::inkling_kernels as ik;
     use crate::inkling::vision_kernels::vision_kernels as vk;
@@ -97,6 +97,7 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 33] {
     use crate::nemotron_decision::rope::nemo_rope_kernels as nr;
     use crate::glimmer::attn::glimmer_attn_kernels as ga;
     use crate::glimmer::fp4x2::glimmer_fp4x2_kernels as gf;
+    use crate::glimmer::fp8::glimmer_fp8_kernels as gf8;
     use crate::glimmer::kernels::glimmer_core_kernels as gc;
     use crate::glimmer::sample::glimmer_sample_kernels as gs;
     use crate::glimmer::simt_gemv::glimmer_gemv_kernels as gg;
@@ -133,6 +134,7 @@ fn modules() -> [(&'static str, ModuleAstFn, &'static str); 33] {
         ("glimmer_attn_kernels", ga::__module_ast_self, ga::_SOURCE_HASH),
         ("glimmer_core_kernels", gc::__module_ast_self, gc::_SOURCE_HASH),
         ("glimmer_fp4x2_kernels", gf::__module_ast_self, gf::_SOURCE_HASH),
+        ("glimmer_fp8_kernels", gf8::__module_ast_self, gf8::_SOURCE_HASH),
         ("glimmer_gemv_kernels", gg::__module_ast_self, gg::_SOURCE_HASH),
         ("glimmer_sample_kernels", gs::__module_ast_self, gs::_SOURCE_HASH),
         ("glimmer_vision_kernels", gv::__module_ast_self, gv::_SOURCE_HASH),

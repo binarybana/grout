@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const BLOCK_LEN: usize = 128;
+/// `1 / sqrt(85)`: the `3inst` codebook has unit variance.
+const INV_SQRT_85: f32 = 0.108_465_23;
 pub const V_DIM: usize = 2;
 pub const STEPS: usize = BLOCK_LEN / V_DIM; // 64
 
@@ -1585,6 +1587,7 @@ impl PackedTrellisWeight {
             function(&self.kernel(swiglu, nr).0)?;
         }
         function(&self.dequant_name())?;
+        function(&format!("{}8", self.dequant_name()))?;
         Ok(())
     }
 
@@ -1594,15 +1597,35 @@ impl PackedTrellisWeight {
     /// # Safety
     /// `out` holds `nrows * k` f16 on the device until the launch is done, and so does `self`.
     pub unsafe fn dequant_rows(&self, ctx: &ExecutionContext, out: u64, row0: usize, nrows: usize) -> Result<()> {
+        unsafe { self.launch_dequant(ctx, out, row0, nrows, None) }
+    }
+
+    /// What an e4m3 code of [`Self::dequant_rows_fp8`] is worth: the largest possible weight is code 448.
+    pub fn fp8_alpha(&self) -> f32 {
+        30.0 * INV_SQRT_85 * self.smax / 448.0
+    }
+
+    /// [`Self::dequant_rows`] to e4m3 codes `[nrows, k]`, the weights divided by [`Self::fp8_alpha`].
+    ///
+    /// # Safety
+    /// As there, with `nrows * k` bytes.
+    pub unsafe fn dequant_rows_fp8(&self, ctx: &ExecutionContext, out: u64, row0: usize, nrows: usize) -> Result<()> {
+        unsafe { self.launch_dequant(ctx, out, row0, nrows, Some(INV_SQRT_85 / self.fp8_alpha())) }
+    }
+
+    unsafe fn launch_dequant(&self, ctx: &ExecutionContext, out: u64, row0: usize, nrows: usize, fp8: Option<f32>) -> Result<()> {
         ensure!(row0 + nrows <= self.n, "trellis rows {row0}+{nrows} of {}", self.n);
         // 8 warps, each one tile.
         const WARPS: usize = 8;
         let bpr = self.k / BLOCK_LEN;
         let (tiles, w) = ((row0 % TILE_ROWS + nrows).div_ceil(TILE_ROWS) * bpr, self.data.device_pointer().cu_deviceptr());
-        let f = super::simt_gemv::function(&self.dequant_name())?;
+        let f = super::simt_gemv::function(&format!("{}{}", self.dequant_name(), if fp8.is_some() { "8" } else { "" }))?;
         unsafe {
             crate::inkling::simt_gemv::launch(ctx, &f, (tiles.div_ceil(WARPS) as u32, 1, 1), 32 * WARPS as u32, false, |b| {
                 b.push_args((out, w, row0 as u32, bpr as u32, nrows as u32));
+                if let Some(f) = fp8 {
+                    b.push_args((f,));
+                }
             })
         }
     }
@@ -1623,5 +1646,53 @@ impl PackedTrellisWeight {
         let (x, w) = (x.device_pointer().cu_deviceptr(), self.data.device_pointer().cu_deviceptr());
         // SAFETY: shapes checked above; the caller keeps the tensors alive as for any asynchronous launch on `ctx`.
         unsafe { launch_trellis_raw(ctx, &name, op, x, w, self.n, self.k, nr, g.ctas(self.n), g.warps, pdl && pdl_on()) }
+    }
+}
+
+#[cfg(test)]
+mod packed_file_tests {
+    use super::*;
+
+    /// A packed file holds `pack_host` of every matrix at the place the reader computes, and incomplete files are refused.
+    #[test]
+    fn pack_file_roundtrip() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let dir = std::env::temp_dir().join(format!("grout-trellis-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (src, dst) = (dir.join("a.bin"), dir.join("a.trellis"));
+        for (l, r) in [(14, 5), (12, 6), (16, 7)] {
+            let spec = TrellisSpec::new(l, r)?;
+            let _ = std::fs::remove_file(&dst);
+            let shapes = [(32usize, 256usize), (16, 384), (32, 256), (16, 384)];
+            let mut w = TrellisFileWriter::create(&src, spec, 2)?;
+            let mut want = Vec::new();
+            for (i, &(n, k)) in shapes.iter().enumerate() {
+                let nb = n * k / BLOCK_LEN;
+                let syms: Vec<u8> = (0..nb * STEPS).map(|j| ((j * 37 + i * 11) % (1 << r)) as u8).collect();
+                let init: Vec<i32> = (0..nb).map(|j| ((j * 13 + i) % (1 << (l - r))) as i32).collect();
+                let scales: Vec<f16> = (0..nb).map(|j| f16::from_f32(0.01 + 0.001 * ((j * 7 + i) % 29) as f32)).collect();
+                w.write_matrix(n, k, &syms, &init, &scales)?;
+                want.push((PackedTrellisWeight::pack_host(n, k, spec, &syms, &init, &scales)?, max_scale(&scales)));
+            }
+            w.finish()?;
+            pack_file(&src, &dst)?;
+            let t = PackedTrellisReader::open(&dst)?;
+            ensure!(t.spec.l == l && t.spec.r == r && t.layers == 2);
+            let Source::Packed { entries, .. } = t.src else { anyhow::bail!("not read as a packed file") };
+            let entries: Vec<_> = entries.collect();
+            ensure!(entries.len() == 4);
+            let f = File::open(&dst)?;
+            for (e, ((words, smax), &(n, k))) in entries.iter().zip(want.iter().zip(&shapes)) {
+                ensure!((e.n, e.k) == (n, k) && e.smax == *smax && e.off % PACKED_ALIGN == 0 && e.words(spec)? == words.len());
+                let mut b = vec![0u8; 4 * words.len()];
+                f.read_exact_at(&mut b, e.off)?;
+                ensure!(b.chunks_exact(4).zip(words).all(|(b, w)| u32::from_le_bytes(b.try_into().unwrap()) == *w), "words differ");
+            }
+            let len = f.metadata()?.len();
+            std::fs::OpenOptions::new().write(true).open(&dst)?.set_len(len - 1)?;
+            ensure!(PackedTrellisReader::open(&dst).is_err(), "a truncated file was accepted");
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

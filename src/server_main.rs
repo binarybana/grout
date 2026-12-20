@@ -154,11 +154,11 @@ struct Args {
     #[arg(long, default_value = grout::glimmer::engine::ARITH_DEFAULT)]
     arith: String,
 
-    /// Muse Glimmer only, opt-in: a trellis file (`GRTREL01`, written by
-    /// `examples/glimmer_trellis --quantize-all`) whose MLPs replace the
+    /// Muse Glimmer only, opt-in: a trellis file (written by
+    /// `examples/glimmer_trellis --quantize-all`, then `--pack`) whose MLPs replace the
     /// checkpoint's NVFP4 ones. Saves 1.8 (L16 R7), 3.0 (L16 R6) or 4.2 GiB
     /// (L14 R5) of device memory and decodes faster, but is further from the
-    /// unquantized model (KL 0.079, 0.091 and 0.147 against 0.063). Not with
+    /// unquantized model (KL 0.080, 0.095 and 0.150 against 0.068). Not with
     /// `--arith w4a4`.
     #[arg(long, value_name = "FILE")]
     trellis_mlp: Option<PathBuf>,
