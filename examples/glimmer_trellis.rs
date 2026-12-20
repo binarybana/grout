@@ -11,12 +11,14 @@ use cutile::cuda_core::CudaContext;
 use cutile::prelude::ToHostVec;
 use grout::glimmer::config::{HIDDEN, INTER, LAYERS};
 use grout::glimmer::trellis::{
-    BLOCK_LEN, CodebookKind, ReconStats, RhtMode, ScaleMode, TrellisFileWriter, TrellisQuantizer, TrellisSpec,
-    TrellisWeight, apply_rht_forward, apply_rht_inverse_f16, build_codebook, make_block_candidates, num_candidates,
-    viterbi_block_cpu,
+    BLOCK_LEN, CodebookKind, ONES, PackedTrellisWriter, ReconStats, RhtMode, STEPS, ScaleMode, TILE_ROWS, TrellisFileWriter,
+    TrellisQuantizer, TrellisSpec, TrellisWeight, apply_rht_forward, apply_rht_inverse_f16, build_codebook, decode_edge,
+    make_block_candidates, num_candidates, packed_words_per_block, read_packed_matrix, unpack_tile, viterbi_block_cpu,
 };
+use grout::glimmer::trellis_quant::FusedViterbi;
 use grout::nemotron_decision::weights::Checkpoint;
 use rand::rngs::StdRng;
+use rayon::prelude::*;
 use rand::{Rng, SeedableRng};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -66,11 +68,17 @@ struct Args {
     #[arg(long)]
     no_refine: bool,
     /// Max blocks per GPU chunk.
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, default_value_t = 6656)]
     chunk_blocks: usize,
-    /// Quantize all 52 layers' MLP (gate_up + down) with 3inst and write to this path.
+    /// Quantize all 52 layers' MLP (gate_up + down) with 3inst and write to this path: a packed file, or for an (L, R) without
+    /// fused kernels one for `--pack`.
     #[arg(long)]
     quantize_all: Option<PathBuf>,
+    /// Quantize the MLPs of `--layers` and compare them block by block with this packed file.
+    #[arg(long)]
+    compare: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',', default_value = "0")]
+    layers: Vec<usize>,
     /// Rewrite this file of `--quantize-all` in the packed format, which loads faster and is smaller, to `--out`. No GPU.
     #[arg(long, requires = "out")]
     pack: Option<PathBuf>,
@@ -163,7 +171,7 @@ fn run_selftest(stream: &std::sync::Arc<cutile::cuda_core::Stream>) -> Result<()
         for b in 0..16 {
             let blk = &w[b * BLOCK_LEN..(b + 1) * BLOCK_LEN];
             let mut cands = vec![0.0f32; nc];
-            make_block_candidates(blk, mode, c_max, &mut cands);
+            make_block_candidates(blk, &ONES, mode, c_max, &mut cands);
             let mut best_s = cands[0];
             let mut best_m = f32::INFINITY;
             for &s in &cands {
@@ -198,6 +206,130 @@ fn run_selftest(stream: &std::sync::Arc<cutile::cuda_core::Stream>) -> Result<()
             st.shannon_db,
             st.shannon_db - st.snr_db
         );
+    }
+    Ok(())
+}
+
+/// The fused kernels against the cuTile ones and the CPU reference: same blocks, scales and paths. Where they differ, the
+/// errors must agree to 1e-6 (relative; a tie).
+fn fused_selftest(stream: &std::sync::Arc<cutile::cuda_core::Stream>) -> Result<()> {
+    const NB: usize = 2048;
+    let kind = CodebookKind::ThreeInst;
+    for (l, r) in [(14, 5), (16, 6), (16, 7)] {
+        let spec = TrellisSpec::new(l, r)?;
+        if !FusedViterbi::available(spec) {
+            println!("  SKIP fused L={l} R={r}: no kernels");
+            continue;
+        }
+        let w = gaussian_vec(NB * BLOCK_LEN, 7 + r as u64);
+        for (mode, free_init, refine) in [(ScaleMode::Smart5, true, true), (ScaleMode::TopKPlusRms(6), false, false), (ScaleMode::Rms, true, true)] {
+            let nc = num_candidates(mode);
+            let q = |fused| TrellisQuantizer::with_path(stream.clone(), spec, kind, free_init, refine, NB, nc, fused)?.quantize_chunk(&w, mode);
+            let (f, t) = (q(true)?, q(false)?);
+            let err = |recon: &[cutile::core::f16], b: usize| -> f64 {
+                (b * BLOCK_LEN..(b + 1) * BLOCK_LEN).map(|j| (w[j] as f64 - recon[j].to_f32() as f64).powi(2)).sum()
+            };
+            let mut differ = 0;
+            let mut worst = 0f64;
+            for b in 0..NB {
+                let s = b * STEPS..(b + 1) * STEPS;
+                if f.syms[s.clone()] != t.syms[s] || f.init_states[b] != t.init_states[b] || f.scales[b] != t.scales[b] {
+                    differ += 1;
+                    worst = worst.max((err(&f.recon, b) / err(&t.recon, b) - 1.0).abs());
+                } else {
+                    ensure!(f.recon[b * BLOCK_LEN..(b + 1) * BLOCK_LEN] == t.recon[b * BLOCK_LEN..(b + 1) * BLOCK_LEN], "recon of block {b}");
+                }
+            }
+            // The CPU reference, at the scale that won.
+            let (cb0, cb1, c_max) = build_codebook(spec, kind);
+            let mut cpu_differ = 0;
+            for b in 0..8 {
+                let blk = &w[b * BLOCK_LEN..(b + 1) * BLOCK_LEN];
+                let mut cands = vec![0.0f32; nc];
+                make_block_candidates(blk, &ONES, mode, c_max, &mut cands);
+                let best = cands
+                    .iter()
+                    .map(|&s| viterbi_block_cpu(blk, s, spec, &cb0, &cb1, free_init, refine))
+                    .reduce(|a, b| if b.0 < a.0 { b } else { a })
+                    .unwrap();
+                cpu_differ += (best.1 != f.syms[b * STEPS..(b + 1) * STEPS] || best.2 as i32 != f.init_states[b] || best.3 != f.scales[b]) as usize;
+            }
+            println!("  fused L={l} R={r} {mode:?} free_init={free_init} refine={refine}: {differ} of {NB} blocks differ from cuTile (error ratio - 1 at most {worst:.1e}), {cpu_differ} of 8 from the CPU");
+            ensure!(worst < 1e-5 && differ <= NB / 200 && cpu_differ == 0, "fused quantizer differs");
+        }
+    }
+    Ok(())
+}
+
+/// `--compare`.
+fn compare(stream: &std::sync::Arc<cutile::cuda_core::Stream>, args: &Args, path: &PathBuf) -> Result<()> {
+    let spec = grout::glimmer::trellis::PackedTrellisReader::probe(path)?;
+    let mode = parse_scale(&args.scale, args.topk)?;
+    let q = TrellisQuantizer::new(stream.clone(), spec, CodebookKind::ThreeInst, true, true, args.chunk_blocks, num_candidates(mode))?;
+    let (ck, c_max) = (Checkpoint::open(&args.bf16)?, q.c_max);
+    let tw = TILE_ROWS * packed_words_per_block(spec)?;
+    for &l in &args.layers {
+        let (gate_up, down) = load_mlp(&ck, l)?;
+        for (i, (w, n, k)) in [(&gate_up, 2 * INTER, HIDDEN), (&down, HIDDEN, INTER)].into_iter().enumerate() {
+            let t0 = Instant::now();
+            let m = q.quantize_matrix(w, n, k, None, mode)?;
+            let dt = t0.elapsed().as_secs_f64();
+            let (old, _) = read_packed_matrix(path, 2 * l + i)?;
+            let bpr = k / BLOCK_LEN;
+            // Of a block's symbols: the squared error, and what the search minimizes, the error at the best candidate scale.
+            let err = |(syms, init, scale): &([u8; STEPS], i32, cutile::core::f16), row: usize, c: usize| -> (f64, f64) {
+                let blk = &w[row * k + c * BLOCK_LEN..][..BLOCK_LEN];
+                let mut cands = vec![0.0f32; num_candidates(mode)];
+                make_block_candidates(blk, &ONES, mode, c_max, &mut cands);
+                let (mut st, s) = (*init as u32, scale.to_f32());
+                let mut e = 0.0;
+                let mut at = vec![0.0f64; cands.len()];
+                for (t, &sym) in syms.iter().enumerate() {
+                    let edge = st << spec.r | sym as u32;
+                    st = edge & (spec.states() as u32 - 1);
+                    let (a, b) = decode_edge(edge, CodebookKind::ThreeInst);
+                    for (j, v) in [(0, a), (1, b)] {
+                        let x = blk[2 * t + j] as f64;
+                        e += (x - cutile::core::f16::from_f32(v * s).to_f32() as f64).powi(2);
+                        at.iter_mut().zip(&cands).for_each(|(a, &s)| *a += (x - v as f64 * s as f64).powi(2));
+                    }
+                }
+                (e, at.into_iter().fold(f64::INFINITY, f64::min))
+            };
+            let (mut differ, mut worst, mut en, mut eo, mut above) = (0usize, 0f64, 0f64, 0f64, 0usize);
+            let parts: Vec<_> = m
+                .words
+                .par_chunks_exact(tw)
+                .zip(old.par_chunks_exact(tw))
+                .enumerate()
+                .flat_map_iter(|(i, (a, b))| {
+                    let same = a == b;
+                    let (a, b) = if same { (None, None) } else { (Some(unpack_tile(a, spec)), Some(unpack_tile(b, spec))) };
+                    (0..TILE_ROWS).filter_map(move |r| Some((i, r, a?[r], b?[r])))
+                })
+                .filter(|(_, _, a, b)| a != b)
+                .map(|(i, r, a, b)| {
+                    let (row, c) = (i / bpr * TILE_ROWS + r, i % bpr);
+                    (err(&a, row, c), err(&b, row, c))
+                })
+                .collect();
+            for ((a, oa), (b, ob)) in parts {
+                differ += 1;
+                en += a;
+                eo += b;
+                let x = (oa / ob - 1.0).abs();
+                worst = worst.max(x);
+                above += (x > 1e-6) as usize;
+            }
+            println!(
+                "layer {l} {}: SNR {:.3} dB, {:.2} s; {differ} of {} blocks differ, their error new / old {:.8}; search objective: largest |ratio - 1| {worst:.1e}, {above} above 1e-6",
+                ["gate_up", "down"][i],
+                m.snr_db,
+                dt,
+                n * bpr,
+                en / eo.max(1e-300)
+            );
+        }
     }
     Ok(())
 }
@@ -319,6 +451,71 @@ fn quantize_matrix_streaming(
     ))
 }
 
+/// One layer's `gate_up` and `down` weights, row-major.
+fn load_mlp(ck: &Checkpoint, l: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+    let part = |name: &str, n: usize, k: usize, out: &mut [f32]| -> Result<()> {
+        let h = ck.host_rows(&format!("model.language_model.layers.{l}.mlp.{name}.weight"), n, k)?;
+        out.par_chunks_exact_mut(k).enumerate().for_each(|(r, o)| h.row_into(r, o));
+        Ok(())
+    };
+    let mut gate_up = vec![0.0f32; 2 * INTER * HIDDEN];
+    let mut down = vec![0.0f32; HIDDEN * INTER];
+    let (g, u) = gate_up.split_at_mut(INTER * HIDDEN);
+    part("gate_proj", INTER, HIDDEN, g)?;
+    part("up_proj", INTER, HIDDEN, u)?;
+    part("down_proj", HIDDEN, INTER, &mut down)?;
+    Ok((gate_up, down))
+}
+
+/// All MLPs with the fused kernels, to a packed file. Reading, searching and writing overlap.
+fn quantize_all_packed(stream: &std::sync::Arc<cutile::cuda_core::Stream>, args: &Args, out: &PathBuf, spec: TrellisSpec, mode: ScaleMode) -> Result<()> {
+    let t0 = Instant::now();
+    let q = TrellisQuantizer::new(
+        stream.clone(), spec, CodebookKind::ThreeInst, !args.fixed_init, !args.no_refine, args.chunk_blocks, num_candidates(mode),
+    )?;
+    let mut writer = PackedTrellisWriter::create(out, spec, LAYERS)?;
+    println!("Quantizing {LAYERS} MLPs (3inst, L={}, R={}, {mode:?}) -> {}", spec.l, spec.r, out.display());
+    std::thread::scope(|s| -> Result<()> {
+        let (read, weights) = std::sync::mpsc::sync_channel(1);
+        s.spawn(move || {
+            let ck = Checkpoint::open(&args.bf16);
+            for l in 0..LAYERS {
+                let w = ck.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|ck| load_mlp(ck, l));
+                let stop = w.is_err();
+                if read.send(w).is_err() || stop {
+                    return;
+                }
+            }
+        });
+        let (done, words) = std::sync::mpsc::sync_channel::<(usize, usize, grout::glimmer::trellis::PackedMatrix)>(2);
+        let write = s.spawn(move || -> Result<()> {
+            for (n, k, m) in words {
+                writer.write_matrix(n, k, &m.words, m.smax)?;
+            }
+            writer.finish()
+        });
+        let run = || -> Result<()> {
+            for l in 0..LAYERS {
+                let (gate_up, down) = weights.recv()??;
+                let g = q.quantize_matrix(&gate_up, 2 * INTER, HIDDEN, None, mode)?;
+                let d = q.quantize_matrix(&down, HIDDEN, INTER, None, mode)?;
+                println!("  layer {:2}/{LAYERS}: gate_up SNR {:.2} dB | down SNR {:.2} dB | total {:.1} s", l + 1, g.snr_db, d.snr_db, t0.elapsed().as_secs_f64());
+                done.send((2 * INTER, HIDDEN, g)).ok().context("writer stopped")?;
+                done.send((HIDDEN, INTER, d)).ok().context("writer stopped")?;
+            }
+            Ok(())
+        };
+        let r = run();
+        drop(done);
+        drop(weights);
+        let w = write.join().expect("writer");
+        // A writer's error explains a failed send; an incomplete file after another error does not matter.
+        if r.as_ref().is_err_and(|e| e.to_string() != "writer stopped") { r } else { w }
+    })?;
+    println!("Done in {:.1} s -> {}", t0.elapsed().as_secs_f64(), out.display());
+    Ok(())
+}
+
 fn quantize_all_layers(
     stream: &std::sync::Arc<cutile::cuda_core::Stream>,
     bf16_dir: &PathBuf,
@@ -342,23 +539,9 @@ fn quantize_all_layers(
         spec.bpw_total(free_init),
         out_path.display()
     );
-    let mut gate_up = vec![0.0f32; 2 * INTER * HIDDEN];
-    let mut down = vec![0.0f32; HIDDEN * INTER];
     for l in 0..LAYERS {
         let tl = Instant::now();
-        let g_name = format!("model.language_model.layers.{l}.mlp.gate_proj.weight");
-        let u_name = format!("model.language_model.layers.{l}.mlp.up_proj.weight");
-        let d_name = format!("model.language_model.layers.{l}.mlp.down_proj.weight");
-        let hg = ck.host_rows(&g_name, INTER, HIDDEN)?;
-        let hu = ck.host_rows(&u_name, INTER, HIDDEN)?;
-        let hd = ck.host_rows(&d_name, HIDDEN, INTER)?;
-        for r in 0..INTER {
-            hg.row_into(r, &mut gate_up[r * HIDDEN..(r + 1) * HIDDEN]);
-            hu.row_into(r, &mut gate_up[(INTER + r) * HIDDEN..(INTER + r + 1) * HIDDEN]);
-        }
-        for r in 0..HIDDEN {
-            hd.row_into(r, &mut down[r * INTER..(r + 1) * INTER]);
-        }
+        let (gate_up, down) = load_mlp(&ck, l)?;
         let (gs, gi, gsc, gst) = quantize_matrix_streaming(&q, &gate_up, mode)?;
         writer.write_matrix(2 * INTER, HIDDEN, &gs, &gi, &gsc)?;
         let (ds, di, dsc, dst) = quantize_matrix_streaming(&q, &down, mode)?;
@@ -392,14 +575,22 @@ fn main() -> Result<()> {
 
     if args.selftest {
         run_selftest(&stream)?;
+        fused_selftest(&stream)?;
         if !args.sweep && args.quantize_all.is_none() {
             return Ok(());
         }
     }
 
+    if let Some(path) = &args.compare {
+        return compare(&stream, &args, path);
+    }
+
     if let Some(out_path) = &args.quantize_all {
         let spec = TrellisSpec::new(args.l, args.r)?;
         let mode = parse_scale(&args.scale, args.topk)?;
+        if FusedViterbi::available(spec) {
+            return quantize_all_packed(&stream, &args, out_path, spec, mode);
+        }
         return quantize_all_layers(
             &stream,
             &args.bf16,

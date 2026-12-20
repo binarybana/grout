@@ -443,7 +443,7 @@ impl Buffers {
 }
 
 /// Lets `f` use `bytes` of dynamic shared memory (the default limit is 48 KiB).
-fn allow_smem(f: &Function, bytes: u32) -> Result<()> {
+pub(crate) fn allow_smem(f: &Function, bytes: u32) -> Result<()> {
     let a = sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
     // SAFETY: a live function handle.
     let r = unsafe { sys::cuFuncSetAttribute(f.cu_function(), a, bytes as i32) };
