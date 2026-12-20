@@ -71,6 +71,11 @@ struct Args {
     /// Quantize all 52 layers' MLP (gate_up + down) with 3inst and write to this path.
     #[arg(long)]
     quantize_all: Option<PathBuf>,
+    /// Rewrite this file of `--quantize-all` in the packed format, which loads faster and is smaller, to `--out`. No GPU.
+    #[arg(long, requires = "out")]
+    pack: Option<PathBuf>,
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 fn parse_codebook(s: &str) -> Result<CodebookKind> {
@@ -376,6 +381,12 @@ fn quantize_all_layers(
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let (Some(src), Some(dst)) = (&args.pack, &args.out) {
+        let t0 = Instant::now();
+        grout::glimmer::trellis::pack_file(src, dst)?;
+        println!("{}: {:.2} GB in {:.1} s", dst.display(), std::fs::metadata(dst)?.len() as f64 / 1e9, t0.elapsed().as_secs_f64());
+        return Ok(());
+    }
     let ctx = CudaContext::new(0).context("CudaContext::new(0)")?;
     let stream = ctx.default_stream();
 

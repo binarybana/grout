@@ -224,7 +224,7 @@ impl LoadStats {
 pub struct LoadOptions {
     /// Layers to load (tests); default all.
     pub layers: Option<Range<usize>>,
-    /// A `GRTREL01` file (`examples/glimmer_trellis --quantize-all`) whose MLPs replace the checkpoint's, which are then
+    /// A trellis file (`examples/glimmer_trellis --quantize-all`, then `--pack`) whose MLPs replace the checkpoint's, which are then
     /// not loaded. Needs the cuda-oxide kernels.
     pub trellis_mlp: Option<PathBuf>,
 }
@@ -256,11 +256,22 @@ pub struct Planner<'a> {
     pub ck: &'a Checkpoint,
     pub stream: &'a Arc<Stream>,
     jobs: Vec<Job>,
+    /// Files read besides the checkpoint's.
+    extra: Vec<PathBuf>,
 }
 
 impl<'a> Planner<'a> {
     pub fn new(ck: &'a Checkpoint, stream: &'a Arc<Stream>) -> Self {
-        Self { ck, stream, jobs: Vec::new() }
+        Self { ck, stream, jobs: Vec::new(), extra: Vec::new() }
+    }
+
+    /// Queues the bytes `off..off + len` of another file for device address `dst`.
+    pub fn read_file(&mut self, path: &Path, off: u64, len: usize, dst: u64) {
+        let i = self.extra.iter().position(|p| p == path).unwrap_or_else(|| {
+            self.extra.push(path.into());
+            self.extra.len() - 1
+        });
+        self.jobs.push(Job { file: self.ck.paths.len() + i, off, len, dst: Dst::Device(dst) });
     }
 
     /// Allocates the fusion of `subs` (`(name, module, rows)`) and queues its uploads. `act`: the modules carry a
@@ -303,7 +314,8 @@ impl<'a> Planner<'a> {
 
     /// Runs the queued uploads; returns the bytes read.
     pub fn run(self) -> Result<u64> {
-        Ok(upload::run(&self.ck.paths, self.jobs, self.stream)?.bytes)
+        let files = [&self.ck.paths[..], &self.extra].concat();
+        Ok(upload::run(&files, self.jobs, self.stream)?.bytes)
     }
 }
 
@@ -337,8 +349,8 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
         let o = pl.linear(&[("o", a("o"), HIDDEN)], Q_WIDTH, false)?;
         let (gate_up, down) = match &mut trellis {
             Some(t) => {
-                let gate_up = t.next(stream, 2 * INTER, HIDDEN).with_context(|| format!("layer {l} gate|up"))?;
-                (MlpWeight::Trellis(gate_up), MlpWeight::Trellis(t.next(stream, HIDDEN, INTER).with_context(|| format!("layer {l} down"))?))
+                let gate_up = t.next(&mut pl, 2 * INTER, HIDDEN).with_context(|| format!("layer {l} gate|up"))?;
+                (MlpWeight::Trellis(gate_up), MlpWeight::Trellis(t.next(&mut pl, HIDDEN, INTER).with_context(|| format!("layer {l} down"))?))
             }
             None => (
                 MlpWeight::Nvfp4(pl.linear(&[("gate", m("gate"), INTER), ("up", m("up"), INTER)], HIDDEN, true)?),

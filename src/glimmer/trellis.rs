@@ -21,7 +21,7 @@ use cutile::tile_kernel::TileKernel;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const BLOCK_LEN: usize = 128;
@@ -1263,40 +1263,160 @@ fn open_trellis(path: &Path) -> Result<(BufReader<File>, TrellisSpec, usize)> {
     Ok((r, TrellisSpec::new(l, bits)?, layers))
 }
 
-/// Reads a trellis file's MLP matrices in layer order and packs them on the host, so the device only ever holds the packed
-/// form.
+/// A file of packed matrices ([`PackedTrellisWeight::pack_host`]), read straight into device memory: the magic, u32 `L`, `R`,
+/// layers and matrices; per matrix u32 `n`, `k`, f32 largest block scale and u32 0; then the matrices' words, each at the
+/// next multiple of 4096 bytes. Little endian.
+const PACKED_MAGIC: &[u8; 8] = b"GRTREL02";
+const PACKED_ALIGN: u64 = 4096;
+
+/// One matrix of a packed file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PackedEntry {
+    n: usize,
+    k: usize,
+    smax: f32,
+    off: u64,
+}
+
+impl PackedEntry {
+    fn words(&self, spec: TrellisSpec) -> Result<usize> {
+        Ok(self.n * (self.k / BLOCK_LEN) * packed_words_per_block(spec)?)
+    }
+}
+
+/// Fills in the offsets; returns the file's length.
+fn packed_layout(spec: TrellisSpec, entries: &mut [PackedEntry]) -> Result<u64> {
+    let mut end = 24 + 16 * entries.len() as u64;
+    for e in entries {
+        e.off = end.next_multiple_of(PACKED_ALIGN);
+        end = e.off + 4 * e.words(spec)? as u64;
+    }
+    Ok(end)
+}
+
+/// Largest block scale of a matrix.
+fn max_scale(scales: &[f16]) -> f32 {
+    scales.iter().fold(0f32, |m, s| m.max(s.to_f32().abs()))
+}
+
+/// Rewrites the quantizer's file `src` as a packed one. Needs no GPU.
+pub fn pack_file(src: &Path, dst: &Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    ensure!(!dst.exists(), "{} exists", dst.display());
+    let (mut r, spec, layers) = open_trellis(src)?;
+    let tmp = dst.with_extension("part");
+    let f = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let mut entries = Vec::new();
+    let mut end = 0;
+    for _ in 0..2 * layers {
+        let m = read_matrix(&mut r)?;
+        // The table's length is known, so a matrix's place depends only on those before it.
+        let at = if entries.is_empty() { 24 + 32 * layers as u64 } else { end };
+        let e = PackedEntry { n: m.n, k: m.k, smax: max_scale(&m.scales), off: at.next_multiple_of(PACKED_ALIGN) };
+        let words = PackedTrellisWeight::pack_host(m.n, m.k, spec, &m.syms, &m.init_states, &m.scales)?;
+        // SAFETY: plain words; the format is little endian, like the machines with these GPUs.
+        f.write_all_at(unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 4) }, e.off)?;
+        end = e.off + 4 * words.len() as u64;
+        entries.push(e);
+    }
+    let mut head = PACKED_MAGIC.to_vec();
+    for v in [spec.l, spec.r, layers, entries.len()] {
+        head.extend((v as u32).to_le_bytes());
+    }
+    for e in &entries {
+        head.extend((e.n as u32).to_le_bytes());
+        head.extend((e.k as u32).to_le_bytes());
+        head.extend(e.smax.to_le_bytes());
+        head.extend(0u32.to_le_bytes());
+    }
+    f.write_all_at(&head, 0)?;
+    f.sync_all()?;
+    ensure!(packed_layout(spec, &mut entries)? == end && f.metadata()?.len() == end, "packed file layout");
+    std::fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+enum Source {
+    /// The quantizer's format; packed on the host while loading.
+    Symbols(BufReader<File>),
+    Packed { path: PathBuf, entries: std::vec::IntoIter<PackedEntry> },
+}
+
+/// Reads a trellis file's MLP matrices in layer order, so that the device only ever holds the packed form.
 pub struct PackedTrellisReader {
-    r: BufReader<File>,
+    src: Source,
     pub spec: TrellisSpec,
     /// Layers in the file.
     pub layers: usize,
 }
 
 impl PackedTrellisReader {
+    /// Either format.
     pub fn open(path: &Path) -> Result<Self> {
-        let (r, spec, layers) = open_trellis(path)?;
-        packed_words_per_block(spec)?;
-        Ok(Self { r, spec, layers })
+        let mut f = BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic).with_context(|| format!("{}: no trellis header", path.display()))?;
+        if &magic != PACKED_MAGIC {
+            let (r, spec, layers) = open_trellis(path)?;
+            packed_words_per_block(spec)?;
+            return Ok(Self { src: Source::Symbols(r), spec, layers });
+        }
+        let mut next = || Ok::<_, anyhow::Error>(read_u32(&mut f)?);
+        let (l, r, layers, count) = (next()? as usize, next()? as usize, next()? as usize, next()? as usize);
+        let spec = TrellisSpec::new(l, r)?;
+        ensure!(count == 2 * layers && layers <= 1024, "{}: {count} matrices for {layers} layers", path.display());
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (n, k, smax, _) = (next()? as usize, next()? as usize, f32::from_bits(next()?), next()?);
+            ensure!(k % BLOCK_LEN == 0 && smax.is_finite() && smax > 0.0, "{}: bad matrix [{n}, {k}], scale {smax}", path.display());
+            entries.push(PackedEntry { n, k, smax, off: 0 });
+        }
+        let (want, have) = (packed_layout(spec, &mut entries)?, std::fs::metadata(path)?.len());
+        ensure!(have == want, "{}: {have} bytes, a complete trellis file has {want}", path.display());
+        Ok(Self { src: Source::Packed { path: path.into(), entries: entries.into_iter() }, spec, layers })
     }
 
     /// The format of a file that holds all MLPs of the model: header and length are checked, nothing else is read.
     pub fn probe(path: &Path) -> Result<TrellisSpec> {
         use super::config::{HIDDEN, INTER, LAYERS};
         let t = Self::open(path)?;
-        let blocks = [(2 * INTER, HIDDEN), (HIDDEN, INTER)].iter().map(|(n, k)| n * (k / BLOCK_LEN)).sum::<usize>();
-        // Per block: its symbols, the initial state (u16) and the scale (f16). Two matrices with an 8-byte header each.
-        let want = 20 + LAYERS * (2 * 8 + blocks * (STEPS + 4));
-        let have = std::fs::metadata(path)?.len();
         ensure!(t.layers == LAYERS, "{}: trellis file with {} layers, the model has {LAYERS}", path.display(), t.layers);
-        ensure!(have == want as u64, "{}: {have} bytes, a complete trellis file has {want}", path.display());
+        let shapes = [(2 * INTER, HIDDEN), (HIDDEN, INTER)];
+        match t.src {
+            Source::Symbols(_) => {
+                let blocks = shapes.iter().map(|(n, k)| n * (k / BLOCK_LEN)).sum::<usize>();
+                // Per block: its symbols, the initial state (u16) and the scale (f16). Two matrices with an 8-byte header each.
+                let want = 20 + LAYERS * (2 * 8 + blocks * (STEPS + 4));
+                let have = std::fs::metadata(path)?.len();
+                ensure!(have == want as u64, "{}: {have} bytes, a complete trellis file has {want}", path.display());
+            }
+            Source::Packed { entries, .. } => {
+                ensure!(entries.enumerate().all(|(i, e)| (e.n, e.k) == shapes[i % 2]), "{}: not this model's MLPs", path.display());
+            }
+        }
         Ok(t.spec)
     }
 
-    /// The next matrix, which must be `[n, k]`.
-    pub fn next(&mut self, stream: &Arc<Stream>, n: usize, k: usize) -> Result<PackedTrellisWeight> {
-        let m = read_matrix(&mut self.r).context("trellis file")?;
-        ensure!((m.n, m.k) == (n, k), "trellis matrix [{}, {}], expected [{n}, {k}]", m.n, m.k);
-        PackedTrellisWeight::from_host_unpacked(stream, n, k, self.spec, &m.syms, &m.init_states, &m.scales)
+    /// The next matrix, which must be `[n, k]`. Those of a packed file are queued in `pl` and there after its `run`.
+    pub fn next(&mut self, pl: &mut super::weights::Planner, n: usize, k: usize) -> Result<PackedTrellisWeight> {
+        let check = |a: usize, b: usize| {
+            ensure!((a, b) == (n, k), "trellis matrix [{a}, {b}], expected [{n}, {k}]");
+            Ok(())
+        };
+        match &mut self.src {
+            Source::Symbols(r) => {
+                let m = read_matrix(r).context("trellis file")?;
+                check(m.n, m.k)?;
+                PackedTrellisWeight::from_host_unpacked(pl.stream, n, k, self.spec, &m.syms, &m.init_states, &m.scales)
+            }
+            Source::Packed { path, entries } => {
+                let e = entries.next().context("trellis file: no more matrices")?;
+                check(e.n, e.k)?;
+                let data = super::weights::alloc::<u32>(pl.stream, &[e.words(self.spec)?])?;
+                pl.read_file(path, e.off, 4 * e.words(self.spec)?, super::weights::dptr(&data));
+                Ok(PackedTrellisWeight { n, k, spec: self.spec, w_words: packed_words_per_block(self.spec)?, smax: e.smax, data: Arc::new(data) })
+            }
+        }
     }
 }
 
@@ -1384,6 +1504,8 @@ pub struct PackedTrellisWeight {
     pub k: usize,
     pub spec: TrellisSpec,
     pub w_words: usize,
+    /// Largest block scale.
+    pub smax: f32,
     /// `[n * (k / 128) * w_words]` u32, see [`Self::pack_host`].
     pub data: Arc<Tensor<u32>>,
 }
@@ -1424,7 +1546,7 @@ impl PackedTrellisWeight {
         let data = cutile::api::copy_host_vec_to_device(&Arc::new(packed))
             .sync_on(stream)
             .map_err(kerr("packed trellis h2d"))?;
-        Ok(Self { n, k, spec, w_words: packed_words_per_block(spec)?, data: Arc::new(data) })
+        Ok(Self { n, k, spec, w_words: packed_words_per_block(spec)?, smax: max_scale(scales), data: Arc::new(data) })
     }
 
     pub fn byte_len(&self) -> usize {

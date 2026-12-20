@@ -232,7 +232,7 @@ impl Shape {
             let scales = vec![f16::from_f32(0.02); nb];
             let host = PackedTrellisWeight::pack_host(m, k, spec, &syms, &init, &scales)?;
             let set = upload(host)?;
-            trellis.push(set.into_iter().map(|d| PackedTrellisWeight { n: m, k, spec, w_words, data: Arc::new(d) }).collect());
+            trellis.push(set.into_iter().map(|d| PackedTrellisWeight { n: m, k, spec, w_words, smax: 1.0, data: Arc::new(d) }).collect());
         }
         Ok(Self { label, m, k, swiglu, nvfp4, trellis })
     }
