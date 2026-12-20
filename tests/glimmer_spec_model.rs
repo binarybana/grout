@@ -485,6 +485,80 @@ fn dflash_text_is_plain_text() -> Result<()> {
     Ok(())
 }
 
+/// Draft acceptance on fixed texts, so that MLP formats can be compared at the same contexts. `GLIMMER_FIXED_GEN=OUT.jsonl`
+/// writes this format's greedy and sampled answers to the prompts; `GLIMMER_FIXED_TEXTS=A.jsonl,B.jsonl,..` with
+/// `GLIMMER_FIXED_OUT=OUT.jsonl` drafts and verifies a full block every 8 tokens of those answers and writes drafts and
+/// selections. The sampling noise differs from the one the texts were written with. Skips without either.
+#[test]
+fn dflash_fixed_texts() -> Result<()> {
+    use std::io::Write;
+    let (generate_to, texts) = (std::env::var("GLIMMER_FIXED_GEN").ok(), std::env::var("GLIMMER_FIXED_TEXTS").ok());
+    if generate_to.is_none() && texts.is_none() {
+        skip("neither GLIMMER_FIXED_GEN nor GLIMMER_FIXED_TEXTS");
+        return Ok(());
+    }
+    const STRIDE: usize = 8;
+    const STOP: [u32; 2] = [200001, 200008];
+    let Some(mut m) = model(8192, 2048)? else { return Ok(()) };
+    let dir = dflash::default_dir(&m.dir).filter(|_| dflash::available()).context("no DFlash checkpoint or no cuda-oxide kernels")?;
+    let (stream, weights) = (m.engine.stream().clone(), m.engine.weights.clone());
+    let mut d = dflash::Drafter::load(&dir, &stream, weights, dflash::ring_for(m.engine.kv().config().ring_rows()))?;
+    let mut smp = Sampler::new(&stream)?;
+    let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: None };
+    let kinds = [("greedy", None), ("sampled", Some(&sampled))];
+    if let Some(path) = generate_to {
+        let mut f = std::fs::File::create(&path)?;
+        for (i, (set, text)) in dflash_prompts(&m)?.into_iter().enumerate() {
+            let ids = m.encode(&text)?;
+            for (kind, sp) in kinds {
+                m.engine.reset();
+                d.reset();
+                let rq = Request { cached: &[], prompt: &ids, sampling: sp, seed: 7000 + i as u64, max_new: 384, stop: &STOP, taps: &dflash::TAPS };
+                let o = generate(&mut m.engine, &mut smp, &mut DflashDrafter::new(&mut d), &mut Policy::new(Mode::Fixed(DRAFTS_MAX), true), &rq, &mut |_| true)?;
+                writeln!(f, "{}", serde_json::json!({"set": set, "i": i, "kind": kind, "prompt": ids, "out": o.tokens}))?;
+            }
+        }
+        return Ok(());
+    }
+    let mut f = std::fs::File::create(std::env::var("GLIMMER_FIXED_OUT").context("GLIMMER_FIXED_OUT")?)?;
+    for path in texts.unwrap().split(',') {
+        let (mut rounds, mut acc) = (0usize, 0usize);
+        for l in std::fs::read_to_string(path).with_context(|| path.to_owned())?.lines() {
+            let v: serde_json::Value = serde_json::from_str(l)?;
+            let ids = |k: &str| -> Result<Vec<u32>> { Ok(serde_json::from_value(v[k].clone())?) };
+            let (prompt, out) = (ids("prompt")?, ids("out")?);
+            let (kind, sp) = *kinds.iter().find(|k| Some(k.0) == v["kind"].as_str()).context("kind")?;
+            let text = [&prompt[..], &out[..]].concat();
+            m.engine.reset();
+            d.reset();
+            smp.set(&stream, sp, 9000 + v["i"].as_u64().context("i")?)?;
+            let mut a = DflashDrafter::new(&mut d);
+            feed(&mut m.engine, &mut a, &prompt, None, false, &dflash::TAPS, 0)?;
+            let mut p = prompt.len();
+            // `p` tokens are committed and `text[p]` is the anchor. Only whole strides, so every format sees the same blocks.
+            while p + STRIDE < text.len() {
+                let mut t = EngineTarget::new(&mut m.engine, &smp, &dflash::TAPS);
+                let mut ds = a.draft(t.ctx(), &text[..=p], DRAFTS_MAX)?.tokens;
+                let good = ds.iter().take_while(|&&x| (x as usize) < VOCAB).count();
+                ds.truncate(ds[..good].iter().position(|x| STOP.contains(x)).map_or(good, |k| k + 1));
+                let ys = t.verify(&[&[text[p]], &ds[..]].concat())?;
+                t.engine.rollback()?;
+                let n = accepted(&ds, &ys);
+                (rounds, acc) = (rounds + 1, acc + n);
+                writeln!(f, "{}", serde_json::json!({"src": path, "set": v["set"], "i": v["i"], "kind": kind, "p": p - prompt.len(), "n": n, "d": ds, "y": ys}))?;
+                t.verify(&text[p..p + STRIDE])?;
+                t.commit(STRIDE)?;
+                a.committed(t.ctx(), STRIDE)?;
+                p += STRIDE;
+            }
+            a.idle(&m.engine)?;
+            ensure!(d.len() == m.engine.len(), "drafter context {}, target {}", d.len(), m.engine.len());
+        }
+        println!("{path}: {rounds} anchors, {:.3} accepted", acc as f64 / rounds.max(1) as f64);
+    }
+    Ok(())
+}
+
 /// Seconds per block length (target with taps and selection; drafter with the append of that many rows), the source of
 /// [`FIXED_COSTS`]. Prints medians; asserts nothing about them.
 #[test]

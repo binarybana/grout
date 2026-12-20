@@ -195,6 +195,20 @@ Plain decode is 13-28% faster than NVFP4. DFlash rounds are also faster, but mos
 level with NVFP4: every per-prompt 95% interval of the speed ratio includes 1. The formats write different texts, and 12 prompts do not
 separate that from the drafter fitting the trellis model less well.
 
+**Acceptance on fixed texts (2026-12-20, `dflash_fixed_texts`).** Each format answered 24 prompts (greedy and sampled, up to 384 tokens); every
+format then drafted and verified a full block every 8 tokens of all 192 answers, 8114 contexts shared by all formats. Tokens per round
+against NVFP4, 95% bootstrap CI over prompts:
+
+| | L16 R7 | L16 R6 | L14 R5 |
+|---|---:|---:|---:|
+| greedy | 0.998 (0.978-1.016) | 0.981 (0.960-1.003) | 0.958 (0.937-0.979) |
+| sampled | 0.997 (0.977-1.017) | 0.984 (0.966-1.003) | 0.988 (0.971-1.006) |
+| both | 0.997 (0.980-1.013) | 0.983 (0.964-1.001) | 0.973 (0.956-0.988) |
+
+So the drafter fits R7 as well as NVFP4 and loses about 2-3% at R6 and R5; most of the 7-13% greedy drop in the table above came from the texts. With
+the round times above this predicts DFlash at about +8-9% (R7), +11-14% (R6), +14-16% (R5) over NVFP4 on equal texts (predicted, not timed).
+Logs and analysis: `~/.cache/grout-glimmer/trellis/fixed` (`run.sh`, `an.py`).
+
 Correctness: 12/12 kernel checks; prefill KL as in §4; strict `blocks_match_serial_decoding` passes for all four; DFlash text equals plain
 text in 48 of 48 comparisons per run. `L=12, R=6` was not rerun (superseded).
 
