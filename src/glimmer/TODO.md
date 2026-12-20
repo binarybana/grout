@@ -68,6 +68,20 @@ merits; neither wins by default. "Checked" means the claim was confirmed in this
     | fast, nvfp4,own,fp8 | 1.88e-2, 97.93% | 3.38e-2, **95.44%** |
 
     The previous default failed it there too, before any of this work (97.10%). A larger chunk reads more rows exactly, so the two splits differ more.
+
+    **Larger run, 2026-12-19 (`examples/glimmer_splits.rs`, rules fixed before it): UNDECIDED.** 7700 rows of 18 new documents (<= 9000 tokens), 95% intervals from
+    resampling documents. It reproduces the gate's 97.51% and 3.39e-2 on the gate's own prompts.
+
+    | 8192 against 1500 | top-1 | KL | KL of plain nvfp4 to f16 |
+    |---|---|---|---|
+    | w4a4x2, nvfp4,own,fp8 (default) | 98.14% [97.69, 98.56] | 5.2e-3 | 1.02e-2 |
+    | w4a4x2, nvfp4,own | 98.22% [97.73, 98.68] | 5.6e-3 | 1.02e-2 |
+    | fast, nvfp4,own (previous default) | 98.44% [98.02, 98.81] | 3.8e-3 | 9.6e-3 |
+    | w4a4x2, f16 KV | 100%, same logits | 0 | |
+
+    Default minus previous default, paired: +0.30 points of misses [-0.01, 0.60], KL +1.5e-3 [0.3e-3, 3.0e-3]. 64% of the default's misses have a top-2 gap below 0.1.
+    The top-1 figure depends on the text: the first 1500 tokens agree by construction (1350 rows); without them the default is at 97.75%. Documents range
+    from 95.9% (tool chat) to 99.8% (Rust).
 - 2026-12-19 **USER DECISION: two-term FP4 prefill and MXFP8 prefill attention are the default** (`--arith w4a4x2`, KV `nvfp4,own,fp8`). `--arith fast` is the
   previous default, W4A16 with f16 attention; `GROUT_GLIMMER_ATTN_FP8=0|1` sets the attention alone. Decode and verify are W4A16 as before. Evidence, whole stack
   (real weights, 4179 rows): KL against BF16 0.98x W4A16's (1.04x without tool chat), loss -0.0012 nats/token; 4096 tokens decoded after 128K of prompt, MXFP8 on
