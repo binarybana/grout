@@ -392,6 +392,8 @@ pub struct Engine {
     check_finite: bool,
     /// Stage timer (`GROUT_GLIMMER_PROFILE=1`): the stream is synchronized after every stage, which adds its own cost.
     prof: Option<std::cell::RefCell<Prof>>,
+    /// Slice rows and tiles of `gate_up` and `down` in FP8, instead of [`fp8::plan`]'s (`glimmer_bench --fp8`).
+    pub fp8_plan: [Option<(usize, fp8::Tiles)>; 2],
     /// Records this process's cuTile specializations for the next start, on drop.
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
@@ -486,6 +488,7 @@ impl Engine {
             prof: std::env::var("GROUT_GLIMMER_PROFILE")
                 .is_ok_and(|v| v == "1")
                 .then(|| std::cell::RefCell::new(Prof { last: Instant::now(), stages: Default::default() })),
+            fp8_plan: [None; 2],
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         })
     }
@@ -629,8 +632,10 @@ impl Engine {
         Ok(())
     }
 
+    const STAGE_BYTES: usize = 2 * STAGE_ELEMS;
+
     /// A trellis MLP projection in FP8 ([`fp8`]) of f16 `x [cap, K]`, whose codes go to `buf` (as in [`Self::linear_x2`]);
-    /// `out [cap, n]`. `tiles`: not the automatic ones.
+    /// `out [cap, n]`. `plan`: weight rows per slice and the tile.
     #[allow(clippy::too_many_arguments)]
     fn linear_fp8<T: cutile::DType>(
         &self,
@@ -640,26 +645,25 @@ impl Engine {
         buf: &Tensor<T>,
         t: usize,
         out: &Tensor<f32>,
-        tiles: Option<fp8::Tiles>,
+        (step, tl): (usize, fp8::Tiles),
     ) -> Result<()> {
+        ensure!(step > 0 && step % fp8::SLICE_ROWS == 0 && step * w.k <= Self::STAGE_BYTES, "fp8 slices of {step} rows");
+        let (dequant, gemm) = if w.n == HIDDEN { ("dequant down", "gemm fp8 down") } else { ("dequant gate_up", "gemm fp8 gate_up") };
         let cap = self.a.cap;
         // SAFETY: the callers pass a buffer that is dead until the next stage.
         let q = unsafe { fp8::Codes { codes: view(buf, 0, &[cap, w.k], &[w.k, 1]), gs: view(&self.a.rs, 0, &[cap], &[1]), cap, k: w.k } };
         fp8::quantize(ctx, &q, x, t)?;
         self.tick("quantize")?;
-        // Equal slices that fit the staging memory.
-        let parts = w.n.div_ceil(2 * STAGE_ELEMS / w.k / 128 * 128);
-        let step = w.n.div_ceil(parts).next_multiple_of(128);
         for r0 in (0..w.n).step_by(step) {
             let n = step.min(w.n - r0);
             // SAFETY: as in `linear_staged`; `n * k` bytes.
             unsafe {
                 let st = view::<f16, f8e4m3fn>(&self.a.stage, 0, &[n, w.k], &[w.k, 1]);
                 w.dequant_rows_fp8(ctx, dptr(&st), r0, n)?;
-                self.tick("dequant")?;
+                self.tick(dequant)?;
                 let o = view::<f32, f32>(out, r0 * 4, &[cap, n], &[w.n, 1]);
-                fp8::gemm(ctx, &o, &q, &st, w.fp8_alpha(), t, tiles.unwrap_or_else(|| fp8::tiles(t, n)))?;
-                self.tick("gemm fp8")?;
+                fp8::gemm(ctx, &o, &q, &st, w.fp8_alpha(), t, tl)?;
+                self.tick(gemm)?;
             }
         }
         Ok(())
@@ -756,11 +760,13 @@ impl Engine {
         }
         // All layers are alike.
         if let Some(LayerWeights { gate_up: MlpWeight::Trellis(g), down: MlpWeight::Trellis(d), .. }) = self.weights.layers.first().filter(|_| trellis_fp8()) {
-            for tl in fp8::SMALL.iter().map(|x| x.0).chain([fp8::LARGE]) {
+            // Slices of any length launch the same kernels.
+            let rows = |k: usize| Self::STAGE_BYTES / k / fp8::SLICE_ROWS * fp8::SLICE_ROWS;
+            for (tl, _) in fp8::TILES {
                 // SAFETY: as above.
                 let out = unsafe { view::<f32, f32>(&self.a.proj, 0, &[self.a.cap, g.n], &[g.n, 1]) };
-                self.linear_fp8(&ctx, g, &self.a.x, &self.a.swiglu, 1, &out, Some(tl))?;
-                self.linear_fp8(&ctx, d, &self.a.swiglu, &self.a.proj, 1, &self.a.y, Some(tl))?;
+                self.linear_fp8(&ctx, g, &self.a.x, &self.a.swiglu, 1, &out, (rows(g.k), tl))?;
+                self.linear_fp8(&ctx, d, &self.a.swiglu, &self.a.proj, 1, &self.a.y, (rows(d.k), tl))?;
             }
         }
         self.sync()
@@ -961,6 +967,9 @@ impl Engine {
         // and `check_finite` look at, changes no bit.
         let fused = x2 && !probed && !this.check_finite;
         let codes = unsafe { this.x2_codes(&a.swiglu, HIDDEN) };
+        // Trellis MLPs: all layers are alike.
+        let auto = [(2 * INTER, HIDDEN), (HIDDEN, INTER)].map(|(n, k)| fp8::plan(t, n, k, Self::STAGE_BYTES));
+        let plans = [0, 1].map(|i| this.fp8_plan[i].unwrap_or(auto[i]));
         let mut ready = false;
         let mut cur = 0;
         for (i, l) in w.layers.iter().enumerate() {
@@ -1003,7 +1012,7 @@ impl Engine {
                     this.linear_x2(&ctx, w, &a.x, &a.swiglu, t, &gate_up)?;
                 }
             } else if let (true, MlpWeight::Trellis(w)) = (x2 && trellis_fp8(), &l.gate_up) {
-                this.linear_fp8(&ctx, w, &a.x, &a.swiglu, t, &gate_up, None)?;
+                this.linear_fp8(&ctx, w, &a.x, &a.swiglu, t, &gate_up, plans[0])?;
             } else {
                 this.mlp_staged(&ctx, &l.gate_up, dptr(&a.x), t, dptr(&gate_up))?;
             }
@@ -1017,7 +1026,7 @@ impl Engine {
                 // `proj` (gate|up) was read by the SwiGLU.
                 this.linear_x2(&ctx, w, &a.swiglu, &a.proj, t, &a.y)?;
             } else if let (true, MlpWeight::Trellis(w)) = (x2 && trellis_fp8(), &l.down) {
-                this.linear_fp8(&ctx, w, &a.swiglu, &a.proj, t, &a.y, None)?;
+                this.linear_fp8(&ctx, w, &a.swiglu, &a.proj, t, &a.y, plans[1])?;
             } else {
                 this.mlp_staged(&ctx, &l.down, dptr(&a.swiglu), t, dptr(&a.y))?;
             }

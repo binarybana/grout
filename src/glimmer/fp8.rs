@@ -113,30 +113,72 @@ fn kerr<E: std::fmt::Debug>(name: &'static str) -> impl FnOnce(E) -> anyhow::Err
     move |e| anyhow!("glimmer kernel `{name}` failed: {e:?}")
 }
 
-/// GEMM tile: rows, weight rows, load pipeline depth, m tiles per CTA group. K is 64 for all, so every choice gives the same
-/// bits.
+/// GEMM tile: rows, weight rows, K columns, load pipeline depth, m tiles per CTA group. The MMA adds up K in order, so every
+/// choice gives the same bits, and so does every cut of the weight rows into slices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tiles {
     pub bm: usize,
     pub bn: usize,
+    pub bk: usize,
     pub lat: usize,
     pub gm: usize,
 }
 
-const BK: usize = 64;
-pub const LARGE: Tiles = Tiles { bm: 128, bn: 128, lat: 4, gm: 16 };
-/// Tiles for few rows, with their cost per CTA relative to [`LARGE`].
-pub const SMALL: [(Tiles, f32); 2] = [(Tiles { bm: 64, bn: 128, lat: 4, gm: 16 }, 0.55), (Tiles { bm: 64, bn: 64, lat: 4, gm: 16 }, 0.35)];
-/// Above this many rows always [`LARGE`].
-const SMALL_ROWS: usize = 1024;
+/// What [`plan`] knows about a tile, fitted to profiled prefills of 48-2048 rows on an RTX 5090.
+#[derive(Clone, Copy, Debug)]
+pub struct Cost {
+    /// us of a CTA per K column, and the rest of it.
+    k: f64,
+    fixed: f64,
+    /// Most MB per us that all CTAs together read (from L2).
+    bw: f64,
+}
 
-/// The GEMM tile for `t` rows and `n` weight rows: the fewest waves of CTAs, weighted by their cost (`fp4x2::tiles`).
-pub fn tiles(t: usize, n: usize) -> Tiles {
-    if t > SMALL_ROWS {
-        return LARGE;
+/// The tiles [`plan`] chooses from. At its slices 64 x 32 and 128 x 64 were no faster (64 x 32 was at `down` slices of 33-46 MB);
+/// 256 in either direction is 3x slower.
+pub const TILES: [(Tiles, Cost); 3] = [
+    (Tiles { bm: 128, bn: 128, bk: 64, lat: 6, gm: 16 }, Cost { k: 0.49 / 64.0, fixed: 7.0, bw: 12.0 }),
+    (Tiles { bm: 64, bn: 128, bk: 64, lat: 6, gm: 16 }, Cost { k: 0.24 / 64.0, fixed: 11.0, bw: 4.6 }),
+    (Tiles { bm: 64, bn: 64, bk: 128, lat: 4, gm: 16 }, Cost { k: 0.13 / 64.0, fixed: 6.0, bw: 4.6 }),
+];
+
+/// A slice's rows are a multiple of this (the largest tile).
+pub const SLICE_ROWS: usize = 128;
+/// us per slice for two launches, per MB to unpack, and per MB above [`SLICE_MB`] (written back to DRAM).
+const LAUNCHES: f64 = 10.0;
+const UNPACK: f64 = 0.4;
+const SPILL: f64 = 0.8;
+const SLICE_MB: f64 = 66.5;
+
+/// Estimated us to unpack `rows` weight rows of `k` columns and multiply `t` rows by them. Mostly a matter of filling whole waves
+/// of CTAs: 170 SMs take as long for 100 CTAs as for 170.
+fn slice_us(t: usize, rows: usize, k: usize, tl: Tiles, c: Cost) -> f64 {
+    let (ctas, mb) = (t.div_ceil(tl.bm) * rows.div_ceil(tl.bn), (rows * k) as f64 / 1e6);
+    let waves = ctas.div_ceil(crate::dense_fp4::sm_count()) as f64 * (c.k * k as f64 + c.fixed);
+    let reads = (ctas * (tl.bm + tl.bn) * k) as f64 / 1e6 / c.bw;
+    waves.max(reads) + LAUNCHES + UNPACK * mb + SPILL * (mb - SLICE_MB).max(0.0)
+}
+
+/// The tile for `t` rows and a slice of `rows` weight rows.
+pub fn tile(t: usize, rows: usize, k: usize) -> Tiles {
+    let us = |x: &(Tiles, Cost)| slice_us(t, rows, k, x.0, x.1);
+    TILES.iter().min_by(|a, b| us(a).total_cmp(&us(b))).unwrap().0
+}
+
+/// How to multiply `t` rows by an `n x k` matrix: weight rows per slice (the last may be shorter), at most `stage` bytes, and the
+/// tile.
+pub fn plan(t: usize, n: usize, k: usize, stage: usize) -> (usize, Tiles) {
+    let mut best = (f64::MAX, SLICE_ROWS, TILES[0].0);
+    for (tl, c) in TILES {
+        for rows in (SLICE_ROWS..=(stage / k).min(n)).step_by(SLICE_ROWS) {
+            let rest = n % rows;
+            let us = (n / rows) as f64 * slice_us(t, rows, k, tl, c) + if rest > 0 { slice_us(t, rest, k, tl, c) } else { 0.0 };
+            if us < best.0 {
+                best = (us, rows, tl);
+            }
+        }
     }
-    let cost = |x: Tiles, c: f32| (t.div_ceil(x.bm) * (n / x.bn)).div_ceil(crate::dense_fp4::sm_count()) as f32 * c;
-    SMALL.iter().fold((LARGE, cost(LARGE, 1.0)), |b, &(x, c)| if cost(x, c) < b.1 { (x, cost(x, c)) } else { b }).0
+    (best.1, best.2)
 }
 
 /// A quantized input of `cap` rows and `k` columns (see the module docs).
@@ -175,10 +217,10 @@ pub fn gemm(ctx: &ExecutionContext, out: &Tensor<f32>, q: &Codes, w: &Tensor<f8e
     q.check(t)?;
     let n = w.shape()[0] as usize;
     ensure!(w.shape() == [n as i32, q.k as i32] && out.shape() == [q.cap as i32, n as i32], "fp8 gemm: out {:?}, w {:?}, K {}", out.shape(), w.shape(), q.k);
-    ensure!(q.k % BK == 0 && n % tl.bn == 0, "fp8 gemm: {n} x {} in tiles {tl:?}", q.k);
-    let gens = [tl.bm, tl.bn, BK, BK / 32, tl.lat, tl.gm].iter().map(|x| x.to_string()).collect();
+    ensure!(q.k % tl.bk == 0 && n % tl.bn == 0, "fp8 gemm: {n} x {} in tiles {tl:?}", q.k);
+    let gens = [tl.bm, tl.bn, tl.bk, tl.bk / 32, tl.lat, tl.gm].iter().map(|x| x.to_string()).collect();
     unsafe {
-        glm_gemm_fp8(out, &q.codes, &q.gs, w, alpha, (q.k / BK) as i32).generics(gens).grid(((n / tl.bn) as u32, t.div_ceil(tl.bm) as u32, 1)).execute(ctx)
+        glm_gemm_fp8(out, &q.codes, &q.gs, w, alpha, (q.k / tl.bk) as i32).generics(gens).grid(((n / tl.bn) as u32, t.div_ceil(tl.bm) as u32, 1)).execute(ctx)
     }
     .map_err(kerr("glm_gemm_fp8"))?;
     Ok(())

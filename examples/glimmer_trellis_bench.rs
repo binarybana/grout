@@ -442,7 +442,7 @@ fn bench_unpack(stream: &Arc<Stream>, o: &BenchOpts, mbs: &[usize], thens: &[The
                                 Then::Nothing => {}
                                 Then::Gemm(t) => {
                                     let o = view::<f32>(&out, r0 * 4, &[cap, n], &[w.n, 1]);
-                                    fp8::gemm(c, &o, &q, &view(&stage, 0, &[n, w.k], &[w.k, 1]), w.fp8_alpha(), t, fp8::tiles(t, n))?;
+                                    fp8::gemm(c, &o, &q, &view(&stage, 0, &[n, w.k], &[w.k, 1]), w.fp8_alpha(), t, fp8::tile(t, n, w.k))?;
                                 }
                             }
                         }

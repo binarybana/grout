@@ -5,9 +5,11 @@
 //! Every cell runs `--reps` times after one discarded run; the median is printed with the spread. Compare builds or
 //! policies interleaved (ABBA), not by numbers from separate sessions.
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, MlpPrefill, Policy};
+use grout::glimmer::config::{HIDDEN, INTER};
+use grout::glimmer::fp8::{self, SLICE_ROWS, Tiles};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -38,8 +40,29 @@ struct Args {
     /// `3inst` trellis MLP file, instead of the checkpoint's NVFP4 MLPs.
     #[arg(long)]
     trellis_mlp: Option<PathBuf>,
+    /// Plans of the FP8 trellis GEMMs to compare like policies: `GATE_UP:DOWN`, each `auto` or `MB[/BMxBNxBKxLAT]` (most MB per
+    /// slice, tile). L2 keeps unpacked lines for long: compare slice sizes in separate processes.
+    #[arg(long, value_delimiter = ',')]
+    fp8: Vec<String>,
     #[arg(long, default_value_t = 5)]
     reps: usize,
+}
+
+/// `--fp8` for `t` rows.
+fn parse_fp8(s: &str, t: usize) -> Result<[Option<(usize, Tiles)>; 2]> {
+    let one = |s: &str, n: usize, k: usize| -> Result<Option<(usize, Tiles)>> {
+        if s == "auto" {
+            return Ok(None);
+        }
+        let (mb, tl) = s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b)));
+        let rows = ((mb.parse::<f64>()? * 1e6) as usize / k / SLICE_ROWS * SLICE_ROWS).min(n);
+        let Some(tl) = tl else { return Ok(Some((rows, fp8::tile(t, rows, k)))) };
+        let v = tl.split('x').map(|x| Ok(x.parse()?)).collect::<Result<Vec<usize>>>()?;
+        ensure!(v.len() == 4, "--fp8 tile `{tl}`");
+        Ok(Some((rows, Tiles { bm: v[0], bn: v[1], bk: v[2], lat: v[3], gm: 16 })))
+    };
+    let (g, d) = s.split_once(':').context("--fp8: GATE_UP:DOWN")?;
+    Ok([one(g, 2 * INTER, HIDDEN)?, one(d, HIDDEN, INTER)?])
 }
 
 fn ids(n: usize, salt: usize) -> Vec<u32> {
@@ -53,7 +76,7 @@ fn summary(v: &mut [f64]) -> String {
 
 fn main() -> Result<()> {
     let a = Args::parse();
-    let policies: Vec<(String, Policy)> = a
+    let mut policies: Vec<(String, Policy)> = a
         .policy
         .iter()
         .map(|p| {
@@ -65,6 +88,10 @@ fn main() -> Result<()> {
             Ok((p.clone(), pol))
         })
         .collect::<Result<_>>()?;
+    if !a.fp8.is_empty() {
+        let pol = policies[0].1;
+        policies = a.fp8.iter().map(|f| (f.clone(), pol)).collect();
+    }
     let deepest = a.depth.iter().max().copied().unwrap_or(0);
     let longest = a.prompt.iter().max().copied().unwrap_or(0).max(a.n + 1);
     // The arena has the W4A4 buffers if any policy needs them.
@@ -84,11 +111,16 @@ fn main() -> Result<()> {
         let snap = e.kv().snapshot(e.stream(), grout::glimmer::kv::Place::Device, grout::glimmer::kv::Scope::Local)?;
         for &p in &a.prompt {
             let mut t = vec![Vec::new(); policies.len()];
+            // Synchronized stages (GROUT_GLIMMER_PROFILE=1), ms.
+            let mut stages = vec![std::collections::BTreeMap::<&str, (Vec<f64>, usize)>::new(); policies.len()];
             for rep in 0..=a.reps {
                 for j in 0..policies.len() {
                     // A B | B A order.
                     let i = if rep % 2 == 0 { j } else { policies.len() - 1 - j };
                     e.policy = policies[i].1;
+                    if !a.fp8.is_empty() {
+                        e.fp8_plan = parse_fp8(&a.fp8[i], p)?;
+                    }
                     let s = e.stream().clone();
                     e.kv_mut().restore(&s, &snap)?;
                     e.take_profile();
@@ -97,19 +129,28 @@ fn main() -> Result<()> {
                     e.prefill(&x)?;
                     e.logits((p - 1) % e.chunk(), 1)?;
                     let prof = e.take_profile();
-                    if rep == a.reps && !prof.is_empty() {
-                        // Synchronized stages (GROUT_GLIMMER_PROFILE=1): shares, not throughput.
-                        let total: f64 = prof.iter().map(|x| x.1).sum();
-                        let line: Vec<String> = prof.iter().map(|(k, s, n)| format!("{k} {:.1} ms {:.1}% ({n})", s * 1e3, 100.0 * s / total)).collect();
-                        println!("  stages pp{p} {}: {}", policies[i].0, line.join(", "));
+                    if rep > 0 {
+                        for (k, s, n) in prof {
+                            let x = stages[i].entry(k).or_insert((Vec::new(), n));
+                            x.0.push(s * 1e3);
+                        }
                     }
                     if rep > 0 {
                         t[i].push(p as f64 / t0.elapsed().as_secs_f64());
                     }
                 }
             }
+            for (st, (name, _)) in stages.iter_mut().zip(&policies) {
+                let mut v: Vec<(&str, f64, usize)> = st.iter_mut().map(|(k, (v, n))| { v.sort_by(f64::total_cmp); (*k, v[v.len() / 2], *n) }).collect();
+                v.sort_by(|a, b| b.1.total_cmp(&a.1));
+                if !v.is_empty() {
+                    let total: f64 = v.iter().map(|x| x.1).sum();
+                    let line: Vec<String> = v.iter().map(|(k, s, n)| format!("{k} {s:.1} ms {:.1}% ({n})", 100.0 * s / total)).collect();
+                    println!("  stages pp{p} {name}: {}", line.join(", "));
+                }
+            }
             for (i, (name, _)) in policies.iter().enumerate() {
-                println!("pp{p:<6} depth {d:<7} {name:<10} {}", summary(&mut t[i]));
+                println!("pp{p:<6} depth {d:<7} {name:<34} {}", summary(&mut t[i]));
             }
         }
         for &m in &a.blocks {

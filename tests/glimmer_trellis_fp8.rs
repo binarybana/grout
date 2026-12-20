@@ -7,7 +7,7 @@ use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
 use cutile::cuda_core::{Context, Stream, f8e4m3fn};
 use cutile::tensor::{Tensor, ToHostVec};
-use grout::glimmer::fp8::{self, Codes, LARGE, SMALL};
+use grout::glimmer::fp8::{self, Codes, SLICE_ROWS, TILES, Tiles};
 use grout::glimmer::trellis::{BLOCK_LEN, CodebookKind, PackedTrellisWeight, STEPS, TrellisSpec, build_codebook};
 use grout::glimmer::weights;
 use grout::nemotron_decision::dequant::{e4m3_to_f32, f32_to_e4m3};
@@ -187,7 +187,7 @@ fn quantizer_and_gemm_match_host() -> Result<()> {
             }
         }
         let mut first: Option<Vec<f32>> = None;
-        for tl in SMALL.iter().map(|x| x.0).chain([LARGE]) {
+        for (tl, _) in TILES {
             let od = up(&s, vec![0f32; cap * n])?;
             fp8::gemm(&ctx, &view(&od, &[cap, n]), &q, &wv, alpha, t, tl)?;
             let got = down(&s, &od)?[..t * n].to_vec();
@@ -211,6 +211,77 @@ fn quantizer_and_gemm_match_host() -> Result<()> {
             ensure!(worst < 2e-5);
             first = Some(got);
         }
+    }
+    Ok(())
+}
+
+/// The plan for every block length: whole tiles, inside the staging memory.
+#[test]
+fn plans_are_valid() {
+    let stage = 2 * grout::glimmer::engine::STAGE_ELEMS;
+    for (n, k) in [(39936, 6656), (6656, 19968)] {
+        for t in 1..=8192 {
+            let (rows, tl) = fp8::plan(t, n, k, stage);
+            assert!(rows > 0 && rows % SLICE_ROWS == 0 && rows * k <= stage && n % tl.bn == 0 && SLICE_ROWS % tl.bn == 0, "{t} x {n}: {rows} {tl:?}");
+        }
+    }
+}
+
+/// The tile of every GEMM above 1024 rows before [`fp8::plan`].
+const BEFORE: Tiles = Tiles { bm: 128, bn: 128, bk: 64, lat: 4, gm: 16 };
+
+/// Every cut into slices and every tile give the bits of one slice in [`BEFORE`] tiles, for all formats and on both sides of the
+/// tiles' boundaries in T; none compiles anything after the first launch of its tile.
+#[test]
+fn slices_and_tiles_give_the_same_bits() -> Result<()> {
+    let Some(s) = setup() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let (cap, k, n) = (1152usize, 2560usize, 640usize);
+    let mut g = StdRng::seed_from_u64(11);
+    let x: Vec<f16> = (0..cap * k).map(|i| f16::from_f32(g.gen_range(-1.0f32..1.0).powi(3) * if i % 701 == 0 { 400.0 } else { 1.0 })).collect();
+    let xd = up(&s, x)?;
+    let (cb, gs) = (up(&s, vec![0u8; cap * k])?, up(&s, vec![0f32; cap])?);
+    let q = Codes { codes: view(&cb, &[cap, k]), gs, cap, k };
+    let stage = up(&s, vec![0u8; n * k])?;
+    for (l, r) in [(14, 5), (16, 6), (16, 7)] {
+        let nb = n * k / BLOCK_LEN;
+        let syms: Vec<u8> = (0..nb * STEPS).map(|_| g.gen_range(0..(1u32 << r)) as u8).collect();
+        let init: Vec<i32> = (0..nb).map(|_| g.gen_range(0..(1i32 << (l - r)))).collect();
+        let scales: Vec<f16> = (0..nb).map(|_| f16::from_f32(10f32.powf(g.gen_range(-3.0..0.0)))).collect();
+        let w = PackedTrellisWeight::from_host_unpacked(&s, n, k, TrellisSpec::new(l, r)?, &syms, &init, &scales)?;
+        let mut jit = None;
+        for t in [17usize, 33, 48, 64, 100, 128, 256, 1100] {
+            fp8::quantize(&ctx, &q, &view(&xd, &[cap, k]), t)?;
+            let run = |step: usize, tl: fp8::Tiles| -> Result<Vec<f32>> {
+                let od = up(&s, vec![f32::NAN; cap * n])?;
+                for r0 in (0..n).step_by(step) {
+                    let m = step.min(n - r0);
+                    let st = view::<_, f8e4m3fn>(&stage, &[m, k]);
+                    let p = od.device_pointer().cu_deviceptr() + 4 * r0 as u64;
+                    let o: Tensor<f32> = unsafe { Tensor::borrow_raw_parts(p, od.context().clone(), vec![cap as i32, m as i32], vec![n as i32, 1]) };
+                    unsafe { w.dequant_rows_fp8(&ctx, stage.device_pointer().cu_deviceptr(), r0, m)? };
+                    fp8::gemm(&ctx, &o, &q, &st, w.fp8_alpha(), t, tl)?;
+                }
+                Ok(down(&s, &od)?[..t * n].to_vec())
+            };
+            let want = run(n, BEFORE)?;
+            ensure!(want.iter().all(|v| v.is_finite()) && want.iter().any(|&v| v != 0.0));
+            if jit.is_none() {
+                for (tl, _) in TILES {
+                    run(n, tl)?;
+                }
+                jit = Some(cutile::tile_kernel::jit_compile_count());
+            }
+            for (tl, _) in TILES {
+                for step in [n, 384, 128] {
+                    let got = run(step, tl)?;
+                    let bad = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                    ensure!(bad == 0, "L{l} R{r} {t} rows, slices of {step}, {tl:?}: {bad} of {} values differ", want.len());
+                }
+            }
+        }
+        ensure!(jit == Some(cutile::tile_kernel::jit_compile_count()), "a slice or a row count compiled a kernel");
+        println!("L{l} R{r}: equal");
     }
     Ok(())
 }
