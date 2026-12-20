@@ -1,17 +1,19 @@
 //! Correctness verification + RTX 5090 speed benchmark for parameterized
 //! packed `3inst` trellis MMA GEMV (`R ∈ {5, 6, 7}`) vs NVFP4 (`4.5 bpw`).
 
-use std::sync::Arc;
+use std::io::BufRead;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use cutile::core::f16;
 use cutile::cuda_async::device_operation::{DeviceOp, ExecutionContext};
-use cutile::cuda_core::{CudaContext, Stream, f4e2m1fnx2, f8e4m3fn};
+use cutile::cuda_core::{CudaContext, Stream};
 use cutile::prelude::{Reshape, ToHostVec};
 use cutile::tensor::Tensor;
+use grout::cuda_graph_cond::PlainGraph;
 use grout::glimmer::config::{HIDDEN, INTER};
-use grout::glimmer::simt_gemv::{self, Out, W4};
+use grout::glimmer::simt_gemv::{self, Kind, Out};
 use grout::glimmer::trellis::{
     BLOCK_LEN, CodebookKind, PackedTrellisWeight, STEPS, TrellisSpec, TrellisWeight, build_codebook,
 };
@@ -57,9 +59,9 @@ fn verify_one(stream: &Arc<Stream>, l: usize, r: usize, k: usize) -> Result<()> 
         .map_err(|e| anyhow!("{e:?}"))?;
 
     let ctx = ExecutionContext::new(stream.clone());
-    // The packed dequantization against the unpacked one, bit for bit, also from a row offset.
+    // The packed dequantization against the unpacked one, bit for bit, also from row offsets, one of them inside a tile.
     let tw = TrellisWeight::from_host(stream, m, k, spec, syms.clone(), init_states.clone(), scales.clone())?;
-    for (r0, rows) in [(0, m), (m / 4, m / 2)] {
+    for (r0, rows) in [(0, m), (m / 4, m / 2), (3, 13)] {
         let bits = |packed: bool| -> Result<Vec<u16>> {
             let t: Tensor<f16> = cutile::api::zeros(&[rows * (k / BLOCK_LEN), BLOCK_LEN]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
             if packed {
@@ -136,103 +138,277 @@ fn verify_one(stream: &Arc<Stream>, l: usize, r: usize, k: usize) -> Result<()> 
     Ok(())
 }
 
-fn time_us(stream: &Arc<Stream>, iters: usize, mut f: impl FnMut() -> Result<()>) -> Result<f64> {
-    for _ in 0..10 {
-        f()?;
-    }
-    stream.synchronize().map_err(|e| anyhow!("{e:?}"))?;
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        f()?;
-    }
-    stream.synchronize().map_err(|e| anyhow!("{e:?}"))?;
-    Ok(t0.elapsed().as_secs_f64() * 1e6 / iters as f64)
+/// SM clock (MHz) and board power (W), sampled by a background `nvidia-smi`.
+struct Sampler {
+    child: std::process::Child,
+    samples: Arc<Mutex<Vec<(Instant, f64, f64)>>>,
 }
 
-fn bench_shape(stream: &Arc<Stream>, label: &str, m: usize, k: usize, swiglu: bool) -> Result<()> {
-    let ctx = ExecutionContext::new(stream.clone());
-    let max_nr = 16usize;
-    let x_dev: Tensor<f16> = cutile::api::zeros(&[max_nr, k]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
-    let out_f32: Tensor<f32> = cutile::api::zeros(&[max_nr, m]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
-    let out_f16: Tensor<f16> = cutile::api::zeros(&[max_nr, m / 2]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
-
-    // NVFP4 baseline tensors
-    let w4_codes: Tensor<f4e2m1fnx2> = cutile::api::zeros(&[m, k / 2]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
-    let w4_scales: Tensor<f8e4m3fn> = cutile::api::zeros(&[m, k / 16]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
-    let w4 = W4 { codes: &w4_codes, scales: &w4_scales, g2: 1.0 };
-    let nvfp4_bytes = m * (k / 2 + k / 16);
-
-    // Packed trellis tensors for R = 7, 6, 5 (zero-filled is fine for memory/compute timing)
-    let specs = [(16usize, 7usize), (12, 6), (16, 6), (14, 5)];
-    let mut tweights = Vec::new();
-    for &(l, r) in &specs {
-        let spec = TrellisSpec::new(l, r)?;
-        let ww = grout::glimmer::trellis::packed_words_per_block(spec)?;
-        let nb = m * (k / BLOCK_LEN);
-        let data: Tensor<u32> = cutile::api::zeros(&[nb * ww + 1]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
-        tweights.push(PackedTrellisWeight { n: m, k, spec, w_words: ww, data: Arc::new(data) });
+impl Sampler {
+    fn start() -> Result<Self> {
+        let mut child = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=clocks.sm,power.draw.instant", "--format=csv,noheader,nounits", "-lms", "20"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .context("nvidia-smi")?;
+        let out = child.stdout.take().context("nvidia-smi stdout")?;
+        let samples: Arc<Mutex<Vec<_>>> = Default::default();
+        let sink = samples.clone();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let mut f = line.split(',').map(|v| v.trim().parse::<f64>().unwrap_or(f64::NAN));
+                if let (Some(c), Some(p)) = (f.next(), f.next()) {
+                    sink.lock().unwrap().push((Instant::now(), c, p));
+                }
+            }
+        });
+        Ok(Self { child, samples })
     }
 
-    println!("\n=== {label} [{m} x {k}] ({}) ===", if swiglu { "SwiGlu" } else { "Plain" });
-    println!("{:<22} {:>7} {:>8} {:>9} {:>9} {:>9} {:>9}", "Format", "bpw", "MiB", "nr=1 µs", "nr=4 µs", "nr=8 µs", "nr=16 µs");
-
-    let nrs = [1usize, 4, 8, 16];
-    let iters = 150;
-
-    let mut nv_times = [0.0f64; 4];
-    for (idx, &nr) in nrs.iter().enumerate() {
-        let out = if swiglu { Out::SwiGlu(&out_f16) } else { Out::Plain(&out_f32) };
-        nv_times[idx] = time_us(stream, iters, || simt_gemv::project(&ctx, w4, &x_dev, nr, out, false))?;
+    fn mean(&self, t0: Instant, t1: Instant) -> (f64, f64) {
+        let s = self.samples.lock().unwrap();
+        let hit: Vec<_> = s.iter().rev().take_while(|v| v.0 >= t0).filter(|v| v.0 <= t1).collect();
+        let n = hit.len() as f64;
+        (hit.iter().map(|v| v.1).sum::<f64>() / n, hit.iter().map(|v| v.2).sum::<f64>() / n)
     }
-    println!(
-        "{:<22} {:>7.3} {:>8.1} {:>7.1} ({:>4.0}GB/s) {:>7.1}  {:>7.1}  {:>7.1}",
-        "NVFP4 (W4A16)",
-        4.500,
-        nvfp4_bytes as f64 / (1024.0 * 1024.0),
-        nv_times[0],
-        nvfp4_bytes as f64 / (nv_times[0] * 1e3),
-        nv_times[1],
-        nv_times[2],
-        nv_times[3],
-    );
+}
 
-    for pw in &tweights {
-        let mut ts = [0.0f64; 4];
-        for (idx, &nr) in nrs.iter().enumerate() {
-            let out = if swiglu { Out::SwiGlu(&out_f16) } else { Out::Plain(&out_f32) };
-            ts[idx] = time_us(stream, iters, || pw.project(&ctx, &x_dev, nr, out, false))?;
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct BenchOpts {
+    rounds: usize,
+    /// Launches per timing, at least.
+    iters: usize,
+    /// `L.R` formats to run; empty = all.
+    only: Vec<(usize, usize)>,
+    nrs: Vec<usize>,
+    /// Extra kernels `glm_t3_l{L}_r{R}_<mode>_w{W}_n{N}_b{NB}[_r{RM}]<suffix>@<warps>`, timed next to the engine's choice.
+    extra: Vec<String>,
+    sampler: Option<Sampler>,
+}
+
+fn field(name: &str, tag: char) -> Option<usize> {
+    name.split('_').find_map(|p| p.strip_prefix(tag).and_then(|v| v.parse().ok()))
+}
+
+/// Random weights of one projection in every format. Launch `i` takes copy `i % copies`, over 400 MB in all: the engine
+/// reads each matrix once per step, from DRAM, while the 96 MB L2 would hold most single matrices.
+struct Shape {
+    label: &'static str,
+    m: usize,
+    k: usize,
+    swiglu: bool,
+    nvfp4: Vec<Tensor<u32>>,
+    trellis: Vec<Vec<PackedTrellisWeight>>,
+}
+
+const NV_G2: f32 = 0.005;
+
+impl Shape {
+    fn new(stream: &Arc<Stream>, label: &'static str, m: usize, k: usize, swiglu: bool, o: &BenchOpts) -> Result<Self> {
+        let mut rng = StdRng::seed_from_u64(7);
+        let upload = |host: Vec<u32>| -> Result<Vec<Tensor<u32>>> {
+            let copies = 400_000_000usize.div_ceil(host.len() * 4) + 1;
+            let host = Arc::new(host);
+            (0..copies).map(|_| cutile::api::copy_host_vec_to_device(&host).sync_on(stream).map_err(|e| anyhow!("{e:?}"))).collect()
+        };
+        let nv = m * (k / 2 + k / 16) / 4;
+        let nvfp4 = upload((0..nv).map(|i| if i < m * k / 8 { rng.r#gen() } else { 0x3a3c_3b39 }).collect())?;
+        let mut trellis = Vec::new();
+        for &(l, r) in &[(16usize, 7usize), (12, 6), (16, 6), (14, 5)] {
+            if !o.only.is_empty() && !o.only.contains(&(l, r)) {
+                continue;
+            }
+            let spec = TrellisSpec::new(l, r)?;
+            let w_words = grout::glimmer::trellis::packed_words_per_block(spec)?;
+            let nb = m * (k / BLOCK_LEN);
+            let syms: Vec<u8> = (0..nb * STEPS).map(|_| rng.gen_range(0..(1u8 << r))).collect();
+            let init = vec![1i32; nb];
+            let scales = vec![f16::from_f32(0.02); nb];
+            let host = PackedTrellisWeight::pack_host(m, k, spec, &syms, &init, &scales)?;
+            let set = upload(host)?;
+            trellis.push(set.into_iter().map(|d| PackedTrellisWeight { n: m, k, spec, w_words, data: Arc::new(d) }).collect());
         }
-        let bytes = pw.byte_len();
-        let name = format!("Trellis 3inst L={} R={}", pw.spec.l, pw.spec.r);
+        Ok(Self { label, m, k, swiglu, nvfp4, trellis })
+    }
+
+    fn nvfp4_bytes(&self) -> usize {
+        self.m * (self.k / 2 + self.k / 16)
+    }
+
+    fn run_nvfp4(&self, ctx: &ExecutionContext, i: usize, x: &Tensor<f16>, nr: usize, out: u64) -> Result<()> {
+        let (m, k) = (self.m, self.k);
+        let kind = if self.swiglu { Kind::SwiGlu } else { Kind::Plain };
+        let g = simt_gemv::geometry(kind, k, nr);
+        let w = self.nvfp4[i % self.nvfp4.len()].device_pointer().cu_deviceptr();
+        let (s, x) = (w + (m * k / 2) as u64, x.device_pointer().cu_deviceptr());
+        // SAFETY: the tensors outlive the launches.
+        unsafe { simt_gemv::launch_raw(ctx, &g.name(kind), out, x, w, s, NV_G2, m, k, nr, (0.0, 0.0), g.ctas(m), g.warps, false) }
+    }
+}
+
+/// `(name, weight bytes per launch, rows, graph)`.
+type Case = (String, usize, usize, PlainGraph);
+
+/// Projections per graph.
+const NODES: usize = 24;
+
+/// Times every case once per round, in forward then backward order.
+fn run_cases(stream: &Arc<Stream>, label: &str, per: usize, o: &BenchOpts, cases: &[Case]) -> Result<()> {
+    let reps = o.iters.div_ceil(NODES);
+    let mut res = vec![Vec::new(); cases.len()];
+    for round in 0..o.rounds {
+        for j in 0..cases.len() {
+            let i = if round % 2 == 0 { j } else { cases.len() - 1 - j };
+            let g = &cases[i].3;
+            // SAFETY: every buffer of the graphs is alive.
+            unsafe { g.launch(stream)? };
+            stream.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+            let t0 = Instant::now();
+            for _ in 0..reps {
+                unsafe { g.launch(stream)? };
+            }
+            stream.synchronize().map_err(|e| anyhow!("{e:?}"))?;
+            let t1 = Instant::now();
+            let (mhz, w) = o.sampler.as_ref().map_or((f64::NAN, f64::NAN), |s| s.mean(t0, t1));
+            res[i].push(((t1 - t0).as_secs_f64() * 1e6 / (reps * NODES / per) as f64, mhz, w));
+        }
+    }
+    println!("\n=== {label} === us per launch: median [min..max] of {} rounds, GB/s of the median, SM clock range, mean power", o.rounds);
+    for (c, r) in cases.iter().zip(&res) {
+        let sorted = |f: fn(&(f64, f64, f64)) -> f64| {
+            let mut v: Vec<f64> = r.iter().map(f).filter(|v| v.is_finite()).collect();
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let (t, f, p) = (sorted(|v| v.0), sorted(|v| v.1), sorted(|v| v.2));
         println!(
-            "{:<22} {:>7.3} {:>8.1} {:>7.1} ({:>4.0}GB/s, {:+.1}%) {:>7.1}  {:>7.1}  {:>7.1}",
-            name,
-            pw.effective_bpw(),
-            bytes as f64 / (1024.0 * 1024.0),
-            ts[0],
-            bytes as f64 / (ts[0] * 1e3),
-            (nv_times[0] / ts[0] - 1.0) * 100.0,
-            ts[1],
-            ts[2],
-            ts[3],
+            "{label} nr={:<2} {:<34} {:7.1} [{:6.1}..{:6.1}] {:5.0} GB/s {:5.0}-{:4.0} MHz {:4.0} W",
+            c.2, c.0, t[t.len() / 2], t[0], t[t.len() - 1], c.1 as f64 / (t[t.len() / 2] * 1e3),
+            f.first().unwrap_or(&f64::NAN), f.last().unwrap_or(&f64::NAN), p.iter().sum::<f64>() / p.len() as f64,
         );
     }
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let ctx = CudaContext::new(0).context("CudaContext::new(0)")?;
-    let stream = ctx.default_stream();
+/// Each projection alone, then the engine's alternation of gate|up and down, in CUDA graphs as in the engine.
+fn bench(stream: &Arc<Stream>, o: &BenchOpts) -> Result<()> {
+    let e = |e| anyhow!("{e:?}");
+    let shapes = [
+        Shape::new(stream, "gate_up", 2 * INTER, HIDDEN, true, o)?,
+        Shape::new(stream, "down", HIDDEN, INTER, false, o)?,
+    ];
+    let mut rng = StdRng::seed_from_u64(8);
+    let mut act = |k: usize| -> Result<Tensor<f16>> {
+        let x: Vec<f16> = (0..16 * k).map(|_| f16::from_f32(rng.gen_range(-1.0f32..1.0))).collect();
+        let t = cutile::api::copy_host_vec_to_device(&Arc::new(x)).sync_on(stream).map_err(e)?;
+        t.reshape(&[16, k]).map_err(|e| anyhow!("{e:?}"))
+    };
+    let (xh, xi) = (act(HIDDEN)?, act(INTER)?);
+    let out16: Tensor<f16> = cutile::api::zeros(&[16, INTER]).sync_on(stream).map_err(e)?;
+    let out32: Tensor<f32> = cutile::api::zeros(&[16, HIDDEN]).sync_on(stream).map_err(e)?;
+    let (p16, p32) = (out16.device_pointer().cu_deviceptr(), out32.device_pointer().cu_deviceptr());
 
-    println!("=== Verifying packed 3inst oxide-kernels MMA GEMV (Plain + SwiGlu) ===");
-    for &(l, r) in &[(14, 5), (12, 6), (16, 6), (16, 7)] {
-        // K = 512, gate|up's, and down's: the last has kernels of its own.
-        for k in [512, HIDDEN, INTER] {
-            verify_one(&stream, l, r, k)?;
+    for sh in &shapes {
+        let (x, outp) = if sh.swiglu { (&xh, p16) } else { (&xi, p32) };
+        let out = if sh.swiglu { Out::SwiGlu(&out16) } else { Out::Plain(&out32) };
+        let mut cases: Vec<Case> = Vec::new();
+        for &nr in &o.nrs {
+            let g = PlainGraph::capture(stream, |c| (0..NODES).try_for_each(|i| sh.run_nvfp4(c, i, x, nr, outp)))?;
+            cases.push(("NVFP4".into(), sh.nvfp4_bytes(), nr, g));
+            for set in &sh.trellis {
+                let pw = &set[0];
+                pw.preload(sh.swiglu)?;
+                let g = PlainGraph::capture(stream, |c| (0..NODES).try_for_each(|i| set[i % set.len()].project(c, x, nr, out, false)))?;
+                cases.push((format!("L={} R={}", pw.spec.l, pw.spec.r), pw.byte_len(), nr, g));
+                for ex in &o.extra {
+                    let (name, warps) = ex.split_once('@').context("extra kernel without @warps")?;
+                    let warps: usize = warps.parse()?;
+                    let Some(rest) = name.strip_prefix(&format!("glm_t3_l{}_r{}_", pw.spec.l, pw.spec.r)) else { continue };
+                    let (w, nt, rm) = (field(rest, 'w').context("w")?, field(rest, 'n').context("n")?, field(rest, 'r').unwrap_or(1));
+                    if rest.starts_with("swiglu") != sh.swiglu || nr > nt * 8 || (nr <= 8 && nt == 2) {
+                        continue;
+                    }
+                    let ctas = sh.m.div_ceil(16 * rm * warps / w);
+                    simt_gemv::function(name)?;
+                    let g = PlainGraph::capture(stream, |c| {
+                        (0..NODES).try_for_each(|i| unsafe {
+                            let w = set[i % set.len()].data.device_pointer().cu_deviceptr();
+                            simt_gemv::launch_trellis_raw(c, name, outp, x.device_pointer().cu_deviceptr(), w, sh.m, sh.k, nr, ctas, warps, false)
+                        })
+                    })?;
+                    cases.push((format!("  {rest}@{warps}"), pw.byte_len(), nr, g));
+                }
+            }
         }
+        run_cases(stream, sh.label, 1, o, &cases)?;
     }
 
-    bench_shape(&stream, "mlp.gate_up", 2 * INTER, HIDDEN, true)?;
-    bench_shape(&stream, "mlp.down", HIDDEN, INTER, false)?;
+    let mut cases: Vec<Case> = Vec::new();
+    let [gu, dn] = &shapes;
+    for &nr in &o.nrs {
+        let g = PlainGraph::capture(stream, |c| {
+            (0..NODES / 2).try_for_each(|i| {
+                gu.run_nvfp4(c, i, &xh, nr, p16)?;
+                dn.run_nvfp4(c, i, &out16, nr, p32)
+            })
+        })?;
+        cases.push(("NVFP4".into(), gu.nvfp4_bytes() + dn.nvfp4_bytes(), nr, g));
+        for (a, b) in gu.trellis.iter().zip(&dn.trellis) {
+            let g = PlainGraph::capture(stream, |c| {
+                (0..NODES / 2).try_for_each(|i| {
+                    a[i % a.len()].project(c, &xh, nr, Out::SwiGlu(&out16), false)?;
+                    b[i % b.len()].project(c, &out16, nr, Out::Plain(&out32), false)
+                })
+            })?;
+            cases.push((format!("L={} R={}", a[0].spec.l, a[0].spec.r), a[0].byte_len() + b[0].byte_len(), nr, g));
+        }
+    }
+    run_cases(stream, "mlp", 2, o, &cases)
+}
+
+/// `[--no-verify] [--no-bench] [--rounds N] [--iters N] [--only L.R,..] [--nr 1,16] [--extra kernel@warps,..]`
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let val = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).map(String::as_str);
+    let list = |f: &str| val(f).unwrap_or("").split(',').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let mut o = BenchOpts {
+        rounds: val("--rounds").map_or(Ok(6), str::parse)?,
+        iters: val("--iters").map_or(Ok(1000), str::parse)?,
+        only: Vec::new(),
+        nrs: list("--nr").iter().map(|s| s.parse()).collect::<Result<_, _>>()?,
+        extra: list("--extra"),
+        sampler: None,
+    };
+    for s in list("--only") {
+        let (l, r) = s.split_once('.').context("--only L.R")?;
+        o.only.push((l.parse()?, r.parse()?));
+    }
+    if o.nrs.is_empty() {
+        o.nrs = vec![1, 4, 8, 16];
+    }
+    let ctx = CudaContext::new(0).context("CudaContext::new(0)")?;
+    // Not the default stream: it cannot be captured.
+    let stream = ctx.new_stream().map_err(|e| anyhow!("{e:?}"))?;
+
+    if !flag("--no-verify") {
+        println!("=== Verifying packed 3inst oxide-kernels MMA GEMV (Plain + SwiGlu) ===");
+        for &(l, r) in &[(14, 5), (12, 6), (16, 6), (16, 7)] {
+            // K = 512, gate|up's, and down's: the last has kernels of its own.
+            for k in [512, HIDDEN, INTER] {
+                verify_one(&stream, l, r, k)?;
+            }
+        }
+    }
+    if !flag("--no-bench") {
+        o.sampler = Sampler::start().inspect_err(|e| eprintln!("no clock log: {e:#}")).ok();
+        bench(&stream, &o)?;
+    }
     Ok(())
 }

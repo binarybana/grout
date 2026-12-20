@@ -106,19 +106,56 @@ Per-set breakdown (`KL mean` / `top-1 miss` / `ΔNLL vs BF16`):
 
 ## 5. Parameterized `oxide-kernels` Register-Level `3inst` MMA GEMV (`R ∈ {5, 6, 7}`)
 
-Implemented `trellis_body<MODE, W, NTI, NB, RM, L, RBITS, W_WORDS>` in `oxide-kernels/src/glimmer.rs` (exposed via `PackedTrellisWeight::project` in `src/glimmer/trellis.rs`, benchmarked & verified in `examples/glimmer_trellis_bench.rs`).
+Implemented `trellis_body<MODE, W, NTI, NB, RM, L, RBITS>` in `oxide-kernels/src/glimmer.rs` (exposed via `PackedTrellisWeight::project` in `src/glimmer/trellis.rs`, benchmarked & verified in `examples/glimmer_trellis_bench.rs`).
 
-### Packed bit-stream layout (zero separate scale tensor)
-Each 128-weight block (`64` steps) packs `syms[63..0]` + `init_state` into `W_WORDS` `u32`s with the `f16` block scale riding in the unused top 16 bits of `word[W_WORDS - 1]`:
-- `L=14, R=5`: `329` bits + `16`b scale → **`11` `u32`s (`44 B / 128 w = 2.750 bpw`)**
-- `L=12, R=6`: `390` bits + `16`b scale → **`13` `u32`s (`52 B / 128 w = 3.250 bpw`)**
-- `L=16, R=7`: `457` bits + `16`b scale → **`15` `u32`s (`60 B / 128 w = 3.750 bpw`)**
+### Packed layout (no separate scale tensor)
+A block of 128 weights (64 steps) is `syms[63..0]`, the initial state and the f16 scale: 44 / 52 / 60 B for `R` = 5 / 6 / 7, i.e. 2.750 /
+3.250 / 3.750 bpw (`pack_block_3inst`). Since 2026-12-19 the blocks of 8 rows are stored together as one tile of `64 R + 32` bytes, whole
+32-byte sectors, at the same bpw (`pack_tile`). MMA lane `l = 4 row + t` finds its 64 + 32 + 16 bits at its own index, so a lane needs one
+8-byte load, one 4-byte load (`R` >= 6) and one 2-byte load (`R` odd), and the last sector holds each row's initial state and scale.
+Tiles are ordered `[n / 8, k / 128]`. The `GRTREL01` file is unchanged.
 
-### Key kernel optimizations (RTX 5090, `sm_120`)
-1. **Zero-`I2F` `3inst` decode:** `0x6400_6400 | b` (`f16(1024 + s0, 1024 + s1)`) → `sub.rn.f16x2(..., 0x641E_641E)` → `mul.rn.f16x2(..., sf2)` (`1 / sqrt(85)` applied once in the f32 epilogue). Direct `mma.sync.m16n8k16` pairing with **zero `x_pairs` permutation**.
-2. **Reversed lane mapping + 3-shuffle exchange:** each lane `t ∈ 0..3` loads its own contiguous `3` or `4` `u32`s, needs only 2–3 `shfl.sync.idx.b32` from `t - 1` (plus 1 for `sf2` from `t = 3`), and uses `shf.r.wrap.b32` to extract every `L`-bit edge.
-3. **L1-cached `ld.global.nc.u32` + `W=8` on `mlp.down`:** dropping `L1::no_allocate` eliminated 4× L2 sector amplification on 32-bit loads (`887 → 1420 GB/s` on `gate_up`), and `W=8` on `mlp.down` doubled CTAs (`208 → 416` across 170 SMs) + aligned 8 consecutive blocks to exact 32-byte L2 sectors.
-4. **Register usage (`ptxas -v -arch=sm_120`):** `63–67` regs, **0 spills** (matching NVFP4's `66–72` regs).
+### Kernel (RTX 5090, `sm_120`)
+1. **Integer decode:** the four nibble sums of one edge give two exact f16 integers in 9 instructions per pair (before: about 12-14).
+2. **Scale after the MMA:** each block accumulates from zero, then `acc = fma(block, scale, acc)` in f32. No f16 rounding of scaled weights.
+3. **One shuffle** per row block, for the bits that cross into the next lane.
+4. **`RM` m-tiles per warp:** a warp decodes the `RM` tiles of one k, then moves to the next k, so they share activations through L1.
+5. **Uniform loop:** every warp runs the same trip count; blocks past the end load nothing and have scale 0.
+6. Row bits depend only on `W` (4 for `gate_up`, 8 for `down`), which is the same for every `nr`. Geometries: `PackedTrellisWeight::kernel`.
+
+### Kernel speed, 2026-12-19 (supersedes the table in the next section)
+The table in the next section used one zero-filled matrix per case, small enough (`down`, and `R=5` `gate_up`) to be served from the 96 MB L2. The
+bench now rotates random matrices (over 400 MB per case), launches from a CUDA graph and logs clock and power. Microseconds, old kernels ->
+new kernels, median of 4 processes each in ABBA order (4 rounds per process); the process medians of one build spread by up to 12%:
+
+| | NVFP4 | L16 R7 | L16 R6 | L12 R6 | L14 R5 |
+|---|---:|---:|---:|---:|---:|
+| `gate_up` nr=1 | 91.5 | 98.7 -> 85.5 | 94.4 -> 74.3 | 92.8 -> 74.6 | 87.5 -> 65.8 |
+| `gate_up` nr=8 | 93.2 | 118.9 -> 86.9 | 112.0 -> 75.9 | 111.5 -> 76.3 | 110.6 -> 68.3 |
+| `gate_up` nr=16 | 116.9 | 132.2 -> 97.5 | 128.1 -> 92.8 | 127.4 -> 93.1 | 124.3 -> 87.5 |
+| `down` nr=1 | 47.9 | 53.5 -> 43.4 | 50.0 -> 38.7 | 50.5 -> 38.4 | 49.4 -> 34.3 |
+| `down` nr=8 | 49.5 | 61.9 -> 45.0 | 56.8 -> 40.1 | 57.0 -> 40.5 | 55.0 -> 37.7 |
+| `down` nr=16 | 58.1 | 77.6 -> 53.9 | 75.9 -> 53.0 | 75.6 -> 52.5 | 73.7 -> 51.0 |
+
+Full engine (`glimmer_bench -p 512 -n 128 --depth 0 --blocks 1,4,8,16`), old -> new, median of the process medians (NVFP4 4 runs, R7 6 + 6, R5 4 + 4,
+R6 2 + 2, interleaved; the new kernels' ranges overlap neither the old ones' nor NVFP4's at any block size):
+
+| | NVFP4 | L16 R7 | L16 R6 | L12 R6 | L14 R5 |
+|---|---:|---:|---:|---:|---:|
+| Block of 1 row, ms | 11.54 | 11.95 -> 10.32 | 11.38 -> 9.57 | 11.42 -> 9.15 | 10.62 -> 9.04 |
+| Block of 4 rows, ms | 11.74 | 12.79 -> 10.67 | 12.23 -> 9.49 | 12.25 -> 9.46 | 11.84 -> 9.45 |
+| Block of 8 rows, ms | 11.08 | 12.97 -> 10.79 | 12.23 -> 9.69 | 12.26 -> 9.68 | 12.65 -> 9.69 |
+| Block of 16 rows, ms | 13.93 | 15.35 -> 12.71 | 15.03 -> 12.25 | 15.22 -> 12.25 | 14.37 -> 11.90 |
+| Plain decode, tok/s | 88.9 | 84.1 -> 96.0 | 88.7 -> 103.9 | 88.4 -> 106.7 | 89.8 -> 110.5 |
+
+Prefill is unchanged within noise. DFlash has not been timed with these kernels.
+
+**What limits the kernels.** GEMVs back to back draw 550-590 W against the 575 W limit and the SM clock moves between 2.2 and 2.8 GHz; during
+engine runs the driver reported software power capping. That fits the two speeds seen 8-10% apart. With the decode removed, the new kernels
+gain only about 10%. At 9-16 rows the activations do not fit L1; `RM` = 3-4 is what made the difference there, and more is slower again.
+
+**Dequantization (prefill).** One warp per tile, with the GEMV's lane mapping. Decoding one row per warp from the tiled layout cost 3.5% of
+pp512 at R = 7; other row orders, loads issued early and L1 caching did not recover it.
 
 ### Verification & RTX 5090 Speed Benchmark (`glimmer_trellis_bench`)
 All 3 configs verified (`rel_l2 < 1e-3`) in both `Plain` and `SwiGlu` modes across `nr = 1, 4, 8, 16`.

@@ -544,18 +544,22 @@ pub unsafe fn glm_glue_k(
     }
 }
 
-// ---- Packed 3inst trellis MMA GEMV (parameterized over L, R, W_WORDS) -----
+// ---- Packed 3inst trellis MMA GEMV -----------------------------------------
+//
+// Weights: tiles of 8 rows x 128 columns, `64 R + 32` bytes each, `[m / 8, k / 128]` (`pack_tile` in
+// `src/glimmer/trellis.rs`). An element is `(v - 30) / sqrt(85) * scale`, with `v` a nibble sum of a hash of the
+// `L`-bit window of the symbol stream that ends at its step.
+//
+// Arithmetic, per output row and activation row:
+// 1. for each 128-value span `acc = sum (v - 30) x` by `mma.sync.m16n8k16`: exact f16 integers, f32 accumulate from 0;
+// 2. the spans `i, i + W, ...` of warp `i`: `sum = fma(acc, scale, sum)` in f32;
+// 3. the `W` partial sums added in warp order, then `y = sum * f32(1 / sqrt(85))`.
+// As for `glm_w4_*`, only `W` can change a row's bits.
+//
+// The decode is most of the instructions at `nr <= 8`, hence integers without the scale (no f16 multiply per pair) and 9
+// instructions per pair.
 
 const INV_SQRT_85: f32 = 0.108_465_23;
-
-#[inline(always)]
-unsafe fn ldg_nc_u32(p: *const u32) -> u32 {
-    let r: u32;
-    unsafe {
-        cuda_device::ptx_asm!("ld.global.nc.u32 %0, [%1];", out("=r") r, in("l") p as u64);
-    }
-    r
-}
 
 #[inline(always)]
 fn shf_r_wrap(lo: u32, hi: u32, shift: u32) -> u32 {
@@ -576,102 +580,12 @@ fn shfl_idx_u32(v: u32, src: u32) -> u32 {
 }
 
 #[inline(always)]
-fn hmul2_t3(a: u32, b: u32) -> u32 {
-    let r: u32;
-    unsafe {
-        cuda_device::ptx_asm!("mul.rn.f16x2 %0, %1, %2;", out("=r") r, in("r") a, in("r") b);
-    }
-    r
-}
-
-#[inline(always)]
 fn hsub2_t3(a: u32, b: u32) -> u32 {
     let r: u32;
     unsafe {
         cuda_device::ptx_asm!("sub.rn.f16x2 %0, %1, %2;", out("=r") r, in("r") a, in("r") b);
     }
     r
-}
-
-/// LUT-free `3inst` codebook decode for one `L`-bit edge -> `f16x2` `(w0, w1)` scaled by `sf2`.
-/// Uses IEEE-754 f16 magic bias (`0x6400 = 1024.0`, `0x641E = 1054.0`): zero I2F/F2H!
-#[inline(always)]
-fn decode_3inst_pair(edge: u32, sf2: u32) -> u32 {
-    let h = edge.wrapping_mul(0x27D4_EB2D).wrapping_add(0x1656_67B1);
-    let a = (h & 0x0F0F_0F0F).wrapping_add((h >> 4) & 0x0F0F_0F0F);
-    let b = (a & 0x00FF_00FF).wrapping_add((a >> 8) & 0x00FF_00FF);
-    hmul2_t3(hsub2_t3(b | 0x6400_6400, 0x641E_641E), sf2)
-}
-
-/// Coalesced, zero-overlap per-lane contiguous load of `W_WORDS` `u32`s across `t = 0..3`.
-/// For `W_WORDS = 11` (`R=5`): stride 3 (`t=0..2` load 3 words, `t=3` loads 2 words).
-/// For `W_WORDS = 13, 15` (`R=6,7`): stride 4 (`t=0..2` load 4 words, `t=3` loads 1 or 3 words).
-#[inline(always)]
-unsafe fn prefetch_t3_quad<const W_WORDS: usize>(p_lane: *const u32, base_idx: usize) -> [u32; 4] {
-    let w0 = if base_idx < W_WORDS { unsafe { ldg_nc_u32(p_lane) } } else { 0 };
-    let w1 = if base_idx + 1 < W_WORDS { unsafe { ldg_nc_u32(p_lane.add(1)) } } else { 0 };
-    let w2 = if base_idx + 2 < W_WORDS { unsafe { ldg_nc_u32(p_lane.add(2)) } } else { 0 };
-    let w3 = if W_WORDS > 12 && base_idx + 3 < W_WORDS { unsafe { ldg_nc_u32(p_lane.add(3)) } } else { 0 };
-    [w0, w1, w2, w3]
-}
-
-/// Reassemble lane `t`'s bit-normalized `[u32; 4]` window using ONLY 2–3 `shfl_idx` from `t - 1`
-/// (plus 1 `shfl_idx` from `t = 3` for the `f16` block scale).
-/// Lane `t` decodes global steps `16*(3 - t) .. 16*(3 - t) + 16` (`lo_bit = 16 * t * RBITS`).
-#[inline(always)]
-fn unpack_t3_lane<const RBITS: usize, const W_WORDS: usize>(
-    q: [u32; 4],
-    gq: usize,
-    t: usize,
-) -> ([u32; 4], u32) {
-    let base_lane = (gq * 4) as u32;
-    let prev_lane = base_lane + (t.wrapping_sub(1) & 3) as u32;
-    // Scale sits in top 16 bits of word[W_WORDS - 1], which is always owned by t = 3!
-    let sc_reg = match W_WORDS {
-        11 => q[1], // word 10 = 3*3 + 1
-        13 => q[0], // word 12 = 4*3 + 0
-        _ => q[2],  // word 14 = 4*3 + 2
-    };
-    let sc = shfl_idx_u32(sc_reg >> 16, base_lane + 3);
-    let sf2 = sc | (sc << 16);
-
-    let (r0, r1, r2, r3, r4, shift) = if RBITS == 5 {
-        // Stride 3: t=0 has [0,1,2], t=1 has [3,4,5], t=2 has [6,7,8], t=3 has [9,10]
-        let p1 = shfl_idx_u32(q[1], prev_lane);
-        let p2 = shfl_idx_u32(q[2], prev_lane);
-        match t {
-            0 => (q[0], q[1], q[2], 0, 0, 0u32),       // bits 0..89   -> [0,1,2], shift 0
-            1 => (p2, q[0], q[1], q[2], 0, 16u32),     // bits 80..169 -> [2,3,4,5], shift 16
-            2 => (p2, q[0], q[1], 0, 0, 0u32),         // bits 160..249-> [5,6,7], shift 0
-            _ => (p1, p2, q[0], q[1], 0, 16u32),       // bits 240..329-> [7,8,9,10], shift 16
-        }
-    } else if RBITS == 6 {
-        // Stride 4: t=0 has [0..3], t=1 has [4..7], t=2 has [8..11], t=3 has [12]
-        let p1 = shfl_idx_u32(q[1], prev_lane);
-        let p2 = shfl_idx_u32(q[2], prev_lane);
-        let p3 = shfl_idx_u32(q[3], prev_lane);
-        match t {
-            0 => (q[0], q[1], q[2], q[3], 0, 0u32),    // bits 0..102  -> [0,1,2,3], shift 0
-            1 => (p3, q[0], q[1], q[2], 0, 0u32),      // bits 96..198 -> [3,4,5,6], shift 0
-            2 => (p2, p3, q[0], q[1], 0, 0u32),        // bits 192..294-> [6,7,8,9], shift 0
-            _ => (p1, p2, p3, q[0], 0, 0u32),          // bits 288..390-> [9,10,11,12], shift 0
-        }
-    } else {
-        // R = 7, stride 4: t=0 has [0..3], t=1 has [4..7], t=2 has [8..11], t=3 has [12..14]
-        let p2 = shfl_idx_u32(q[2], prev_lane);
-        let p3 = shfl_idx_u32(q[3], prev_lane);
-        match t {
-            0 => (q[0], q[1], q[2], q[3], 0, 0u32),    // bits 0..121  -> [0,1,2,3], shift 0
-            1 => (p3, q[0], q[1], q[2], q[3], 16u32),  // bits 112..233-> [3,4,5,6,7], shift 16
-            2 => (p3, q[0], q[1], q[2], 0, 0u32),      // bits 224..345-> [7,8,9,10], shift 0
-            _ => (p2, p3, q[0], q[1], q[2], 16u32),    // bits 336..457-> [10,11,12,13,14], shift 16
-        }
-    };
-    let n0 = shf_r_wrap(r0, r1, shift);
-    let n1 = shf_r_wrap(r1, r2, shift);
-    let n2 = shf_r_wrap(r2, r3, shift);
-    let n3 = shf_r_wrap(r3, r4, shift);
-    ([n0, n1, n2, n3], sf2)
 }
 
 #[inline(always)]
@@ -684,8 +598,85 @@ fn extract_edge<const L: usize, const RBITS: usize>(n: &[u32; 4], k_in_lane: usi
     shf_r_wrap(lo, hi, bi) & ((1u32 << L) - 1)
 }
 
-/// Parameterized 3inst trellis MMA GEMV (`PLAIN` or `SWIGLU`), matching `w4_body`'s
-/// exact warp/CTA geometry and PDL contract.
+// Predicated weight loads: no branch, so the loop stays convergent. Without `ok` the result is arbitrary, for
+// `ld_z` 0.
+#[inline(always)]
+unsafe fn ld_v2(p: u64, ok: u32) -> [u32; 2] {
+    let (a, b): (u32, u32);
+    unsafe {
+        cuda_device::ptx_asm!("{{ .reg .pred q; setp.ne.b32 q, %3, 0; @q ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2]; }}", out("=r") a, out("=r") b, in("l") p, in("r") ok);
+    }
+    [a, b]
+}
+#[inline(always)]
+unsafe fn ld_u32(p: u64, ok: u32) -> u32 {
+    let a: u32;
+    unsafe {
+        cuda_device::ptx_asm!("{{ .reg .pred q; setp.ne.b32 q, %2, 0; @q ld.global.nc.L1::no_allocate.u32 %0, [%1]; }}", out("=r") a, in("l") p, in("r") ok);
+    }
+    a
+}
+#[inline(always)]
+unsafe fn ld_u16(p: u64, ok: u32) -> u32 {
+    let a: u32;
+    unsafe {
+        cuda_device::ptx_asm!("{{ .reg .pred q; setp.ne.b32 q, %2, 0; @q ld.global.nc.L1::no_allocate.u16 %0, [%1]; }}", out("=r") a, in("l") p, in("r") ok);
+    }
+    a
+}
+#[inline(always)]
+unsafe fn ld_z(p: u64, ok: u32) -> u32 {
+    let a: u32;
+    unsafe {
+        cuda_device::ptx_asm!("{{ .reg .pred q; setp.ne.b32 q, %2, 0; mov.b32 %0, 0; @q ld.global.nc.L1::no_allocate.u32 %0, [%1]; }}", out("=r") a, in("l") p, in("r") ok);
+    }
+    a
+}
+
+/// Lane pointers into one tile row: `[8 l, 4 l, 2 l, 4 gq]` past the starts of the tile's regions.
+#[inline(always)]
+fn t3_ptrs<const RBITS: usize>(tile: u64, lane: u64) -> [u64; 4] {
+    [tile + 8 * lane, tile + 256 + 4 * lane, tile + 128 * (RBITS as u64 / 2) + 2 * lane, tile + 64 * RBITS as u64 + 4 * (lane / 4)]
+}
+
+/// Lane's words `[a, b, e, h, z]` of one block of 8 rows.
+#[inline(always)]
+unsafe fn t3_load<const RBITS: usize>(p: &[u64; 4], off: u64, ok: u32) -> [u32; 5] {
+    unsafe {
+        let [a, b] = ld_v2(p[0] + off, ok);
+        let e = if RBITS >= 6 { ld_u32(p[1] + off, ok) } else { 0 };
+        let h = if RBITS % 2 == 1 { ld_u16(p[2] + off, ok) } else { 0 };
+        let z = ld_z(p[3] + off, ok);
+        [a, b, e, h, z]
+    }
+}
+
+/// The lane's `16 R + L - R` bits, and the block scale. The bits above its own are the next lane's lowest
+/// (`next`: its first word), or for a row's last lane the initial state.
+#[inline(always)]
+fn t3_window<const RBITS: usize>(q: [u32; 5], next: u32, last: bool) -> ([u32; 4], f32) {
+    let [a, b, e, h, z] = q;
+    let up = if last { z } else { next };
+    let w = match RBITS {
+        5 => [a, b, h | up << 16, 0],
+        6 => [a, b, e, up],
+        _ => [a, b, e, h | up << 16],
+    };
+    (w, cuda_device::convert::cvt_f32_f16x2_lo(z >> 16))
+}
+
+/// `3inst` codebook: f16 pair of integers in `-30..=30`, the nibble sums of the hash's halves less 30.
+/// `bytes` is `0x00FF_00FF`.
+#[inline(always)]
+fn decode_3inst_int(edge: u32, bytes: u32) -> u32 {
+    let h = edge.wrapping_mul(0x27D4_EB2D).wrapping_add(0x1656_67B1);
+    // (h & m) + ((h >> 4) & m), then the byte pairs: at most 60, no carries.
+    let a = h.wrapping_sub(((h >> 4) & 0x0F0F_0F0F).wrapping_mul(15));
+    let b = a.wrapping_add(a >> 8) & bytes;
+    hsub2_t3(b | 0x6400_6400, 0x641E_641E)
+}
+
+/// One warp of the kernel: its share of k for `RM` 16-row m-tiles, with `NB` blocks loaded ahead.
 #[device]
 unsafe fn trellis_body<
     const MODE: u32,
@@ -695,12 +686,11 @@ unsafe fn trellis_body<
     const RM: usize,
     const L: usize,
     const RBITS: usize,
-    const W_WORDS: usize,
 >(
     red: *mut f32,
     out: *mut u8,
     x: *const u16,
-    w: *const u32,
+    w: *const u8,
     m: u32,
     k: u32,
     nr: u32,
@@ -714,117 +704,101 @@ unsafe fn trellis_body<
     let groups = (thread::blockDim_x() / 32) as usize / W;
     let mt = (thread::blockIdx_x() as usize * groups + wid / W) * RM;
     let (ku, mu, nru) = (k as usize, m as usize, nr as usize);
-    let n_ds = ku / 128;
-    let row_words = n_ds * W_WORDS;
+    let n_ds = k / 128;
+    // Bytes of one block of 8 rows.
+    let tb = 64 * RBITS as u64 + 32;
+    let row8 = n_ds as u64 * tb;
     let (ra0, rb0, step) =
         if MODE == SWIGLU { (mt * 8 + gq, mu / 2 + mt * 8 + gq, 8) } else { (mt * 16 + gq, mt * 16 + 8 + gq, 16) };
     let limit = if MODE == SWIGLU { mu / 2 } else { mu };
-    if ra0 >= limit {
-        unsafe {
-            pdl_wait();
-            pdl_launch();
-        }
-        return;
-    }
-    let lane_stride = if W_WORDS == 11 { 3 } else { 4 };
-    let base_idx = t * lane_stride;
-
+    let span = W as u64 * tb;
     let mut live = [true; RM];
-    let mut wa = [w; RM];
-    let mut wb = [w; RM];
     #[unroll]
     for r in 0..RM {
         live[r] = ra0 + r * step < limit;
-        let o = if live[r] { r * step } else { 0 };
-        wa[r] = unsafe { w.add((ra0 + o) * row_words + base_idx) };
-        wb[r] = unsafe { w.add((rb0 + o) * row_words + base_idx) };
     }
-
-    let mut qv = [[[[0u32; 4]; 2]; NB]; RM];
+    let mut pa = t3_ptrs::<RBITS>(w as u64 + (ra0 / 8) as u64 * row8 + wi as u64 * tb, lane as u64);
+    let mut pb = t3_ptrs::<RBITS>(w as u64 + (rb0 / 8) as u64 * row8 + wi as u64 * tb, lane as u64);
+    // The order of a warp's blocks: the `RM` tiles of one k, which share its activations through L1, then the next k.
+    let tile = (step / 8) as u64 * row8;
+    let mut qv = [[[0u32; 5]; 2]; NB];
     #[unroll]
-    for r in 0..RM {
-        #[unroll]
-        for i in 0..NB {
-            let ds = wi + W * i;
-            if ds < n_ds {
-                qv[r][i] = [
-                    unsafe { prefetch_t3_quad::<W_WORDS>(wa[r].add(ds * W_WORDS), base_idx) },
-                    unsafe { prefetch_t3_quad::<W_WORDS>(wb[r].add(ds * W_WORDS), base_idx) },
-                ];
-            }
-        }
+    for j in 0..NB {
+        let ok = (wi + W * (j / RM) < n_ds as usize && live[j % RM]) as u32;
+        let off = (j / RM) as u64 * span + (j % RM) as u64 * tile;
+        qv[j] = unsafe { [t3_load::<RBITS>(&pa, off, ok), t3_load::<RBITS>(&pb, off, ok)] };
     }
     unsafe {
         pdl_wait();
         pdl_launch();
     }
-    // Lane `t` handles global steps `16*(3 - t)..16*(3 - t) + 16`, i.e. elements `32*(3 - t)..32*(4 - t)`.
-    let xb = unsafe { (x as *const u8).add(64 * (3 - t)) };
+    // `0x00FF_00FF`, opaque to ptxas: it would otherwise materialize it once per decode.
+    let bytes = 0x00FF_00FF ^ (nr >> 31);
+    // Lane `t` decodes steps `16 (3 - t) ..`, i.e. elements `32 (3 - t) ..`.
+    let mut xb = x as u64 + 64 * (3 - t as u64) + gq as u64 * ku as u64 * 2 + wi as u64 * 256;
+    let xrow8 = ku as u64 * 16;
     let mut acc = [[[0.0f32; 4]; NTI]; RM];
-    let mut base = wi;
-    while base < n_ds {
+    // Values of k per iteration: whole turns of the ring of `NB` blocks in flight.
+    let turns = if RM % NB == 0 { 1 } else if NB % RM == 0 { NB / RM } else { NB };
+    // The same trip count for every warp keeps the loop convergent; blocks past the end have scale 0.
+    let rounds = n_ds.div_ceil((W * turns) as u32);
+    let mut it = 0u32;
+    let mut ds = wi as u32;
+    while it < rounds {
         #[unroll]
-        for i in 0..NB {
-            let ds = base + W * i;
-            if ds < n_ds {
-                let mut na = [[[0u32; 4]; 2]; RM];
-                let mut sf = [[0u32; 2]; RM];
-                #[unroll]
-                for r in 0..RM {
-                    let (a, sa) = unpack_t3_lane::<RBITS, W_WORDS>(qv[r][i][0], gq, t);
-                    let (b, sb) = unpack_t3_lane::<RBITS, W_WORDS>(qv[r][i][1], gq, t);
-                    na[r] = [a, b];
-                    sf[r] = [sa, sb];
-                }
+        for u in 0..turns {
+            let here = ds + (W * u) as u32;
+            #[unroll]
+            for r in 0..RM {
+                let j = u * RM + r;
+                let q = qv[j % NB];
+                let (wa, sa) = t3_window::<RBITS>(q[0], shfl_idx_u32(q[0][0], (lane as u32 + 1) & 31), t == 3);
+                let (wb, sb) = t3_window::<RBITS>(q[1], shfl_idx_u32(q[1][0], (lane as u32 + 1) & 31), t == 3);
+                // Refill the slot. ptxas moves these loads to the end of the iteration, so each iteration's blocks load as one
+                // batch.
+                let (un, rn) = ((j + NB) / RM, (j + NB) % RM);
+                let ok = (ds + ((W * un) as u32) < n_ds && live[rn]) as u32;
+                let off = un as u64 * span + rn as u64 * tile;
+                qv[j % NB] = unsafe { [t3_load::<RBITS>(&pa, off, ok), t3_load::<RBITS>(&pb, off, ok)] };
+                let mut blk = [[0.0f32; 4]; NTI];
                 #[unroll]
                 for wd in 0..4usize {
                     let mut xv = [[0u32; 4]; NTI];
                     #[unroll]
                     for nt in 0..NTI {
-                        if nt * 8 + gq < nru {
-                            xv[nt] = unsafe { ldg_v4(xb.add((nt * 8 + gq) * ku * 2 + ds * 256 + 16 * wd)) };
+                        // Columns past `nr` are zero and never stored.
+                        if nt * 8 + gq < nru && here < n_ds {
+                            xv[nt] = unsafe { ldg_v4((xb + nt as u64 * xrow8 + (u * W * 256 + 16 * wd) as u64) as *const u8) };
                         }
                     }
                     #[unroll]
-                    for r in 0..RM {
-                        let a_n = &na[r][0];
-                        let b_n = &na[r][1];
-                        let sa = sf[r][0];
-                        let sb = sf[r][1];
-                        let k0 = wd * 4;
-                        let pa0 = decode_3inst_pair(extract_edge::<L, RBITS>(a_n, k0), sa);
-                        let pa1 = decode_3inst_pair(extract_edge::<L, RBITS>(a_n, k0 + 1), sa);
-                        let pb0 = decode_3inst_pair(extract_edge::<L, RBITS>(b_n, k0), sb);
-                        let pb1 = decode_3inst_pair(extract_edge::<L, RBITS>(b_n, k0 + 1), sb);
-                        let f0 = [pa0, pb0, pa1, pb1];
-                        let pa2 = decode_3inst_pair(extract_edge::<L, RBITS>(a_n, k0 + 2), sa);
-                        let pa3 = decode_3inst_pair(extract_edge::<L, RBITS>(a_n, k0 + 3), sa);
-                        let pb2 = decode_3inst_pair(extract_edge::<L, RBITS>(b_n, k0 + 2), sb);
-                        let pb3 = decode_3inst_pair(extract_edge::<L, RBITS>(b_n, k0 + 3), sb);
-                        let f1 = [pa2, pb2, pa3, pb3];
+                    for h in 0..2usize {
+                        let k0 = wd * 4 + 2 * h;
+                        let d = |n: &[u32; 4], k: usize| decode_3inst_int(extract_edge::<L, RBITS>(n, k), bytes);
+                        let f = [d(&wa, k0), d(&wb, k0), d(&wa, k0 + 1), d(&wb, k0 + 1)];
                         #[unroll]
                         for nt in 0..NTI {
-                            acc[r][nt] = unsafe { mma_m16n8k16_f32_f16(acc[r][nt], f0, [xv[nt][0], xv[nt][1]]) };
-                            acc[r][nt] = unsafe { mma_m16n8k16_f32_f16(acc[r][nt], f1, [xv[nt][2], xv[nt][3]]) };
+                            blk[nt] = unsafe { mma_m16n8k16_f32_f16(blk[nt], f, [xv[nt][2 * h], xv[nt][2 * h + 1]]) };
                         }
+                    }
+                }
+                #[unroll]
+                for nt in 0..NTI {
+                    #[unroll]
+                    for c in 0..4usize {
+                        acc[r][nt][c] = blk[nt][c].mul_add(if c < 2 { sa } else { sb }, acc[r][nt][c]);
                     }
                 }
             }
         }
-        base += W * NB;
         #[unroll]
-        for r in 0..RM {
-            #[unroll]
-            for i in 0..NB {
-                let ds = base + W * i;
-                if ds < n_ds {
-                    qv[r][i] = [
-                        unsafe { prefetch_t3_quad::<W_WORDS>(wa[r].add(ds * W_WORDS), base_idx) },
-                        unsafe { prefetch_t3_quad::<W_WORDS>(wb[r].add(ds * W_WORDS), base_idx) },
-                    ];
-                }
-            }
+        for j in 0..4usize {
+            pa[j] += turns as u64 * span;
+            pb[j] += turns as u64 * span;
         }
+        xb += (W * turns * 256) as u64;
+        ds += (W * turns) as u32;
+        it += 1;
     }
     if W > 1 {
         let g0 = (wid / W) * (W - 1);
@@ -885,103 +859,98 @@ unsafe fn trellis_body<
     }
 }
 
+
 macro_rules! t3_variant {
-    ($name:ident, $mode:expr, $w:literal, $nti:literal, $nb:literal, $rm:literal, $l:literal, $rbits:literal, $ww:literal) => {
+    ($name:ident, $mode:expr, $w:literal, $warps:literal, $nti:literal, $nb:literal, $rm:literal, $l:literal, $rbits:literal) => {
         #[kernel]
         pub unsafe fn $name(out: *mut u8, x: *const u16, w: *const u32, m: u32, k: u32, nr: u32) {
-            static mut RED: SharedArray<f32, { (8 / $w) * ($w - 1) * $rm * $nti * 4 * 32 + 1 }> = SharedArray::UNINIT;
+            static mut RED: SharedArray<f32, { ($warps / $w) * ($w - 1) * $rm * $nti * 4 * 32 + 1 }> = SharedArray::UNINIT;
             let red = unsafe { SharedArray::as_raw_mut_ptr(&raw mut RED) };
-            unsafe { trellis_body::<{ $mode }, $w, $nti, $nb, $rm, $l, $rbits, $ww>(red, out, x, w, m, k, nr) }
+            unsafe { trellis_body::<{ $mode }, $w, $nti, $nb, $rm, $l, $rbits>(red, out, x, w as *const u8, m, k, nr) }
         }
     };
 }
 
-// R = 5, L = 14 (2.750 bpw packed, 11 u32/block)
-t3_variant!(glm_t3_l14_r5_plain_w4_n1_b2, PLAIN, 4, 1, 2, 1, 14, 5, 11);
-t3_variant!(glm_t3_l14_r5_plain_w4_n2_b2, PLAIN, 4, 2, 2, 1, 14, 5, 11);
-t3_variant!(glm_t3_l14_r5_plain_w4_n2_b2_r2, PLAIN, 4, 2, 2, 2, 14, 5, 11);
-t3_variant!(glm_t3_l14_r5_plain_w8_n1_b2, PLAIN, 8, 1, 2, 1, 14, 5, 11);
-t3_variant!(glm_t3_l14_r5_plain_w8_n2_b1_r2, PLAIN, 8, 2, 1, 2, 14, 5, 11);
-t3_variant!(glm_t3_l14_r5_swiglu_w8_n1_b2, SWIGLU, 8, 1, 2, 1, 14, 5, 11);
-t3_variant!(glm_t3_l14_r5_swiglu_w8_n2_b1_r2, SWIGLU, 8, 2, 1, 2, 14, 5, 11);
-
-// R = 6, L = 12 (3.250 bpw packed, 13 u32/block)
-t3_variant!(glm_t3_l12_r6_plain_w4_n1_b2, PLAIN, 4, 1, 2, 1, 12, 6, 13);
-t3_variant!(glm_t3_l12_r6_plain_w4_n2_b2, PLAIN, 4, 2, 2, 1, 12, 6, 13);
-t3_variant!(glm_t3_l12_r6_plain_w4_n2_b2_r2, PLAIN, 4, 2, 2, 2, 12, 6, 13);
-t3_variant!(glm_t3_l12_r6_plain_w8_n1_b2, PLAIN, 8, 1, 2, 1, 12, 6, 13);
-t3_variant!(glm_t3_l12_r6_plain_w8_n2_b1_r2, PLAIN, 8, 2, 1, 2, 12, 6, 13);
-t3_variant!(glm_t3_l12_r6_swiglu_w8_n1_b2, SWIGLU, 8, 1, 2, 1, 12, 6, 13);
-t3_variant!(glm_t3_l12_r6_swiglu_w8_n2_b1_r2, SWIGLU, 8, 2, 1, 2, 12, 6, 13);
-
-// R = 7, L = 16 (3.750 bpw packed, 15 u32/block)
-t3_variant!(glm_t3_l16_r7_plain_w4_n1_b2, PLAIN, 4, 1, 2, 1, 16, 7, 15);
-t3_variant!(glm_t3_l16_r7_plain_w4_n2_b2, PLAIN, 4, 2, 2, 1, 16, 7, 15);
-t3_variant!(glm_t3_l16_r7_plain_w4_n2_b2_r2, PLAIN, 4, 2, 2, 2, 16, 7, 15);
-t3_variant!(glm_t3_l16_r7_plain_w8_n1_b2, PLAIN, 8, 1, 2, 1, 16, 7, 15);
-t3_variant!(glm_t3_l16_r7_plain_w8_n2_b1_r2, PLAIN, 8, 2, 1, 2, 16, 7, 15);
-t3_variant!(glm_t3_l16_r7_swiglu_w8_n1_b2, SWIGLU, 8, 1, 2, 1, 16, 7, 15);
-t3_variant!(glm_t3_l16_r7_swiglu_w8_n2_b1_r2, SWIGLU, 8, 2, 1, 2, 16, 7, 15);
+// Per format: (epilogue, W, warps per CTA at most, n-tiles, NB, RM), as `PackedTrellisWeight::kernel` picks them.
+t3_variant!(glm_t3_l14_r5_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, 14, 5);
+t3_variant!(glm_t3_l14_r5_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, 14, 5);
+t3_variant!(glm_t3_l14_r5_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, 14, 5);
+t3_variant!(glm_t3_l14_r5_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, 14, 5);
+t3_variant!(glm_t3_l12_r6_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, 12, 6);
+t3_variant!(glm_t3_l12_r6_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, 12, 6);
+t3_variant!(glm_t3_l12_r6_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, 12, 6);
+t3_variant!(glm_t3_l12_r6_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, 12, 6);
+t3_variant!(glm_t3_l16_r6_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, 16, 6);
+t3_variant!(glm_t3_l16_r6_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, 16, 6);
+t3_variant!(glm_t3_l16_r6_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, 16, 6);
+t3_variant!(glm_t3_l16_r6_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, 16, 6);
+t3_variant!(glm_t3_l16_r7_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, 16, 7);
+t3_variant!(glm_t3_l16_r7_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, 16, 7);
+t3_variant!(glm_t3_l16_r7_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, 16, 7);
+t3_variant!(glm_t3_l16_r7_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, 16, 7);
 
 // ---- Packed 3inst trellis -> f16, for the staged prefill GEMMs ------------
 
-/// Blocks each warp decodes one after the other.
-const T3_DQ_PER_WARP: usize = 4;
+/// Stores 16 bytes where `ok`.
+#[inline(always)]
+unsafe fn st_v4(p: u64, v: [u32; 4], ok: u32) {
+    unsafe {
+        cuda_device::ptx_asm!("{{ .reg .pred q; setp.ne.b32 q, %5, 0; @q st.global.v4.u32 [%0], {%1, %2, %3, %4}; }}", in("l") p, in("r") v[0], in("r") v[1], in("r") v[2], in("r") v[3], in("r") ok);
+    }
+}
 
-/// `out[b, j] = f16(q[b, j] * (f32(1 / sqrt(85)) * scale[b]))` for `nb` consecutive 128-weight blocks: one f32
-/// rounding of the multiplier, one of the product, one to f16, as in cuTile's `trellis_3inst_to_f16`. Every edge is an
-/// `L`-bit window of the packed stream, so all 64 steps decode independently: lane `i` takes steps `2i, 2i + 1`.
+/// `out[b, j] = f16(q[b, j] * (f32(1 / sqrt(85)) * scale[b]))` for the 128-weight blocks `b` of `nrows` rows from
+/// `row0` on (`bpr` blocks per row): one f32 rounding of the multiplier, one of the product, one to f16, as in cuTile's
+/// `trellis_3inst_to_f16`. A warp decodes one tile of 8 rows with the GEMV's lane mapping, so it reads every sector once:
+/// lane `4 row + t` takes steps `16 (3 - t) ..` of its row.
 #[device]
-unsafe fn t3_dequant_body<const L: usize, const RBITS: usize, const W_WORDS: usize>(out: *mut u32, w: *const u32, nb: u32) {
+unsafe fn t3_dequant_body<const L: usize, const RBITS: usize>(out: *mut u32, w: *const u32, row0: u32, bpr: u32, nrows: u32) {
     let tid = thread::threadIdx_x() as usize;
     let (wid, lane) = (tid / 32, tid % 32);
     let warps = (thread::blockDim_x() / 32) as usize;
-    let first = (thread::blockIdx_x() as usize * warps + wid) * T3_DQ_PER_WARP;
-    #[unroll]
-    for i in 0..T3_DQ_PER_WARP {
-        let b = first + i;
-        if b < nb as usize {
-            let p = unsafe { w.add(b * W_WORDS) };
-            let sc = unsafe { ldg_nc_u32(p.add(W_WORDS - 1)) } >> 16;
-            let mult = INV_SQRT_85 * cuda_device::convert::cvt_f32_f16x2_lo(sc);
+    let group = (thread::blockIdx_x() as usize * warps + wid) as u32;
+    let (tr, ds) = (group / bpr, group % bpr);
+    let (gq, t) = (lane as u32 / 4, lane % 4);
+    // Row of the tile row, relative to `row0`; negative or past the end: not asked for.
+    let r = (tr * 8 + gq) as i32 - (row0 % 8) as i32;
+    if tr * 8 < row0 % 8 + nrows {
+        let tile = w as u64 + ((row0 / 8 + tr) * bpr + ds) as u64 * (64 * RBITS as u64 + 32);
+        let q = unsafe { t3_load::<RBITS>(&t3_ptrs::<RBITS>(tile, lane as u64), 0, 1) };
+        let next = shfl_idx_u32(q[0], (lane as u32 + 1) & 31);
+        let (win, sc) = t3_window::<RBITS>(q, next, t == 3);
+        let mult = INV_SQRT_85 * sc;
+        let ok = (r >= 0 && r < nrows as i32) as u32;
+        let dst = (out as u64).wrapping_add(((r as i64 * bpr as i64 + ds as i64) * 256 + 64 * (3 - t as i64)) as u64);
+        #[unroll]
+        for v4 in 0..4usize {
+            let mut o = [0u32; 4];
             #[unroll]
-            for j in 0..2usize {
-                let s = 2 * lane + j;
-                let off = (63 - s) * RBITS;
-                let wi = off / 32;
-                // `wi + 1` stays inside the block for every `RBITS`.
-                let (lo, hi) = unsafe { (ldg_nc_u32(p.add(wi)), ldg_nc_u32(p.add(wi + 1))) };
-                let edge = shf_r_wrap(lo, hi, (off % 32) as u32) & ((1u32 << L) - 1);
+            for j in 0..4usize {
+                let off = (15 - (4 * v4 + j)) * RBITS;
+                let word = |i: usize| match i { 0 => win[0], 1 => win[1], 2 => win[2], 3 => win[3], _ => 0 };
+                let edge = shf_r_wrap(word(off / 32), word(off / 32 + 1), (off % 32) as u32) & ((1u32 << L) - 1);
                 let h = edge.wrapping_mul(0x27D4_EB2D).wrapping_add(0x1656_67B1);
                 let a = (h & 0x0F0F_0F0F).wrapping_add((h >> 4) & 0x0F0F_0F0F);
                 let c = (a & 0x00FF_00FF).wrapping_add((a >> 8) & 0x00FF_00FF);
                 let q0 = ((c & 0xFFFF) as i32 - 30) as f32;
                 let q1 = ((c >> 16) as i32 - 30) as f32;
-                unsafe { *out.add(b * 64 + s) = to_f16(q0 * mult) as u32 | (to_f16(q1 * mult) as u32) << 16 };
+                o[j] = to_f16(q0 * mult) as u32 | (to_f16(q1 * mult) as u32) << 16;
             }
+            unsafe { st_v4(dst + 16 * v4 as u64, o, ok) };
         }
     }
 }
 
 macro_rules! t3_dequant {
-    ($name:ident, $l:literal, $rbits:literal, $ww:literal) => {
+    ($name:ident, $l:literal, $rbits:literal) => {
         #[kernel]
-        pub unsafe fn $name(out: *mut u32, w: *const u32, nb: u32) {
-            unsafe { t3_dequant_body::<$l, $rbits, $ww>(out, w, nb) }
+        pub unsafe fn $name(out: *mut u32, w: *const u32, row0: u32, bpr: u32, nrows: u32) {
+            unsafe { t3_dequant_body::<$l, $rbits>(out, w, row0, bpr, nrows) }
         }
     };
 }
 
-t3_dequant!(glm_t3_l14_r5_dequant, 14, 5, 11);
-t3_dequant!(glm_t3_l12_r6_dequant, 12, 6, 13);
-t3_dequant!(glm_t3_l16_r6_dequant, 16, 6, 13);
-t3_dequant!(glm_t3_l16_r7_dequant, 16, 7, 15);
-
-// R = 6, L = 16 (3.250 bpw packed, 13 u32/block; the free initial state has 10 bits)
-t3_variant!(glm_t3_l16_r6_plain_w4_n1_b2, PLAIN, 4, 1, 2, 1, 16, 6, 13);
-t3_variant!(glm_t3_l16_r6_plain_w4_n2_b2, PLAIN, 4, 2, 2, 1, 16, 6, 13);
-t3_variant!(glm_t3_l16_r6_plain_w4_n2_b2_r2, PLAIN, 4, 2, 2, 2, 16, 6, 13);
-t3_variant!(glm_t3_l16_r6_plain_w8_n1_b2, PLAIN, 8, 1, 2, 1, 16, 6, 13);
-t3_variant!(glm_t3_l16_r6_plain_w8_n2_b1_r2, PLAIN, 8, 2, 1, 2, 16, 6, 13);
-t3_variant!(glm_t3_l16_r6_swiglu_w8_n1_b2, SWIGLU, 8, 1, 2, 1, 16, 6, 13);
-t3_variant!(glm_t3_l16_r6_swiglu_w8_n2_b1_r2, SWIGLU, 8, 2, 1, 2, 16, 6, 13);
+t3_dequant!(glm_t3_l14_r5_dequant, 14, 5);
+t3_dequant!(glm_t3_l12_r6_dequant, 12, 6);
+t3_dequant!(glm_t3_l16_r6_dequant, 16, 6);
+t3_dequant!(glm_t3_l16_r7_dequant, 16, 7);

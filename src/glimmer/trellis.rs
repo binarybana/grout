@@ -1313,6 +1313,37 @@ pub fn packed_words_per_block(spec: TrellisSpec) -> Result<usize> {
     }
 }
 
+/// Rows of one tile of the packed layout.
+pub const TILE_ROWS: usize = 8;
+
+/// Moves the words of 8 rows' blocks ([`pack_block_3inst`], `[8, w_words]`) into the order the kernels load them in.
+/// One tile is `8 * w_words` words, whole 32-byte sectors that no other tile shares. MMA lane `l = 4 row + t` decodes
+/// the `16 R` symbol bits from `16 R t` on, and the tile holds, for `l` in `0..32`:
+/// - bytes `0..256`: the lane's first 64 bits;
+/// - `R >= 6`, the next 128 bytes: its next 32 bits;
+/// - `R` odd, the next 64 bytes: its last 16 bits;
+/// - the last 32 bytes: per row, word `2 R` of the block: initial state, and the f16 scale in the top half.
+fn pack_tile(blocks: &[u32], r: usize, out: &mut [u32]) {
+    let ww = blocks.len() / TILE_ROWS;
+    out.fill(0);
+    for (row, b) in blocks.chunks_exact(ww).enumerate() {
+        let half = |i: usize| b[i / 2] >> (16 * (i % 2)) & 0xffff;
+        let word = |i: usize| half(i) | half(i + 1) << 16;
+        for t in 0..4 {
+            let (l, h0) = (4 * row + t, r * t);
+            out[2 * l] = word(h0);
+            out[2 * l + 1] = word(h0 + 2);
+            if r >= 6 {
+                out[64 + l] = word(h0 + 4);
+            }
+            if r % 2 == 1 {
+                out[32 * (r / 2) + l / 2] |= half(h0 + r - 1) << (16 * (l % 2));
+            }
+        }
+        out[16 * r + row] = b[2 * r];
+    }
+}
+
 /// Pack one 128-weight block (`syms[64]`, `init_state`, `scale`) into `out[w_words]`.
 pub fn pack_block_3inst(syms: &[u8], init_state: i32, scale: f16, spec: TrellisSpec, out: &mut [u32]) {
     out.fill(0);
@@ -1340,11 +1371,32 @@ pub struct PackedTrellisWeight {
     pub k: usize,
     pub spec: TrellisSpec,
     pub w_words: usize,
-    /// `[n * (k / 128) * w_words + 1]` u32 (1 trailing padding word for branchless `R=7` loads).
+    /// `[n * (k / 128) * w_words]` u32, see [`Self::pack_host`].
     pub data: Arc<Tensor<u32>>,
 }
 
 impl PackedTrellisWeight {
+    /// The packed words of a whole matrix: row tiles of `k / 128` block tiles ([`pack_tile`]).
+    pub fn pack_host(n: usize, k: usize, spec: TrellisSpec, syms: &[u8], init_states: &[i32], scales: &[f16]) -> Result<Vec<u32>> {
+        ensure!(k % BLOCK_LEN == 0, "k={k} not multiple of {BLOCK_LEN}");
+        let w_words = packed_words_per_block(spec)?;
+        let nb = n * (k / BLOCK_LEN);
+        ensure!(syms.len() == nb * STEPS && init_states.len() == nb && scales.len() == nb);
+        ensure!(n % TILE_ROWS == 0, "{n} rows not a multiple of {TILE_ROWS}");
+        let bpr = k / BLOCK_LEN;
+        let mut packed = vec![0u32; nb * w_words];
+        packed.par_chunks_exact_mut(TILE_ROWS * w_words).enumerate().for_each(|(i, dst)| {
+            let mut blocks = [0u32; TILE_ROWS * 15];
+            let blocks = &mut blocks[..TILE_ROWS * w_words];
+            for (row, b) in blocks.chunks_exact_mut(w_words).enumerate() {
+                let j = (i / bpr * TILE_ROWS + row) * bpr + i % bpr;
+                pack_block_3inst(&syms[j * STEPS..(j + 1) * STEPS], init_states[j], scales[j], spec, b);
+            }
+            pack_tile(blocks, spec.r, dst);
+        });
+        Ok(packed)
+    }
+
     pub fn from_host_unpacked(
         stream: &Arc<Stream>,
         n: usize,
@@ -1354,18 +1406,11 @@ impl PackedTrellisWeight {
         init_states: &[i32],
         scales: &[f16],
     ) -> Result<Self> {
-        ensure!(k % BLOCK_LEN == 0, "k={k} not multiple of {BLOCK_LEN}");
-        let w_words = packed_words_per_block(spec)?;
-        let nb = n * (k / BLOCK_LEN);
-        ensure!(syms.len() == nb * STEPS && init_states.len() == nb && scales.len() == nb);
-        let mut packed = vec![0u32; nb * w_words + 1];
-        packed[..nb * w_words].par_chunks_exact_mut(w_words).enumerate().for_each(|(b, dst)| {
-            pack_block_3inst(&syms[b * STEPS..(b + 1) * STEPS], init_states[b], scales[b], spec, dst);
-        });
+        let packed = Self::pack_host(n, k, spec, syms, init_states, scales)?;
         let data = cutile::api::copy_host_vec_to_device(&Arc::new(packed))
             .sync_on(stream)
             .map_err(kerr("packed trellis h2d"))?;
-        Ok(Self { n, k, spec, w_words, data: Arc::new(data) })
+        Ok(Self { n, k, spec, w_words: packed_words_per_block(spec)?, data: Arc::new(data) })
     }
 
     pub fn byte_len(&self) -> usize {
@@ -1376,16 +1421,17 @@ impl PackedTrellisWeight {
         (self.w_words * 32) as f64 / BLOCK_LEN as f64
     }
 
-    /// Kernel name and geometry for `nr` rows. `w` does not depend on `nr`, so a verify row has a decode row's bits.
+    /// Kernel name and geometry for `nr` rows, measured with `glimmer_trellis_bench` on an RTX 5090 (table in
+    /// `TRELLIS.md`). `w` does not depend on `nr`, so a verify row has a decode row's bits. More m-tiles per warp (`r`)
+    /// read the activations fewer times from L2, which matters most at 9-16 rows; `down`'s 416 tiles then make 139 CTAs of
+    /// 3, as many on the busiest SM as one tile per CTA puts there.
     fn kernel(&self, swiglu: bool, nr: usize) -> (String, super::simt_gemv::Geometry) {
-        use super::simt_gemv::{Geometry, Kind, geometry};
-        let (kind, kstr) = if swiglu { (Kind::SwiGlu, "swiglu") } else { (Kind::Plain, "plain") };
-        // For `k > 8192` (`mlp.down`), W=8 gives 2x CTAs (416 vs 208 on RTX 5090's 170 SMs)
-        // and aligns 8 consecutive blocks to exact 32-byte L2 sectors for all W_WORDS ∈ {11, 13, 15}.
-        let g = match (swiglu || self.k <= 8192, nr <= 8) {
-            (true, _) => geometry(kind, self.k, nr),
-            (false, true) => Geometry { w: 8, nt: 1, nb: 2, r: 1, warps: 8 },
-            (false, false) => Geometry { w: 8, nt: 2, nb: 1, r: 2, warps: 8 },
+        use super::simt_gemv::Geometry;
+        let (kstr, g) = match (swiglu, nr <= 8) {
+            (true, true) => ("swiglu", Geometry { w: 4, nt: 1, nb: 1, r: 2, warps: 8 }),
+            (true, false) => ("swiglu", Geometry { w: 4, nt: 2, nb: 1, r: 4, warps: 8 }),
+            (false, true) => ("plain", Geometry { w: 8, nt: 1, nb: 1, r: 1, warps: 8 }),
+            (false, false) => ("plain", Geometry { w: 8, nt: 2, nb: 3, r: 3, warps: 8 }),
         };
         let rstr = if g.r == 1 { String::new() } else { format!("_r{}", g.r) };
         (format!("glm_t3_l{}_r{}_{kstr}_w{}_n{}_b{}{rstr}", self.spec.l, self.spec.r, g.w, g.nt, g.nb), g)
@@ -1413,14 +1459,14 @@ impl PackedTrellisWeight {
     /// `out` holds `nrows * k` f16 on the device until the launch is done, and so does `self`.
     pub unsafe fn dequant_rows(&self, ctx: &ExecutionContext, out: u64, row0: usize, nrows: usize) -> Result<()> {
         ensure!(row0 + nrows <= self.n, "trellis rows {row0}+{nrows} of {}", self.n);
-        // 8 warps of 4 blocks.
-        const CTA_BLOCKS: usize = 32;
+        // 8 warps, each one tile.
+        const WARPS: usize = 8;
         let bpr = self.k / BLOCK_LEN;
-        let (nb, w) = (nrows * bpr, self.data.device_pointer().cu_deviceptr() + (row0 * bpr * self.w_words * 4) as u64);
+        let (tiles, w) = ((row0 % TILE_ROWS + nrows).div_ceil(TILE_ROWS) * bpr, self.data.device_pointer().cu_deviceptr());
         let f = super::simt_gemv::function(&self.dequant_name())?;
         unsafe {
-            crate::inkling::simt_gemv::launch(ctx, &f, (nb.div_ceil(CTA_BLOCKS) as u32, 1, 1), 256, false, |b| {
-                b.push_args((out, w, nb as u32));
+            crate::inkling::simt_gemv::launch(ctx, &f, (tiles.div_ceil(WARPS) as u32, 1, 1), 32 * WARPS as u32, false, |b| {
+                b.push_args((out, w, row0 as u32, bpr as u32, nrows as u32));
             })
         }
     }
