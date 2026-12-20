@@ -79,6 +79,16 @@ struct Args {
     compare: Option<PathBuf>,
     #[arg(long, value_delimiter = ',', default_value = "0")]
     layers: Vec<usize>,
+    /// Weight the squared error of every column by the mean square of its input: h.safetensors of
+    /// `scripts/glimmer_trellis_calibration.py`. For `--quantize-all` and `--compare`.
+    #[arg(long)]
+    importance: Option<PathBuf>,
+    /// Statistic in that file: mean (E[x^2], best on the dev texts) | out.
+    #[arg(long, default_value = "mean")]
+    importance_key: String,
+    /// Exponent on the statistic (0: unweighted).
+    #[arg(long, default_value_t = 1.0)]
+    importance_power: f64,
     /// Rewrite this file of `--quantize-all` in the packed format, which loads faster and is smaller, to `--out`. No GPU.
     #[arg(long, requires = "out")]
     pack: Option<PathBuf>,
@@ -268,35 +278,39 @@ fn compare(stream: &std::sync::Arc<cutile::cuda_core::Stream>, args: &Args, path
     let q = TrellisQuantizer::new(stream.clone(), spec, CodebookKind::ThreeInst, true, true, args.chunk_blocks, num_candidates(mode))?;
     let (ck, c_max) = (Checkpoint::open(&args.bf16)?, q.c_max);
     let tw = TILE_ROWS * packed_words_per_block(spec)?;
+    let imp = Importance::load(args)?;
     for &l in &args.layers {
         let (gate_up, down) = load_mlp(&ck, l)?;
         for (i, (w, n, k)) in [(&gate_up, 2 * INTER, HIDDEN), (&down, HIDDEN, INTER)].into_iter().enumerate() {
             let t0 = Instant::now();
-            let m = q.quantize_matrix(w, n, k, None, mode)?;
+            let h = imp.as_ref().map(|h| h.of(l, i));
+            let m = q.quantize_matrix(w, n, k, h, mode)?;
             let dt = t0.elapsed().as_secs_f64();
             let (old, _) = read_packed_matrix(path, 2 * l + i)?;
             let bpr = k / BLOCK_LEN;
-            // Of a block's symbols: the squared error, and what the search minimizes, the error at the best candidate scale.
-            let err = |(syms, init, scale): &([u8; STEPS], i32, cutile::core::f16), row: usize, c: usize| -> (f64, f64) {
+            // Of a block's symbols: the squared error, plain and weighted, and what the search minimizes, the error at the best candidate scale.
+            let err = |(syms, init, scale): &([u8; STEPS], i32, cutile::core::f16), row: usize, c: usize| -> ([f64; 2], f64) {
                 let blk = &w[row * k + c * BLOCK_LEN..][..BLOCK_LEN];
+                let h = h.map_or(&ONES[..], |h| &h[c * BLOCK_LEN..(c + 1) * BLOCK_LEN]);
                 let mut cands = vec![0.0f32; num_candidates(mode)];
-                make_block_candidates(blk, &ONES, mode, c_max, &mut cands);
+                make_block_candidates(blk, h, mode, c_max, &mut cands);
                 let (mut st, s) = (*init as u32, scale.to_f32());
-                let mut e = 0.0;
+                let mut e = [0.0; 2];
                 let mut at = vec![0.0f64; cands.len()];
                 for (t, &sym) in syms.iter().enumerate() {
                     let edge = st << spec.r | sym as u32;
                     st = edge & (spec.states() as u32 - 1);
                     let (a, b) = decode_edge(edge, CodebookKind::ThreeInst);
                     for (j, v) in [(0, a), (1, b)] {
-                        let x = blk[2 * t + j] as f64;
-                        e += (x - cutile::core::f16::from_f32(v * s).to_f32() as f64).powi(2);
-                        at.iter_mut().zip(&cands).for_each(|(a, &s)| *a += (x - v as f64 * s as f64).powi(2));
+                        let (x, h) = (blk[2 * t + j] as f64, h[2 * t + j] as f64);
+                        let d = (x - cutile::core::f16::from_f32(v * s).to_f32() as f64).powi(2);
+                        e = [e[0] + d, e[1] + h * d];
+                        at.iter_mut().zip(&cands).for_each(|(a, &s)| *a += h * (x - v as f64 * s as f64).powi(2));
                     }
                 }
                 (e, at.into_iter().fold(f64::INFINITY, f64::min))
             };
-            let (mut differ, mut worst, mut en, mut eo, mut above) = (0usize, 0f64, 0f64, 0f64, 0usize);
+            let (mut differ, mut worst, mut en, mut eo, mut above) = (0usize, 0f64, [0f64; 2], [0f64; 2], 0usize);
             let parts: Vec<_> = m
                 .words
                 .par_chunks_exact(tw)
@@ -315,19 +329,19 @@ fn compare(stream: &std::sync::Arc<cutile::cuda_core::Stream>, args: &Args, path
                 .collect();
             for ((a, oa), (b, ob)) in parts {
                 differ += 1;
-                en += a;
-                eo += b;
+                (0..2).for_each(|i| (en[i], eo[i]) = (en[i] + a[i], eo[i] + b[i]));
                 let x = (oa / ob - 1.0).abs();
                 worst = worst.max(x);
                 above += (x > 1e-6) as usize;
             }
             println!(
-                "layer {l} {}: SNR {:.3} dB, {:.2} s; {differ} of {} blocks differ, their error new / old {:.8}; search objective: largest |ratio - 1| {worst:.1e}, {above} above 1e-6",
+                "layer {l} {}: SNR {:.3} dB, {:.2} s; {differ} of {} blocks differ, their error new / old {:.8} (weighted {:.8}); search objective: largest |ratio - 1| {worst:.1e}, {above} above 1e-6",
                 ["gate_up", "down"][i],
                 m.snr_db,
                 dt,
                 n * bpr,
-                en / eo.max(1e-300)
+                en[0] / eo[0].max(1e-300),
+                en[1] / eo[1].max(1e-300)
             );
         }
     }
@@ -451,6 +465,32 @@ fn quantize_matrix_streaming(
     ))
 }
 
+/// `[LAYERS, K]` importance weights of `gate_up`'s and `down`'s columns.
+struct Importance([Vec<f32>; 2]);
+
+impl Importance {
+    fn load(args: &Args) -> Result<Option<Self>> {
+        let Some(path) = &args.importance else { return Ok(None) };
+        let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+        let st = safetensors::SafeTensors::deserialize(&bytes)?;
+        let read = |name: &str, k: usize| -> Result<Vec<f32>> {
+            let name = format!("{name}.{}", args.importance_key);
+            let t = st.tensor(&name).with_context(|| name.clone())?;
+            ensure!(t.dtype() == safetensors::Dtype::F32 && t.shape() == [LAYERS, k], "{name}: {:?} {:?}", t.dtype(), t.shape());
+            let pow = |c: &[u8]| (f32::from_le_bytes(c.try_into().unwrap()) as f64).powf(args.importance_power) as f32;
+            Ok(t.data().chunks_exact(4).map(pow).collect())
+        };
+        println!("importance {} `{}` ^ {}", path.display(), args.importance_key, args.importance_power);
+        Ok(Some(Self([read("gate_up", HIDDEN)?, read("down", INTER)?])))
+    }
+
+    /// Of layer `l`'s `gate_up` (`i = 0`) or `down`.
+    fn of(&self, l: usize, i: usize) -> &[f32] {
+        let k = self.0[i].len() / LAYERS;
+        &self.0[i][l * k..(l + 1) * k]
+    }
+}
+
 /// One layer's `gate_up` and `down` weights, row-major.
 fn load_mlp(ck: &Checkpoint, l: usize) -> Result<(Vec<f32>, Vec<f32>)> {
     let part = |name: &str, n: usize, k: usize, out: &mut [f32]| -> Result<()> {
@@ -473,6 +513,7 @@ fn quantize_all_packed(stream: &std::sync::Arc<cutile::cuda_core::Stream>, args:
     let q = TrellisQuantizer::new(
         stream.clone(), spec, CodebookKind::ThreeInst, !args.fixed_init, !args.no_refine, args.chunk_blocks, num_candidates(mode),
     )?;
+    let imp = Importance::load(args)?;
     let mut writer = PackedTrellisWriter::create(out, spec, LAYERS)?;
     println!("Quantizing {LAYERS} MLPs (3inst, L={}, R={}, {mode:?}) -> {}", spec.l, spec.r, out.display());
     std::thread::scope(|s| -> Result<()> {
@@ -497,9 +538,9 @@ fn quantize_all_packed(stream: &std::sync::Arc<cutile::cuda_core::Stream>, args:
         let run = || -> Result<()> {
             for l in 0..LAYERS {
                 let (gate_up, down) = weights.recv()??;
-                let g = q.quantize_matrix(&gate_up, 2 * INTER, HIDDEN, None, mode)?;
-                let d = q.quantize_matrix(&down, HIDDEN, INTER, None, mode)?;
-                println!("  layer {:2}/{LAYERS}: gate_up SNR {:.2} dB | down SNR {:.2} dB | total {:.1} s", l + 1, g.snr_db, d.snr_db, t0.elapsed().as_secs_f64());
+                let g = q.quantize_matrix(&gate_up, 2 * INTER, HIDDEN, imp.as_ref().map(|h| h.of(l, 0)), mode)?;
+                let d = q.quantize_matrix(&down, HIDDEN, INTER, imp.as_ref().map(|h| h.of(l, 1)), mode)?;
+                println!("  layer {:2}/{LAYERS}: gate_up SNR {:.2} dB (weighted {:.2}) | down {:.2} ({:.2}) | total {:.1} s", l + 1, g.snr_db, g.weighted_snr_db, d.snr_db, d.weighted_snr_db, t0.elapsed().as_secs_f64());
                 done.send((2 * INTER, HIDDEN, g)).ok().context("writer stopped")?;
                 done.send((HIDDEN, INTER, d)).ok().context("writer stopped")?;
             }
