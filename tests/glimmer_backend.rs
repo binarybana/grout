@@ -19,7 +19,7 @@ use grout::inkling::engine::SamplingParams;
 use grout::glimmer::config::*;
 use grout::glimmer::engine::{MlpPrefill, Policy, argmax, read_into};
 use grout::glimmer::memplan::{VisionBytes, kv_choice, weight_bytes_with};
-use grout::glimmer::trellis::{PackedTrellisReader, packed_words_per_block};
+use grout::glimmer::trellis::PackedTrellisReader;
 use grout::glimmer::{dflash, images, kernels, vision, weights};
 use grout::qwen4::{Alloc, memlog};
 use grout::server::glimmer_worker::{GlimmerBackend, PromptImage};
@@ -178,8 +178,7 @@ fn resume_cases(kv: &'static str, ids: &[u32], dir: &Path) -> Result<Vec<String>
     };
     let mut b = Backend::load(dir, opts)?;
     let loaded = b.engine().weights.stats.device_bytes();
-    let packed = trellis().map(|p| PackedTrellisReader::probe(&p).and_then(packed_words_per_block)).transpose()?;
-    let planned = weight_bytes_with(packed.map(|w| 4 * w));
+    let planned = weight_bytes_with(trellis().map(|p| PackedTrellisReader::probe(&p)).transpose()?.map(|t| t.bytes()));
     ensure!(loaded == planned, "weight bytes: planned {planned}, loaded {loaded}");
     let mut c = Cases { kv, same: 0, seen: 0, bad: Vec::new() };
     let (mut kls, mut misses) = (Vec::new(), Vec::new());

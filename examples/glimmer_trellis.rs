@@ -11,7 +11,7 @@ use cutile::cuda_core::CudaContext;
 use cutile::prelude::ToHostVec;
 use grout::glimmer::config::{HIDDEN, INTER, LAYERS};
 use grout::glimmer::trellis::{
-    BLOCK_LEN, CodebookKind, ReconStats, RhtMode, ScaleMode, TrellisFileWriter, TrellisQuantizer, TrellisSpec,
+    BLOCK_LEN, CodebookKind, PackedTrellisReader, ReconStats, RhtMode, ScaleMode, Take, TrellisFileWriter, TrellisQuantizer, TrellisSpec,
     TrellisWeight, apply_rht_forward, apply_rht_inverse_f16, build_codebook, make_block_candidates, num_candidates,
     viterbi_block_cpu,
 };
@@ -74,6 +74,12 @@ struct Args {
     /// Rewrite this file of `--quantize-all` in the packed format, which loads faster and is smaller, to `--out`. No GPU.
     #[arg(long, requires = "out")]
     pack: Option<PathBuf>,
+    /// Write a file with the matrices of this packed file, except those of `--take`, to `--out`. Copies bytes. No GPU.
+    #[arg(long, requires = "out")]
+    splice: Option<PathBuf>,
+    /// Matrices for `--splice` from another packed file, `FILE@gate_up|down|mlp:LAYERS`, e.g. `r6.trellis@gate_up:5-47`. Repeatable, later ones win.
+    #[arg(long)]
+    take: Vec<Take>,
     #[arg(long)]
     out: Option<PathBuf>,
 }
@@ -381,9 +387,15 @@ fn quantize_all_layers(
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if let (Some(src), Some(dst)) = (&args.pack, &args.out) {
+    ensure!(args.take.is_empty() || args.splice.is_some(), "--take goes with --splice");
+    if let (Some(src), Some(dst)) = (args.pack.as_ref().or(args.splice.as_ref()), &args.out) {
+        ensure!(args.pack.is_none() || args.splice.is_none(), "--pack or --splice");
         let t0 = Instant::now();
-        grout::glimmer::trellis::pack_file(src, dst)?;
+        if args.pack.is_some() {
+            grout::glimmer::trellis::pack_file(src, dst)?;
+        } else {
+            PackedTrellisReader::splice(src, &args.take)?.write(dst)?;
+        }
         println!("{}: {:.2} GB in {:.1} s", dst.display(), std::fs::metadata(dst)?.len() as f64 / 1e9, t0.elapsed().as_secs_f64());
         return Ok(());
     }

@@ -10,16 +10,22 @@
 //! mode: prefill `decode-from` tokens, then feed `decode-n` tokens one at a time; metrics over those rows only. One
 //! line per set and a token-weighted total: KL(ref || ours) mean / p99 / max, top-1 disagreement with the reference,
 //! mean loss of both and their difference (nats/token; positive = ours is worse).
+//!
+//! `--splices FILE` compares trellis bit allocations in one run: each line is a name and `--take` selections of
+//! `glimmer_trellis --splice` (or none), applied to the packed file of `--trellis-mlp`. No file is written.
 
 use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
 use grout::glimmer::config::VOCAB;
 use grout::tok::TokenizerExt;
 use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, LOGIT_ROWS, MlpPrefill, Policy, argmax};
+use grout::glimmer::trellis::{PackedTrellisReader, Take};
+use grout::glimmer::weights::swap_trellis;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Parser)]
 struct Args {
@@ -71,6 +77,10 @@ struct Args {
     /// Optional 3inst trellis MLP weight file (replaces the NVFP4 MLPs, which are not loaded).
     #[arg(long)]
     trellis_mlp: Option<PathBuf>,
+    /// See above. `--dump-rows` then gets the name appended and a fourth column, KL(first line || this line), which shows
+    /// what a change of few matrices does with less noise than the difference of two KLs.
+    #[arg(long, requires = "trellis_mlp")]
+    splices: Option<PathBuf>,
 }
 
 struct Set {
@@ -113,6 +123,8 @@ struct Stats {
     kl: Vec<f64>,
     /// (KL, position) of every row.
     at: Vec<(f64, usize)>,
+    /// KL of the rows against [`First`].
+    kl_first: Vec<f64>,
     miss: usize,
     loss: f64,
     ref_loss: f64,
@@ -142,11 +154,21 @@ impl Stats {
     fn merge(&mut self, o: &Stats) {
         self.kl.extend(&o.kl);
         self.at.extend(&o.at);
+        self.kl_first.extend(&o.kl_first);
         self.miss += o.miss;
         self.loss += o.loss;
         self.ref_loss += o.ref_loss;
         self.n += o.n;
     }
+}
+
+/// Logits of the first run's KL rows, by set and position.
+type First = std::sync::Mutex<std::collections::HashMap<(usize, usize), Vec<f32>>>;
+
+/// KL of two rows of logits.
+fn kl_of(f: &[f32], q: &[f32]) -> f64 {
+    let (zf, zq) = (lse(f), lse(q));
+    f.iter().zip(q).map(|(&a, &b)| (a as f64 - zf).exp() * ((a as f64 - zf) - (b as f64 - zq))).sum()
 }
 
 fn mean_se(x: &[f64]) -> String {
@@ -198,6 +220,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
                 Stats {
                     kl: vec![kl],
                     at: vec![(kl, d + i)],
+                    kl_first: Vec::new(),
                     miss: (argmax(a) != argmax(b)) as usize,
                     loss: zb - b[next] as f64,
                     ref_loss: za - a[next] as f64,
@@ -215,6 +238,86 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
         e = Engine::new(stream.clone(), weights.clone(), &opts(&args.kv_base))?;
     }
     println!("all depths: {} tokens, loss delta {}", all.len(), mean_se(&all));
+    Ok(())
+}
+
+/// Scores every set with the engine as it is.
+fn score_sets(e: &mut Engine, args: &Args, sets: &[(String, Set)], decode: bool, first: Option<&First>, dump_rows: Option<&Path>) -> Result<()> {
+    let mut total = Stats::default();
+    let mut dump = String::new();
+    for (si, (name, set)) in sets.iter().enumerate() {
+        let ids: Vec<u32> = set.ints("input_ids")?.into_iter().map(|x| x as u32).collect();
+        let mut row_at = vec![usize::MAX; ids.len()];
+        set.ints("rows")?.iter().enumerate().for_each(|(i, &r)| row_at[r] = i);
+        let ref_lp = set.floats("next_logprob", 0..ids.len() - 1)?;
+        let mut st = Stats::default();
+        // Adds the engine's last block's rows `0..t` at positions `pos0..`.
+        let score = |e: &Engine, pos0: usize, t: usize, st: &mut Stats| -> Result<()> {
+            for r0 in (0..t).step_by(LOGIT_ROWS) {
+                let n = LOGIT_ROWS.min(t - r0);
+                let l = e.read_logits(r0, n)?;
+                let part: Vec<Stats> = l
+                    .par_chunks(VOCAB)
+                    .enumerate()
+                    .map(|(i, q)| -> Result<Stats> {
+                        let p = pos0 + r0 + i;
+                        let zq = lse(q);
+                        let mut s = Stats::default();
+                        if p + 1 < ids.len() {
+                            s.loss = zq - q[ids[p + 1] as usize] as f64;
+                            s.ref_loss = -ref_lp[p] as f64;
+                            s.n = 1;
+                        }
+                        if row_at[p] != usize::MAX {
+                            let f = set.floats("logits", row_at[p] * VOCAB..(row_at[p] + 1) * VOCAB)?;
+                            let kl = kl_of(&f, q);
+                            s.kl.push(kl);
+                            s.at.push((kl, p));
+                            s.miss = (argmax(&f) != argmax(q)) as usize;
+                            if let Some(first) = first {
+                                let at = first.lock().unwrap().remove(&(si, p));
+                                s.kl_first.push(at.as_ref().map_or(0.0, |b| kl_of(b, q)));
+                                first.lock().unwrap().insert((si, p), at.unwrap_or_else(|| q.to_vec()));
+                            }
+                        }
+                        Ok(s)
+                    })
+                    .collect::<Result<_>>()?;
+                part.iter().for_each(|s| st.merge(s));
+            }
+            Ok(())
+        };
+        e.reset();
+        if decode {
+            let from = args.decode_from.min(ids.len() / 2);
+            e.prefill(&ids[..from])?;
+            ensure!(args.block == 1 || e.rows_independent(), "--block > 1 needs --arith fast");
+            let mut p = from;
+            for c in ids[from..(from + args.decode_n).min(ids.len())].chunks(args.block) {
+                e.forward_block(c, BlockKind::Step, &mut BlockOpts::default())?;
+                e.commit(c.len())?;
+                score(&e, p, c.len(), &mut st)?;
+                p += c.len();
+            }
+        } else {
+            e.prefill_with(&ids, None, &[], &mut |e, pos0, t| score(e, pos0, t, &mut st))?;
+        }
+        println!("{}", st.line(name));
+        for (i, (k, p)) in st.at.iter().enumerate() {
+            let first = st.kl_first.get(i).map_or(String::new(), |k| format!(" {k:e}"));
+            dump.push_str(&format!("{name} {p} {k:e}{first}\n"));
+        }
+        if args.worst > 0 {
+            st.at.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let v: Vec<String> = st.at.iter().take(args.worst).map(|(k, p)| format!("{p}: {k:.2e}")).collect();
+            println!("  worst rows {}", v.join("  "));
+        }
+        total.merge(&st);
+    }
+    if let Some(p) = dump_rows {
+        std::fs::write(p, dump)?;
+    }
+    println!("{}", total.line("TOTAL"));
     Ok(())
 }
 
@@ -260,73 +363,22 @@ fn main() -> Result<()> {
         "decode" => true,
         m => anyhow::bail!("--mode {m}"),
     };
-    let mut total = Stats::default();
-    let mut dump = String::new();
-    for (name, set) in &sets {
-        let ids: Vec<u32> = set.ints("input_ids")?.into_iter().map(|x| x as u32).collect();
-        let mut row_at = vec![usize::MAX; ids.len()];
-        set.ints("rows")?.iter().enumerate().for_each(|(i, &r)| row_at[r] = i);
-        let ref_lp = set.floats("next_logprob", 0..ids.len() - 1)?;
-        let mut st = Stats::default();
-        // Adds the engine's last block's rows `0..t` at positions `pos0..`.
-        let score = |e: &Engine, pos0: usize, t: usize, st: &mut Stats| -> Result<()> {
-            for r0 in (0..t).step_by(LOGIT_ROWS) {
-                let n = LOGIT_ROWS.min(t - r0);
-                let l = e.read_logits(r0, n)?;
-                let part: Vec<Stats> = l
-                    .par_chunks(VOCAB)
-                    .enumerate()
-                    .map(|(i, q)| -> Result<Stats> {
-                        let p = pos0 + r0 + i;
-                        let zq = lse(q);
-                        let mut s = Stats::default();
-                        if p + 1 < ids.len() {
-                            s.loss = zq - q[ids[p + 1] as usize] as f64;
-                            s.ref_loss = -ref_lp[p] as f64;
-                            s.n = 1;
-                        }
-                        if row_at[p] != usize::MAX {
-                            let f = set.floats("logits", row_at[p] * VOCAB..(row_at[p] + 1) * VOCAB)?;
-                            let zf = lse(&f);
-                            let kl = f.iter().zip(q).map(|(&a, &b)| (a as f64 - zf).exp() * ((a as f64 - zf) - (b as f64 - zq))).sum();
-                            s.kl.push(kl);
-                            s.at.push((kl, p));
-                            s.miss = (argmax(&f) != argmax(q)) as usize;
-                        }
-                        Ok(s)
-                    })
-                    .collect::<Result<_>>()?;
-                part.iter().for_each(|s| st.merge(s));
-            }
-            Ok(())
-        };
-        e.reset();
-        if decode {
-            let from = args.decode_from.min(ids.len() / 2);
-            e.prefill(&ids[..from])?;
-            ensure!(args.block == 1 || e.rows_independent(), "--block > 1 needs --arith fast");
-            let mut p = from;
-            for c in ids[from..(from + args.decode_n).min(ids.len())].chunks(args.block) {
-                e.forward_block(c, BlockKind::Step, &mut BlockOpts::default())?;
-                e.commit(c.len())?;
-                score(&e, p, c.len(), &mut st)?;
-                p += c.len();
-            }
-        } else {
-            e.prefill_with(&ids, None, &[], &mut |e, pos0, t| score(e, pos0, t, &mut st))?;
-        }
-        println!("{}", st.line(name));
-        st.at.iter().for_each(|(k, p)| dump.push_str(&format!("{name} {p} {k:e}\n")));
-        if args.worst > 0 {
-            st.at.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let v: Vec<String> = st.at.iter().take(args.worst).map(|(k, p)| format!("{p}: {k:.2e}")).collect();
-            println!("  worst rows {}", v.join("  "));
-        }
-        total.merge(&st);
+    let Some(list) = &args.splices else { return score_sets(&mut e, &args, &sets, decode, None, args.dump_rows.as_deref()) };
+    let base = args.trellis_mlp.as_ref().context("--trellis-mlp")?;
+    let (stream, mut weights) = (e.stream().clone(), e.weights.clone());
+    drop(e);
+    let mut have = PackedTrellisReader::splice(base, &[])?;
+    let first = First::default();
+    for l in std::fs::read_to_string(list)?.lines().filter(|l| !l.trim().is_empty()) {
+        let mut words = l.split_whitespace();
+        let name = words.next().context("name")?;
+        let takes = words.map(str::parse).collect::<Result<Vec<Take>>>()?;
+        let mut new = PackedTrellisReader::splice(base, &takes)?;
+        swap_trellis(Arc::get_mut(&mut weights).context("weights in use")?, &args.model, &stream, &have, &mut new)?;
+        println!("== {name}: MLPs {:.3} GiB", new.info()?.bytes() as f64 / (1u64 << 30) as f64);
+        have = new;
+        let dump = args.dump_rows.as_ref().map(|p| PathBuf::from(format!("{}.{name}", p.display())));
+        score_sets(&mut Engine::new(stream.clone(), weights.clone(), &opts)?, &args, &sets, decode, Some(&first), dump.as_deref())?;
     }
-    if let Some(p) = &args.dump_rows {
-        std::fs::write(p, dump)?;
-    }
-    println!("{}", total.line("TOTAL"));
     Ok(())
 }

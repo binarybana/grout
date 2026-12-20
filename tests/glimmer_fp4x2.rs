@@ -422,14 +422,14 @@ fn real_engine() -> Result<()> {
     Ok(())
 }
 
-/// After the server's warmup no prompt length compiles anything.
+/// After the server's warmup no prompt length compiles anything or looks up a new kernel. `GLIMMER_TRELLIS`: with these MLPs.
 #[test]
 fn real_no_compilation_after_warmup() -> Result<()> {
     let Some((dir, ids)) = prompt() else { return Ok(()) };
-    let opts = BackendOptions { max_seq: Some(20000), chunk: Some(8192), policy: Policy::parse("w4a4x2")?, snapshots: 0, warmup: true, ..Default::default() };
+    let opts = BackendOptions { max_seq: Some(20000), chunk: Some(8192), policy: Policy::parse("w4a4x2")?, snapshots: 0, warmup: true, trellis_mlp: std::env::var_os("GLIMMER_TRELLIS").map(Into::into), ..Default::default() };
     ensure!(opts.policy.mlp_prefill == MlpPrefill::W4A4x2, "policy");
     let mut b = Backend::load(&dir, opts)?;
-    let n0 = cutile::tile_kernel::jit_compile_count();
+    let (n0, f0) = (cutile::tile_kernel::jit_compile_count(), grout::glimmer::simt_gemv::functions_loaded());
     for n in [1, 15, 17, 40, 63, 64, 65, 130, 200, 400, 513, 700, 1000, 1025, 1500, 2048, 3001, 4096, 5000, 8192] {
         for p0 in [0, 37, 1000] {
             b.reset()?;
@@ -440,6 +440,8 @@ fn real_no_compilation_after_warmup() -> Result<()> {
             b.generate(None, 3, &[], &mut |_| true)?;
             let d = cutile::tile_kernel::jit_compile_count() - n0;
             ensure!(d == 0, "{n} tokens after {p0}: {d} kernels compiled");
+            let f = grout::glimmer::simt_gemv::functions_loaded() - f0;
+            ensure!(f == 0, "{n} tokens after {p0}: {f} kernels looked up");
         }
     }
     Ok(())

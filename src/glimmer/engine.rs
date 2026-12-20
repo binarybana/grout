@@ -20,7 +20,7 @@
 use super::attn::{self, AttnPath, AttnScratch, KvExpand};
 use super::config::*;
 use super::{fp4x2, fp8};
-use super::trellis::PackedTrellisWeight;
+use super::trellis::{PackedTrellisWeight, TrellisInfo};
 use super::kernels::{self as k, ROWS_PAD};
 use super::kv::{GlimmerKv, KvConfig};
 use super::weights::{self, GlimmerWeights, LayerWeights, LoadOptions, MlpWeight, NvLinear, alloc, dptr};
@@ -181,16 +181,21 @@ pub fn quality_notes(format: &str, mlp: MlpPrefill) -> Vec<String> {
     v
 }
 
-/// What to tell the user about trellis MLPs of `L`, `R` (TRELLIS.md §5d: default prefill arithmetic, 33423 tokens).
-pub fn trellis_note(l: usize, r: usize) -> String {
-    let measured = match (l, r) {
+/// What to tell the user about trellis MLPs (TRELLIS.md §5d: default prefill arithmetic, 33423 tokens).
+pub fn trellis_note(t: &TrellisInfo) -> String {
+    let Some(s) = t.uniform() else {
+        let of = |r: usize| t.matrices.iter().filter(|m| m.0.r == r).count();
+        let parts: Vec<String> = [7, 6, 5].into_iter().filter(|&r| of(r) > 0).map(|r| format!("{} at R={r}", of(r))).collect();
+        return format!("note: trellis MLPs of mixed bitrates (matrices: {}; {:.2} GiB) instead of the checkpoint's", parts.join(", "), t.bytes() as f64 / (1u64 << 30) as f64);
+    };
+    let measured = match (s.l, s.r) {
         (16, 7) => "KL against BF16 0.080, NLL +0.029",
         (16, 6) => "KL against BF16 0.095, NLL +0.032",
         (12, 6) => "KL against BF16 0.105, NLL +0.044 (f16 arithmetic)",
         (14, 5) => "KL against BF16 0.150, NLL +0.062",
         _ => "KL against BF16 not measured",
     };
-    format!("note: trellis MLPs (L={l}, R={r}) instead of the checkpoint's: {measured}; the NVFP4 ones have 0.068 and +0.037")
+    format!("note: trellis MLPs (L={}, R={}) instead of the checkpoint's: {measured}; the NVFP4 ones have 0.068 and +0.037", s.l, s.r)
 }
 
 #[derive(Clone, Debug)]
@@ -457,9 +462,13 @@ impl Engine {
         let kv = GlimmerKv::new(&stream, kc)?;
         if opts.policy.step == StepPath::Simt && simt_gemv::simt_on() {
             simt_gemv::preload()?;
-            for (w, swiglu) in weights.layers.first().into_iter().flat_map(|l| [(&l.gate_up, true), (&l.down, false)]) {
+            let mut seen = Vec::new();
+            for (w, swiglu) in weights.layers.iter().flat_map(|l| [(&l.gate_up, true), (&l.down, false)]) {
                 if let MlpWeight::Trellis(w) = w {
-                    w.preload(swiglu)?;
+                    if !seen.contains(&(w.spec, swiglu)) {
+                        w.preload(swiglu)?;
+                        seen.push((w.spec, swiglu));
+                    }
                 }
             }
             attn::preload()?;
@@ -754,7 +763,7 @@ impl Engine {
                 }
             }
         }
-        // All layers are alike.
+        // All layers are alike: the GEMMs do not depend on the trellis format, and the unpacking kernels are preloaded.
         if let Some(LayerWeights { gate_up: MlpWeight::Trellis(g), down: MlpWeight::Trellis(d), .. }) = self.weights.layers.first().filter(|_| trellis_fp8()) {
             for tl in fp8::SMALL.iter().map(|x| x.0).chain([fp8::LARGE]) {
                 // SAFETY: as above.
