@@ -153,7 +153,7 @@ R6 2 + 2, interleaved; the new kernels' ranges overlap neither the old ones' nor
 | Block of 16 rows, ms | 13.93 | 15.35 -> 12.71 | 15.03 -> 12.25 | 15.22 -> 12.25 | 14.37 -> 11.90 |
 | Plain decode, tok/s | 88.9 | 84.1 -> 96.0 | 88.7 -> 103.9 | 88.4 -> 106.7 | 89.8 -> 110.5 |
 
-Prefill is unchanged within noise. DFlash has not been timed with these kernels.
+Prefill is unchanged within noise. DFlash: §5b.
 
 **What limits the kernels.** GEMVs back to back draw 550-590 W against the 575 W limit and the SM clock moves between 2.2 and 2.8 GHz; during
 engine runs the driver reported software power capping. That fits the two speeds seen 8-10% apart. With the decode removed, the new kernels
@@ -172,7 +172,33 @@ All 3 configs verified (`rel_l2 < 1e-3`) in both `Plain` and `SwiGlu` modes acro
 | **Trellis `3inst` `L=12, R=6`** | **3.250** | **7.84** | 1.2764 | **83.2 µs** (1297 GB/s) | **88.9 µs** | **106.2 µs** | **43.8 µs** (1231 GB/s) | **41.6 µs** | 66.2 µs | **6.60 ms** | **1.14×** (`nr=8`: 1.17×) |
 | **Trellis `3inst` `L=14, R=5`** | **2.750** | **6.64** | 1.2904 | **68.3 µs** (1337 GB/s) | **85.0 µs** | **93.7 µs** | **40.8 µs** (1120 GB/s) | **46.9 µs** | 66.3 µs | **5.67 ms** | **1.33×** (`nr=8`: 1.16×) |
 
-## 5b. End to end in the engine (2026-12-19, step 1 done)
+## 5b. End to end in the engine (2026-12-20 numbers first; the 2026-12-19 ones are for the old kernels)
+
+### Current kernels (2026-12-20)
+`glimmer_bench`, default KV, chunk 2048, depth 0, mean of the medians of two runs per format in mirrored order. DFlash: harmonic mean of
+12 prompts x 256 tokens, mean of two runs. Logs: `~/.cache/grout-glimmer/trellis/merged`.
+
+| | NVFP4 | L16 R7 | L16 R6 | L14 R5 |
+|---|---:|---:|---:|---:|
+| Weights, GiB | 14.60 | 12.79 | 11.58 | 10.37 |
+| GPU peak, MiB (desktop included) | 19326 | 17471 | 16223 | 15006 |
+| Prefill 8192, tok/s | 3166 | 3204 | 3211 | 3154 |
+| Plain decode, tok/s | 86.8 | 97.9 | 103.8 | 111.2 |
+| Block of 1 / 4 rows, ms | 10.94 / 11.90 | 10.31 / 10.32 | 9.59 / 9.92 | 8.70 / 9.47 |
+| Block of 8 / 16 rows, ms | 12.13 / 14.05 | 10.99 / 12.85 | 10.07 / 11.70 | 9.40 / 11.52 |
+| DFlash adaptive, greedy, tok/s | 269 | 266 | 273 | 281 |
+| DFlash adaptive, sampled, tok/s | 236 | 253 | 247 | 256 |
+| DFlash tokens per round vs NVFP4, greedy (95% CI over prompts) | 1 | 0.93 (0.85-1.02) | 0.87 (0.82-0.92) | 0.90 (0.81-0.99) |
+| same, sampled | 1 | 1.00 (0.86-1.17) | 0.91 (0.83-1.00) | 0.93 (0.86-1.02) |
+
+Plain decode is 13-28% faster than NVFP4. DFlash rounds are also faster, but mostly fewer drafted tokens are accepted, so its throughput is
+level with NVFP4: every per-prompt 95% interval of the speed ratio includes 1. The formats write different texts, and 12 prompts do not
+separate that from the drafter fitting the trellis model less well.
+
+Correctness: 12/12 kernel checks; prefill KL as in §4; strict `blocks_match_serial_decoding` passes for all four; DFlash text equals plain
+text in 48 of 48 comparisons per run. `L=12, R=6` was not rerun (superseded).
+
+### Old kernels (2026-12-19)
 
 `EngineOptions::trellis_mlp` / `LoadOptions::trellis_mlp` (`--trellis-mlp` in `glimmer_kld` and `glimmer_bench`, `GLIMMER_TRELLIS` in
 `tests/glimmer_spec_model.rs`) loads a `GRTREL01` file *instead of* the NVFP4 MLPs. Both step blocks (`PackedTrellisWeight::project`)
@@ -205,7 +231,7 @@ Steps flip between two speeds 8-10% apart within a process (cause unknown), so d
 
 (DFlash: harmonic mean of 12 prompts x 256 tokens, one run; texts differ between formats, accepted tokens per round 3.9-5.0.)
 
-**Reading:** the trellis saves 1.8-4.2 GiB but does not speed up the model. Plain decoding is level within noise (R=5 perhaps +3-4%), and
+**Reading (old kernels only):** the trellis saves 1.8-4.2 GiB but does not speed up the model. Plain decoding is level within noise (R=5 perhaps +3-4%), and
 DFlash, the default, is 8-13% slower because verify blocks are. The §5 microbenchmark speedups (zero-filled weights) do not carry over.
 
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
@@ -246,8 +272,8 @@ scripts/gpu-run -m "trellis kld" -M 20 -- target/release/examples/glimmer_kld \
    - In `Engine::step_fast` (where `simt_gemv::project` is called for `l.gate_up` with `Out::SwiGlu` and `l.down` with `Out::Plain`, `nr <= 16`, `pdl = true`), dispatch to `tm.layers[i].gate_up.project(&ctx, &a.x, t, Out::SwiGlu(&a.swiglu), pdl)` and `tm.layers[i].down.project(&ctx, &a.swiglu, t, Out::Plain(&a.y), pdl)`.
    - Preload the `glm_t3_*` kernels before CUDA graph capture (mirroring `simt_gemv::preload()`).
    - Verify end-to-end 52-layer KLD in `--mode decode --arith fast` matches `--arith reference` within f16 MMA tolerance, and measure full-model decode tok/s + DFlash verify tok/s + peak VRAM for `R = 5, 6, 7` vs NVFP4.
-2. **DONE (§4; `mlp_l16_r6_3inst.bin`, 53 min). Full-engine speed not measured yet.** `L=16, R=6` (`3.0` bpw) checkpoint:
+2. **DONE (§4; `mlp_l16_r6_3inst.bin`, 53 min), speed in §5b.** `L=16, R=6` (`3.0` bpw) checkpoint:
    - Currently the 3.0 bpw checkpoint is `L=12, R=6` (NLL `1.2764`, SNR `17.0 dB`). Layer-0 sweep showed `L=16, R=6` gains `+0.66 dB` SNR (`17.66 dB`) at the exact same `3.250` packed bpw and identical decode kernel speed (`+14%` faster than NVFP4). Note: `L=16, R=6` has `L - R = 10` bits (`394` bits total, still fits in `13` `u32`s with `f16` scale in top 16 bits!).
-3. **Optional further kernel speedup / extra projections:**
-   - Check if 16-byte `v4` loads (`48 B` for `R=5`, `64 B` for `R=7`) push effective BW from `1230–1340 GB/s` up to NVFP4's `1570 GB/s` (especially for `nr=16` verify on `mlp.down`).
+3. **Kernel speedup DONE (§5); attention not started.**
+   - (done another way) Check if 16-byte `v4` loads (`48 B` for `R=5`, `64 B` for `R=7`) push effective BW from `1230–1340 GB/s` up to NVFP4's `1570 GB/s` (especially for `nr=16` verify on `mlp.down`).
    - Test trellis on `attn.q`, `attn.gate`, and `attn.o` (keeping tiny `k`/`v` in NVFP4) for another ~15% parameter coverage.

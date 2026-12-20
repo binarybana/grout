@@ -1382,7 +1382,8 @@ impl PackedTrellisWeight {
         let w_words = packed_words_per_block(spec)?;
         let nb = n * (k / BLOCK_LEN);
         ensure!(syms.len() == nb * STEPS && init_states.len() == nb && scales.len() == nb);
-        ensure!(n % TILE_ROWS == 0, "{n} rows not a multiple of {TILE_ROWS}");
+        // The GEMV pairs two tiles per m-tile: rows `i, i + 8` (plain), or tile `i` of each half (SwiGLU).
+        ensure!(n % (2 * TILE_ROWS) == 0, "{n} rows not a multiple of {}", 2 * TILE_ROWS);
         let bpr = k / BLOCK_LEN;
         let mut packed = vec![0u32; nb * w_words];
         packed.par_chunks_exact_mut(TILE_ROWS * w_words).enumerate().for_each(|(i, dst)| {

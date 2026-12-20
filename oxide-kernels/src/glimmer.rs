@@ -859,7 +859,6 @@ unsafe fn trellis_body<
     }
 }
 
-
 macro_rules! t3_variant {
     ($name:ident, $mode:expr, $w:literal, $warps:literal, $nti:literal, $nb:literal, $rm:literal, $l:literal, $rbits:literal) => {
         #[kernel]
