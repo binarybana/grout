@@ -38,14 +38,35 @@ fn down<T: cutile::DType>(s: &Arc<Stream>, t: &Tensor<T>) -> Result<Vec<T>> {
     Ok(Arc::new(view::<T, T>(t, &[n])).to_host_vec().sync_on(s)?)
 }
 
-/// Device codes equal `e4m3(w / alpha)` of the host's decode, for block scales over five decades, rows from the middle of a tile.
+/// The host's e4m3 codes `[n, k]` of a trellis matrix: `e4m3(q * ((1 / sqrt(85) / alpha) * scale))`, signs of zeros too.
+/// Also how many are subnormal.
+fn host_codes(spec: TrellisSpec, alpha: f32, syms: &[u8], init: &[i32], scales: &[f16]) -> (Vec<u8>, usize) {
+    let (cb0, cb1, _) = build_codebook(spec, CodebookKind::ThreeInst);
+    let mut out = vec![0u8; scales.len() * BLOCK_LEN];
+    for (b, o) in out.chunks_exact_mut(BLOCK_LEN).enumerate() {
+        let mut st = init[b] as usize;
+        let f = (0.108_465_23f32 / alpha) * scales[b].to_f32();
+        for t in 0..STEPS {
+            let edge = (st << spec.r) | syms[b * STEPS + t] as usize;
+            st = edge & ((1 << (spec.l - spec.r)) - 1);
+            for (i, c) in [cb0[edge], cb1[edge]].into_iter().enumerate() {
+                // The device's 0 is +0.
+                o[2 * t + i] = f32_to_e4m3(((c / 0.108_465_23).round() + 0.0) * f);
+            }
+        }
+    }
+    let sub = out.iter().filter(|&&c| c & 0x78 == 0 && c & 7 != 0).count();
+    (out, sub)
+}
+
+/// Device codes equal the host's, bit for bit: block scales over five decades, random symbols, row ranges that start or end
+/// inside a tile of 8, nothing written outside of them.
 #[test]
 fn dequant_matches_host() -> Result<()> {
     let Some(s) = setup() else { return Ok(()) };
     let ctx = ExecutionContext::new(s.clone());
     for (l, r) in [(14, 5), (12, 6), (16, 6), (16, 7)] {
         let spec = TrellisSpec::new(l, r)?;
-        let (cb0, cb1, _) = build_codebook(spec, CodebookKind::ThreeInst);
         let (n, k) = (64usize, 512usize);
         let nb = n * k / BLOCK_LEN;
         let mut g = StdRng::seed_from_u64((l * 100 + r) as u64);
@@ -53,34 +74,80 @@ fn dequant_matches_host() -> Result<()> {
         let init: Vec<i32> = (0..nb).map(|_| g.gen_range(0..(1i32 << (l - r)))).collect();
         let scales: Vec<f16> = (0..nb).map(|_| f16::from_f32(10f32.powf(g.gen_range(-5.0..0.0)))).collect();
         let w = PackedTrellisWeight::from_host_unpacked(&s, n, k, spec, &syms, &init, &scales)?;
-        let alpha = w.fp8_alpha();
-        let (r0, rows) = (24usize, 32usize);
-        let out = up(&s, vec![0xAAu8; n * k])?;
-        unsafe { w.dequant_rows_fp8(&ctx, out.device_pointer().cu_deviceptr(), r0, rows)? };
-        s.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let got = down(&s, &out)?;
-        let (mut sub, mut err, mut sq) = (0, 0f64, 0f64);
-        for b in 0..rows * k / BLOCK_LEN {
-            let j = r0 * k / BLOCK_LEN + b;
-            let mut st = init[j] as usize;
-            let f = (0.108_465_23f32 / alpha) * scales[j].to_f32();
-            for t in 0..STEPS {
-                let edge = (st << r) | syms[j * STEPS + t] as usize;
-                st = edge & ((1 << (l - r)) - 1);
-                for (i, c) in [cb0[edge], cb1[edge]].into_iter().enumerate() {
-                    let q = (c / 0.108_465_23).round();
-                    let (want, have) = (f32_to_e4m3(q * f), got[b * BLOCK_LEN + 2 * t + i]);
-                    // -0 is 0.
-                    ensure!(want & 0x7f == have & 0x7f && (want == have || want & 0x7f == 0), "L{l} R{r} block {b} step {t}.{i}: {} -> {have:#x}, want {want:#x}", q * f);
-                    sub += usize::from(want & 0x78 == 0 && want & 7 != 0);
-                    let d = e4m3_to_f32(have) as f64 - (q * f) as f64;
-                    (err, sq) = (err + d * d, sq + (q * f) as f64 * (q * f) as f64);
+        let (want, sub) = host_codes(spec, w.fp8_alpha(), &syms, &init, &scales);
+        ensure!(sub > 0, "no subnormal codes tested");
+        for (r0, rows) in [(0usize, n), (24, 32), (3, 13), (5, 1), (9, 6), (17, 47)] {
+            // One row of guard before and after.
+            let out = up(&s, vec![0xAAu8; (rows + 2) * k])?;
+            unsafe { w.dequant_rows_fp8(&ctx, out.device_pointer().cu_deviceptr() + k as u64, r0, rows)? };
+            s.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let got = down(&s, &out)?;
+            let (a, b) = (&got[k..(rows + 1) * k], &want[r0 * k..(r0 + rows) * k]);
+            if let Some(i) = (0..a.len()).find(|&i| a[i] != b[i]) {
+                anyhow::bail!("L{l} R{r} rows {r0}+{rows}, row {} col {}: {:#x}, want {:#x}", i / k, i % k, a[i], b[i]);
+            }
+            ensure!(got[..k].iter().chain(&got[(rows + 1) * k..]).all(|&b| b == 0xAA), "rows {r0}+{rows}: wrote outside");
+        }
+        println!("L{l} R{r}: {} codes equal, {sub} subnormal", n * k);
+    }
+    Ok(())
+}
+
+/// Every codebook value times every finite f16 block scale >= 0, for several largest scales (which set the multiplier):
+/// rounding, ties, subnormals, signed zeros and 448 equal the host's.
+#[test]
+fn dequant_every_value_and_scale() -> Result<()> {
+    let Some(s) = setup() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    for (l, r) in [(14usize, 5usize), (12, 6), (16, 6), (16, 7)] {
+        let spec = TrellisSpec::new(l, r)?;
+        let (cb0, cb1, _) = build_codebook(spec, CodebookKind::ThreeInst);
+        let value = |c: f32| (c / 0.108_465_23).round() as i32;
+        // An edge for every value, in either half of the pair. Short states miss a few values.
+        let mut edges: Vec<usize> = Vec::new();
+        let mut values = std::collections::BTreeSet::new();
+        for cb in [&cb0, &cb1] {
+            for v in -30..=30 {
+                if let Some(e) = (0..1usize << l).find(|&e| value(cb[e]) == v) {
+                    edges.push(e);
+                    values.insert(v);
                 }
             }
         }
-        ensure!(sub > 0, "no subnormal codes tested");
-        ensure!(got[rows * k..].iter().all(|&b| b == 0xAA), "wrote past the rows asked for");
-        println!("L{l} R{r}: {} codes equal, {sub} subnormal, rms error {:.4}", rows * k, (err / sq).sqrt());
+        ensure!(values.len() == 61 || l < 16 && values.len() > 50, "L{l} R{r}: {} values", values.len());
+        // An edge is L bits, so it takes `ceil(L / R)` symbols from any state. `per` blocks visit all edges.
+        let hop = l.div_ceil(r);
+        let per = edges.len().div_ceil(STEPS / hop);
+        let mut path = vec![0u8; per * STEPS];
+        for (i, &e) in edges.iter().enumerate() {
+            let at = i / (STEPS / hop) * STEPS + i % (STEPS / hop) * hop;
+            for h in 0..hop {
+                path[at + h] = ((e >> ((hop - 1 - h) * r)) & ((1 << r) - 1)) as u8;
+            }
+        }
+        let all = 0x7c00usize;
+        let k = 8 * BLOCK_LEN;
+        for smax in [65504.0f32, 1.0, 0.0371, 0.0123, 3.3e-5] {
+            let top = f16::from_f32(smax).to_bits() as usize;
+            let mut scales: Vec<f16> = (0..all.min(top + 1)).flat_map(|i| vec![f16::from_bits(i as u16); per]).collect();
+            let n = scales.len().div_ceil(8).next_multiple_of(16);
+            scales.resize(n * 8, f16::from_bits(top as u16));
+            let syms: Vec<u8> = (0..n * 8).flat_map(|b| path[b % per * STEPS..][..STEPS].iter().copied()).collect();
+            let init = vec![0i32; n * 8];
+            let w = PackedTrellisWeight::from_host_unpacked(&s, n, k, spec, &syms, &init, &scales)?;
+            let (want, sub) = host_codes(spec, w.fp8_alpha(), &syms, &init, &scales);
+            let out = up(&s, vec![0xAAu8; n * k])?;
+            unsafe { w.dequant_rows_fp8(&ctx, out.device_pointer().cu_deviceptr(), 0, n)? };
+            s.synchronize().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let got = down(&s, &out)?;
+            let bad = (0..got.len()).filter(|&i| got[i] != want[i]).count();
+            if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+                anyhow::bail!("L{l} R{r} smax {smax}: {bad} differ, first at scale {}: {:#x}, want {:#x}", scales[i / BLOCK_LEN], got[i], want[i]);
+            }
+            let count = |f: fn(u8) -> bool| got.iter().filter(|&&c| f(c)).count();
+            ensure!(count(|c| c & 0x7f == 0x7e) > 0 && count(|c| c == 0x80) > 0 && count(|c| c == 0) > 0);
+            println!("L{l} R{r} smax {smax}: {} values x {} scales equal, {sub} subnormal codes", values.len(), all.min(top + 1));
+        }
     }
     Ok(())
 }

@@ -27,7 +27,7 @@
 
 use crate::gemv::{FMT_NVFP4, group_sum, ldg_nc_v4, ldg_v4, pdl_launch, pdl_wait, row_dot_r, tanh_f32};
 use crate::moe_mma::{e2m1_pairs, ldg_u16, scale64, x_pairs};
-use cuda_device::convert::cvt_f16x2_f32;
+use cuda_device::convert::{cvt_f16x2_f32, cvt_rn_satfinite_e4m3x2_f32};
 use cuda_device::float::{div_rn_f32, ex2_approx_f32, rsqrt_approx_f32};
 use cuda_device::wmma::mma_m16n8k16_f32_f16;
 use cuda_device::{SharedArray, device, kernel, launch_bounds, thread};
@@ -940,19 +940,19 @@ unsafe fn t3_dequant_body<const L: usize, const RBITS: usize>(out: *mut u32, w: 
     }
 }
 
-/// e4m3 code of `v`, nearest, ties to even; `|v| <= 448`.
+/// [`st_v4`] with an L2 `evict_last` policy `pol`.
 #[inline(always)]
-fn to_e4m3(v: f32) -> u32 {
-    let b = v.to_bits();
-    let a = b & 0x7fff_ffff;
-    // Rebias 127 -> 7 and round away 20 mantissa bits.
-    let normal = (a.wrapping_add(0x7_ffff).wrapping_add((a >> 20) & 1) >> 20).wrapping_sub(960);
-    // Below 2^-6: units of 2^-9, the last mantissa bit at 2^14.
-    let sub = (f32::from_bits(a) + 16384.0).to_bits() & 0xf;
-    (if a < 0x3c80_0000 { sub } else { normal }) | (b >> 24 & 0x80)
+unsafe fn st_v4_pol(p: u64, v: [u32; 4], ok: u32, pol: u64) {
+    unsafe {
+        cuda_device::ptx_asm!("{{ .reg .pred q; setp.ne.b32 q, %5, 0; @q st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %6; }}", in("l") p, in("r") v[0], in("r") v[1], in("r") v[2], in("r") v[3], in("r") ok, in("l") pol);
+    }
 }
 
-/// [`t3_dequant_body`] to e4m3: byte `[b, j] = e4m3(q[b, j] * (f * scale[b]))`.
+/// [`t3_dequant_body`] to e4m3: byte `[b, j] = e4m3(q[b, j] * (f * scale[b]))`, nearest, ties to even.
+///
+/// The stores are L2 `evict_last`: the GEMM reads a slice right back, and the next slice overwrites it. This pays where the
+/// slice nearly fills the 96 MB L2; `evict_first` on the packed loads changed nothing, nor did `decode_3inst_int`'s shorter
+/// nibble sum (the compiler's order of equal instructions is worth 6%, more than either).
 #[device]
 unsafe fn t3_dequant8_body<const L: usize, const RBITS: usize>(out: *mut u32, w: *const u32, row0: u32, bpr: u32, nrows: u32, f: f32) {
     let tid = thread::threadIdx_x() as usize;
@@ -968,6 +968,8 @@ unsafe fn t3_dequant8_body<const L: usize, const RBITS: usize>(out: *mut u32, w:
         let next = shfl_idx_u32(q[0], (lane as u32 + 1) & 31);
         let (win, sc) = t3_window::<RBITS>(q, next, t == 3);
         let mult = f * sc;
+        let pol: u64;
+        unsafe { cuda_device::ptx_asm!("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;", out("=l") pol) };
         let ok = (r >= 0 && r < nrows as i32) as u32;
         let dst = (out as u64).wrapping_add(((r as i64 * bpr as i64 + ds as i64) * 128 + 32 * (3 - t as i64)) as u64);
         #[unroll]
@@ -983,9 +985,9 @@ unsafe fn t3_dequant8_body<const L: usize, const RBITS: usize>(out: *mut u32, w:
                 let c = (a & 0x00FF_00FF).wrapping_add((a >> 8) & 0x00FF_00FF);
                 let q0 = ((c & 0xFFFF) as i32 - 30) as f32;
                 let q1 = ((c >> 16) as i32 - 30) as f32;
-                o[j / 2] |= (to_e4m3(q0 * mult) | to_e4m3(q1 * mult) << 8) << (16 * (j % 2));
+                o[j / 2] |= (cvt_rn_satfinite_e4m3x2_f32(q0 * mult, q1 * mult) as u32) << (16 * (j % 2));
             }
-            unsafe { st_v4(dst + 16 * v4 as u64, o, ok) };
+            unsafe { st_v4_pol(dst + 16 * v4 as u64, o, ok, pol) };
         }
     }
 }

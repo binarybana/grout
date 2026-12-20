@@ -13,6 +13,7 @@ use cutile::prelude::{Reshape, ToHostVec};
 use cutile::tensor::Tensor;
 use grout::cuda_graph_cond::PlainGraph;
 use grout::glimmer::config::{HIDDEN, INTER};
+use grout::glimmer::fp8;
 use grout::glimmer::simt_gemv::{self, Kind, Out};
 use grout::glimmer::trellis::{
     BLOCK_LEN, CodebookKind, PackedTrellisWeight, STEPS, TrellisSpec, TrellisWeight, build_codebook,
@@ -372,6 +373,123 @@ fn bench(stream: &Arc<Stream>, o: &BenchOpts) -> Result<()> {
     run_cases(stream, "mlp", 2, o, &cases)
 }
 
+/// What follows the unpacking of a slice.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    Nothing,
+    /// The FP8 GEMM for this many rows.
+    Gemm(usize),
+}
+
+/// FP8 prefill's unpacking (`dequant_rows_fp8`) by slice size: all weights of `copies` MLPs, over 400 MB packed, slice after
+/// slice through one staging buffer, each slice alone or followed by the GEMM. Times are scaled to the model's 52 layers.
+/// Compare kernels (`GROUT_SIMT_PTX`) in separate processes: `evict_last` lines stay in L2 and help or hurt the next case.
+fn bench_unpack(stream: &Arc<Stream>, o: &BenchOpts, mbs: &[usize], thens: &[Then], shapes: &[String]) -> Result<()> {
+    fn e<E: std::fmt::Debug>(e: E) -> anyhow::Error {
+        anyhow!("{e:?}")
+    }
+    let mut rng = StdRng::seed_from_u64(9);
+    let (l, r) = *o.only.first().unwrap_or(&(16, 6));
+    let spec = TrellisSpec::new(l, r)?;
+    let copies = 400_000_000usize.div_ceil(3 * HIDDEN * INTER * r / 16);
+    let mut random = |n: usize, k: usize| -> Result<PackedTrellisWeight> {
+        let nb = n * k / BLOCK_LEN;
+        let syms: Vec<u8> = (0..nb * STEPS).map(|_| rng.gen_range(0..(1u8 << r))).collect();
+        let init: Vec<i32> = (0..nb).map(|_| rng.gen_range(0..(1i32 << (l - r)))).collect();
+        let scales: Vec<f16> = (0..nb).map(|_| f16::from_f32(rng.gen_range(0.004f32..0.04))).collect();
+        PackedTrellisWeight::from_host_unpacked(stream, n, k, spec, &syms, &init, &scales)
+    };
+    let mlps: Vec<[PackedTrellisWeight; 2]> =
+        (0..copies).map(|_| Ok([random(2 * INTER, HIDDEN)?, random(HIDDEN, INTER)?])).collect::<Result<_>>()?;
+    let cap = thens.iter().map(|t| if let Then::Gemm(t) = t { t.next_multiple_of(128) } else { 128 }).max().unwrap_or(128);
+    // Views of raw memory: the types of the GEMM's arguments.
+    let raw = |bytes: usize| -> Result<Tensor<u32>> { cutile::api::zeros(&[bytes / 4]).sync_on(stream).map_err(e) };
+    fn view<T: cutile::DType>(b: &Tensor<u32>, off: usize, shape: &[usize], stride: &[usize]) -> Tensor<T> {
+        let v = |x: &[usize]| x.iter().map(|&d| d as i32).collect();
+        unsafe { Tensor::borrow_raw_parts(b.device_pointer().cu_deviceptr() + off as u64, b.context().clone(), v(shape), v(stride)) }
+    }
+    let stage = raw(mbs.iter().max().context("no slice size")? * 1_000_000 + 8_000_000)?;
+    let (codes, gs, out) = (raw(cap * INTER)?, raw(cap * 4)?, raw(cap * 2 * INTER * 4)?);
+    let stp = stage.device_pointer().cu_deviceptr();
+    let xs: Vec<f16> = (0..cap * INTER).map(|_| f16::from_f32(rng.gen_range(-1.0f32..1.0))).collect();
+    let xs = cutile::api::copy_host_vec_to_device(&Arc::new(xs)).sync_on(stream).map_err(e)?;
+    let x = |k: usize| unsafe {
+        Tensor::<f16>::borrow_raw_parts(xs.device_pointer().cu_deviceptr(), xs.context().clone(), vec![cap as i32, k as i32], vec![k as i32, 1])
+    };
+
+    for shape in shapes {
+        let pick: &[usize] = match shape.as_str() {
+            "gate_up" => &[0],
+            "down" => &[1],
+            _ => &[0, 1],
+        };
+        for &then in thens {
+            // `(name, launches, graph)`.
+            let mut cases: Vec<(String, usize, PlainGraph)> = Vec::new();
+            for &mb in mbs {
+                // Counted twice: the eager pass and the capture.
+                let mut launches = 0;
+                let mut record = |c: &ExecutionContext| -> Result<()> {
+                    for w in mlps.iter().flat_map(|m| pick.iter().map(|&i| &m[i])) {
+                        let q = fp8::Codes { codes: view(&codes, 0, &[cap, w.k], &[w.k, 1]), gs: view(&gs, 0, &[cap], &[1]), cap, k: w.k };
+                        let step = (mb * 1_000_000 / w.k).next_multiple_of(128).min(w.n);
+                        for r0 in (0..w.n).step_by(step) {
+                            let n = step.min(w.n - r0);
+                            launches += 1;
+                            // SAFETY: every buffer outlives the graphs.
+                            unsafe { w.dequant_rows_fp8(c, stp, r0, n)? };
+                            match then {
+                                Then::Nothing => {}
+                                Then::Gemm(t) => {
+                                    let o = view::<f32>(&out, r0 * 4, &[cap, n], &[w.n, 1]);
+                                    fp8::gemm(c, &o, &q, &view(&stage, 0, &[n, w.k], &[w.k, 1]), w.fp8_alpha(), t, fp8::tiles(t, n))?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                // Once eagerly: nothing may compile or load inside a capture.
+                let ctx = ExecutionContext::new(stream.clone());
+                if let Then::Gemm(t) = then {
+                    for k in [HIDDEN, INTER] {
+                        let q = fp8::Codes { codes: view(&codes, 0, &[cap, k], &[k, 1]), gs: view(&gs, 0, &[cap], &[1]), cap, k };
+                        fp8::quantize(&ctx, &q, &x(k), t)?;
+                    }
+                }
+                record(&ctx)?;
+                stream.synchronize().map_err(e)?;
+                drop(ctx);
+                let g = PlainGraph::capture(stream, &mut record)?;
+                cases.push((format!("{mb:3} MB"), launches / 2, g));
+            }
+            let reps = o.iters.max(1);
+            let mut res = vec![Vec::new(); cases.len()];
+            for round in 0..o.rounds {
+                for j in 0..cases.len() {
+                    let i = if round % 2 == 0 { j } else { cases.len() - 1 - j };
+                    // SAFETY: every buffer of the graphs is alive.
+                    unsafe { cases[i].2.launch(stream)? };
+                    stream.synchronize().map_err(e)?;
+                    let t0 = Instant::now();
+                    for _ in 0..reps {
+                        unsafe { cases[i].2.launch(stream)? };
+                    }
+                    stream.synchronize().map_err(e)?;
+                    res[i].push(t0.elapsed().as_secs_f64() * 1e3 * 52.0 / (reps * copies) as f64);
+                }
+            }
+            println!("\n=== L={l} R={r} {shape}, unpack then {then:?} === ms per 52 layers: median [min..max] of {} rounds", o.rounds);
+            for ((name, launches, _), t) in cases.iter().zip(&mut res) {
+                t.sort_by(f64::total_cmp);
+                println!("{shape:<7} {:<12} {name} {:7.2} [{:6.2}..{:6.2}]  {} slices/layer", format!("{then:?}"), t[t.len() / 2], t[0], t[t.len() - 1], launches / copies);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `--unpack 24,48 [--then nothing,48,512] [--shape gate_up,down,mlp]`: [`bench_unpack`] instead.
 /// `[--no-verify] [--no-bench] [--rounds N] [--iters N] [--only L.R,..] [--nr 1,16] [--extra kernel@warps,..]`
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -405,6 +523,12 @@ fn main() -> Result<()> {
                 verify_one(&stream, l, r, k)?;
             }
         }
+    }
+    let mbs = list("--unpack").iter().map(|s| s.parse()).collect::<Result<Vec<usize>, _>>()?;
+    if !mbs.is_empty() {
+        let thens = list("--then").iter().map(|s| Ok(match s.as_str() { "nothing" => Then::Nothing, t => Then::Gemm(t.parse()?) })).collect::<Result<Vec<_>>>()?;
+        let or = |v: Vec<String>, d: &str| if v.is_empty() { vec![d.to_string()] } else { v };
+        return bench_unpack(&stream, &o, &mbs, &thens, &or(list("--shape"), "mlp"));
     }
     if !flag("--no-bench") {
         o.sampler = Sampler::start().inspect_err(|e| eprintln!("no clock log: {e:#}")).ok();
