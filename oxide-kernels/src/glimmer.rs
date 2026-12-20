@@ -922,3 +922,66 @@ t3_variant!(glm_t3_l16_r7_plain_w8_n1_b2, PLAIN, 8, 1, 2, 1, 16, 7, 15);
 t3_variant!(glm_t3_l16_r7_plain_w8_n2_b1_r2, PLAIN, 8, 2, 1, 2, 16, 7, 15);
 t3_variant!(glm_t3_l16_r7_swiglu_w8_n1_b2, SWIGLU, 8, 1, 2, 1, 16, 7, 15);
 t3_variant!(glm_t3_l16_r7_swiglu_w8_n2_b1_r2, SWIGLU, 8, 2, 1, 2, 16, 7, 15);
+
+// ---- Packed 3inst trellis -> f16, for the staged prefill GEMMs ------------
+
+/// Blocks each warp decodes one after the other.
+const T3_DQ_PER_WARP: usize = 4;
+
+/// `out[b, j] = f16(q[b, j] * (f32(1 / sqrt(85)) * scale[b]))` for `nb` consecutive 128-weight blocks: one f32
+/// rounding of the multiplier, one of the product, one to f16, as in cuTile's `trellis_3inst_to_f16`. Every edge is an
+/// `L`-bit window of the packed stream, so all 64 steps decode independently: lane `i` takes steps `2i, 2i + 1`.
+#[device]
+unsafe fn t3_dequant_body<const L: usize, const RBITS: usize, const W_WORDS: usize>(out: *mut u32, w: *const u32, nb: u32) {
+    let tid = thread::threadIdx_x() as usize;
+    let (wid, lane) = (tid / 32, tid % 32);
+    let warps = (thread::blockDim_x() / 32) as usize;
+    let first = (thread::blockIdx_x() as usize * warps + wid) * T3_DQ_PER_WARP;
+    #[unroll]
+    for i in 0..T3_DQ_PER_WARP {
+        let b = first + i;
+        if b < nb as usize {
+            let p = unsafe { w.add(b * W_WORDS) };
+            let sc = unsafe { ldg_nc_u32(p.add(W_WORDS - 1)) } >> 16;
+            let mult = INV_SQRT_85 * cuda_device::convert::cvt_f32_f16x2_lo(sc);
+            #[unroll]
+            for j in 0..2usize {
+                let s = 2 * lane + j;
+                let off = (63 - s) * RBITS;
+                let wi = off / 32;
+                // `wi + 1` stays inside the block for every `RBITS`.
+                let (lo, hi) = unsafe { (ldg_nc_u32(p.add(wi)), ldg_nc_u32(p.add(wi + 1))) };
+                let edge = shf_r_wrap(lo, hi, (off % 32) as u32) & ((1u32 << L) - 1);
+                let h = edge.wrapping_mul(0x27D4_EB2D).wrapping_add(0x1656_67B1);
+                let a = (h & 0x0F0F_0F0F).wrapping_add((h >> 4) & 0x0F0F_0F0F);
+                let c = (a & 0x00FF_00FF).wrapping_add((a >> 8) & 0x00FF_00FF);
+                let q0 = ((c & 0xFFFF) as i32 - 30) as f32;
+                let q1 = ((c >> 16) as i32 - 30) as f32;
+                unsafe { *out.add(b * 64 + s) = to_f16(q0 * mult) as u32 | (to_f16(q1 * mult) as u32) << 16 };
+            }
+        }
+    }
+}
+
+macro_rules! t3_dequant {
+    ($name:ident, $l:literal, $rbits:literal, $ww:literal) => {
+        #[kernel]
+        pub unsafe fn $name(out: *mut u32, w: *const u32, nb: u32) {
+            unsafe { t3_dequant_body::<$l, $rbits, $ww>(out, w, nb) }
+        }
+    };
+}
+
+t3_dequant!(glm_t3_l14_r5_dequant, 14, 5, 11);
+t3_dequant!(glm_t3_l12_r6_dequant, 12, 6, 13);
+t3_dequant!(glm_t3_l16_r6_dequant, 16, 6, 13);
+t3_dequant!(glm_t3_l16_r7_dequant, 16, 7, 15);
+
+// R = 6, L = 16 (3.250 bpw packed, 13 u32/block; the free initial state has 10 bits)
+t3_variant!(glm_t3_l16_r6_plain_w4_n1_b2, PLAIN, 4, 1, 2, 1, 16, 6, 13);
+t3_variant!(glm_t3_l16_r6_plain_w4_n2_b2, PLAIN, 4, 2, 2, 1, 16, 6, 13);
+t3_variant!(glm_t3_l16_r6_plain_w4_n2_b2_r2, PLAIN, 4, 2, 2, 2, 16, 6, 13);
+t3_variant!(glm_t3_l16_r6_plain_w8_n1_b2, PLAIN, 8, 1, 2, 1, 16, 6, 13);
+t3_variant!(glm_t3_l16_r6_plain_w8_n2_b1_r2, PLAIN, 8, 2, 1, 2, 16, 6, 13);
+t3_variant!(glm_t3_l16_r6_swiglu_w8_n1_b2, SWIGLU, 8, 1, 2, 1, 16, 6, 13);
+t3_variant!(glm_t3_l16_r6_swiglu_w8_n2_b1_r2, SWIGLU, 8, 2, 1, 2, 16, 6, 13);

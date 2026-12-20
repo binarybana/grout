@@ -13,16 +13,15 @@ use cutile::tensor::Tensor;
 use grout::glimmer::config::{HIDDEN, INTER};
 use grout::glimmer::simt_gemv::{self, Out, W4};
 use grout::glimmer::trellis::{
-    BLOCK_LEN, CodebookKind, PackedTrellisWeight, STEPS, TrellisSpec, build_codebook,
+    BLOCK_LEN, CodebookKind, PackedTrellisWeight, STEPS, TrellisSpec, TrellisWeight, build_codebook,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-fn verify_one(stream: &Arc<Stream>, l: usize, r: usize) -> Result<()> {
+fn verify_one(stream: &Arc<Stream>, l: usize, r: usize, k: usize) -> Result<()> {
     let spec = TrellisSpec::new(l, r)?;
     let (cb0, cb1, _) = build_codebook(spec, CodebookKind::ThreeInst);
     let m = 256usize;
-    let k = 512usize;
     let nb = m * (k / BLOCK_LEN);
     let mut rng = StdRng::seed_from_u64((l * 100 + r) as u64);
     let syms: Vec<u8> = (0..nb * STEPS).map(|_| rng.gen_range(0..(1u8 << r))).collect();
@@ -58,11 +57,33 @@ fn verify_one(stream: &Arc<Stream>, l: usize, r: usize) -> Result<()> {
         .map_err(|e| anyhow!("{e:?}"))?;
 
     let ctx = ExecutionContext::new(stream.clone());
-    for &nr in &[1usize, 4, 8, 16] {
+    // The packed dequantization against the unpacked one, bit for bit, also from a row offset.
+    let tw = TrellisWeight::from_host(stream, m, k, spec, syms.clone(), init_states.clone(), scales.clone())?;
+    for (r0, rows) in [(0, m), (m / 4, m / 2)] {
+        let bits = |packed: bool| -> Result<Vec<u16>> {
+            let t: Tensor<f16> = cutile::api::zeros(&[rows * (k / BLOCK_LEN), BLOCK_LEN]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
+            if packed {
+                unsafe { pw.dequant_rows(&ctx, t.device_pointer().cu_deviceptr(), r0, rows)? };
+            } else {
+                tw.dequant_rows_to_f16(&ctx, &t, r0, rows)?;
+            }
+            let v: Vec<f16> = t.to_host_vec().sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
+            Ok(v.iter().map(|x| x.to_bits()).collect())
+        };
+        let (a, b) = (bits(true)?, bits(false)?);
+        let bad = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        ensure!(bad == 0 && a.iter().any(|&x| x != 0), "DEQUANT L={l} R={r} K={k} rows {r0}+{rows}: {bad} of {} differ", a.len());
+    }
+    let (mut plain1, mut sw1): (Vec<f32>, Vec<f16>) = Default::default();
+    for &nr in &[1usize, 4, 8, 9, 16] {
         // Plain mode
         let out_plain: Tensor<f32> = cutile::api::zeros(&[max_nr, m]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
         pw.project(&ctx, &x_dev, nr, Out::Plain(&out_plain), false)?;
         let got: Vec<f32> = out_plain.to_host_vec().sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
+        if nr == 1 {
+            plain1 = got[..m].to_vec();
+        }
+        ensure!(got[..m].iter().zip(&plain1).all(|(a, b)| a.to_bits() == b.to_bits()), "PLAIN L={l} R={r} K={k}: row 0 of {nr} differs from 1 row");
         let (mut max_abs, mut err_ss, mut ref_ss) = (0.0f32, 0.0f64, 0.0f64);
         for q in 0..nr {
             for row in 0..m {
@@ -84,6 +105,10 @@ fn verify_one(stream: &Arc<Stream>, l: usize, r: usize) -> Result<()> {
         let out_sw: Tensor<f16> = cutile::api::zeros(&[max_nr, m / 2]).sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
         pw.project(&ctx, &x_dev, nr, Out::SwiGlu(&out_sw), false)?;
         let got_sw: Vec<f16> = out_sw.to_host_vec().sync_on(stream).map_err(|e| anyhow!("{e:?}"))?;
+        if nr == 1 {
+            sw1 = got_sw[..m / 2].to_vec();
+        }
+        ensure!(got_sw[..m / 2].iter().zip(&sw1).all(|(a, b)| a.to_bits() == b.to_bits()), "SWIGLU L={l} R={r} K={k}: row 0 of {nr} differs from 1 row");
         let (mut max_abs_sw, mut err_sw, mut ref_sw) = (0.0f32, 0.0f64, 0.0f64);
         for q in 0..nr {
             for row in 0..(m / 2) {
@@ -105,7 +130,7 @@ fn verify_one(stream: &Arc<Stream>, l: usize, r: usize) -> Result<()> {
         ensure!(rel_l2_sw < 2e-3, "SWIGLU L={l} R={r} nr={nr} rel_l2={rel_l2_sw:.3e} max_abs={max_abs_sw:.3e}");
     }
     println!(
-        "  PASS L={l:2} R={r} ({:.3} bpw packed): Plain & SwiGlu verified across nr=1,4,8,16",
+        "  PASS L={l:2} R={r} K={k} ({:.3} bpw packed): dequant bit-exact, Plain & SwiGlu verified for nr=1,4,8,9,16, row bits independent of nr",
         pw.effective_bpw()
     );
     Ok(())
@@ -138,7 +163,7 @@ fn bench_shape(stream: &Arc<Stream>, label: &str, m: usize, k: usize, swiglu: bo
     let nvfp4_bytes = m * (k / 2 + k / 16);
 
     // Packed trellis tensors for R = 7, 6, 5 (zero-filled is fine for memory/compute timing)
-    let specs = [(16usize, 7usize), (12, 6), (14, 5)];
+    let specs = [(16usize, 7usize), (12, 6), (16, 6), (14, 5)];
     let mut tweights = Vec::new();
     for &(l, r) in &specs {
         let spec = TrellisSpec::new(l, r)?;
@@ -200,8 +225,11 @@ fn main() -> Result<()> {
     let stream = ctx.default_stream();
 
     println!("=== Verifying packed 3inst oxide-kernels MMA GEMV (Plain + SwiGlu) ===");
-    for &(l, r) in &[(14, 5), (12, 6), (16, 7)] {
-        verify_one(&stream, l, r)?;
+    for &(l, r) in &[(14, 5), (12, 6), (16, 6), (16, 7)] {
+        // K = 512, gate|up's, and down's: the last has kernels of its own.
+        for k in [512, HIDDEN, INTER] {
+            verify_one(&stream, l, r, k)?;
+        }
     }
 
     bench_shape(&stream, "mlp.gate_up", 2 * INTER, HIDDEN, true)?;

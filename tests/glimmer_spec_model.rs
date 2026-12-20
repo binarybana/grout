@@ -44,7 +44,10 @@ fn model(max_seq: usize, chunk: usize) -> Result<Option<GlimmerModel>> {
     // `GLIMMER_KV`, spelled as for `--kv-dtype`: another format than the default.
     let kv = grout::glimmer::memplan::kv_choice(std::env::var("GLIMMER_KV").ok().as_deref())?;
     println!("global KV {}", kv.as_deref().unwrap_or("default"));
-    Ok(Some(GlimmerModel::load(&dir, &EngineOptions { max_seq, chunk, policy: Arith::parse(&arith)?, kv, ..Default::default() })?))
+    // `GLIMMER_TRELLIS`: a packed trellis file for the MLPs.
+    let trellis_mlp = std::env::var_os("GLIMMER_TRELLIS").map(std::path::PathBuf::from);
+    println!("MLP {}", trellis_mlp.as_ref().map_or("NVFP4".into(), |p| p.display().to_string()));
+    Ok(Some(GlimmerModel::load(&dir, &EngineOptions { max_seq, chunk, policy: Arith::parse(&arith)?, kv, trellis_mlp, ..Default::default() })?))
 }
 
 fn strict(e: &Engine) -> bool {

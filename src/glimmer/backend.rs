@@ -214,7 +214,7 @@ impl Backend {
             eprintln!("grout-server: {l}");
         }
         let load_s = t0.elapsed().as_secs_f64();
-        let o = EngineOptions { max_seq: plan.max_seq, chunk: plan.chunk, reserve: 0, policy: opts.policy, layers: None, kv: Some(plan.kv.clone()) };
+        let o = EngineOptions { max_seq: plan.max_seq, chunk: plan.chunk, reserve: 0, policy: opts.policy, layers: None, kv: Some(plan.kv.clone()), trellis_mlp: None };
         let engine = Engine::new(stream.clone(), Arc::new(w), &o)?;
         let draft = match opts.drafter.filter(|_| plan.drafter) {
             None => None,

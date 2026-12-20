@@ -1228,7 +1228,16 @@ fn read_u32(r: &mut impl Read) -> Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_matrix(r: &mut impl Read, stream: &Arc<Stream>, spec: TrellisSpec) -> Result<TrellisWeight> {
+/// One matrix of a trellis file on the host.
+struct HostMatrix {
+    n: usize,
+    k: usize,
+    syms: Vec<u8>,
+    init_states: Vec<i32>,
+    scales: Vec<f16>,
+}
+
+fn read_matrix(r: &mut impl Read) -> Result<HostMatrix> {
     let n = read_u32(r)? as usize;
     let k = read_u32(r)? as usize;
     let nb = n * (k / BLOCK_LEN);
@@ -1241,23 +1250,53 @@ fn read_matrix(r: &mut impl Read, stream: &Arc<Stream>, spec: TrellisSpec) -> Re
     let mut sc_raw = vec![0u8; nb * 2];
     r.read_exact(&mut sc_raw)?;
     let scales: Vec<f16> = sc_raw.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]])).collect();
-    TrellisWeight::from_host(stream, n, k, spec, syms, init_states, scales)
+    Ok(HostMatrix { n, k, syms, init_states, scales })
+}
+
+/// Opens a trellis file after its header: `(reader, spec, layers)`.
+fn open_trellis(path: &Path) -> Result<(BufReader<File>, TrellisSpec, usize)> {
+    let mut r = BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    ensure!(&magic == TRELLIS_MAGIC, "bad trellis magic in {}", path.display());
+    let (l, bits, layers) = (read_u32(&mut r)? as usize, read_u32(&mut r)? as usize, read_u32(&mut r)? as usize);
+    Ok((r, TrellisSpec::new(l, bits)?, layers))
+}
+
+/// Reads a trellis file's MLP matrices in layer order and packs them on the host, so the device only ever holds the packed
+/// form.
+pub struct PackedTrellisReader {
+    r: BufReader<File>,
+    pub spec: TrellisSpec,
+    /// Layers in the file.
+    pub layers: usize,
+}
+
+impl PackedTrellisReader {
+    pub fn open(path: &Path) -> Result<Self> {
+        let (r, spec, layers) = open_trellis(path)?;
+        packed_words_per_block(spec)?;
+        Ok(Self { r, spec, layers })
+    }
+
+    /// The next matrix, which must be `[n, k]`.
+    pub fn next(&mut self, stream: &Arc<Stream>, n: usize, k: usize) -> Result<PackedTrellisWeight> {
+        let m = read_matrix(&mut self.r).context("trellis file")?;
+        ensure!((m.n, m.k) == (n, k), "trellis matrix [{}, {}], expected [{n}, {k}]", m.n, m.k);
+        PackedTrellisWeight::from_host_unpacked(stream, n, k, self.spec, &m.syms, &m.init_states, &m.scales)
+    }
 }
 
 impl TrellisMlpWeights {
     pub fn load(path: &Path, stream: &Arc<Stream>) -> Result<Self> {
-        let mut r = BufReader::new(File::open(path).with_context(|| format!("open {}", path.display()))?);
-        let mut magic = [0u8; 8];
-        r.read_exact(&mut magic)?;
-        ensure!(&magic == TRELLIS_MAGIC, "bad trellis magic in {}", path.display());
-        let l = read_u32(&mut r)? as usize;
-        let r_bits = read_u32(&mut r)? as usize;
-        let num_layers = read_u32(&mut r)? as usize;
-        let spec = TrellisSpec::new(l, r_bits)?;
+        let (mut r, spec, num_layers) = open_trellis(path)?;
         let mut layers = Vec::with_capacity(num_layers);
         for _ in 0..num_layers {
-            let gate_up = read_matrix(&mut r, stream, spec)?;
-            let down = read_matrix(&mut r, stream, spec)?;
+            let mut next = || -> Result<TrellisWeight> {
+                let m = read_matrix(&mut r)?;
+                TrellisWeight::from_host(stream, m.n, m.k, spec, m.syms, m.init_states, m.scales)
+            };
+            let (gate_up, down) = (next()?, next()?);
             layers.push(TrellisMlpLayer { gate_up, down });
         }
         Ok(Self { spec, layers })
@@ -1268,7 +1307,7 @@ impl TrellisMlpWeights {
 pub fn packed_words_per_block(spec: TrellisSpec) -> Result<usize> {
     match (spec.l, spec.r) {
         (14, 5) => Ok(11),
-        (12, 6) => Ok(13),
+        (12 | 16, 6) => Ok(13),
         (16, 7) => Ok(15),
         _ => anyhow::bail!("unsupported packed 3inst trellis spec L={} R={}", spec.l, spec.r),
     }
@@ -1337,53 +1376,70 @@ impl PackedTrellisWeight {
         (self.w_words * 32) as f64 / BLOCK_LEN as f64
     }
 
-    /// Launch the parameterized `oxide-kernels` `3inst` MMA GEMV (`Plain` or `SwiGlu`, `nr ∈ 1..=16`).
-    pub fn project(
-        &self,
-        ctx: &ExecutionContext,
-        x: &Tensor<f16>,
-        nr: usize,
-        out: super::simt_gemv::Out,
-        pdl: bool,
-    ) -> Result<()> {
-        use super::simt_gemv::{Geometry, Kind, Out, geometry, launch_trellis_raw};
-        let (kind, op) = match out {
-            Out::Plain(o) => (Kind::Plain, o.device_pointer().cu_deviceptr()),
-            Out::SwiGlu(o) => (Kind::SwiGlu, o.device_pointer().cu_deviceptr()),
-            Out::Logits { .. } => anyhow::bail!("trellis SIMT GEMV does not support Logits epilogue"),
-        };
+    /// Kernel name and geometry for `nr` rows. `w` does not depend on `nr`, so a verify row has a decode row's bits.
+    fn kernel(&self, swiglu: bool, nr: usize) -> (String, super::simt_gemv::Geometry) {
+        use super::simt_gemv::{Geometry, Kind, geometry};
+        let (kind, kstr) = if swiglu { (Kind::SwiGlu, "swiglu") } else { (Kind::Plain, "plain") };
         // For `k > 8192` (`mlp.down`), W=8 gives 2x CTAs (416 vs 208 on RTX 5090's 170 SMs)
         // and aligns 8 consecutive blocks to exact 32-byte L2 sectors for all W_WORDS ∈ {11, 13, 15}.
-        let g = if matches!(kind, Kind::Plain) && self.k > 8192 {
-            if nr <= 8 {
-                Geometry { w: 8, nt: 1, nb: 2, r: 1, warps: 8 }
-            } else {
-                Geometry { w: 8, nt: 2, nb: 1, r: 2, warps: 8 }
-            }
-        } else {
-            geometry(kind, self.k, nr)
-        };
-        let kstr = match kind {
-            Kind::Plain => "plain",
-            Kind::SwiGlu => "swiglu",
-            Kind::Logits => unreachable!(),
+        let g = match (swiglu || self.k <= 8192, nr <= 8) {
+            (true, _) => geometry(kind, self.k, nr),
+            (false, true) => Geometry { w: 8, nt: 1, nb: 2, r: 1, warps: 8 },
+            (false, false) => Geometry { w: 8, nt: 2, nb: 1, r: 2, warps: 8 },
         };
         let rstr = if g.r == 1 { String::new() } else { format!("_r{}", g.r) };
-        let name = format!("glm_t3_l{}_r{}_{kstr}_w{}_n{}_b{}{rstr}", self.spec.l, self.spec.r, g.w, g.nt, g.nb);
-        unsafe {
-            launch_trellis_raw(
-                ctx,
-                &name,
-                op,
-                x.device_pointer().cu_deviceptr(),
-                self.data.device_pointer().cu_deviceptr(),
-                self.n,
-                self.k,
-                nr,
-                g.ctas(self.n),
-                g.warps,
-                pdl,
-            )
+        (format!("glm_t3_l{}_r{}_{kstr}_w{}_n{}_b{}{rstr}", self.spec.l, self.spec.r, g.w, g.nt, g.nb), g)
+    }
+
+    fn dequant_name(&self) -> String {
+        format!("glm_t3_l{}_r{}_dequant", self.spec.l, self.spec.r)
+    }
+
+    /// Loads every kernel [`Self::project`] (with this epilogue) and [`Self::dequant_rows`] can launch: none may load
+    /// inside a graph capture.
+    pub fn preload(&self, swiglu: bool) -> Result<()> {
+        use super::simt_gemv::{MAX_ROWS, function};
+        for nr in [1, MAX_ROWS] {
+            function(&self.kernel(swiglu, nr).0)?;
         }
+        function(&self.dequant_name())?;
+        Ok(())
+    }
+
+    /// f16 weights of rows `row0..row0 + nrows` into `out` (`[nrows, k]`, contiguous), with the rounding of
+    /// [`TrellisWeight::dequant_rows_to_f16`].
+    ///
+    /// # Safety
+    /// `out` holds `nrows * k` f16 on the device until the launch is done, and so does `self`.
+    pub unsafe fn dequant_rows(&self, ctx: &ExecutionContext, out: u64, row0: usize, nrows: usize) -> Result<()> {
+        ensure!(row0 + nrows <= self.n, "trellis rows {row0}+{nrows} of {}", self.n);
+        // 8 warps of 4 blocks.
+        const CTA_BLOCKS: usize = 32;
+        let bpr = self.k / BLOCK_LEN;
+        let (nb, w) = (nrows * bpr, self.data.device_pointer().cu_deviceptr() + (row0 * bpr * self.w_words * 4) as u64);
+        let f = super::simt_gemv::function(&self.dequant_name())?;
+        unsafe {
+            crate::inkling::simt_gemv::launch(ctx, &f, (nb.div_ceil(CTA_BLOCKS) as u32, 1, 1), 256, false, |b| {
+                b.push_args((out, w, nb as u32));
+            })
+        }
+    }
+
+    /// The packed `3inst` MMA GEMV (`Plain` or `SwiGlu`), the contract of [`super::simt_gemv::project`].
+    pub fn project(&self, ctx: &ExecutionContext, x: &Tensor<f16>, nr: usize, out: super::simt_gemv::Out, pdl: bool) -> Result<()> {
+        use super::simt_gemv::{MAX_ROWS, Out, launch_trellis_raw, pdl_on};
+        ensure!((1..=MAX_ROWS).contains(&nr), "trellis GEMV: {nr} rows (1..={MAX_ROWS})");
+        let fits = |shape: &[i32], cols: usize| shape.len() == 2 && shape[0] as usize >= nr && shape[1] as usize == cols;
+        ensure!(fits(x.shape(), self.k), "trellis GEMV: x {:?} for {nr} rows of {}", x.shape(), self.k);
+        let (swiglu, op, ok) = match out {
+            Out::Plain(o) => (false, o.device_pointer().cu_deviceptr(), fits(o.shape(), self.n)),
+            Out::SwiGlu(o) => (true, o.device_pointer().cu_deviceptr(), fits(o.shape(), self.n / 2)),
+            Out::Logits { .. } => anyhow::bail!("trellis SIMT GEMV does not support Logits epilogue"),
+        };
+        ensure!(ok, "trellis GEMV: output shape for {nr} rows of [{}, {}]", self.n, self.k);
+        let (name, g) = self.kernel(swiglu, nr);
+        let (x, w) = (x.device_pointer().cu_deviceptr(), self.data.device_pointer().cu_deviceptr());
+        // SAFETY: shapes checked above; the caller keeps the tensors alive as for any asynchronous launch on `ctx`.
+        unsafe { launch_trellis_raw(ctx, &name, op, x, w, self.n, self.k, nr, g.ctas(self.n), g.warps, pdl && pdl_on()) }
     }
 }

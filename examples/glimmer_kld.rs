@@ -63,7 +63,7 @@ struct Args {
     text: Option<PathBuf>,
     #[arg(long, value_delimiter = ',', default_value = "16384,65536,131072")]
     depths: Vec<usize>,
-    /// Optional 3inst trellis MLP weight file (overrides NVFP4 MLP in `--arith reference`).
+    /// Optional 3inst trellis MLP weight file (replaces the NVFP4 MLPs, which are not loaded).
     #[arg(long)]
     trellis_mlp: Option<PathBuf>,
 }
@@ -244,14 +244,11 @@ fn main() -> Result<()> {
         chunk: args.chunk,
         policy,
         kv: Some(args.kv_dtype.clone().unwrap_or_else(|| "f16".into())),
+        trellis_mlp: args.trellis_mlp.clone(),
         ..Default::default()
     };
     let mut e = Engine::load(&args.model, &opts)?;
-    if let Some(p) = &args.trellis_mlp {
-        let tm = std::sync::Arc::new(grout::glimmer::trellis::TrellisMlpWeights::load(p, e.stream())?);
-        println!("loaded trellis MLP from {} (L={}, R={}, {:.1} bpw, {} layers)", p.display(), tm.spec.l, tm.spec.r, tm.spec.bpw_codes(), tm.layers.len());
-        e.set_trellis_mlp(tm);
-    }
+    println!("{}", e.weights.stats.summary());
     println!("reference {}  mode {}  policy {policy:?}  kv {:?}  chunk {}", args.reference, args.mode, args.kv_dtype, args.chunk);
     let decode = match args.mode.as_str() {
         "prefill" => false,

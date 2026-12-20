@@ -156,7 +156,7 @@ fn rig(ring: usize) -> Option<(Arc<Stream>, Drafter)> {
         return None;
     }
     let s = Context::new(0).and_then(|c| c.new_stream()).expect("CUDA");
-    let w = weights::load_with(&dir, &s, &LoadOptions { layers: Some(0..0) }).expect("target embedding and head");
+    let w = weights::load_with(&dir, &s, &LoadOptions { layers: Some(0..0), ..Default::default() }).expect("target embedding and head");
     let t = Instant::now();
     let d = Drafter::load(&dd, &s, Arc::new(w), ring).expect("drafter");
     eprintln!("drafter loaded in {:.2} s", t.elapsed().as_secs_f64());

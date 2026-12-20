@@ -35,6 +35,9 @@ struct Args {
     /// Step block sizes (1..=16) to time at each depth: a whole block with attention and the logits of all its rows.
     #[arg(long, value_delimiter = ',')]
     blocks: Vec<usize>,
+    /// `3inst` trellis MLP file, instead of the checkpoint's NVFP4 MLPs.
+    #[arg(long)]
+    trellis_mlp: Option<PathBuf>,
     #[arg(long, default_value_t = 5)]
     reps: usize,
 }
@@ -66,7 +69,7 @@ fn main() -> Result<()> {
     let longest = a.prompt.iter().max().copied().unwrap_or(0).max(a.n + 1);
     // The arena has the W4A4 buffers if any policy needs them.
     let load_policy = policies.iter().map(|p| p.1).find(|p| p.mlp_prefill != MlpPrefill::W4A16).unwrap_or(policies[0].1);
-    let opts = EngineOptions { max_seq: deepest + longest.max(16), chunk: a.chunk, policy: load_policy, kv: a.kv_dtype.clone(), ..Default::default() };
+    let opts = EngineOptions { max_seq: deepest + longest.max(16), chunk: a.chunk, policy: load_policy, kv: a.kv_dtype.clone(), trellis_mlp: a.trellis_mlp.clone(), ..Default::default() };
     let mut e = Engine::load(&a.model, &opts)?;
     println!("{}", e.weights.stats.summary());
     for &d in &a.depth {

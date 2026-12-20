@@ -19,7 +19,7 @@ use super::attn::{self, AttnPath, AttnScratch};
 use super::config::*;
 use super::kernels::{self as k, ROWS_PAD};
 use super::kv::{GlimmerKv, KvConfig};
-use super::weights::{self, GlimmerWeights, LoadOptions, NvLinear, alloc, dptr};
+use super::weights::{self, GlimmerWeights, LoadOptions, MlpWeight, NvLinear, alloc, dptr};
 use crate::cublas::gemm_f16_f32out_ldbc_raw;
 use crate::dense_fp4::{Nvfp4Weight, RowLimit, gemm_nvfp4_lim, unbounded_d_t};
 use crate::inkling::engine::{RawGraph, SamplingParams};
@@ -164,11 +164,13 @@ pub struct EngineOptions {
     pub layers: Option<std::ops::Range<usize>>,
     /// Global layers' KV: a `KvConfig::with_format` string, or `None` / [`KV_AUTO`].
     pub kv: Option<String>,
+    /// See [`LoadOptions::trellis_mlp`] (read by [`Engine::load`] only).
+    pub trellis_mlp: Option<PathBuf>,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { max_seq: DEFAULT_MAX_SEQ, chunk: CHUNK_AUTO, reserve: 0, policy: Policy::reference(), layers: None, kv: None }
+        Self { max_seq: DEFAULT_MAX_SEQ, chunk: CHUNK_AUTO, reserve: 0, policy: Policy::reference(), layers: None, kv: None, trellis_mlp: None }
     }
 }
 
@@ -320,8 +322,6 @@ pub struct Engine {
     prof: Option<std::cell::RefCell<Prof>>,
     /// Records this process's cuTile specializations for the next start, on drop.
     _jit_record: crate::jit_prewarm::RecordOnDrop,
-    /// Optional 3inst trellis-quantized MLP weights (overrides NVFP4 `gate_up` and `down` in staged mode).
-    trellis_mlp: Option<Arc<super::trellis::TrellisMlpWeights>>,
 }
 
 struct Prof {
@@ -339,7 +339,7 @@ impl Engine {
         let stream = Context::new(0)
             .and_then(|c| c.new_stream())
             .map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
-        let r = weights::load_with(dir, &stream, &LoadOptions { layers: opts.layers.clone() }).and_then(|w| Self::new(stream, Arc::new(w), opts));
+        let r = weights::load_with(dir, &stream, &LoadOptions { layers: opts.layers.clone(), trellis_mlp: opts.trellis_mlp.clone() }).and_then(|w| Self::new(stream, Arc::new(w), opts));
         if r.is_err() {
             // Its threads panic if the process ends under them.
             let _ = crate::jit_prewarm::wait();
@@ -357,11 +357,15 @@ impl Engine {
         );
         if opts.policy.step == StepPath::Simt {
             for l in &weights.layers {
-                for (name, x) in [("q|k|v|gate", &l.qkvg), ("gate|up", &l.gate_up)] {
+                for (name, x) in [("q|k|v|gate", Some(&l.qkvg)), ("gate|up", l.gate_up.nvfp4())] {
+                    let Some(x) = x else { continue };
                     let runs = x.scale_runs().len();
                     ensure!(runs == 1, "layer {}: the parts of {name} have {runs} different weight_scale_2; the fast step kernels need one (--arith reference runs them)", l.index);
                 }
             }
+        }
+        if let Some(MlpWeight::Trellis(_)) = weights.layers.first().map(|l| &l.gate_up) {
+            ensure!(opts.policy.mlp_prefill == MlpPrefill::W4A16, "trellis MLPs have no W4A4 prefill");
         }
         let chunk = opts.chunk.min(opts.max_seq);
         let mut kc = KvConfig::glimmer(opts.max_seq, chunk);
@@ -373,6 +377,11 @@ impl Engine {
         let kv = GlimmerKv::new(&stream, kc)?;
         if opts.policy.step == StepPath::Simt && simt_gemv::simt_on() {
             simt_gemv::preload()?;
+            for (w, swiglu) in weights.layers.first().into_iter().flat_map(|l| [(&l.gate_up, true), (&l.down, false)]) {
+                if let MlpWeight::Trellis(w) = w {
+                    w.preload(swiglu)?;
+                }
+            }
             attn::preload()?;
         }
         let step = StepBuf::new(&stream)?;
@@ -397,12 +406,7 @@ impl Engine {
                 .is_ok_and(|v| v == "1")
                 .then(|| std::cell::RefCell::new(Prof { last: Instant::now(), stages: Default::default() })),
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
-            trellis_mlp: None,
         })
-    }
-
-    pub fn set_trellis_mlp(&mut self, w: Arc<super::trellis::TrellisMlpWeights>) {
-        self.trellis_mlp = Some(w);
     }
 
     pub fn stream(&self) -> &Arc<Stream> {
@@ -500,31 +504,35 @@ impl Engine {
         Ok(())
     }
 
-    /// Trellis 3inst staged f16 GEMM (same staging + cuBLAS path as `linear_staged`).
-    fn linear_trellis_staged(
-        &self,
-        ctx: &ExecutionContext,
-        w: &super::trellis::TrellisWeight,
-        x: u64,
-        t: usize,
-        out: u64,
-        ldc: usize,
-    ) -> Result<()> {
+    /// [`Self::linear_staged`] for an MLP projection; `out` has its row stride `n`.
+    fn mlp_staged(&self, ctx: &ExecutionContext, w: &MlpWeight, x: u64, t: usize, out: u64) -> Result<()> {
+        let w = match w {
+            MlpWeight::Nvfp4(w) => return self.linear_staged(ctx, w, x, t, out, w.n),
+            MlpWeight::Trellis(w) => w,
+        };
         let step = (STAGE_ELEMS / w.k) / 128 * 128;
-        let bpr = w.k / super::trellis::BLOCK_LEN;
-        let mut r0 = 0usize;
+        let mut r0 = 0;
         while r0 < w.n {
             let n = step.min(w.n - r0);
+            let st = dptr(&self.a.stage);
+            // SAFETY: as in `linear_staged`; `n * k <= STAGE_ELEMS`.
             unsafe {
-                let st_blks = view::<f16, f16>(&self.a.stage, 0, &[n * bpr, super::trellis::BLOCK_LEN], &[super::trellis::BLOCK_LEN, 1]);
-                w.dequant_rows_to_f16(ctx, &st_blks, r0, n)?;
+                w.dequant_rows(ctx, st, r0, n)?;
                 self.tick("dequant")?;
-                gemm_f16_f32out_ldbc_raw(ctx, dptr(&self.a.stage), x, out + (r0 * 4) as u64, n, t, w.k, w.k, ldc)?;
+                gemm_f16_f32out_ldbc_raw(ctx, st, x, out + (r0 * 4) as u64, n, t, w.k, w.k, w.n)?;
                 self.tick("gemm")?;
             }
             r0 += n;
         }
         Ok(())
+    }
+
+    /// An MLP projection of a step block.
+    fn mlp_step(ctx: &ExecutionContext, w: &MlpWeight, x: &Tensor<f16>, t: usize, out: Out) -> Result<()> {
+        match w {
+            MlpWeight::Nvfp4(w) => simt_gemv::project(ctx, Self::w4(w)?, x, t, out, true),
+            MlpWeight::Trellis(w) => w.project(ctx, x, t, out, true),
+        }
     }
 
     /// W4A4: quantizes `x [cap, K]` and multiplies natively. `out` is `[cap, n]`; the true product is `rs[r] * out[r]`.
@@ -683,10 +691,10 @@ impl Engine {
             self.tick("glue")?;
             probe(i, "resid_mid", ProbeT::F32(h))?;
             probe(i, "pre_ff_norm", ProbeT::F16(&a.x))?;
-            simt_gemv::project(ctx, Self::w4(&l.gate_up)?, &a.x, t, Out::SwiGlu(&a.swiglu), true)?;
+            Self::mlp_step(ctx, &l.gate_up, &a.x, t, Out::SwiGlu(&a.swiglu))?;
             self.tick("gate|up")?;
             probe(i, "down_in", ProbeT::F16(&a.swiglu))?;
-            simt_gemv::project(ctx, Self::w4(&l.down)?, &a.swiglu, t, Out::Plain(&a.y), true)?;
+            Self::mlp_step(ctx, &l.down, &a.swiglu, t, Out::Plain(&a.y))?;
             self.tick("down")?;
             probe(i, "down", ProbeT::F32(&a.y))?;
             let next = w.layers.get(i + 1).map_or(&w.final_norm, |n| &n.pre_attn);
@@ -760,22 +768,18 @@ impl Engine {
             probe(i, "pre_ff_norm", ProbeT::F16(&a.x))?;
             let rs = if w4a4 { &a.rs } else { &a.ones };
             if w4a4 {
-                this.linear_w4a4(&ctx, &l.gate_up, &a.x, t, &gate_up)?;
-            } else if let Some(tm) = &this.trellis_mlp {
-                this.linear_trellis_staged(&ctx, &tm.layers[i].gate_up, dptr(&a.x), t, dptr(&gate_up), 2 * INTER)?;
+                this.linear_w4a4(&ctx, l.gate_up.nvfp4().context("W4A4 needs NVFP4 MLPs")?, &a.x, t, &gate_up)?;
             } else {
-                this.linear_staged(&ctx, &l.gate_up, dptr(&a.x), t, dptr(&gate_up), 2 * INTER)?;
+                this.mlp_staged(&ctx, &l.gate_up, dptr(&a.x), t, dptr(&gate_up))?;
             }
             probe(i, "mlp_gate_up", ProbeT::F32(&gate_up))?;
             k::silu_mul(&ctx, &a.swiglu, &gate_up, rs, t)?;
             this.tick("swiglu")?;
             probe(i, "down_in", ProbeT::F16(&a.swiglu))?;
             if w4a4 {
-                this.linear_w4a4(&ctx, &l.down, &a.swiglu, t, &a.y)?;
-            } else if let Some(tm) = &this.trellis_mlp {
-                this.linear_trellis_staged(&ctx, &tm.layers[i].down, dptr(&a.swiglu), t, dptr(&a.y), HIDDEN)?;
+                this.linear_w4a4(&ctx, l.down.nvfp4().context("W4A4 needs NVFP4 MLPs")?, &a.swiglu, t, &a.y)?;
             } else {
-                this.linear_staged(&ctx, &l.down, dptr(&a.swiglu), t, dptr(&a.y), HIDDEN)?;
+                this.mlp_staged(&ctx, &l.down, dptr(&a.swiglu), t, dptr(&a.y))?;
             }
             probe(i, "down", ProbeT::F32(&a.y))?;
             let next = w.layers.get(i + 1).map_or(&w.final_norm, |n| &n.pre_attn);

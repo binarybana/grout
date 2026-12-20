@@ -142,7 +142,7 @@ fn partial_nan_is_an_error() -> Result<()> {
 fn drafter_at_the_last_position() -> Result<()> {
     let dir = test_checkpoint().context("no checkpoint")?;
     let s = Context::new(0).and_then(|c| c.new_stream()).map_err(|e| anyhow!("{e:?}"))?;
-    let w = grout::glimmer::weights::load_with(&dir, &s, &grout::glimmer::weights::LoadOptions { layers: Some(0..0) })?;
+    let w = grout::glimmer::weights::load_with(&dir, &s, &grout::glimmer::weights::LoadOptions { layers: Some(0..0), ..Default::default() })?;
     let dd = dflash::default_dir(&dir).context("no drafter")?;
     let mut d = dflash::Drafter::load(&dd, &s, std::sync::Arc::new(w), dflash::DEFAULT_RING)?;
     for back in [17usize, 16, 15, 1] {

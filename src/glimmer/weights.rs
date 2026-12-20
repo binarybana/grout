@@ -18,6 +18,7 @@
 //! not touched. `GROUT_MEMLOG=1` prints the accounting.
 
 use super::config::*;
+use super::trellis::{PackedTrellisReader, PackedTrellisWeight};
 use crate::dense_fp4::Nvfp4Weight;
 use crate::inkling::upload::{self, Dst, Job};
 use crate::nemotron_decision::weights::Checkpoint;
@@ -124,6 +125,29 @@ pub fn scale_runs(parts: &[Part]) -> Vec<(Range<usize>, f32)> {
     v
 }
 
+/// An MLP projection: the checkpoint's NVFP4, or a packed `3inst` trellis weight that replaces it
+/// ([`LoadOptions::trellis_mlp`]).
+pub enum MlpWeight {
+    Nvfp4(NvLinear),
+    Trellis(PackedTrellisWeight),
+}
+
+impl MlpWeight {
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Nvfp4(w) => w.bytes(),
+            Self::Trellis(w) => w.byte_len(),
+        }
+    }
+
+    pub fn nvfp4(&self) -> Option<&NvLinear> {
+        match self {
+            Self::Nvfp4(w) => Some(w),
+            Self::Trellis(_) => None,
+        }
+    }
+}
+
 /// One decoder layer. All norm weights have the `+1` folded in.
 pub struct LayerWeights {
     /// Checkpoint layer number (a subset load keeps the real numbers).
@@ -139,9 +163,9 @@ pub struct LayerWeights {
     /// `pre_feedforward_layernorm` (eps 1e-5).
     pub pre_ff: Arc<Tensor<f32>>,
     /// gate | up `[2 * INTER, HIDDEN]`.
-    pub gate_up: NvLinear,
+    pub gate_up: MlpWeight,
     /// `[HIDDEN, INTER]`.
-    pub down: NvLinear,
+    pub down: MlpWeight,
     /// `post_feedforward_layernorm` (eps 1e-8).
     pub post_ff: Arc<Tensor<f32>>,
 }
@@ -200,6 +224,9 @@ impl LoadStats {
 pub struct LoadOptions {
     /// Layers to load (tests); default all.
     pub layers: Option<Range<usize>>,
+    /// A `GRTREL01` file (`examples/glimmer_trellis --quantize-all`) whose MLPs replace the checkpoint's, which are then
+    /// not loaded. Needs the cuda-oxide kernels.
+    pub trellis_mlp: Option<PathBuf>,
 }
 
 /// An uninitialized contiguous device tensor (stream-ordered allocation).
@@ -297,15 +324,29 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
     let lm_head = pl.linear(&[("lm_head", "lm_head".into(), VOCAB)], HIDDEN, false)?;
     let final_norm = pl.norm(&format!("{lm}.norm.weight"), HIDDEN, FINAL_NORM_ADD)?;
     let mut layers = Vec::new();
+    let mut trellis = opts.trellis_mlp.as_deref().map(PackedTrellisReader::open).transpose()?;
+    if let Some(t) = &trellis {
+        ensure!(super::simt_gemv::simt_on(), "trellis MLPs need the cuda-oxide kernels (no PTX, or GROUT_GLIMMER_SIMT=0)");
+        ensure!(range.start == 0 && range.end <= t.layers, "trellis file with {} layers for layers {range:?}", t.layers);
+    }
     for l in range {
         let p = format!("{lm}.layers.{l}");
         let a = |s: &str| format!("{p}.self_attn.{s}_proj");
         let m = |s: &str| format!("{p}.mlp.{s}_proj");
         let qkvg = pl.linear(&[("q", a("q"), Q_WIDTH), ("k", a("k"), KV_WIDTH), ("v", a("v"), KV_WIDTH), ("gate", a("gate"), Q_WIDTH)], HIDDEN, false)?;
         let o = pl.linear(&[("o", a("o"), HIDDEN)], Q_WIDTH, false)?;
-        let gate_up = pl.linear(&[("gate", m("gate"), INTER), ("up", m("up"), INTER)], HIDDEN, true)?;
-        let down = pl.linear(&[("down", m("down"), HIDDEN)], INTER, true)?;
-        for (name, x) in [("q|k|v|gate", &qkvg), ("gate|up", &gate_up)] {
+        let (gate_up, down) = match &mut trellis {
+            Some(t) => {
+                let gate_up = t.next(stream, 2 * INTER, HIDDEN).with_context(|| format!("layer {l} gate|up"))?;
+                (MlpWeight::Trellis(gate_up), MlpWeight::Trellis(t.next(stream, HIDDEN, INTER).with_context(|| format!("layer {l} down"))?))
+            }
+            None => (
+                MlpWeight::Nvfp4(pl.linear(&[("gate", m("gate"), INTER), ("up", m("up"), INTER)], HIDDEN, true)?),
+                MlpWeight::Nvfp4(pl.linear(&[("down", m("down"), HIDDEN)], INTER, true)?),
+            ),
+        };
+        for (name, x) in [("q|k|v|gate", Some(&qkvg)), ("gate|up", gate_up.nvfp4())] {
+            let Some(x) = x else { continue };
             if x.uniform_scale().is_none() {
                 eprintln!("glimmer load: layer {l}: {name} has unequal weight scales, running {} row groups", x.scale_runs().len());
             }
