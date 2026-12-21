@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build and launch the OpenAI-compatible server for Muse-Glimmer-1.5-30B
 # (meta-models NVFP4). grout-server picks the Glimmer path from config.json's
-# model_type. Defaults: FP4 / FP8 prefill, W4A16 decode in CUDA graphs, speculative
+# model_type. Defaults: trellis MLPs (below), FP4 / FP8 prefill, W4A16 decode in CUDA graphs, speculative
 # decoding with the DFlash-2 drafter in ${MODEL}_assistant if it is there and
 # fits (it changes the speed, not the text), image input, prefix reuse with
 # snapshots, NVFP4 KV, the largest prefill chunk that fits. The server prints
@@ -15,6 +15,13 @@
 # attention: 300K tokens in 59 s, within the quality gate (KL against BF16 at most
 # 1.04x that of W4A16). --arith fast reads them in W4A16 with f16 attention (123 s).
 #
+# MLPs: the importance-weighted 3.5-bit trellis file mlp_l16_r7_hm.trellis replaces
+# the checkpoint's NVFP4 MLPs. Against NVFP4 it is closer to BF16 (KL 0.064 vs
+# 0.068), takes 1.8 GiB less memory and decodes 12% faster (DFlash about 11%);
+# prompts of 256+ tokens prefill 6-15% slower (src/glimmer/TRELLIS.md §5e).
+# TRELLIS_MLP=none (or --no-trellis-mlp) keeps the NVFP4 MLPs. Without the file
+# the script says so and uses NVFP4.
+#
 # Usage: ./run_glimmer.sh [extra grout-server args...]
 #   ./run_glimmer.sh                          # 127.0.0.1:8080, 131072-token context
 #   MAX_SEQ_LEN=auto ./run_glimmer.sh         # largest context that fits
@@ -22,9 +29,10 @@
 #   ./run_glimmer.sh --arith fast             # W4A16 prefill: slower, closer to the checkpoint
 #   ./run_glimmer.sh --no-image               # text only: 2.4 GiB less memory planned
 #   ./run_glimmer.sh --no-mtp                 # plain decoding: same text, slower, 3 GiB less memory
-#   ./run_glimmer.sh --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r7_hm.trellis
-#                                             # opt-in: 1.8 GiB less memory, faster decoding, KL as NVFP4
-#                                             # (mlp_l16_r6_hm: 3 GiB less, lower quality; TRELLIS.md §5e);
+#   ./run_glimmer.sh --no-trellis-mlp         # the checkpoint's NVFP4 MLPs: 1.8 GiB more memory
+#   ./run_glimmer.sh --trellis-mlp ../hf_models/muse_glimmer_trellis/mlp_l16_r6_hm.trellis
+#                                             # other trellis files: 3 GiB less than NVFP4, faster,
+#                                             # lower quality (all options in TRELLIS.md §5e);
 #                                             # a relative path starts at this script's directory
 #   ./run_glimmer.sh --reasoning-effort low   # default effort (low, medium, high, xhigh)
 #   ./run_glimmer.sh --help                   # this text and the server's options
@@ -42,7 +50,8 @@
 #      MODEL (default ../hf_models/muse_glimmer_1_5_nvfp4, relative to this
 #      script), PORT (default 8080),
 #      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 131072, or auto),
-#      KV_DTYPE (nvfp4, the default, or f16), PREFILL_CHUNK (default: the
+#      KV_DTYPE (nvfp4, the default, or f16), TRELLIS_MLP (default
+#      ../hf_models/muse_glimmer_trellis/mlp_l16_r7_hm.trellis, or none), PREFILL_CHUNK (default: the
 #      largest of 8192 .. 1024 that fits), GROUT_GLIMMER_SNAPSHOT_MIB
 #      (prefix snapshots, default 320), GROUT_GLIMMER_RESERVE_MB (device memory
 #      left to other programs, default 512), GROUT_GLIMMER_ATTN_FP8 (0:
@@ -63,7 +72,7 @@ set -euo pipefail
 SELF=$(realpath "$0")
 cd "$(dirname "$SELF")"
 
-ARGS=() IMAGE=auto
+ARGS=() IMAGE=auto W4A4=
 while [ $# -gt 0 ]; do
     var=
     case $1 in
@@ -80,6 +89,11 @@ while [ $# -gt 0 ]; do
         --max-seq-len | --max-seq-len=*) var=MAX_SEQ_LEN ;;
         --kv-dtype | --kv-dtype=*) var=KV_DTYPE ;;
         --prefill-chunk | --prefill-chunk=*) var=PREFILL_CHUNK ;;
+        --trellis-mlp | --trellis-mlp=*) var=TRELLIS_MLP ;;
+        --no-trellis-mlp) TRELLIS_MLP=none ;;
+        # Trellis MLPs cannot run with --arith w4a4 (the server refuses).
+        --arith=w4a4) W4A4=1; ARGS+=("$1") ;;
+        --arith) [ "${2:-}" != w4a4 ] || W4A4=1; ARGS+=("$1") ;;
         *) ARGS+=("$1") ;;
     esac
     if [ -n "$var" ]; then
@@ -97,8 +111,19 @@ done
 MODEL=${MODEL:-../hf_models/muse_glimmer_1_5_nvfp4}
 PORT=${PORT:-8080}
 HOST=${HOST:-127.0.0.1}
-MAX_SEQ_LEN=${MAX_SEQ_LEN:-131072}
+MAX_SEQ_LEN=${MAX_SEQ_LEN:-auto}
 KV_DTYPE=${KV_DTYPE:-nvfp4}
+TRELLIS_DEFAULT=../hf_models/muse_glimmer_trellis/mlp_l16_r7_hm.trellis
+if [ -z "${TRELLIS_MLP:-}" ]; then
+    TRELLIS_MLP=$TRELLIS_DEFAULT
+    if [ -n "$W4A4" ]; then
+        TRELLIS_MLP=none
+    elif [ ! -f "$TRELLIS_MLP" ]; then
+        echo "note: no trellis MLPs at $TRELLIS_MLP, using the checkpoint's NVFP4 MLPs (1.8 GiB more, slower decoding);" >&2
+        echo "  make the file with examples/glimmer_trellis --quantize-all --importance (src/glimmer/TRELLIS.md §5e)" >&2
+        TRELLIS_MLP=none
+    fi
+fi
 while [[ $MODEL == ?*/ ]]; do MODEL=${MODEL%/}; done # ${MODEL}_assistant
 if [ "$MAX_SEQ_LEN" != auto ] && ! [[ $MAX_SEQ_LEN =~ ^[1-9][0-9]{0,8}$ ]]; then
     echo "MAX_SEQ_LEN must be a number of tokens or auto, not '$MAX_SEQ_LEN'" >&2
@@ -124,6 +149,7 @@ fi
 BASE=(--model "$MODEL" --host "$HOST" --port "$PORT" --max-seq-len "$MAX_SEQ_LEN" --kv-dtype "$KV_DTYPE")
 [ "$IMAGE" = off ] || BASE+=(--image)
 [ -z "${PREFILL_CHUNK:-}" ] || BASE+=(--prefill-chunk "$PREFILL_CHUNK")
+[ "$TRELLIS_MLP" = none ] || BASE+=(--trellis-mlp "$TRELLIS_MLP")
 
 # Take the shared GPU lock if it exists (other agents/benchmarks use it).
 LOCK=()
