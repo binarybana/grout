@@ -12,8 +12,8 @@ the checkpoint tokenizer and `decision_template.jinja`, and writes the shared fi
 
 Python env (transformers 5.26, tokenizers 0.23.3):
   ~/.cache/uv/environments-v2/qwen4-kld-reference-a54030ffb7bca06c/bin/python
-Run inside a memory cap:
-  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- $PY scripts/decision_prompt_reference.py all
+Run (allow ~6 GB of RAM):
+  $PY scripts/decision_prompt_reference.py all
 
 Synthetic long cases are given as a `generator` (filler text substituted for the string "{{FILL}}" anywhere in the
 request), so the case files stay small. The `cases` step tunes the generator's `words`/`tail` so the prepared read

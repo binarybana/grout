@@ -3216,7 +3216,7 @@ times each from the loop), plus ~800 MB of fixed ring rows. At 1M that is
   planted at the start and one third in, `server_session.sh` does it all
   and logs GPU memory):
   ```sh
-  flock /tmp/gpu.lock systemd-run --user --scope -q -p MemoryMax=9G -p MemorySwapMax=0 -- \
+  gpu-run -m "long session" -M 9 -- \
     target/release/grout-server --model ../hf_models/inkling_2_mini --max-seq-len 540672
   python3 needle.py long.txt 2050000 8080 200     # ~520K-token prompt
   ```
@@ -3408,7 +3408,7 @@ JIT results (2026-11-26, `jit` workspace `../grout-jit`):
 ## Numerics study against the fp32 reference (done 2026-11-26)
 
 Gold reference: transformers fp32 via `scripts/inkling_reference.py`
-(`--dtype float32`; run under `systemd-run --user --scope -p MemoryMax=24G`,
+(`--dtype float32`; run under `gpu-run -M 24`,
 see the inkling-validation notes; stock loading OOMs the machine).
 - Known: decode logits rel err mean 1.6e-2 (short) / 5.0e-2 (long), and the
   long-prompt run fails the test's 0.03 decode-mean gate.

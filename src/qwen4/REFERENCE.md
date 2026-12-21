@@ -11,8 +11,8 @@ op dumps, layerwise dumps, stock-transformers validation, MTP draft dumps, NVFP4
 - **Layer-major streaming.** One `Qwen4MoeTextDecoderLayer` at a time is built on the meta device and filled
   from safetensors slices (`load_state_dict(assign=True)`). The whole sequence goes through it with no cache, and
   then it is freed. Peak anonymous RSS is ~1.5 GB at 1.5K tokens, plus the fp32 lm_head (2 GB). File-backed RSS
-  from the shard mmaps grows to ~12 GB but is reclaimable. Run under
-  `systemd-run --user --scope -q -p MemoryMax=14G -p MemorySwapMax=0 -- flock /tmp/ram.lock uv run ...`.
+  from the shard mmaps grows to ~12 GB but is reclaimable. It needs up to
+  14 GB of RAM; run it with `flock /tmp/ram.lock uv run ...`.
 - Stock modules are used everywhere except in three places:
   - `StreamExperts` runs the stock expert loop but reads each hit expert from the mmap.
   - `MmapNgramTable` gathers the 16 rows per token from the 128 shards.

@@ -19,9 +19,9 @@ which merges the tail into one bucket: a lower bound on the exact KL that is
 tight when the top-k holds nearly all of the reference mass (`tail_mass` is
 saved so the harness can report how much it does not).
 
-Usage (fp32, inside the memory cap; see inkling-validation notes):
-    systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 \
-      flock /tmp/gpu.lock uv run scripts/inkling_kld_reference.py \
+Usage (fp32, capped at 24 GB of RAM; see inkling-validation notes):
+    gpu-run -m "kld reference" -M 24 -- \
+      uv run scripts/inkling_kld_reference.py \
         --model ../hf_models/inkling_2_mini --text-file corpus.txt \
         --tokens 4096 --dtype float32 --out /tmp/kld_ref.safetensors
 

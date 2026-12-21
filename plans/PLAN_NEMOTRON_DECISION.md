@@ -180,7 +180,7 @@ max context per read 131072
 Conventions: as `PLAN_QWEN4.md` §3. In short:
 - jj workspaces per agent, changes described `nemo P<n> <area>: …`, no bookmarks.
 - Build outside the GPU lock; run under `gpu-run -m … -M …`.
-- Python under `systemd-run --user --scope -q -p MemoryMax=<N>G -p MemorySwapMax=0`.
+- Python reference scripts: check `free -g` first and run one >8 GB job at a time (`flock /tmp/ram.lock`).
 - Big outputs go under `../hf_models/`, never `/tmp`.
 - cuTile rules: f32 length scalars, ping-pong read+written tensors, fresh `ExecutionContext` per chunk.
 - Kill poll loops before finishing. Tell subagents the memory-guard rule.

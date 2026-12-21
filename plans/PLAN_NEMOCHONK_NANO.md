@@ -315,7 +315,7 @@ Adopting the proven `chonk.cpp` offload architecture directly into grout's Rust/
 Conventions: follow `PLAN_QWEN3_5.md` / `PLAN_NEMOTRON_DECISION.md`:
 - jj workspaces per agent, changes described `nemochonk P<n> <area>: …`.
 - Build outside the GPU lock; run GPU tests/benchmarks under `scripts/gpu-run`.
-- Cap Python reference scripts with `systemd-run --user --scope -q -p MemoryMax=<N>G -p MemorySwapMax=0`.
+- Python reference scripts: check `free -g` first and run one >8 GB job at a time (`flock /tmp/ram.lock`).
 - Large checkpoints and reference dumps live under `../hf_models/`, never `/tmp`.
 - cuTile rules: f32 length scalars (`hint_free`), ping-pong read+written tensors, fresh `ExecutionContext` per chunk.
 

@@ -39,7 +39,7 @@ Output `--out DIR`:
                        next_logprob)
   info.json            settings, image paths, grids, token counts, the answer text, greedy top-5 at the last row
 
-    systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 -- flock /tmp/ram.lock \\
+    flock /tmp/ram.lock \\
       uv run scripts/qwen4_vision_reference.py --weights radixark --emulate q8,f16 \\
         --image ~/.cache/grout/vision_ref/medium.png --prompt "Describe this image." --answer "..." \\
         --out ../hf_models/qwen4_ref/vision_medium_emu

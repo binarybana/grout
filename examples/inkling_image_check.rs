@@ -6,7 +6,7 @@
 //! not enough for both). See src/inkling/TODO.md, History "Image input".
 //!
 //! ```text
-//! gpu-run -m vision-check -- systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 -- \
+//! gpu-run -m vision-check -M 16 -- \
 //!   ./target/release/examples/inkling_image_check \
 //!     --model ../hf_models/inkling_2_mini \
 //!     --image ~/.cache/grout/vision_ref/medium.png

@@ -73,7 +73,7 @@ Unsloth tricks that carry over:
 ### (c) Reference. Recommend downloading BF16 (113.6 GB ≈ 18 min) and a custom per-layer streaming CPU fp32 reference.
 - transformers' own `Qwen4Moe*` layer modules built one layer at a time (meta init + `load_state_dict(assign=True)`
   from safetensors slices), driven by our loop: embed → layers → final mixer → lm_head in vocab slices. Peak RAM ≈ one
-  layer fp32 (~3.5 GB) + activations; `MemoryMax=16G`; no GPU lock needed. `--device cuda` optional under `gpu-run`.
+  layer fp32 (~3.5 GB) + activations; no GPU lock needed. `--device cuda` optional under `gpu-run`.
 - Monkeypatch `Qwen4MoeTextNGramEmbedding` to gather rows from the safetensors mmap; never materialize the 41 GB table.
 - One script, `--weights bf16|radixark`; radixark path dequantizes NVFP4 experts (e2m1 × e4m3 × `weight_scale_2`) and
   the FP8 table. `--emulate q8[:gdn,qsa,hc,shared,head],f16` for attribution, as Inkling did.
@@ -98,7 +98,7 @@ Conventions for every agent:
 - **GPU:** build outside the lock (`cargo test --release --no-run --test X`), run under
   `gpu-run -m "<why>" -M <GiB> -- <binary>`. Kernel unit tests `-M 6`; full-model runs `-M $(available-3)`,
   `--test-threads 1`.
-- **RAM:** Python reference runs under `systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0`. Only one
+- **RAM:** check `free -g` before Python reference runs (they need up to 16 GB). Only one
   >8 GB host job at a time (`flock /tmp/ram.lock`). Big outputs under `../hf_models/`, never `/tmp`.
 - **cuTile rules:** length scalars as f32 (`hint_free`); ping-pong any tensor both read and written; annotate every
   tile `let`; `timeout` around JIT experiments; no `occupancy` hints in basic; fresh `ExecutionContext` per chunk;
@@ -191,7 +191,7 @@ Conventions for every agent:
 ## 4. Parallel workstreams and interfaces
 
 Peak concurrency: **5 Rust agents + 1 Python agent** in wave 1 (A-E + F); G starts when the first of A-D merges.
-- Builds: `CARGO_BUILD_JOBS=6`; release builds under `systemd-run … MemoryMax=10G`.
+- Builds: `CARGO_BUILD_JOBS=6`; check `free -g` before release builds (up to 10 GB).
 - GPU holds are short kernel tests, except E's and the lead's full-model runs (~25 GiB VRAM, one at a time via lock).
 - If `free -g` available < 8 GB, pause F or E first.
 
@@ -348,7 +348,7 @@ Host: engine RSS ~2-3 GB; engram FP8 20.5 GB on NVMe, page cache only (evictable
 | 6 | f16 range (V cache, `m`, expert activations) | P0/F max-abs report; y and X f32 by contract |
 | 7 | MoE routing near-ties make tests flaky | teacher-forced KL/top-1 and median hidden error; free-running greedy only as smoke |
 | 8 | VRAM: desktop holds 5.8 GiB | fit check before KV alloc; `max_seq` default 32K; P6 moves embed to host |
-| 9 | Host OOM: 6 agents + reference + full-model loads | MemoryMax on heavy jobs, `/tmp/ram.lock`, wave sizing, no ncu kernel replay on full engine (`--replay-mode application`) |
+| 9 | Host OOM: 6 agents + reference + full-model loads | `gpu-run -M` on GPU jobs, `/tmp/ram.lock`, wave sizing, no ncu kernel replay on full engine (`--replay-mode application`) |
 | 10 | cuTile pitfalls: head_dim 256 register pressure, f32 MMA, JIT variant blow-up, same-tensor state corruption | §3/§4 conventions; block-scaled MMA tiles 64; ping-pong everything |
 | 11 | gate/up `weight_scale_2` mismatch | P0 inventory; `g13 [E,2]` handles both |
 | 12 | Tokenizer: `ignore_merges`, control-token injection | G golden tests vs `encoding_qwen4.py`. P3 |

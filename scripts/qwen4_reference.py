@@ -15,8 +15,8 @@ runs transformers' own `qwen4_moe` modules (transformers 5.26.0, the first relea
 builds ONE decoder layer at a time from safetensors slices (meta init + `load_state_dict(assign=True)`), drives
 the whole sequence through it (layer-major: all T tokens through layer 0, then layer 1, ...), and frees it:
     embed -> X = repeat(e, 4) -> 40 x DecoderLayer -> final hyper-connection mixer -> lm_head (row chunks)
-Peak RAM is ~one layer of fp32 weights + activations + the fp32 lm_head (2 GB); run it under
-`systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0`.
+Peak RAM is ~one layer of fp32 weights + activations + the fp32 lm_head (2 GB); have
+16 GB of RAM available and run it under `flock /tmp/ram.lock`.
 
 Only three things are swapped out of the stock modules:
 - routed experts (`Qwen4MoeTextExperts`): replaced by `StreamExperts`, which reads each hit expert from the
@@ -96,7 +96,7 @@ Layerwise dumps (`--dump-x FILE`): X.{l} [P,8192] f32 = X_out of layer l (l=0..3
   (64 evenly spaced positions in [0, T-64) plus the last 64), `final.m` [P,2048], `input_ids` [T].
 
 Usage:
-    systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 -- uv run scripts/qwen4_reference.py \
+    flock /tmp/ram.lock uv run scripts/qwen4_reference.py \
         --weights radixark --emulate q8,f16 --text-file ../hf_models/corpora/wikitext2_test.txt --tokens 1536 \
         --dump-ops ../hf_models/qwen4_ref/ops_wt_1536
 """

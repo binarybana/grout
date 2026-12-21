@@ -222,7 +222,7 @@ Every figure in binary GiB/MiB (1 GiB = 1024³ B):
 Conventions: as `PLAN_NEMOTRON_DECISION.md` / `PLAN_QWEN3_5.md`:
 - `jj` workspaces per agent, changes described `glimmer P<n> <area>: ...`, no bookmarks.
 - Build outside the GPU lock; run GPU tests/benchmarks under `scripts/gpu-run`.
-- Python reference scripts under `systemd-run --user --scope -q -p MemoryMax=<N>G -p MemorySwapMax=0`.
+- Python reference scripts: check `free -g` first and run one >8 GB job at a time (`flock /tmp/ram.lock`).
 - Large checkpoints/dumps go under `../hf_models/`, never `/tmp`.
 - cuTile rules: pass variable lengths as `f32` (`hint_free`), ping-pong read+written tensors, fresh `ExecutionContext` per prefill chunk.
 

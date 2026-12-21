@@ -240,7 +240,7 @@ bit-identical output (`--dump` CSVs and `--save-ref` files compared with
 # reference (fp32 needs the memory cap; see inkling-validation notes)
 cd scripts
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 flock /tmp/gpu.lock \
+gpu-run -m "kld reference" -M 24 -- \
   uv run inkling_kld_reference.py --model ../../hf_models/inkling_2_mini \
     --text-file ../../hf_models/corpora/wikitext2_test.txt --tokens 16384 --chunk 512 \
     --topk 256 --dtype float32 --out ../../hf_models/kld/wt2_16k_fp32_k256.safetensors

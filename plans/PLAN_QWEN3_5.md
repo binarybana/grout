@@ -93,7 +93,7 @@ Size per decode token (Q8_0 dense, 1.0625 B/param): GDN layers 18 × 21.5M, atte
 Conventions: as `PLAN_QWEN4.md` §3. In short:
 - jj workspaces per agent, changes described `qwen35 P<n> <area>: …`, no bookmarks.
 - Build outside the GPU lock; run under `gpu-run -m … -M …`.
-- Python under `systemd-run --user --scope -q -p MemoryMax=<N>G -p MemorySwapMax=0`.
+- Python reference scripts: check `free -g` first and run one >8 GB job at a time (`flock /tmp/ram.lock`).
 - Big outputs go under `../hf_models/`, never `/tmp`.
 - cuTile rules: f32 length scalars, ping-pong read+written tensors, fresh `ExecutionContext` per chunk.
 - Kill poll loops before finishing. Tell subagents the memory-guard rule.
@@ -102,7 +102,7 @@ Conventions: as `PLAN_QWEN4.md` §3. In short:
 1. Copy the checkpoint into `../hf_models/qwen3_5_0_8b/` (or point `--model` at the HF cache).
 2. `scripts/qwen35_reference.py` (uv, PEP 723, transformers `Qwen3_5ForConditionalGeneration`, fp32). It dumps ids,
    per-layer hidden states, GDN state after the prompt, and logits for the reference prompts. The fp32 model is
-   ~3.2 GB, so `MemoryMax=12G` and a CPU run is fine; `--device cuda` is optional under `gpu-run`.
+   ~3.2 GB, so a CPU run is fine; `--device cuda` is optional under `gpu-run`.
 3. `scripts/qwen35_kld_reference.py`: fp32 top-k teacher-forced reference (fork `qwen4_kld_reference.py`).
    `--emulate q8` gives the attribution reference.
 4. Resolve the MTP questions (§1) from vLLM / SGLang source. Record the exact formula in `src/qwen35/REFERENCE.md`.

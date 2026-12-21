@@ -24,7 +24,7 @@ KL(P_ref || Q) = sum_{j in top-k} p_j (log p_j - log q_j) + p_rest (log p_rest -
 `--kv nvfp4[:own]` / `--gdn-state bf16|f32-recurrent` emulate the planned NVFP4 K/V cache and bf16 GDN state (see
 qwen4_reference.py); the references are `kld/qwen4_*_emu_{kvnvfp4,kvnvfp4own,gdnbf16}_k256.safetensors`.
 
-    systemd-run --user --scope -q -p MemoryMax=16G -p MemorySwapMax=0 -- flock /tmp/ram.lock \
+    flock /tmp/ram.lock \
       uv run scripts/qwen4_kld_reference.py --weights radixark --emulate q8,f16 \
         --text-file ../hf_models/corpora/wikitext2_test.txt --tokens 4096 \
         --out ../hf_models/kld/qwen4_wt2_4k_emu_k256.safetensors

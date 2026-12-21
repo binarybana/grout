@@ -77,7 +77,7 @@ Read `README.md`, `src/inkling/TODO.md` ("Open work" :8, "cuTile 0.5 performance
 - Block-scaled MMA: token tiles 16/32 are 2-3x slower than 64; f32 mma slow (split f16 hi+lo); MXFP8 BK=128 spills; `occupancy(2)` on FP4 hung JIT; MoE GEMV tile shape swings 5x.
 - Accuracy: Q8_0 q/k/v/o = almost all KL (1.4e-3); f16-acc prefill GEMMs rejected (+5-15% KL); int8 activations rejected.
 - Tests: reference prompt near-tie at step 4; spec decoding not reproducible without `--deterministic`; re-measure `FIXED_MS` in draft_policy.rs after kernel changes; model tests `--test-threads 1`.
-- Memory: fp32 transformers ref OOMs past ~20K tokens (use systemd-run MemoryMax); 32 GB card is the constraint.
+- Memory: fp32 transformers ref OOMs past ~20K tokens (check `free -g` first); 32 GB card is the constraint.
 - cuda-oxide needs cargo-oxide at pinned commit or silently falls back to cuTile.
 
 ## 7. Server
