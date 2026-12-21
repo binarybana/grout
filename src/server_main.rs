@@ -344,5 +344,5 @@ async fn run_glimmer(args: Args) -> Result<()> {
         image_probe: args.image.then(|| std::sync::Arc::new(images::tokens) as _),
     };
     let dir = args.model;
-    serve(cfg, move |_tok| Ok(Box::new(Backend::load(&dir, opts)?) as _)).await
+    serve(cfg, move || Ok(Box::new(Backend::load(&dir, opts)?) as _)).await
 }

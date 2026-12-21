@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and launch the OpenAI-compatible server for Muse-Glimmer-1.5-30B
+# Launch the OpenAI-compatible server for Muse-Glimmer-1.5-30B
 # (meta-models NVFP4). grout-server picks the Glimmer path from config.json's
 # model_type. Defaults: trellis MLPs (below), FP4 / FP8 prefill, W4A16 decode in CUDA graphs, speculative
 # decoding with the DFlash-2 drafter in ${MODEL}_assistant if it is there and
@@ -22,9 +22,12 @@
 # TRELLIS_MLP=none (or --no-trellis-mlp) keeps the NVFP4 MLPs. Without the file
 # the script says so and uses NVFP4.
 #
+# Build it first, and again after changing the sources; this script does not:
+#   cargo build --release --bin grout-server
+#
 # Usage: ./run_glimmer.sh [extra grout-server args...]
-#   ./run_glimmer.sh                          # 127.0.0.1:8080, 131072-token context
-#   MAX_SEQ_LEN=auto ./run_glimmer.sh         # largest context that fits
+#   ./run_glimmer.sh                          # 127.0.0.1:8080, the largest context that fits
+#   MAX_SEQ_LEN=131072 ./run_glimmer.sh       # a shorter context: less memory
 #   KV_DTYPE=f16 ./run_glimmer.sh             # f16 KV: more exact, shorter contexts
 #   ./run_glimmer.sh --arith fast             # W4A16 prefill: slower, closer to the checkpoint
 #   ./run_glimmer.sh --no-image               # text only: 2.4 GiB less memory planned
@@ -49,7 +52,8 @@
 #      --kv-dtype and --prefill-chunk do the same and win):
 #      MODEL (default ../hf_models/muse_glimmer_1_5_nvfp4, relative to this
 #      script), PORT (default 8080),
-#      HOST (default 127.0.0.1), MAX_SEQ_LEN (default 131072, or auto),
+#      HOST (default 127.0.0.1), MAX_SEQ_LEN (a number of tokens, or
+#      auto, the default: the largest that fits),
 #      KV_DTYPE (nvfp4, the default, or f16), TRELLIS_MLP (default
 #      ../hf_models/muse_glimmer_trellis/mlp_l16_r7_hm.trellis, or none), PREFILL_CHUNK (default: the
 #      largest of 8192 .. 1024 that fits), GROUT_GLIMMER_SNAPSHOT_MIB
@@ -130,6 +134,11 @@ if [ "$MAX_SEQ_LEN" != auto ] && ! [[ $MAX_SEQ_LEN =~ ^[1-9][0-9]{0,8}$ ]]; then
     exit 2
 fi
 
+if [ ! -x target/release/grout-server ]; then
+    echo "target/release/grout-server is not built; build it with:" >&2
+    echo "  cargo build --release --bin grout-server" >&2
+    exit 1
+fi
 if [ ! -f "$MODEL/config.json" ]; then
     echo "model not found at $MODEL; download meta-models/Muse-Glimmer-1.5-30B-NVFP4 with:" >&2
     echo "  cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVFP4 --local-dir $MODEL" >&2
@@ -139,8 +148,6 @@ if [ ! -f "${MODEL}_assistant/config.json" ] && [[ " ${ARGS[*]} " != *" --no-mtp
     echo "note: no drafter in ${MODEL}_assistant, decoding will be slower; get it with:" >&2
     echo "  cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant --local-dir ${MODEL}_assistant" >&2
 fi
-
-cargo build --release --bin grout-server
 
 if [ "$IMAGE" = auto ] && [ "$KV_DTYPE" = f16 ] && [ "$MAX_SEQ_LEN" != auto ] && [ "$MAX_SEQ_LEN" -gt 524288 ]; then
     echo "note: image input is off at this context length with f16 KV (--image turns it on)" >&2

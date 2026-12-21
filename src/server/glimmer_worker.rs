@@ -601,6 +601,7 @@ pub struct Queued {
 /// The engine thread while it loads (see [`spawn`]).
 pub struct Pending {
     ready: std_mpsc::Receiver<Result<usize>>,
+    text: std_mpsc::Sender<(Arc<Tokenizer>, GlimmerSpecial)>,
     jobs: std_mpsc::Sender<Queued>,
     thread: std::thread::JoinHandle<()>,
 }
@@ -614,21 +615,31 @@ pub struct Running {
 }
 
 impl Pending {
-    /// Waits until the engine is loaded and warm.
-    pub fn ready(self) -> Result<Running> {
+    /// Hands the worker its tokenizer and waits until the engine is loaded and warm.
+    pub fn ready(self, tok: Arc<Tokenizer>, sp: GlimmerSpecial) -> Result<Running> {
+        // Fails only if the thread is gone; `ready` has the reason.
+        let _ = self.text.send((tok, sp));
         let max_seq = self.ready.recv().map_err(|_| anyhow!("engine thread exited during load"))??;
         Ok(Running { jobs: self.jobs, max_seq, thread: self.thread })
+    }
+
+    /// Lets the load finish and ends the thread: the process must not exit under a loading engine.
+    pub fn abandon(self) {
+        drop((self.text, self.jobs));
+        let _ = self.thread.join();
     }
 }
 
 /// Starts the engine thread. `load` runs on it (GPU state is bound to the
-/// thread) and returns a warmed-up engine.
-pub fn spawn<F>(load: F, tok: Arc<Tokenizer>, sp: GlimmerSpecial, opts: WorkerOptions) -> Result<Pending>
+/// thread) and returns a warmed-up engine. The tokenizer comes later, with [`Pending::ready`]: parsing it takes 0.4 s,
+/// in which the weights can already stream.
+pub fn spawn<F>(load: F, opts: WorkerOptions) -> Result<Pending>
 where
     F: FnOnce() -> Result<Box<dyn GlimmerBackend>> + Send + 'static,
 {
     let (jobs, job_rx) = std_mpsc::channel::<Queued>();
     let (ready_tx, ready) = std_mpsc::channel();
+    let (text, text_rx) = std_mpsc::channel();
     let thread = std::thread::Builder::new().name("glimmer-engine".into()).spawn(move || {
         let mut engine = match load() {
             Ok(e) => e,
@@ -638,13 +649,14 @@ where
             }
         };
         let _ = ready_tx.send(Ok(engine.max_seq()));
+        let Ok((tok, sp)) = text_rx.recv() else { return };
         let mut worker = Worker::new(tok, sp, opts);
         for Queued { job, slot } in job_rx {
             worker.run(engine.as_mut(), job);
             drop(slot);
         }
     })?;
-    Ok(Pending { ready, jobs, thread })
+    Ok(Pending { ready, text, jobs, thread })
 }
 
 /// A scripted engine with the real one's KV rules, for tests here and in

@@ -1,7 +1,10 @@
 //! Builds the cuda-oxide kernels in `oxide-kernels/` (whole SIMT `#[kernel]`s:
 //! the decode glue fusion and the SIMT GEMVs) to PTX with `cargo oxide build`
 //! and embeds it: `$OUT_DIR/oxide_kernels.ptx`, included by
-//! `src/inkling/simt.rs` under `cfg(grout_oxide_ptx)`.
+//! `src/inkling/simt.rs` under `cfg(grout_oxide_ptx)`. The toolkit's `ptxas`
+//! then compiles it to `oxide_kernels.cubin`, embedded too
+//! (`cfg(grout_oxide_cubin)`): the driver takes 8 s for that at the first start
+//! after every kernel edit, and blocks the weight upload meanwhile.
 //!
 //! Only with the `oxide-kernels` feature (on by default). Without it, or when
 //! no cargo-oxide at the pinned commit is installed (a `cargo:warning`), no PTX
@@ -126,9 +129,11 @@ fn scrub(name: &str) -> bool {
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(grout_oxide_ptx)");
+    println!("cargo::rustc-check-cfg=cfg(grout_oxide_cubin)");
     println!("cargo::rerun-if-changed=build.rs");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let _ = fs::remove_file(out_dir.join("oxide_kernels.ptx"));
+    let _ = fs::remove_file(out_dir.join("oxide_kernels.cubin"));
     if env::var_os("CARGO_FEATURE_OXIDE_KERNELS").is_none() {
         return;
     }
@@ -140,9 +145,13 @@ fn main() {
     for v in ["GROUT_CARGO_OXIDE", "GROUT_OXIDE_ARCH", "CARGO_HOME"] {
         println!("cargo::rerun-if-env-changed={v}");
     }
-    // A (re)install of cargo-oxide rebuilds the kernels (or ends the fallback).
-    if let Some(rec) = cargo_home().map(|h| h.join(".crates2.json")).filter(|p| p.is_file()) {
-        println!("cargo::rerun-if-changed={}", rec.display());
+    // A (re)install of cargo-oxide rebuilds the kernels (or ends the fallback). Every `cargo install` of anything
+    // rewrites the install record, so that is watched only while there is no cargo-oxide to watch.
+    if let Some(home) = cargo_home() {
+        let (bin, rec) = (home.join("bin").join("cargo-oxide"), home.join(".crates2.json"));
+        if let Some(p) = [bin, rec].into_iter().find(|p| p.is_file()) {
+            println!("cargo::rerun-if-changed={}", p.display());
+        }
     }
 
     let cargo_oxide = match find_cargo_oxide() {
@@ -221,4 +230,25 @@ fn main() {
     let bytes = fs::read(&ptx).unwrap();
     fs::File::create(&dst).and_then(|mut f| f.write_all(&bytes)).unwrap();
     println!("cargo::rustc-cfg=grout_oxide_ptx");
+    match assemble(&dst, &out_dir.join("oxide_kernels.cubin"), &arch) {
+        Ok(()) => println!("cargo::rustc-cfg=grout_oxide_cubin"),
+        Err(why) => warn(&format!("no cubin of the cuda-oxide kernels ({why}); the driver compiles their PTX at the first start")),
+    }
+}
+
+/// Compiles `ptx` with `$CUDA_TOOLKIT_PATH/bin/ptxas`, else the one on the PATH.
+fn assemble(ptx: &Path, cubin: &Path, arch: &str) -> Result<(), String> {
+    let ptxas = env::var_os("CUDA_TOOLKIT_PATH")
+        .map(|d| PathBuf::from(d).join("bin").join("ptxas"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "ptxas".into());
+    let mut cmd = Command::new(&ptxas);
+    cmd.args(["-O3", "--gpu-name", arch]).arg(ptx).arg("-o").arg(cubin);
+    cmd.stdout(std::io::stderr());
+    eprintln!("running {cmd:?}");
+    match cmd.status() {
+        Ok(s) if s.success() && cubin.is_file() => Ok(()),
+        Ok(s) => Err(format!("{} failed: {s}", ptxas.display())),
+        Err(e) => Err(format!("{}: {e}", ptxas.display())),
+    }
 }

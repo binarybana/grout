@@ -89,9 +89,11 @@ Quick start: [Inkling-2-Mini](#inkling-2-mini) (`./run.sh`) or
 
 `oxide-kernels/` holds grout's whole-SIMT cuda-oxide kernels (the Inkling
 decode glue fusion and SIMT GEMVs). `build.rs` compiles them to PTX with
-`cargo oxide build --arch sm_120` on every `cargo build` where they changed
+`cargo oxide build --arch sm_120a` on every `cargo build` where they changed
 (a copy of the crate under `target/oxide-kernels/`, with its own toolchain,
-target dir and a scrubbed environment) and embeds the PTX in the binary. They
+target dir and a scrubbed environment) and embeds the PTX in the binary, with
+the cubin the toolkit's `ptxas` makes of it (without `ptxas`, the driver
+compiles the PTX at the first start, 8 s). They
 are on by default (`GROUT_INKLING_FUSE=0` / `GROUT_INKLING_SIMT_GEMV=0` turn
 them off at run time; about +30% decode t/s on an RTX 5090). Without the
 `oxide-kernels` feature (`cargo build --no-default-features --features
@@ -101,7 +103,7 @@ kernels instead; the startup log says which path is active.
 `oxide-kernels/` is not a member of grout's workspace, so `cargo test`,
 `clippy` and `--workspace` never compile it for the host. Build-time knobs:
 `GROUT_CARGO_OXIDE` (a cargo-oxide binary to use as-is) and
-`GROUT_OXIDE_ARCH` (default `sm_120`); at run time `GROUT_SIMT_PTX=<file>`
+`GROUT_OXIDE_ARCH` (default `sm_120a`); at run time `GROUT_SIMT_PTX=<file>`
 loads an external PTX instead of the embedded one (kernel development).
 
 ## Setup
@@ -298,6 +300,7 @@ Inkling-only environment variables:
 | `GROUT_INKLING_DRAFT_Q8` | on with embedded PTX | DSpark draft block projections (q/k/v, o, gate/up, down) as Q8_0 rounded on the device at load, on the verify Q8_0 MMA kernels (0.38 instead of 0.59 GiB, -0.14 ms a round, same acceptance); `0` keeps f16 + cuBLAS |
 | `GROUT_INKLING_GATE_CHAIN` | on | Loop visits: the k / v projections follow their message gates on the side streams (no join + re-fork); `0` off |
 | `GROUT_SIMT_PTX` | unset | Load the cuda-oxide kernels from this `.ptx` file instead of the embedded PTX |
+| `GROUT_SIMT_CUBIN` | `1` | `0`: compile the embedded PTX in the driver (8 s when its cache is cold) instead of loading the cubin built from it |
 | `GROUT_INKLING_MOE_{UP,DOWN}_{BR,BK}` | `64`/`256`, `128`/`64` | Decode expert-GEMV tile shape (rows x K per step) |
 | `GROUT_INKLING_MOE_LATENCY` | `2` | Load-pipelining hint of the decode expert GEMVs |
 | `GROUT_INKLING_ATTN_SPLITS{,_SLIDING}` | `32`, `16` | Key splits of decode attention for global / sliding layers (powers of two <= 64) |
@@ -569,7 +572,8 @@ cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVF
 cargo run --release --bin grout-download -- meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
   --local-dir ../hf_models/muse_glimmer_1_5_nvfp4_assistant   # the drafter, optional
 
-./run_glimmer.sh          # OpenAI-compatible server, 127.0.0.1:8080, 131072-token context
+cargo build --release --bin grout-server   # again after changing the sources: the script does not build
+./run_glimmer.sh          # OpenAI-compatible server, 127.0.0.1:8080, the longest context that fits
 ./run_glimmer.sh --help   # environment variables, options, a curl example
 ```
 

@@ -836,11 +836,11 @@ async fn serve_until(listener: tokio::net::TcpListener, state: Arc<GlimmerState>
     Ok(())
 }
 
-/// Serves until Ctrl-C; a second one exits at once. `load` builds the engine on its own thread; it gets
-/// the tokenizer the HTTP side uses.
+/// Serves until Ctrl-C; a second one exits at once. `load` builds the engine on its own thread, while the
+/// HTTP side is set up.
 pub async fn serve<F>(cfg: GlimmerServeConfig, load: F) -> Result<()>
 where
-    F: FnOnce(Arc<Tokenizer>) -> Result<Box<dyn GlimmerBackend>> + Send + 'static,
+    F: FnOnce() -> Result<Box<dyn GlimmerBackend>> + Send + 'static,
 {
     let socket = bind(&cfg.addr).await?;
     let defaults = GlimmerSampling::from_model_dir(&cfg.model_dir, &cfg.overrides)?;
@@ -848,18 +848,29 @@ where
         Some(e) => map_effort(&JsonValue::String(e.clone())).map_err(|e| anyhow!(e))?,
         None => None,
     };
-    let path = cfg.model_dir.join("tokenizer.json");
-    let tokenizer = Arc::new(crate::tok::load(&path).map_err(|e| anyhow!("failed to load {}: {e}", path.display()))?);
-    let special = GlimmerSpecial::from_tokenizer(&tokenizer)?;
     let opts = WorkerOptions { prefix_cache: cfg.prefix_cache, snapshot_budget: glimmer_worker::snapshot_budget_from_env()? };
-    let tok = tokenizer.clone();
-    let pending = glimmer_worker::spawn(move || load(tok), tokenizer.clone(), special.clone(), opts)?;
-    let chat = GlimmerChat::new(&cfg.model_dir, tokenizer.clone())?;
+    // The engine first: CUDA init and the weight stream are the critical path.
+    let pending = glimmer_worker::spawn(load, opts)?;
+    let text = || -> Result<_> {
+        let path = cfg.model_dir.join("tokenizer.json");
+        let tokenizer = Arc::new(crate::tok::load(&path).map_err(|e| anyhow!("failed to load {}: {e}", path.display()))?);
+        let special = GlimmerSpecial::from_tokenizer(&tokenizer)?;
+        let chat = GlimmerChat::new(&cfg.model_dir, tokenizer.clone())?;
+        Ok((tokenizer, special, chat))
+    };
+    let (tokenizer, special, chat) = match text() {
+        Ok(t) => t,
+        Err(e) => {
+            pending.abandon();
+            return Err(e);
+        }
+    };
     eprintln!(
         "grout-server: Muse-Glimmer sampling defaults {defaults:?}, effort {}; response_format schemas are prompted, not enforced",
         default_effort.as_deref().unwrap_or("xhigh (template)")
     );
-    let engine = tokio::task::spawn_blocking(move || pending.ready()).await??;
+    let (tok, sp) = (tokenizer.clone(), special.clone());
+    let engine = tokio::task::spawn_blocking(move || pending.ready(tok, sp)).await??;
     let state = Arc::new(GlimmerState {
         jobs: Mutex::new(engine.jobs),
         slots: Arc::new(Semaphore::new(MAX_JOBS)),
@@ -925,8 +936,8 @@ mod tests {
             let s2 = script.clone();
             let opts = WorkerOptions { prefix_cache: true, snapshot_budget: 4 << 20 };
             let pending =
-                glimmer_worker::spawn(move || Ok(Box::new(FakeEngine::new(s2, 4096, 256)) as _), tok.clone(), special.clone(), opts).unwrap();
-            let engine = pending.ready().unwrap();
+                glimmer_worker::spawn(move || Ok(Box::new(FakeEngine::new(s2, 4096, 256)) as _), opts).unwrap();
+            let engine = pending.ready(tok.clone(), special.clone()).unwrap();
             let state = Arc::new(GlimmerState {
                 jobs: Mutex::new(engine.jobs),
                 slots: Arc::new(Semaphore::new(MAX_JOBS)),

@@ -383,6 +383,15 @@ the cache and the drafter together, and any error resets both.
   another thread would let other requests run meanwhile; not done.
 - Tests: `scripts/glimmer_server_stop_test.py` (real server), `glimmer_http_*` (scripted engine).
 
+### Startup time (2026-12-21, `run_glimmer.sh` defaults)
+- Warm caches: 5.6 s with every weight read from the disk (15.6 GB at 3.5 GB/s, the limit of the M.2 slot), measured before the
+  next point; it takes 0.5 s off (A/B with half the weights in the page cache: 4.1 -> 3.55 s). The loader reads with O_DIRECT, so the page cache does not fill.
+- The engine thread starts before the tokenizer is parsed (0.4 s); the worker gets it with `Pending::ready`.
+- Driver PTX cache cold (after each kernel edit): 12.1 -> 4.6 s, by embedding the cubin `ptxas` makes in build.rs. Loading the PTX on a
+  thread during the weight load does not help: the driver holds a lock while it compiles and the uploads wait (11.5 s).
+  Same speed as the driver's code (step blocks, 512-token prefill, decode); `GROUT_SIMT_CUBIN=0` compares.
+- No JIT cache or manifest at all: 31 -> 4.8 s, by the seed `jit_seed.json` (`scripts/glimmer_jit_seed.sh` after kernel edits).
+
 ### Memory plan
 - On what CUDA reports as free, before the weights are read (fail early) and again after them. Order of concessions: prefill
   chunk, optional drafter; never the requested context, the KV format or anything set by a flag. One log line says what was chosen and why; a refusal names the shortfall and what would fit.

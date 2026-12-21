@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, anyhow};
-use cutile::cuda_async::device_context::load_module_from_ptx;
+use cutile::cuda_async::device_context::{load_module_from_ptx, with_cuda_context};
 use cutile::cuda_async::device_operation::ExecutionContext;
 use cutile::cuda_async::launch::AsyncKernelLaunchBuilder;
 use cutile::cuda_core::{Function, LaunchConfig, Module};
@@ -210,6 +210,12 @@ pub const EMBEDDED_PTX: Option<&str> =
 #[cfg(not(grout_oxide_ptx))]
 pub const EMBEDDED_PTX: Option<&str> = None;
 
+/// [`EMBEDDED_PTX`] compiled by build.rs, if it found `ptxas`.
+#[cfg(grout_oxide_cubin)]
+static EMBEDDED_CUBIN: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/oxide_kernels.cubin")));
+#[cfg(not(grout_oxide_cubin))]
+static EMBEDDED_CUBIN: Option<&[u8]> = None;
+
 /// The whole-kernel PTX and where it came from: `$GROUT_SIMT_PTX` (a `.ptx`
 /// file, for kernel development: `cargo oxide build` in a copy of
 /// `oxide-kernels/`), else [`EMBEDDED_PTX`]. `None` without either; the
@@ -236,7 +242,8 @@ pub fn ptx() -> Option<&'static str> {
     ptx_source().map(|(s, _)| s)
 }
 
-/// Loads the whole-kernel PTX module.
+/// Loads the whole-kernel module: the embedded cubin, else (none, `GROUT_SIMT_CUBIN=0`, another PTX in
+/// `$GROUT_SIMT_PTX`, or a GPU it is not for) the PTX, which the driver compiles in 8 s unless it is in its cache.
 pub(crate) fn load_ptx_module() -> Result<Arc<Module>> {
     let ptx = ptx().ok_or_else(|| {
         anyhow!(
@@ -244,6 +251,14 @@ pub(crate) fn load_ptx_module() -> Result<Arc<Module>> {
              cargo-oxide (see the build warning / README), and GROUT_SIMT_PTX is not set"
         )
     })?;
+    let off = std::env::var("GROUT_SIMT_CUBIN").is_ok_and(|v| v == "0");
+    if let Some(cubin) = EMBEDDED_CUBIN.filter(|_| !off && EMBEDDED_PTX == Some(ptx)) {
+        match with_cuda_context(0, |c| c.load_module_from_image(cubin)) {
+            Ok(Ok(m)) => return Ok(m),
+            Ok(Err(e)) => eprintln!("cuda-oxide kernels: the embedded cubin does not load ({e:?}); compiling the PTX"),
+            Err(e) => return Err(anyhow!("{e:?}")),
+        }
+    }
     load_module_from_ptx(ptx, 0).map_err(|e| anyhow!("{e:?}"))
 }
 

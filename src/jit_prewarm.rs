@@ -43,7 +43,8 @@
 //! ever start with an empty JIT cache compiles its kernels on the pool while
 //! the weights load instead of serially in the warmup; entries of an edited
 //! module are skipped by source hash; `scripts/qwen4_jit_seed.sh`
-//! regenerates it), Inkling the tree's pre-per-model manifest without its
+//! regenerates it), Muse Glimmer `src/glimmer/jit_seed.json` in the same way
+//! (`scripts/glimmer_jit_seed.sh`), Inkling the tree's pre-per-model manifest without its
 //! Qwen4 entries.
 //!
 //! `GROUT_JIT_PREWARM=0` disables both halves; `GROUT_JIT_PREWARM_THREADS`
@@ -358,24 +359,28 @@ fn manifest_path(model: Model) -> Option<PathBuf> {
 
 /// The checked-in Qwen4 seed (see the module docs).
 const QWEN4_SEED: &str = include_str!("qwen4/jit_seed.json");
+/// The checked-in Muse Glimmer seed.
+const GLIMMER_SEED: &str = include_str!("glimmer/jit_seed.json");
 
 /// What a model with no manifest file compiles and merges into its first
-/// recording: Qwen4's seed; for Inkling the tree's pre-per-model manifest
+/// recording: Qwen4's or Glimmer's seed; for Inkling the tree's pre-per-model manifest
 /// minus its Qwen4 entries, else the pre-per-tree `jit_manifest.json` (both
 /// read, never written; other trees' kernels in it are skipped as stale).
 fn fallback(model: Model) -> Option<Manifest> {
     if std::env::var("GROUT_JIT_SEED").is_ok_and(|v| v == "0") {
         return None;
     }
+    let seed = |json: &str| match serde_json::from_str::<Manifest>(json) {
+        Ok(m) if m.version == VERSION => Some(m),
+        Ok(_) => None,
+        Err(e) => {
+            eprintln!("jit prewarm: ignoring unreadable {} seed: {e}", model.tag());
+            None
+        }
+    };
     match model {
-        Model::Qwen4 => match serde_json::from_str::<Manifest>(QWEN4_SEED) {
-            Ok(m) if m.version == VERSION => Some(m),
-            Ok(_) => None,
-            Err(e) => {
-                eprintln!("jit prewarm: ignoring unreadable Qwen4 seed: {e}");
-                None
-            }
-        },
+        Model::Qwen4 => seed(QWEN4_SEED),
+        Model::MuseGlimmer => seed(GLIMMER_SEED),
         Model::Inkling => {
             if std::env::var_os("GROUT_JIT_MANIFEST").is_some() {
                 return None;
@@ -388,7 +393,7 @@ fn fallback(model: Model) -> Option<Manifest> {
             Some(m)
         }
         // No seed: the first start compiles serially and records.
-        Model::NemotronDecision | Model::MuseGlimmer => None,
+        Model::NemotronDecision => None,
     }
 }
 
@@ -750,40 +755,53 @@ mod tests {
         }
     }
 
-    /// The Qwen4 seed parses and names only registered modules. Entries of a
-    /// module edited since the seed was generated are skipped at startup
-    /// (counted here, not failed: kernel work shouldn't break this test);
-    /// `qwen4_seed_is_current` is the strict check.
-    #[test]
-    fn qwen4_seed_parses() {
-        let m: Manifest = serde_json::from_str(QWEN4_SEED).expect("src/qwen4/jit_seed.json parses");
+    /// The entries of a seed for modules edited since it was generated, and how many it has. The seed must parse and
+    /// name only registered modules.
+    fn stale_entries(seed: &str) -> (Vec<String>, usize) {
+        let m: Manifest = serde_json::from_str(seed).expect("the seed parses");
         assert_eq!(m.version, VERSION);
         assert!(!m.entries.is_empty());
         let table = modules();
         for e in &m.entries {
             assert!(table.iter().any(|t| t.0 == e.module), "seed names unknown module {}", e.module);
         }
-        let stale = m.entries.iter().filter(|e| !table.iter().any(|t| t.0 == e.module && t.2 == e.source_hash)).count();
-        if stale > 0 {
-            eprintln!("qwen4 JIT seed: {stale} of {} entries stale; regenerate with scripts/qwen4_jit_seed.sh", m.entries.len());
+        let stale = m.entries.iter().filter(|e| !table.iter().any(|t| t.0 == e.module && t.2 == e.source_hash));
+        (stale.map(|e| format!("{}::{}", e.module, e.function)).collect(), m.entries.len())
+    }
+
+    // Stale entries are skipped at startup, so they are counted here, not failed: kernel work shouldn't break these
+    // tests. The `_is_current` ones are the strict checks.
+    #[test]
+    fn qwen4_seed_parses() {
+        let (stale, n) = stale_entries(QWEN4_SEED);
+        if !stale.is_empty() {
+            eprintln!("qwen4 JIT seed: {} of {n} entries stale; regenerate with scripts/qwen4_jit_seed.sh", stale.len());
+        }
+    }
+
+    #[test]
+    fn glimmer_seed_parses() {
+        let (stale, n) = stale_entries(GLIMMER_SEED);
+        if !stale.is_empty() {
+            eprintln!("glimmer JIT seed: {} of {n} entries stale; regenerate with scripts/glimmer_jit_seed.sh", stale.len());
         }
     }
 
     /// Strict: every seed entry matches the current module sources
-    /// (`cargo test --lib qwen4_seed_is_current -- --ignored`; regenerate
-    /// with `scripts/qwen4_jit_seed.sh`).
+    /// (`cargo test --lib seed_is_current -- --ignored`; regenerate
+    /// with `scripts/qwen4_jit_seed.sh`, `scripts/glimmer_jit_seed.sh`).
     #[test]
     #[ignore]
     fn qwen4_seed_is_current() {
-        let m: Manifest = serde_json::from_str(QWEN4_SEED).unwrap();
-        let table = modules();
-        let stale: Vec<String> = m
-            .entries
-            .iter()
-            .filter(|e| !table.iter().any(|t| t.0 == e.module && t.2 == e.source_hash))
-            .map(|e| format!("{}::{}", e.module, e.function))
-            .collect();
+        let (stale, _) = stale_entries(QWEN4_SEED);
         assert!(stale.is_empty(), "stale seed entries (run scripts/qwen4_jit_seed.sh): {stale:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn glimmer_seed_is_current() {
+        let (stale, _) = stale_entries(GLIMMER_SEED);
+        assert!(stale.is_empty(), "stale seed entries (run scripts/glimmer_jit_seed.sh): {stale:?}");
     }
 
     #[test]
