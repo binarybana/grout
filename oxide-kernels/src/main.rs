@@ -18,6 +18,7 @@ mod glimmer_dflash;
 mod gemv;
 mod glimmer;
 mod glimmer_attn;
+mod glimmer_fused;
 mod moe_mma;
 mod verify;
 mod q8d;

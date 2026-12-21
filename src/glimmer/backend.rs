@@ -407,10 +407,12 @@ const SHORT_PREFILL: usize = 3 * engine::LOGIT_ROWS;
 /// The same for two-term FP4 prefill, which stages no weights: 17..64 rows take 21 ms, step blocks 13 ms per 16 rows.
 const SHORT_PREFILL_X2: usize = engine::LOGIT_ROWS;
 
-/// Most tokens of a text remainder that run as step blocks under `p`; trellis MLPs are always unpacked first (48 rows in
-/// FP8 take 38 ms, three step blocks about 39).
+/// Most tokens of a text remainder that run as step blocks under `p`. Trellis MLPs in FP8 prefill fused like NVFP4
+/// (R6: 17..48 rows 20.7-21.4 ms, a 16-row step block 11.1); unpacked first, 48 rows took 38 ms, three step blocks about 39.
 pub fn short_prefill(p: &Policy, trellis: bool) -> usize {
-    if p.mlp_prefill == engine::MlpPrefill::W4A4x2 && !trellis { SHORT_PREFILL_X2 } else { SHORT_PREFILL }
+    let x2 = p.mlp_prefill == engine::MlpPrefill::W4A4x2;
+    let fused = engine::trellis_fp8() && super::trellis::fused_rows() >= SHORT_PREFILL;
+    if x2 && (!trellis || fused) { SHORT_PREFILL_X2 } else { SHORT_PREFILL }
 }
 
 impl GlimmerBackend for Backend {

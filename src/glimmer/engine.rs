@@ -394,6 +394,8 @@ pub struct Engine {
     prof: Option<std::cell::RefCell<Prof>>,
     /// Slice rows and tiles of `gate_up` and `down` in FP8, instead of [`fp8::plan`]'s (`glimmer_bench --fp8`).
     pub fp8_plan: [Option<(usize, fp8::Tiles)>; 2],
+    /// Trellis MLPs always staged, not fused (the warmup of the staged kernels).
+    staged_only: Cell<bool>,
     /// Records this process's cuTile specializations for the next start, on drop.
     _jit_record: crate::jit_prewarm::RecordOnDrop,
 }
@@ -489,6 +491,7 @@ impl Engine {
                 .is_ok_and(|v| v == "1")
                 .then(|| std::cell::RefCell::new(Prof { last: Instant::now(), stages: Default::default() })),
             fp8_plan: [None; 2],
+            staged_only: Cell::new(false),
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         })
     }
@@ -654,6 +657,11 @@ impl Engine {
         let q = unsafe { fp8::Codes { codes: view(buf, 0, &[cap, w.k], &[w.k, 1]), gs: view(&self.a.rs, 0, &[cap], &[1]), cap, k: w.k } };
         fp8::quantize(ctx, &q, x, t)?;
         self.tick("quantize")?;
+        if let Some(g) = w.fused_for(t).filter(|_| !self.staged_only.get()) {
+            // SAFETY: `out` holds `cap >= t` rows of `n`, the codes and scales `t` rows; all outlive the launch.
+            unsafe { w.fused_fp8(ctx, dptr(out), w.n, dptr(&q.codes), dptr(&q.gs), t, g)? };
+            return self.tick(if w.n == HIDDEN { "fused down" } else { "fused gate_up" });
+        }
         for r0 in (0..w.n).step_by(step) {
             let n = step.min(w.n - r0);
             // SAFETY: as in `linear_staged`; `n * k` bytes.
@@ -762,12 +770,27 @@ impl Engine {
         if let Some(LayerWeights { gate_up: MlpWeight::Trellis(g), down: MlpWeight::Trellis(d), .. }) = self.weights.layers.first().filter(|_| trellis_fp8()) {
             // Slices of any length launch the same kernels.
             let rows = |k: usize| Self::STAGE_BYTES / k / fp8::SLICE_ROWS * fp8::SLICE_ROWS;
+            // The fused kernels of every layer's format (mixed files have several).
+            for l in &self.weights.layers {
+                if let LayerWeights { gate_up: MlpWeight::Trellis(g), down: MlpWeight::Trellis(d), .. } = l {
+                    for w in [g, d] {
+                        for t in 1..=self.a.cap {
+                            if let Some(geo) = w.fused_for(t) {
+                                w.preload_fused(geo)?;
+                            }
+                        }
+                    }
+                }
+            }
+            // The staged kernels, for blocks above the fused ones.
+            self.staged_only.set(true);
             for (tl, _) in fp8::TILES {
                 // SAFETY: as above.
                 let out = unsafe { view::<f32, f32>(&self.a.proj, 0, &[self.a.cap, g.n], &[g.n, 1]) };
                 self.linear_fp8(&ctx, g, &self.a.x, &self.a.swiglu, 1, &out, (rows(g.k), tl))?;
                 self.linear_fp8(&ctx, d, &self.a.swiglu, &self.a.proj, 1, &self.a.y, (rows(d.k), tl))?;
             }
+            self.staged_only.set(false);
         }
         self.sync()
     }

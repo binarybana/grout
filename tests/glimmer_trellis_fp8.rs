@@ -11,6 +11,7 @@ use grout::glimmer::fp8::{self, Codes, SLICE_ROWS, TILES, Tiles};
 use grout::glimmer::trellis::{BLOCK_LEN, CodebookKind, PackedTrellisWeight, STEPS, TrellisSpec, build_codebook};
 use grout::glimmer::weights;
 use grout::nemotron_decision::dequant::{e4m3_to_f32, f32_to_e4m3};
+use rayon::prelude::*;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::sync::Arc;
 
@@ -282,6 +283,97 @@ fn slices_and_tiles_give_the_same_bits() -> Result<()> {
         }
         ensure!(jit == Some(cutile::tile_kernel::jit_compile_count()), "a slice or a row count compiled a kernel");
         println!("L{l} R{r}: equal");
+    }
+    Ok(())
+}
+
+/// Fused kernels of every geometry ([`trellis::FUSED`], or `GROUT_FUSED_GEOMS=n2_m8_w8_s2_b2,..`): against an f64 product of
+/// the host's codes, and bit for bit against the staged path (unpack, then [`fp8::gemm`]); a row's bits do not depend on `t`.
+#[test]
+fn fused_matches_staged_and_host() -> Result<()> {
+    use grout::glimmer::trellis::FusedGeom;
+    let Some(s) = setup() else { return Ok(()) };
+    let ctx = ExecutionContext::new(s.clone());
+    let geoms: Vec<FusedGeom> = match std::env::var("GROUT_FUSED_GEOMS") {
+        Ok(v) => v.split(',').map(FusedGeom::parse).collect::<Result<_>>()?,
+        Err(_) => grout::glimmer::trellis::FUSED.iter().map(|x| x.1).collect(),
+    };
+    let formats: Vec<(usize, usize)> = match std::env::var("GROUT_FUSED_FORMATS") {
+        Ok(v) => v.split(',').map(|f| { let (l, r) = f.split_once('.').unwrap(); (l.parse().unwrap(), r.parse().unwrap()) }).collect(),
+        Err(_) => vec![(14, 5), (12, 6), (16, 6), (16, 7)],
+    };
+    let cap = 320usize;
+    let mut g = StdRng::seed_from_u64(13);
+    for (k, n) in [(2560usize, 640usize), (3584, 624)] {
+        let x: Vec<f16> = (0..cap * k).map(|i| f16::from_f32(g.gen_range(-1.0f32..1.0).powi(3) * if i % 701 == 0 { 400.0 } else { 1.0 })).collect();
+        let xd = up(&s, x)?;
+        let (cb, gs) = (up(&s, vec![0u8; cap * k])?, up(&s, vec![0f32; cap])?);
+        let q = Codes { codes: view(&cb, &[cap, k]), gs, cap, k };
+        let stage = up(&s, vec![0u8; n * k])?;
+        for &(l, r) in &formats {
+            let spec = TrellisSpec::new(l, r)?;
+            let nb = n * k / BLOCK_LEN;
+            let syms: Vec<u8> = (0..nb * STEPS).map(|_| g.gen_range(0..(1u32 << r)) as u8).collect();
+            let init: Vec<i32> = (0..nb).map(|_| g.gen_range(0..(1i32 << (l - r)))).collect();
+            let scales: Vec<f16> = (0..nb).map(|_| f16::from_f32(10f32.powf(g.gen_range(-3.0..0.0)))).collect();
+            let w = PackedTrellisWeight::from_host_unpacked(&s, n, k, spec, &syms, &init, &scales)?;
+            let (hc, _) = host_codes(spec, w.fp8_alpha(), &syms, &init, &scales);
+            let mut per_row: Option<Vec<f32>> = None;
+            // f64 products and magnitudes of the first run's rows (a row's codes do not depend on t).
+            let mut host: Vec<(f64, f64)> = Vec::new();
+            for t in [300usize, 1, 5, 17, 33, 48, 64, 100, 128, 192, 256] {
+                fp8::quantize(&ctx, &q, &view(&xd, &[cap, k]), t)?;
+                let od = up(&s, vec![f32::NAN; cap * n])?;
+                // The staged GEMM takes whole 128-row weight tiles; n 624 checks the fused kernel's partial tiles alone.
+                let staged = if n % 128 == 0 {
+                    unsafe { w.dequant_rows_fp8(&ctx, stage.device_pointer().cu_deviceptr(), 0, n)? };
+                    fp8::gemm(&ctx, &view(&od, &[cap, n]), &q, &view::<_, f8e4m3fn>(&stage, &[n, k]), w.fp8_alpha(), t, BEFORE)?;
+                    Some(down(&s, &od)?[..t * n].to_vec())
+                } else {
+                    None
+                };
+                let (codes, gsh) = (down(&s, &cb)?, down(&s, &q.gs)?);
+                if host.is_empty() {
+                    host = (0..t * n)
+                        .into_par_iter()
+                        .map(|i| {
+                            let (rr, j) = (i / n, i % n);
+                            (0..k).fold((0f64, 0f64), |(sum, mag), c| {
+                                let p = e4m3_to_f32(codes[rr * k + c]) as f64 * e4m3_to_f32(hc[j * k + c]) as f64;
+                                (sum + p, mag + p.abs())
+                            })
+                        })
+                        .collect();
+                }
+                for &geo in &geoms {
+                    let od = up(&s, vec![f32::NAN; cap * n])?;
+                    unsafe { w.fused_fp8(&ctx, od.device_pointer().cu_deviceptr(), n, cb.device_pointer().cu_deviceptr(), q.gs.device_pointer().cu_deviceptr(), t, geo)? };
+                    let all = down(&s, &od)?;
+                    ensure!(all[t * n..].iter().all(|v| v.is_nan()), "{geo:?}: wrote past row {t}");
+                    let got = &all[..t * n];
+                    let mut worst = 0f64;
+                    for rr in 0..t {
+                        for j in 0..n {
+                            let (sum, mag) = host[rr * n + j];
+                            let sc = w.fp8_alpha() as f64 * gsh[rr] as f64;
+                            worst = worst.max((got[rr * n + j] as f64 - sum * sc).abs() / (mag * sc).max(1e-30));
+                        }
+                    }
+                    let bad = staged.as_ref().map(|st| got.iter().zip(st).filter(|(a, b)| a.to_bits() != b.to_bits()).count());
+                    println!("L{l} R{r} k {k} n {n} t {t} {geo:?}: error {worst:.2e} of the magnitudes, {bad:?} of {} differ from staged", got.len());
+                    ensure!(worst < 2e-5, "L{l} R{r} {geo:?} t {t}: error {worst:.2e}");
+                    ensure!(bad.unwrap_or(0) == 0, "L{l} R{r} {geo:?} t {t}: {bad:?} values differ from the staged GEMM");
+                    // Row r's bits for every t and geometry (rows of the first run).
+                    match &per_row {
+                        None => per_row = Some(got.to_vec()),
+                        Some(p) => {
+                            let m = p.len().min(got.len());
+                            ensure!(p[..m].iter().zip(&got[..m]).all(|(a, b)| a.to_bits() == b.to_bits()), "L{l} R{r} {geo:?} t {t}: rows differ from t 17");
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }

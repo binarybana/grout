@@ -1500,6 +1500,71 @@ pub fn pack_block_3inst(syms: &[u8], init_state: i32, scale: f16, spec: TrellisS
     out[last] |= (scale.to_bits() as u32) << 16;
 }
 
+/// Geometry of a fused FP8 kernel (`oxide-kernels/src/glimmer_fused.rs`): `rn` tiles of 8 weight rows per warp, `mt` tiles of
+/// 16 rows per CTA, `warps` per CTA, `stages` of activations in shared memory, `nb` weight blocks in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FusedGeom {
+    pub rn: usize,
+    pub mt: usize,
+    pub warps: usize,
+    pub stages: usize,
+    pub nb: usize,
+}
+
+impl FusedGeom {
+    pub fn smem(&self) -> usize {
+        144 * (self.stages * 16 * self.mt + 2 * self.warps * 8 * self.rn)
+    }
+
+    /// `n{rn}_m{mt}_w{warps}_s{stages}_b{nb}`.
+    pub fn parse(s: &str) -> Result<Self> {
+        let f = |tag: char| -> Result<usize> {
+            s.split('_').find_map(|p| p.strip_prefix(tag).and_then(|v| v.parse().ok())).with_context(|| format!("fused geometry {s}: no {tag}"))
+        };
+        Ok(Self { rn: f('n')?, mt: f('m')?, warps: f('w')?, stages: f('s')?, nb: f('b')? })
+    }
+}
+
+/// Most rows of a fused block and the geometry override: `GROUT_GLIMMER_TRELLIS_FUSED=<rows>` (0: never fused),
+/// `GROUT_GLIMMER_FUSED_GEOM=<gate_up>:<down>` (as [`FusedGeom::parse`]).
+fn fused_cfg() -> (usize, Option<[FusedGeom; 2]>) {
+    static CFG: std::sync::OnceLock<(usize, Option<[FusedGeom; 2]>)> = std::sync::OnceLock::new();
+    *CFG.get_or_init(|| {
+        let max = std::env::var("GROUT_GLIMMER_TRELLIS_FUSED").ok().map_or(FUSED_MAX_ROWS, |v| v.trim().parse().unwrap_or(FUSED_MAX_ROWS));
+        let geo = std::env::var("GROUT_GLIMMER_FUSED_GEOM").ok().and_then(|v| {
+            let (a, b) = v.split_once(':')?;
+            Some([FusedGeom::parse(a).ok()?, FusedGeom::parse(b).ok()?])
+        });
+        (max, geo)
+    })
+}
+
+/// Most rows of a block whose FP8 trellis MLPs run fused (formats of [`FUSED_FORMATS`]).
+pub fn fused_rows() -> usize {
+    fused_cfg().0
+}
+
+/// Formats `(L, R)` with fused kernels (`oxide-kernels/src/glimmer_fused.rs`); others stage.
+pub const FUSED_FORMATS: [(usize, usize); 4] = [(14, 5), (12, 6), (16, 6), (16, 7)];
+
+/// The fused geometries built for every format: `gate_up` up to 64 rows and above, `down` likewise.
+pub const FUSED: [(&str, FusedGeom); 4] = [
+    ("gate_up 64", FusedGeom { rn: 2, mt: 4, warps: 8, stages: 2, nb: 2 }),
+    ("gate_up", FusedGeom { rn: 2, mt: 8, warps: 8, stages: 2, nb: 2 }),
+    ("down 64", FusedGeom { rn: 1, mt: 4, warps: 8, stages: 2, nb: 4 }),
+    ("down", FusedGeom { rn: 1, mt: 8, warps: 8, stages: 2, nb: 4 }),
+];
+
+/// Prefill blocks up to this many rows multiply trellis MLPs fused (FP8), longer ones unpack them first
+/// ([`PackedTrellisWeight::fused_for`]). R6 whole blocks, fused vs staged: -1.0 ms at 129 rows, -0.2..-0.6 at 160,
+/// -0.1..+0.3 at 192, +0.8 at 224.
+pub const FUSED_MAX_ROWS: usize = 160;
+
+/// The fused geometry of `gate_up` or `down` for `t` rows (RTX 5090, `glimmer_trellis_bench --fused`).
+fn fused_choice(down: bool, t: usize) -> FusedGeom {
+    FUSED[2 * down as usize + (t > 64) as usize].1
+}
+
 /// Device-resident bit-packed `3inst` trellis matrix `[n, k]` for the `oxide-kernels` MMA GEMV.
 pub struct PackedTrellisWeight {
     pub n: usize,
@@ -1628,6 +1693,61 @@ impl PackedTrellisWeight {
                 }
             })
         }
+    }
+
+    /// The fused geometry for `t` rows, or `None`: the staged path. Up to [`FUSED_MAX_ROWS`] rows, which
+    /// `GROUT_GLIMMER_TRELLIS_FUSED=<rows>` changes (`=0`: never); `GROUT_GLIMMER_FUSED_GEOM=<gate_up>:<down>` (as
+    /// [`FusedGeom::parse`]) replaces the choice below for tuning.
+    pub fn fused_for(&self, t: usize) -> Option<FusedGeom> {
+        let (max, geo) = fused_cfg();
+        if t > max || !FUSED_FORMATS.contains(&(self.spec.l, self.spec.r)) {
+            return None;
+        }
+        let down = self.n < self.k;
+        Some(match geo {
+            Some(g) => g[down as usize],
+            None => fused_choice(down, t),
+        })
+    }
+
+    /// Name of the fused FP8 kernel of geometry `g`.
+    pub fn fused_name(&self, g: FusedGeom) -> String {
+        format!("glm_t3f_l{}_r{}_n{}_m{}_w{}_s{}_b{}", self.spec.l, self.spec.r, g.rn, g.mt, g.warps, g.stages, g.nb)
+    }
+
+    /// Loads the fused kernel of `g` and allows its shared memory (none may load inside a graph capture).
+    pub fn preload_fused(&self, g: FusedGeom) -> Result<()> {
+        static DONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let name = self.fused_name(g);
+        if DONE.lock().unwrap().contains(&name) {
+            return Ok(());
+        }
+        let f = super::simt_gemv::function(&name)?;
+        let a = cutile::cuda_core::sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+        // SAFETY: a live function handle.
+        let r = unsafe { cutile::cuda_core::sys::cuFuncSetAttribute(f.cu_function(), a, g.smem() as i32) };
+        ensure!(r == 0, "{name}: {} bytes of shared memory: CUDA error {r}", g.smem());
+        DONE.lock().unwrap().push(name);
+        Ok(())
+    }
+
+    /// Fused FP8 product, without unpacking: `out[r, j] = alpha · gs[r] · sum_k a[r, k] w[j, k]` for `t` rows, the codes of
+    /// [`Self::dequant_rows_fp8`] decoded in registers. The arithmetic of [`super::fp8::gemm`] on those codes.
+    ///
+    /// # Safety
+    /// Device pointers: `a [>= t, k]` e4m3, `gs [>= t]` f32, `out` f32 `[t, ldo]` (`ldo >= n`); alive until the launch is done.
+    pub unsafe fn fused_fp8(&self, ctx: &ExecutionContext, out: u64, ldo: usize, a: u64, gs: u64, t: usize, g: FusedGeom) -> Result<()> {
+        use cutile::cuda_async::launch::AsyncKernelLaunchBuilder;
+        use cutile::cuda_core::LaunchConfig;
+        ensure!(t >= 1 && ldo >= self.n && self.k % BLOCK_LEN == 0, "fused fp8: {t} rows, ldo {ldo}, {} x {}", self.n, self.k);
+        self.preload_fused(g)?;
+        let f = super::simt_gemv::function(&self.fused_name(g))?;
+        let grid = (self.n.div_ceil(8 * g.rn * g.warps) as u32, t.div_ceil(16 * g.mt) as u32, 1);
+        let mut b = AsyncKernelLaunchBuilder::new(f);
+        let w = self.data.device_pointer().cu_deviceptr();
+        b.push_args((out, a, gs, w, self.n as u32, self.k as u32, t as u32, ldo as u32, INV_SQRT_85 / self.fp8_alpha(), self.fp8_alpha()));
+        b.set_launch_config(LaunchConfig { grid_dim: grid, block_dim: (32 * g.warps as u32, 1, 1), shared_mem_bytes: g.smem() as u32 });
+        unsafe { b.execute(ctx) }.map_err(|e| anyhow!("{} launch: {e:?}", self.fused_name(g)))
     }
 
     /// The packed `3inst` MMA GEMV (`Plain` or `SwiGlu`), the contract of [`super::simt_gemv::project`].

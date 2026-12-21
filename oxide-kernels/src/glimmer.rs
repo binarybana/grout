@@ -571,7 +571,7 @@ fn shf_r_wrap(lo: u32, hi: u32, shift: u32) -> u32 {
 }
 
 #[inline(always)]
-fn shfl_idx_u32(v: u32, src: u32) -> u32 {
+pub(crate) fn shfl_idx_u32(v: u32, src: u32) -> u32 {
     let r: u32;
     unsafe {
         cuda_device::ptx_asm!("shfl.sync.idx.b32 %0, %1, %2, 31, 0xffffffff;", out("=r") r, in("r") v, in("r") src);
@@ -589,7 +589,7 @@ fn hsub2_t3(a: u32, b: u32) -> u32 {
 }
 
 #[inline(always)]
-fn extract_edge<const L: usize, const RBITS: usize>(n: &[u32; 4], k_in_lane: usize) -> u32 {
+pub(crate) fn extract_edge<const L: usize, const RBITS: usize>(n: &[u32; 4], k_in_lane: usize) -> u32 {
     let off = (15 - k_in_lane) * RBITS;
     let wi = off / 32;
     let bi = (off % 32) as u32;
@@ -635,13 +635,13 @@ unsafe fn ld_z(p: u64, ok: u32) -> u32 {
 
 /// Lane pointers into one tile row: `[8 l, 4 l, 2 l, 4 gq]` past the starts of the tile's regions.
 #[inline(always)]
-fn t3_ptrs<const RBITS: usize>(tile: u64, lane: u64) -> [u64; 4] {
+pub(crate) fn t3_ptrs<const RBITS: usize>(tile: u64, lane: u64) -> [u64; 4] {
     [tile + 8 * lane, tile + 256 + 4 * lane, tile + 128 * (RBITS as u64 / 2) + 2 * lane, tile + 64 * RBITS as u64 + 4 * (lane / 4)]
 }
 
 /// Lane's words `[a, b, e, h, z]` of one block of 8 rows.
 #[inline(always)]
-unsafe fn t3_load<const RBITS: usize>(p: &[u64; 4], off: u64, ok: u32) -> [u32; 5] {
+pub(crate) unsafe fn t3_load<const RBITS: usize>(p: &[u64; 4], off: u64, ok: u32) -> [u32; 5] {
     unsafe {
         let [a, b] = ld_v2(p[0] + off, ok);
         let e = if RBITS >= 6 { ld_u32(p[1] + off, ok) } else { 0 };
@@ -654,7 +654,7 @@ unsafe fn t3_load<const RBITS: usize>(p: &[u64; 4], off: u64, ok: u32) -> [u32; 
 /// The lane's `16 R + L - R` bits, and the block scale. The bits above its own are the next lane's lowest
 /// (`next`: its first word), or for a row's last lane the initial state.
 #[inline(always)]
-fn t3_window<const RBITS: usize>(q: [u32; 5], next: u32, last: bool) -> ([u32; 4], f32) {
+pub(crate) fn t3_window<const RBITS: usize>(q: [u32; 5], next: u32, last: bool) -> ([u32; 4], f32) {
     let [a, b, e, h, z] = q;
     let up = if last { z } else { next };
     let w = match RBITS {
@@ -668,7 +668,7 @@ fn t3_window<const RBITS: usize>(q: [u32; 5], next: u32, last: bool) -> ([u32; 4
 /// `3inst` codebook: f16 pair of integers in `-30..=30`, the nibble sums of the hash's halves less 30.
 /// `bytes` is `0x00FF_00FF`.
 #[inline(always)]
-fn decode_3inst_int(edge: u32, bytes: u32) -> u32 {
+pub(crate) fn decode_3inst_int(edge: u32, bytes: u32) -> u32 {
     let h = edge.wrapping_mul(0x27D4_EB2D).wrapping_add(0x1656_67B1);
     // (h & m) + ((h >> 4) & m), then the byte pairs: at most 60, no carries.
     let a = h.wrapping_sub(((h >> 4) & 0x0F0F_0F0F).wrapping_mul(15));

@@ -16,7 +16,7 @@ use grout::glimmer::config::{HIDDEN, INTER};
 use grout::glimmer::fp8;
 use grout::glimmer::simt_gemv::{self, Kind, Out};
 use grout::glimmer::trellis::{
-    BLOCK_LEN, CodebookKind, PackedTrellisWeight, STEPS, TrellisSpec, TrellisWeight, build_codebook,
+    BLOCK_LEN, CodebookKind, FusedGeom, PackedTrellisWeight, STEPS, TrellisSpec, TrellisWeight, build_codebook,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -489,6 +489,130 @@ fn bench_unpack(stream: &Arc<Stream>, o: &BenchOpts, mbs: &[usize], thens: &[The
     Ok(())
 }
 
+/// `--fused 48,128 [--geoms n2_m8_w8_s2_b2,..] [--shape gate_up,down,mlp]`: the fused FP8 kernels against the staged path
+/// (unpack + GEMM, sliced and tiled by [`fp8::plan`] as in the engine) on the model's shapes, random weights of `copies` MLPs
+/// over 400 MB. ms per 52 layers, activation quantization not included. Also counts the values that differ from staged.
+fn bench_fused(stream: &Arc<Stream>, o: &BenchOpts, ts: &[usize], geoms: &[FusedGeom], shapes: &[String]) -> Result<()> {
+    fn e<E: std::fmt::Debug>(e: E) -> anyhow::Error {
+        anyhow!("{e:?}")
+    }
+    let mut rng = StdRng::seed_from_u64(9);
+    let (l, r) = *o.only.first().unwrap_or(&(16, 6));
+    let spec = TrellisSpec::new(l, r)?;
+    let copies = 400_000_000usize.div_ceil(3 * HIDDEN * INTER * r / 16);
+    let mut random = |n: usize, k: usize| -> Result<PackedTrellisWeight> {
+        let nb = n * k / BLOCK_LEN;
+        let syms: Vec<u8> = (0..nb * STEPS).map(|_| rng.gen_range(0..(1u8 << r))).collect();
+        let init: Vec<i32> = (0..nb).map(|_| rng.gen_range(0..(1i32 << (l - r)))).collect();
+        let scales: Vec<f16> = (0..nb).map(|_| f16::from_f32(rng.gen_range(0.004f32..0.04))).collect();
+        PackedTrellisWeight::from_host_unpacked(stream, n, k, spec, &syms, &init, &scales)
+    };
+    let mlps: Vec<[PackedTrellisWeight; 2]> =
+        (0..copies).map(|_| Ok([random(2 * INTER, HIDDEN)?, random(HIDDEN, INTER)?])).collect::<Result<_>>()?;
+    let cap = ts.iter().max().context("no --fused rows")?.next_multiple_of(128);
+    let raw = |bytes: usize| -> Result<Tensor<u32>> { cutile::api::zeros(&[bytes / 4]).sync_on(stream).map_err(e) };
+    fn view<T: cutile::DType>(b: &Tensor<u32>, off: usize, shape: &[usize], stride: &[usize]) -> Tensor<T> {
+        let v = |x: &[usize]| x.iter().map(|&d| d as i32).collect();
+        unsafe { Tensor::borrow_raw_parts(b.device_pointer().cu_deviceptr() + off as u64, b.context().clone(), v(shape), v(stride)) }
+    }
+    let stage_bytes = 2 * grout::glimmer::engine::STAGE_ELEMS;
+    let stage = raw(stage_bytes)?;
+    let (codes, gs, out, out2) = (raw(cap * INTER)?, raw(cap * 4)?, raw(cap * 2 * INTER * 4)?, raw(cap * 2 * INTER * 4)?);
+    let xs: Vec<f16> = (0..cap * INTER).map(|_| f16::from_f32(rng.gen_range(-1.0f32..1.0))).collect();
+    let xs = cutile::api::copy_host_vec_to_device(&Arc::new(xs)).sync_on(stream).map_err(e)?;
+    let x = |k: usize| unsafe {
+        Tensor::<f16>::borrow_raw_parts(xs.device_pointer().cu_deviceptr(), xs.context().clone(), vec![cap as i32, k as i32], vec![k as i32, 1])
+    };
+    for g in geoms {
+        mlps[0][0].preload_fused(*g)?;
+    }
+    for shape in shapes {
+        let pick: &[usize] = match shape.as_str() {
+            "gate_up" => &[0],
+            "down" => &[1],
+            _ => &[0, 1],
+        };
+        for &t in ts {
+            // `None`: staged.
+            let arms: Vec<Option<FusedGeom>> = std::iter::once(None).chain(geoms.iter().copied().map(Some)).collect();
+            let record = |c: &ExecutionContext, arm: Option<FusedGeom>, dst: &Tensor<u32>, only: Option<usize>| -> Result<()> {
+                for (ci, m) in mlps.iter().enumerate() {
+                    if only.is_some_and(|o| o != ci) {
+                        continue;
+                    }
+                    for w in pick.iter().map(|&i| &m[i]) {
+                        let q = fp8::Codes { codes: view(&codes, 0, &[cap, w.k], &[w.k, 1]), gs: view(&gs, 0, &[cap], &[1]), cap, k: w.k };
+                        match arm {
+                            None => {
+                                let (step, tl) = fp8::plan(t, w.n, w.k, stage_bytes);
+                                for r0 in (0..w.n).step_by(step) {
+                                    let n = step.min(w.n - r0);
+                                    unsafe { w.dequant_rows_fp8(c, stage.device_pointer().cu_deviceptr(), r0, n)? };
+                                    let o = view::<f32>(dst, r0 * 4, &[cap, n], &[w.n, 1]);
+                                    fp8::gemm(c, &o, &q, &view(&stage, 0, &[n, w.k], &[w.k, 1]), w.fp8_alpha(), t, tl)?;
+                                }
+                            }
+                            Some(g) => unsafe {
+                                w.fused_fp8(c, dst.device_pointer().cu_deviceptr(), w.n, codes.device_pointer().cu_deviceptr(), gs.device_pointer().cu_deviceptr(), t, g)?
+                            },
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let ctx = ExecutionContext::new(stream.clone());
+            for k in [HIDDEN, INTER] {
+                if pick.iter().any(|&i| mlps[0][i].k == k) {
+                    let q = fp8::Codes { codes: view(&codes, 0, &[cap, k], &[k, 1]), gs: view(&gs, 0, &[cap], &[1]), cap, k };
+                    // Both matrices of a pick use the same quantized buffer: quantize the last one's K.
+                    fp8::quantize(&ctx, &q, &x(k), t)?;
+                }
+            }
+            // Bits: staged vs each fused geometry, copy 0, last matrix of the pick.
+            let w = &mlps[0][*pick.last().unwrap()];
+            let mut diffs = Vec::new();
+            record(&ctx, None, &out, Some(0))?;
+            stream.synchronize().map_err(e)?;
+            let a: Vec<f32> = view::<f32>(&out, 0, &[t * w.n], &[1]).to_host_vec().sync_on(stream).map_err(e)?;
+            for arm in &arms[1..] {
+                record(&ctx, *arm, &out2, Some(0))?;
+                stream.synchronize().map_err(e)?;
+                let b: Vec<f32> = view::<f32>(&out2, 0, &[t * w.n], &[1]).to_host_vec().sync_on(stream).map_err(e)?;
+                diffs.push(a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count());
+            }
+            for arm in &arms {
+                record(&ctx, *arm, &out, None)?;
+            }
+            stream.synchronize().map_err(e)?;
+            drop(ctx);
+            let graphs: Vec<PlainGraph> = arms.iter().map(|&arm| PlainGraph::capture(stream, |c| record(c, arm, &out, None))).collect::<Result<_>>()?;
+            let reps = o.iters.max(1);
+            let mut res = vec![Vec::new(); arms.len()];
+            for round in 0..o.rounds {
+                for j in 0..arms.len() {
+                    let i = if round % 2 == 0 { j } else { arms.len() - 1 - j };
+                    unsafe { graphs[i].launch(stream)? };
+                    stream.synchronize().map_err(e)?;
+                    let t0 = Instant::now();
+                    for _ in 0..reps {
+                        unsafe { graphs[i].launch(stream)? };
+                    }
+                    stream.synchronize().map_err(e)?;
+                    res[i].push(t0.elapsed().as_secs_f64() * 1e3 * 52.0 / (reps * copies) as f64);
+                }
+            }
+            println!("\n=== L={l} R={r} {shape} t={t} === ms per 52 layers: median [min..max] of {} rounds", o.rounds);
+            for (i, (arm, v)) in arms.iter().zip(&mut res).enumerate() {
+                v.sort_by(f64::total_cmp);
+                let name = arm.map_or("staged".to_string(), |g| format!("fused n{}_m{}_w{}_s{}_b{}", g.rn, g.mt, g.warps, g.stages, g.nb));
+                let d = if i == 0 { String::new() } else { format!("  {} of {} differ from staged", diffs[i - 1], a.len()) };
+                println!("{shape:<7} t={t:<4} {name:<28} {:7.2} [{:6.2}..{:6.2}]{d}", v[v.len() / 2], v[0], v[v.len() - 1]);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `--unpack 24,48 [--then nothing,48,512] [--shape gate_up,down,mlp]`: [`bench_unpack`] instead.
 /// `[--no-verify] [--no-bench] [--rounds N] [--iters N] [--only L.R,..] [--nr 1,16] [--extra kernel@warps,..]`
 fn main() -> Result<()> {
@@ -523,6 +647,16 @@ fn main() -> Result<()> {
                 verify_one(&stream, l, r, k)?;
             }
         }
+    }
+    let fused: Vec<usize> = list("--fused").iter().map(|s| s.parse()).collect::<Result<_, _>>()?;
+    if !fused.is_empty() {
+        let geoms = if list("--geoms").is_empty() {
+            grout::glimmer::trellis::FUSED.iter().map(|x| x.1).collect()
+        } else {
+            list("--geoms").iter().map(|s| FusedGeom::parse(s)).collect::<Result<Vec<_>>>()?
+        };
+        let sh = list("--shape");
+        return bench_fused(&stream, &o, &fused, &geoms, &if sh.is_empty() { vec!["gate_up".into(), "down".into()] } else { sh });
     }
     let mbs = list("--unpack").iter().map(|s| s.parse()).collect::<Result<Vec<usize>, _>>()?;
     if !mbs.is_empty() {

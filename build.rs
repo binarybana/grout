@@ -184,7 +184,8 @@ fn main() {
     let ptx = stage.join(format!("{KERNEL_CRATE}.ptx"));
     let _ = fs::remove_file(&ptx);
 
-    let arch = env::var("GROUT_OXIDE_ARCH").unwrap_or_else(|_| "sm_120".into());
+    // `sm_120a`: the fused trellis kernels use the block-scaled MMA (`glimmer_fused.rs`).
+    let arch = env::var("GROUT_OXIDE_ARCH").unwrap_or_else(|_| "sm_120a".into());
     let mut cmd = Command::new(&cargo_oxide);
     cmd.args(["build", "--arch", &arch]).current_dir(&stage);
     for (k, _) in env::vars_os() {
