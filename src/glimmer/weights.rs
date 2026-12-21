@@ -387,6 +387,23 @@ pub fn load_with(dir: &Path, stream: &Arc<Stream>, opts: &LoadOptions) -> Result
     Ok(GlimmerWeights { cfg, embed, layers, final_norm, lm_head, stats })
 }
 
+/// Replaces the trellis MLPs of `w`, loaded from `old`, by those of `new`; matrices that are the same in both stay.
+pub fn swap_trellis(w: &mut GlimmerWeights, dir: &Path, stream: &Arc<Stream>, old: &PackedTrellisReader, new: &mut PackedTrellisReader) -> Result<()> {
+    ensure!(w.layers.len() == new.layers && w.layers.len() == old.layers, "{} layers, trellis file with {}", w.layers.len(), new.layers);
+    let ck = Checkpoint::open(dir)?;
+    let mut pl = Planner::new(&ck, stream);
+    for l in &mut w.layers {
+        for (x, n, k) in [(&mut l.gate_up, 2 * INTER, HIDDEN), (&mut l.down, HIDDEN, INTER)] {
+            if !new.skip_same(old) {
+                *x = MlpWeight::Trellis(new.next(&mut pl, n, k)?);
+            }
+        }
+    }
+    pl.run()?;
+    w.stats.mlp_bytes = w.layers.iter().map(|l| l.gate_up.bytes() + l.down.bytes()).sum();
+    Ok(())
+}
+
 /// Reports a test that cannot run. With `GLIMMER_REQUIRE=1` it panics instead, so that a gate run cannot pass by skipping.
 pub fn skip(why: &str) {
     assert!(!std::env::var("GLIMMER_REQUIRE").is_ok_and(|v| v == "1"), "GLIMMER_REQUIRE=1: {why}");

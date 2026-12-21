@@ -613,8 +613,73 @@ fn bench_fused(stream: &Arc<Stream>, o: &BenchOpts, ts: &[usize], geoms: &[Fused
     Ok(())
 }
 
+/// Prints a hash of the output bits of [`PackedTrellisWeight::project`] for the engine's matrix shapes with random symbols,
+/// states, scales and activations (equal for two builds with bit-equal kernels: `GROUT_SIMT_PTX` swaps the kernels), and
+/// checks every `--extra` kernel against it.
+fn bits(stream: &Arc<Stream>, o: &BenchOpts) -> Result<()> {
+    let e = |e| anyhow!("{e:?}");
+    let ctx = ExecutionContext::new(stream.clone());
+    for &(l, r) in &[(14usize, 5usize), (16, 6), (16, 7)] {
+        if !o.only.is_empty() && !o.only.contains(&(l, r)) {
+            continue;
+        }
+        let spec = TrellisSpec::new(l, r)?;
+        for (label, m, k, swiglu) in [("gate_up", 2 * INTER, HIDDEN, true), ("down", HIDDEN, INTER, false)] {
+            let mut rng = StdRng::seed_from_u64((l * 100 + r) as u64);
+            let nb = m * (k / BLOCK_LEN);
+            let syms: Vec<u8> = (0..nb * STEPS).map(|_| rng.gen_range(0..(1u8 << r))).collect();
+            let init: Vec<i32> = (0..nb).map(|_| rng.gen_range(0..(1i32 << (l - r)))).collect();
+            let scales: Vec<f16> = (0..nb).map(|_| f16::from_f32(rng.gen_range(0.001f32..0.05))).collect();
+            let pw = PackedTrellisWeight::from_host_unpacked(stream, m, k, spec, &syms, &init, &scales)?;
+            let xh: Vec<f16> = (0..16 * k).map(|_| f16::from_f32(rng.gen_range(-1.0f32..1.0).powi(3))).collect();
+            let x = cutile::api::copy_host_vec_to_device(&Arc::new(xh)).sync_on(stream).map_err(e)?;
+            let x: Tensor<f16> = x.reshape(&[16, k]).map_err(|e| anyhow!("{e:?}"))?;
+            let cols = if swiglu { m / 2 } else { m };
+            let mut row0 = None;
+            for nr in [1usize, 4, 8, 9, 16] {
+                let run = |f: &dyn Fn(Out, u64) -> Result<()>| -> Result<Vec<u32>> {
+                    if swiglu {
+                        let t: Tensor<f16> = cutile::api::zeros(&[16, cols]).sync_on(stream).map_err(e)?;
+                        f(Out::SwiGlu(&t), t.device_pointer().cu_deviceptr())?;
+                        let v: Vec<f16> = t.to_host_vec().sync_on(stream).map_err(e)?;
+                        Ok(v.iter().map(|v| v.to_bits() as u32).collect())
+                    } else {
+                        let t: Tensor<f32> = cutile::api::zeros(&[16, cols]).sync_on(stream).map_err(e)?;
+                        f(Out::Plain(&t), t.device_pointer().cu_deviceptr())?;
+                        let v: Vec<f32> = t.to_host_vec().sync_on(stream).map_err(e)?;
+                        Ok(v.iter().map(|v| v.to_bits()).collect())
+                    }
+                };
+                let a = run(&|out, _| pw.project(&ctx, &x, nr, out, false))?;
+                let hash = a.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01b3));
+                let nonzero = a.iter().filter(|v| **v != 0).count();
+                ensure!(nonzero > nr * cols / 2 && a[nr * cols..].iter().all(|v| *v == 0), "L={l} R={r} {label} nr={nr}: {nonzero} values");
+                let first = row0.get_or_insert_with(|| a[..cols].to_vec());
+                ensure!(a[..cols] == first[..], "L={l} R={r} {label}: row 0 of {nr} differs from 1 row");
+                println!("bits L={l} R={r} {label} nr={nr:<2} {hash:016x} ({nonzero} nonzero)");
+                for ex in &o.extra {
+                    let (name, warps) = ex.split_once('@').context("extra kernel without @warps")?;
+                    let Some(rest) = name.strip_prefix(&format!("glm_t3_l{l}_r{r}_")) else { continue };
+                    let (w, nt, rm) = (field(rest, 'w').context("w")?, field(rest, 'n').context("n")?, field(rest, 'r').unwrap_or(1));
+                    if rest.starts_with("swiglu") != swiglu || nr > nt * 8 {
+                        continue;
+                    }
+                    let warps: usize = warps.parse()?;
+                    let (wp, xp) = (pw.data.device_pointer().cu_deviceptr(), x.device_pointer().cu_deviceptr());
+                    let b = run(&|_, p| unsafe {
+                        simt_gemv::launch_trellis_raw(&ctx, name, p, xp, wp, m, k, nr, m.div_ceil(16 * rm * warps / w), warps, false)
+                    })?;
+                    let bad = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+                    println!("  {} {rest}@{warps}: {bad} differ", if bad == 0 { "same" } else { "DIFF" });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `--unpack 24,48 [--then nothing,48,512] [--shape gate_up,down,mlp]`: [`bench_unpack`] instead.
-/// `[--no-verify] [--no-bench] [--rounds N] [--iters N] [--only L.R,..] [--nr 1,16] [--extra kernel@warps,..]`
+/// `[--no-verify] [--no-bench] [--bits] [--rounds N] [--iters N] [--only L.R,..] [--nr 1,16] [--extra kernel@warps,..]`
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
@@ -663,6 +728,9 @@ fn main() -> Result<()> {
         let thens = list("--then").iter().map(|s| Ok(match s.as_str() { "nothing" => Then::Nothing, t => Then::Gemm(t.parse()?) })).collect::<Result<Vec<_>>>()?;
         let or = |v: Vec<String>, d: &str| if v.is_empty() { vec![d.to_string()] } else { v };
         return bench_unpack(&stream, &o, &mbs, &thens, &or(list("--shape"), "mlp"));
+    }
+    if flag("--bits") {
+        bits(&stream, &o)?;
     }
     if !flag("--no-bench") {
         o.sampler = Sampler::start().inspect_err(|e| eprintln!("no clock log: {e:#}")).ok();

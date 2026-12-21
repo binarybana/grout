@@ -150,10 +150,19 @@ pub fn pdl_on() -> bool {
     *ON.get_or_init(|| std::env::var("GROUT_GLIMMER_SIMT_PDL").is_ok_and(|v| matches!(v.trim(), "1" | "on")))
 }
 
+fn functions() -> &'static Mutex<HashMap<String, Arc<Function>>> {
+    static F: OnceLock<Mutex<HashMap<String, Arc<Function>>>> = OnceLock::new();
+    F.get_or_init(Default::default)
+}
+
+/// Kernels looked up so far by [`function`] (tests).
+pub fn functions_loaded() -> usize {
+    functions().lock().unwrap().len()
+}
+
 /// A kernel of the cuda-oxide module by entry name (cached).
 pub fn function(name: &str) -> Result<Arc<Function>> {
-    static F: OnceLock<Mutex<HashMap<String, Arc<Function>>>> = OnceLock::new();
-    let mut map = F.get_or_init(Default::default).lock().unwrap();
+    let mut map = functions().lock().unwrap();
     if let Some(f) = map.get(name) {
         return Ok(f.clone());
     }

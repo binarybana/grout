@@ -17,7 +17,7 @@ use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOpt
 use super::kv::{KvSnapshot, Place, Scope};
 use super::memplan::{self, DrafterBytes, Needs, Plan, VisionBytes};
 use super::sample::Sampler;
-use super::trellis::{PackedTrellisReader, packed_words_per_block};
+use super::trellis::{PackedTrellisReader, TrellisInfo};
 use super::spec::{self, DflashDrafter, EngineTarget, Limits, Mode, RandomDrafter, SpecStats};
 use super::weights;
 use crate::inkling::engine::SamplingParams;
@@ -191,7 +191,7 @@ impl Backend {
         let stream = Context::new(0).and_then(|c| c.new_stream()).map_err(|e| anyhow!("CUDA init failed: {e:?}"))?;
         let mut needs = Needs {
             free: free_bytes()?,
-            weights: memplan::weight_bytes_with(trellis.map(packed_words_per_block).transpose()?.map(|w| 4 * w)),
+            weights: memplan::weight_bytes_with(trellis.as_ref().map(TrellisInfo::bytes)),
             max_seq: opts.max_seq,
             chunk: opts.chunk,
             kv: Some(opts.kv.unwrap_or_else(|| engine::kv_default(&opts.policy).into())),
@@ -219,8 +219,8 @@ impl Backend {
         for l in engine::quality_notes(&plan.kv, opts.policy.mlp_prefill) {
             eprintln!("grout-server: {l}");
         }
-        if let Some(t) = trellis {
-            eprintln!("grout-server: {}", engine::trellis_note(t.l, t.r));
+        if let Some(t) = &trellis {
+            eprintln!("grout-server: {}", engine::trellis_note(t));
         }
         let load_s = t0.elapsed().as_secs_f64();
         let o = EngineOptions { max_seq: plan.max_seq, chunk: plan.chunk, reserve: 0, policy: opts.policy, layers: None, kv: Some(plan.kv.clone()), trellis_mlp: None };

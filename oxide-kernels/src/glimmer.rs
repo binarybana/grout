@@ -676,7 +676,26 @@ pub(crate) fn decode_3inst_int(edge: u32, bytes: u32) -> u32 {
     hsub2_t3(b | 0x6400_6400, 0x641E_641E)
 }
 
-/// One warp of the kernel: its share of k for `RM` 16-row m-tiles, with `NB` blocks loaded ahead.
+/// The lane's 16 activations of one 128-value span at `p + off`, per n-tile (`xrow8` bytes apart): `[wd][nt]` is elements
+/// `4 wd ..`. Columns past `nr` are zero and never stored; nothing loads without `ok`.
+#[device]
+unsafe fn t3_x<const NTI: usize>(p: u64, off: usize, xrow8: u64, gq: usize, nr: usize, ok: bool) -> [[[u32; 4]; NTI]; 4] {
+    let mut x = [[[0u32; 4]; NTI]; 4];
+    #[unroll]
+    for wd in 0..4usize {
+        #[unroll]
+        for nt in 0..NTI {
+            if nt * 8 + gq < nr && ok {
+                x[wd][nt] = unsafe { ldg_v4((p + nt as u64 * xrow8 + (off + 16 * wd) as u64) as *const u8) };
+            }
+        }
+    }
+    x
+}
+
+/// One warp of the kernel: its share of k for `RM` 16-row m-tiles, with `NB` blocks loaded ahead (`NB` divides `RM`). The
+/// `RM` tiles of one k share its activations in registers. `KF` ("k first"): the activations also load one k ahead, and
+/// every 4 of them go through all tiles before the next 4; else one tile after the other. A row's bits are the same.
 #[device]
 unsafe fn trellis_body<
     const MODE: u32,
@@ -684,6 +703,7 @@ unsafe fn trellis_body<
     const NTI: usize,
     const NB: usize,
     const RM: usize,
+    const KF: bool,
     const L: usize,
     const RBITS: usize,
 >(
@@ -719,7 +739,7 @@ unsafe fn trellis_body<
     }
     let mut pa = t3_ptrs::<RBITS>(w as u64 + (ra0 / 8) as u64 * row8 + wi as u64 * tb, lane as u64);
     let mut pb = t3_ptrs::<RBITS>(w as u64 + (rb0 / 8) as u64 * row8 + wi as u64 * tb, lane as u64);
-    // The order of a warp's blocks: the `RM` tiles of one k, which share its activations through L1, then the next k.
+    // The order of a warp's blocks: the `RM` tiles of one k, then the next k.
     let tile = (step / 8) as u64 * row8;
     let mut qv = [[[0u32; 5]; 2]; NB];
     #[unroll]
@@ -738,66 +758,67 @@ unsafe fn trellis_body<
     let mut xb = x as u64 + 64 * (3 - t as u64) + gq as u64 * ku as u64 * 2 + wi as u64 * 256;
     let xrow8 = ku as u64 * 16;
     let mut acc = [[[0.0f32; 4]; NTI]; RM];
-    // Values of k per iteration: whole turns of the ring of `NB` blocks in flight.
-    let turns = if RM % NB == 0 { 1 } else if NB % RM == 0 { NB / RM } else { NB };
     // The same trip count for every warp keeps the loop convergent; blocks past the end have scale 0.
-    let rounds = n_ds.div_ceil((W * turns) as u32);
+    let rounds = n_ds.div_ceil(W as u32);
     let mut it = 0u32;
     let mut ds = wi as u32;
+    // Carried across the loop's back edge, or ptxas would sink each load to its use.
+    let mut xn = [[[0u32; 4]; NTI]; 4];
+    if KF {
+        xn = unsafe { t3_x::<NTI>(xb, 0, xrow8, gq, nru, ds < n_ds) };
+    }
     while it < rounds {
+        let mut xv = xn;
+        if KF {
+            xn = unsafe { t3_x::<NTI>(xb, W * 256, xrow8, gq, nru, ds + (W as u32) < n_ds) };
+        } else {
+            xv = unsafe { t3_x::<NTI>(xb, 0, xrow8, gq, nru, ds < n_ds) };
+        }
+        let mut n = [[[0u32; 4]; 2]; RM];
+        let mut sc = [[0.0f32; 2]; RM];
+        let mut blk = [[[0.0f32; 4]; NTI]; RM];
         #[unroll]
-        for u in 0..turns {
-            let here = ds + (W * u) as u32;
-            #[unroll]
-            for r in 0..RM {
-                let j = u * RM + r;
-                let q = qv[j % NB];
-                let (wa, sa) = t3_window::<RBITS>(q[0], shfl_idx_u32(q[0][0], (lane as u32 + 1) & 31), t == 3);
-                let (wb, sb) = t3_window::<RBITS>(q[1], shfl_idx_u32(q[1][0], (lane as u32 + 1) & 31), t == 3);
-                // Refill the slot. ptxas moves these loads to the end of the iteration, so each iteration's blocks load as one
-                // batch.
-                let (un, rn) = ((j + NB) / RM, (j + NB) % RM);
+        for i in 0..6 * RM {
+            // Stage 0 of a tile takes its block and refills the slot, 1..=4 multiply, 5 adds it up.
+            let (r, stage) = if KF { (i % RM, i / RM) } else { (i / 6, i % 6) };
+            if stage == 0 {
+                let q = qv[r % NB];
+                (n[r][0], sc[r][0]) = t3_window::<RBITS>(q[0], shfl_idx_u32(q[0][0], (lane as u32 + 1) & 31), t == 3);
+                (n[r][1], sc[r][1]) = t3_window::<RBITS>(q[1], shfl_idx_u32(q[1][0], (lane as u32 + 1) & 31), t == 3);
+                // ptxas moves these loads to the end of the iteration, so each iteration's blocks load as one batch.
+                let (un, rn) = ((r + NB) / RM, (r + NB) % RM);
                 let ok = (ds + ((W * un) as u32) < n_ds && live[rn]) as u32;
                 let off = un as u64 * span + rn as u64 * tile;
-                qv[j % NB] = unsafe { [t3_load::<RBITS>(&pa, off, ok), t3_load::<RBITS>(&pb, off, ok)] };
-                let mut blk = [[0.0f32; 4]; NTI];
+                qv[r % NB] = unsafe { [t3_load::<RBITS>(&pa, off, ok), t3_load::<RBITS>(&pb, off, ok)] };
+            } else if stage <= 4 {
+                let wd = stage - 1;
                 #[unroll]
-                for wd in 0..4usize {
-                    let mut xv = [[0u32; 4]; NTI];
+                for h in 0..2usize {
+                    let k0 = wd * 4 + 2 * h;
+                    let d = |n: &[u32; 4], k: usize| decode_3inst_int(extract_edge::<L, RBITS>(n, k), bytes);
+                    let f = [d(&n[r][0], k0), d(&n[r][1], k0), d(&n[r][0], k0 + 1), d(&n[r][1], k0 + 1)];
                     #[unroll]
                     for nt in 0..NTI {
-                        // Columns past `nr` are zero and never stored.
-                        if nt * 8 + gq < nru && here < n_ds {
-                            xv[nt] = unsafe { ldg_v4((xb + nt as u64 * xrow8 + (u * W * 256 + 16 * wd) as u64) as *const u8) };
-                        }
-                    }
-                    #[unroll]
-                    for h in 0..2usize {
-                        let k0 = wd * 4 + 2 * h;
-                        let d = |n: &[u32; 4], k: usize| decode_3inst_int(extract_edge::<L, RBITS>(n, k), bytes);
-                        let f = [d(&wa, k0), d(&wb, k0), d(&wa, k0 + 1), d(&wb, k0 + 1)];
-                        #[unroll]
-                        for nt in 0..NTI {
-                            blk[nt] = unsafe { mma_m16n8k16_f32_f16(blk[nt], f, [xv[nt][2 * h], xv[nt][2 * h + 1]]) };
-                        }
+                        blk[r][nt] = unsafe { mma_m16n8k16_f32_f16(blk[r][nt], f, [xv[wd][nt][2 * h], xv[wd][nt][2 * h + 1]]) };
                     }
                 }
+            } else {
                 #[unroll]
                 for nt in 0..NTI {
                     #[unroll]
                     for c in 0..4usize {
-                        acc[r][nt][c] = blk[nt][c].mul_add(if c < 2 { sa } else { sb }, acc[r][nt][c]);
+                        acc[r][nt][c] = blk[r][nt][c].mul_add(sc[r][c / 2], acc[r][nt][c]);
                     }
                 }
             }
         }
         #[unroll]
         for j in 0..4usize {
-            pa[j] += turns as u64 * span;
-            pb[j] += turns as u64 * span;
+            pa[j] += span;
+            pb[j] += span;
         }
-        xb += (W * turns * 256) as u64;
-        ds += (W * turns) as u32;
+        xb += W as u64 * 256;
+        ds += W as u32;
         it += 1;
     }
     if W > 1 {
@@ -860,33 +881,33 @@ unsafe fn trellis_body<
 }
 
 macro_rules! t3_variant {
-    ($name:ident, $mode:expr, $w:literal, $warps:literal, $nti:literal, $nb:literal, $rm:literal, $l:literal, $rbits:literal) => {
+    ($name:ident, $mode:expr, $w:literal, $warps:literal, $nti:literal, $nb:literal, $rm:literal, $kf:literal, $l:literal, $rbits:literal) => {
         #[kernel]
         pub unsafe fn $name(out: *mut u8, x: *const u16, w: *const u32, m: u32, k: u32, nr: u32) {
             static mut RED: SharedArray<f32, { ($warps / $w) * ($w - 1) * $rm * $nti * 4 * 32 + 1 }> = SharedArray::UNINIT;
             let red = unsafe { SharedArray::as_raw_mut_ptr(&raw mut RED) };
-            unsafe { trellis_body::<{ $mode }, $w, $nti, $nb, $rm, $l, $rbits>(red, out, x, w as *const u8, m, k, nr) }
+            unsafe { trellis_body::<{ $mode }, $w, $nti, $nb, $rm, $kf, $l, $rbits>(red, out, x, w as *const u8, m, k, nr) }
         }
     };
 }
 
-// Per format: (epilogue, W, warps per CTA at most, n-tiles, NB, RM), as `PackedTrellisWeight::kernel` picks them.
-t3_variant!(glm_t3_l14_r5_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, 14, 5);
-t3_variant!(glm_t3_l14_r5_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, 14, 5);
-t3_variant!(glm_t3_l14_r5_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, 14, 5);
-t3_variant!(glm_t3_l14_r5_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, 14, 5);
-t3_variant!(glm_t3_l12_r6_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, 12, 6);
-t3_variant!(glm_t3_l12_r6_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, 12, 6);
-t3_variant!(glm_t3_l12_r6_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, 12, 6);
-t3_variant!(glm_t3_l12_r6_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, 12, 6);
-t3_variant!(glm_t3_l16_r6_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, 16, 6);
-t3_variant!(glm_t3_l16_r6_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, 16, 6);
-t3_variant!(glm_t3_l16_r6_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, 16, 6);
-t3_variant!(glm_t3_l16_r6_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, 16, 6);
-t3_variant!(glm_t3_l16_r7_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, 16, 7);
-t3_variant!(glm_t3_l16_r7_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, 16, 7);
-t3_variant!(glm_t3_l16_r7_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, 16, 7);
-t3_variant!(glm_t3_l16_r7_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, 16, 7);
+// Per format: (epilogue, W, warps per CTA at most, n-tiles, NB, RM, KF), as `PackedTrellisWeight::kernel` picks them.
+t3_variant!(glm_t3_l14_r5_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, false, 14, 5);
+t3_variant!(glm_t3_l14_r5_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, false, 14, 5);
+t3_variant!(glm_t3_l14_r5_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, false, 14, 5);
+t3_variant!(glm_t3_l14_r5_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, true, 14, 5);
+t3_variant!(glm_t3_l12_r6_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, false, 12, 6);
+t3_variant!(glm_t3_l12_r6_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, false, 12, 6);
+t3_variant!(glm_t3_l12_r6_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, false, 12, 6);
+t3_variant!(glm_t3_l12_r6_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, true, 12, 6);
+t3_variant!(glm_t3_l16_r6_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, false, 16, 6);
+t3_variant!(glm_t3_l16_r6_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, false, 16, 6);
+t3_variant!(glm_t3_l16_r6_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, false, 16, 6);
+t3_variant!(glm_t3_l16_r6_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, true, 16, 6);
+t3_variant!(glm_t3_l16_r7_swiglu_w4_n1_b1_r2, SWIGLU, 4, 8, 1, 1, 2, false, 16, 7);
+t3_variant!(glm_t3_l16_r7_swiglu_w4_n2_b1_r4, SWIGLU, 4, 8, 2, 1, 4, false, 16, 7);
+t3_variant!(glm_t3_l16_r7_plain_w8_n1_b1, PLAIN, 8, 8, 1, 1, 1, false, 16, 7);
+t3_variant!(glm_t3_l16_r7_plain_w8_n2_b3_r3, PLAIN, 8, 8, 2, 3, 3, true, 16, 7);
 
 // ---- Packed 3inst trellis -> f16, for the staged prefill GEMMs ------------
 

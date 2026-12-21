@@ -122,11 +122,11 @@ pub fn weight_bytes() -> usize {
     weight_bytes_with(None)
 }
 
-/// [`weight_bytes`] with the MLPs in a packed trellis format instead, of `trellis` bytes per 128 weights.
+/// [`weight_bytes`] with trellis MLPs of `trellis` bytes in all instead ([`super::trellis::TrellisInfo::bytes`]).
 pub fn weight_bytes_with(trellis: Option<usize>) -> usize {
     let w = |n: usize, k: usize| n * (k / 2 + k / 16);
-    let m = |n: usize, k: usize| trellis.map_or(w(n, k), |b| n * (k / 128) * b);
-    LAYERS * (w(QKVG_ROWS, HIDDEN) + w(HIDDEN, Q_WIDTH) + m(2 * INTER, HIDDEN) + m(HIDDEN, INTER))
+    trellis.unwrap_or(LAYERS * (w(2 * INTER, HIDDEN) + w(HIDDEN, INTER)))
+        + LAYERS * (w(QKVG_ROWS, HIDDEN) + w(HIDDEN, Q_WIDTH))
         + 2 * w(VOCAB, HIDDEN)
         + (4 * LAYERS + 1) * HIDDEN * 4
 }
@@ -309,7 +309,8 @@ mod tests {
         // 4.5 bits per weight.
         assert_eq!(weight_bytes() / M, 14947);
         // Trellis MLPs at 3.75, 3.25 and 2.75 bits per weight, in 1/100 GiB (rounded down).
-        assert_eq!([60, 52, 44].map(|b| weight_bytes_with(Some(b)) * 100 / (1 << 30)), [1278, 1157, 1037]);
+        let mlps = |b: usize| LAYERS * 3 * HIDDEN * (INTER / 128) * b;
+        assert_eq!([60, 52, 44].map(|b| weight_bytes_with(Some(mlps(b))) * 100 / (1 << 30)), [1278, 1157, 1037]);
         assert!(p.line().contains("of 20000 free"), "{}", p.line());
     }
 

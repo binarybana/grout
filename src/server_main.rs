@@ -155,7 +155,7 @@ struct Args {
     arith: String,
 
     /// Muse Glimmer only, opt-in: a trellis file (written by
-    /// `examples/glimmer_trellis --quantize-all`, then `--pack`) whose MLPs replace the
+    /// `examples/glimmer_trellis --quantize-all`, then `--pack`; `--splice` mixes bitrates) whose MLPs replace the
     /// checkpoint's NVFP4 ones. Saves 1.8 (L16 R7), 3.0 (L16 R6) or 4.2 GiB
     /// (L14 R5) of device memory and decodes faster, but is further from the
     /// unquantized model (KL 0.080, 0.095 and 0.150 against 0.068). Not with

@@ -277,7 +277,7 @@ token. `GROUT_GLIMMER_TRELLIS_FP8=0` unpacks to f16 for cuBLAS instead. tok/s, c
 
 8192 tokens at depth 0 / 131072 in a later run: NVFP4 8305 / 5182, R7 8089 / 5077, R6 8137 / 5121, R5 8077 / 5066. A 300K read: 61.1 s NVFP4, 62.3 s R6.
 Unpacking takes 16-19 ms per block, and up to 48 tokens the GEMM needs another 13 ms, mostly to read the unpacked weights back (profiled, R6).
-A kernel that decodes and multiplies in one go is planned in `PLAN_GLIMMER_TRELLIS_FUSED_PREFILL.md`, not built.
+That kernel was built on 2026-12-21: §5e.
 
 KL / loss against BF16 (33,423 tokens, f16 KV, `--arith w4a4x2`):
 
@@ -292,6 +292,88 @@ Checked after the merge: the six backend tests with NVFP4 and with R6, the `glim
 
 FP8 adds 1.5-6.7% KL and at most 0.0044 nats/token, inside the limits for a default (1.15x, 0.005), so it is the default.
 Logs: `~/.cache/grout-glimmer/trellis/fp8`.
+
+## 5e. File formats, quantizer, mixed bitrates, fused FP8 prefill, verify GEMV (integrated 2026-12-21)
+
+Merged from `PLAN_GLIMMER_TRELLIS_FUSED_PREFILL.md` (0a, 0b, Phase 1) and tracks 1-4 of `PLAN_GLIMMER_TRELLIS_OPTIMIZATIONS.md`.
+
+**File formats** (all little endian; every packed format still loads):
+
+| Magic | What | Made by |
+|---|---|---|
+| `GRTREL01` | unpacked symbols, states, scales of all 52 MLPs; one `(L, R)` | `glimmer_trellis --quantize-all` (old) |
+| `GRTREL02` | packed device words of the MLPs, one `(L, R)`, each matrix at a 4096-byte boundary, read straight into device memory | `--quantize-all`, `--pack OLD` |
+| `GRTREL03` | as `GRTREL02` with `(L, R)` per matrix (`L << 16 \| R`), header `L`, `R` = 0 | `--splice` |
+
+**Quantizer.** The Viterbi search runs in one fused cuda-oxide launch (`oxide-kernels/src/trellis_quant.rs`, `src/glimmer/trellis_quant.rs`):
+all 64 steps of 20 (block, scale) problems per CTA, costs in shared memory, the traceback repeating the comparisons on the winning path. R5 155 s for
+52 layers (was 15 min), R6 about 7 min (was 53). Same output as the cuTile search except ties within f32 rounding (about 5e-5 of the blocks).
+`--importance FILE` weights each column's squared error by `E[x^2]` of its input per layer (BF16 pass over 80K calibration tokens,
+`scripts/glimmer_trellis_calibration.py`; texts outside the KL sets and the acceptance prompts); `--importance-power 0` is unweighted. The `_hm` files
+(`mlp_l16_r7_hm.trellis` etc.) are made this way. Reference-arithmetic KL vs BF16: R7 0.0795 -> 0.0596 (NVFP4 0.0659), R6 0.0906 -> 0.0764,
+R5 0.1470 -> 0.1174; draft acceptance vs NVFP4 R6 0.980 -> 0.998, R5 0.973 -> 0.987, R7 1.000.
+
+**Mixed bitrates.** `glimmer_trellis --splice BASE --take FILE@gate_up|down|mlp:LAYERS --out NEW` copies matrices byte for byte into a
+`GRTREL03` file; `glimmer_kld --splices LIST` scores allocations in one run without writing files. Layers 0-19 are a third as sensitive as 20-51, and
+`gate_up` and `down` cost the same KL per byte. `mlp_mix_8.28g.trellis` (R5 `gate_up` + R6 `down` in layers 0-19, R7 after) and `mlp_mix_7.38g.trellis`
+(R5 in 0-19, R6 after) sit below the line between the uniform files. The memory plan takes the file's exact size; the engine preloads the kernels
+of every format in the file (GEMV, unpacking and fused), and `real_no_compilation_after_warmup` (`tests/glimmer_fp4x2.rs`, `GLIMMER_TRELLIS`) checks
+that nothing compiles or is looked up after the warmup. Both the fused and the staged prefill pick each matrix's own `(L, R)`.
+
+**FP8 prefill path** (`fp8.rs`, `engine.rs::linear_fp8`):
+- *Unpacking* (0a): hardware e4m3 conversion and `evict_last` stores; the same codes bit for bit (`tests/glimmer_trellis_fp8.rs` checks every codebook
+  value times every finite f16 block scale).
+- *Plan* (0b): `fp8::plan` picks rows per slice and the GEMM tile per block length and matrix with a small cost model (waves, L2 reads, launches,
+  unpacking). Every choice gives the same bits. `glimmer_bench --fp8 GATE_UP:DOWN` overrides it.
+- *Fused* (Phase 1): blocks of up to 160 rows multiply the packed weights without unpacking them (`oxide-kernels/src/glimmer_fused.rs`, `glm_t3f_*`):
+  each weight block is decoded in registers, its e4m3 bytes go to per-warp shared memory and the block-scaled `m16n8k32` MMA multiplies them by the
+  `fp8::quantize` activations, K in the staged GEMM's order, so the output is bit-identical to unpack + `fp8::gemm` (`fused_matches_staged_and_host`).
+  Above 160 rows staging is as fast. Formats with fused kernels: `(14, 5)`, `(12, 6)`, `(16, 6)`, `(16, 7)`; others stage. The oxide kernels are
+  built for `sm_120a` (`GROUT_OXIDE_ARCH`). With fused prefill, short text remainders run as step blocks only up to 16 tokens, as with NVFP4.
+- Environment: `GROUT_GLIMMER_TRELLIS_FP8=0` unpacks to f16 for cuBLAS instead of FP8; `GROUT_GLIMMER_TRELLIS_FUSED=<rows>` the most rows that run
+  fused (0: never); `GROUT_GLIMMER_FUSED_GEOM=<gate_up>:<down>` geometries for tuning (`n{rn}_m{mt}_w{warps}_s{stages}_b{nb}`,
+  `glimmer_trellis_bench --fused`).
+
+**Verify GEMV** (track 1, `trellis_body` in `oxide-kernels/src/glimmer.rs`): a warp loads a k span's activations once and keeps them in registers
+for all `RM` m-tiles (they were reloaded per tile and served by L1). The 16-row `down` kernels (`KF`) also load them one k ahead and run every 4
+activation words through all tiles before the next 4. Same arithmetic and order per row: `glimmer_trellis_bench --bits` prints hashes of the
+output bits for 30 cases (3 formats, `gate_up` / `down`, nr 1, 4, 8, 9, 16), equal to the build before.
+
+**Checked after the merge** (logs `~/.cache/grout-glimmer/trellis/int/m1`): `tests/glimmer_trellis_fp8.rs` 6/6, the packed-file lib tests
+(`pack_file_roundtrip`, `splice_roundtrip`), `glimmer_trellis_bench` verify (12/12) and `--bits` (30/30 equal), the six backend tests with R6, R7_hm
+and `mlp_mix_8.28g`, `real_no_compilation_after_warmup` with R6, R7_hm and the mixed file, draft acceptance on the fixed texts (equal to the
+pre-merge builds), a real server with R7_hm. KL / loss vs BF16 (`--arith w4a4x2`, default KV, 33,423 tokens), every value equal to the pre-merge runs:
+
+| | chunk 128, fused | chunk 128, staged | chunk 128, f16 MLPs | default chunk |
+|---|---:|---:|---:|---:|
+| R6 (`mlp_l16_r6`) | 0.09500 / 1.2641 | 0.09500 / 1.2641 | 0.08857 / 1.2633 | |
+| R7, importance (`mlp_l16_r7_hm`) | 0.06443 / 1.2625 | 0.06443 / 1.2625 | 0.05961 / 1.2637 | |
+| mixed (`mlp_mix_8.28g`) | 0.08345 / 1.2576 | | | 0.08345 / 1.2576 |
+
+**Speed after the merge** (2026-12-21, RTX 5090, `glimmer_bench`, ABBA in mirrored order, one process per run, median over processes; "before" is the
+build before 0a (`uproluwu`); NVFP4 is the same build without trellis files). Prefill: whole block at depth 0, chunk 8192, `--policy w4a4x2`,
+6 processes per arm (R6) or 4 (R7). Decode: `-p 512 -n 128 --blocks 1,4,8,16`, 4 processes. DFlash: `dflash_text_is_plain_text`, 12 prompts x
+256 tokens, adaptive, harmonic mean, 2 processes. Logs `~/.cache/grout-glimmer/trellis/int/abba`.
+
+| Prefill block, ms | NVFP4 | R6 before | R6 now | R7_hm before | R7_hm now |
+|---|---:|---:|---:|---:|---:|
+| 17 tokens | 20.8 | 37.6 | 20.9 | 38.5 | 21.8 |
+| 48 | 20.9 | 37.4 | 21.6 | 38.2 | 22.5 |
+| 128 | 27.1 | 42.3 | 29.1 | 43.2 | 29.2 |
+| 256 | 39.0 | 57.3 | 48.8 | 57.9 | 50.4 |
+| 512 | 67.0 | 85.4 | 74.8 | 85.7 | 76.1 |
+| 2048 | 240.9 | 259.0 | 248.5 | 258.8 | 249.8 |
+
+| Decode | NVFP4 | R6 before | R6 now | R7_hm before | R7_hm now |
+|---|---:|---:|---:|---:|---:|
+| Block of 1 / 4 rows, ms | 10.54 / 10.88 | 8.80 / 9.11 | 8.77 / 9.08 | 9.52 / 9.83 | 9.48 / 9.79 |
+| Block of 8 / 16 rows, ms | 11.10 / 13.01 | 9.33 / 11.37 | 9.27 / 10.77 | 10.02 / 11.76 | 9.97 / 11.31 |
+| Plain decode tg128, tok/s | 95.0 | 113.7 | 114.1 | 105.0 | 105.5 |
+| DFlash greedy / sampled, tok/s | 280.2 / 240.1 | 284.8 / 264.6 | 288.1 / 267.9 | 305.6 / 261.0 | 308.5 / 263.5 |
+
+Short prefill is now within 0.1-1.6 ms of NVFP4 up to 48 tokens and 2 ms at 128; from 256 tokens the trellis MLPs stage and cost 8-12 ms more than
+NVFP4. The 16-row verify block is 4-5% faster than before (track 1), which gives DFlash about +1%. The texts differ between NVFP4 and trellis
+runs, so DFlash speeds compare builds of one format, not formats (§5b, fixed-text acceptance).
 
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
