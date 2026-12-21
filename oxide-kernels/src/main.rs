@@ -21,6 +21,7 @@ mod glimmer_attn;
 mod moe_mma;
 mod verify;
 mod q8d;
+mod trellis_quant;
 mod qwen4;
 mod qwen4_verify;
 
