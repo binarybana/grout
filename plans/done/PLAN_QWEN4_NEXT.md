@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B: next phases (performance, speculation, context, features)
 
+**Phases N, S, P and V are done (2026-12-06/07)**; results and leftovers (video among them) are in `src/qwen4/TODO.md`.
+
 Status 2026-12-05: approved by the user 2026-12-05 (CHECKPOINT A; §1.1 settled on outcome (a)). Follows `PLAN_QWEN4.md` Phases 0-3 (functional milestone: change
 `lupvlxpn` + server G + numerics, merged in `tlktosll`). Replaces `PLAN_QWEN4.md` §3 "Later phases" (P4-P9). Inputs: `src/qwen4/TODO.md` Findings,
 `src/qwen4/RESEARCH.md` §5.8/§5.9/§9/§10/§12, Inkling history (`src/inkling/TODO.md`, memory notes). **Every speed and memory

@@ -7,7 +7,7 @@
 #   "numpy",
 # ]
 # ///
-"""Independent quant-matched oracle for Nemotron-3.5-Decision-8B-NVFP4 (plans/PLAN_NEMOTRON_DECISION.md P0.6/P0.7).
+"""Independent quant-matched oracle for Nemotron-3.5-Decision-8B-NVFP4 (plans/done/PLAN_NEMOTRON_DECISION.md P0.6/P0.7).
 
 White-box PyTorch: the upstream remote-code architecture (`NemotronForDecision` over transformers 5.26
 `ministral3`), built on the meta device, with every quantized nn.Linear replaced by `QLinear` holding weights

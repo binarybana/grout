@@ -325,11 +325,11 @@ fn class_doc(class: &str) -> Result<(String, &'static str)> {
             "Write a Python function that parses a CSV file with a header row and returns a list of dicts. Include type hints, a docstring and unit tests.",
         ),
         "prose" => (
-            &["src/inkling/TODO.md", "plans/PLAN_QWEN4.md", "README.md"],
+            &["src/inkling/TODO.md", "plans/done/PLAN_QWEN4.md", "README.md"],
             "Write a short story about a lighthouse keeper who finds a message in a bottle.",
         ),
         "chat" => (
-            &["plans/PLAN_QWEN4.md", "src/inkling/TODO.md"],
+            &["plans/done/PLAN_QWEN4.md", "src/inkling/TODO.md"],
             "What are the main differences between TCP and UDP, and when would you use each? Answer with a short comparison.",
         ),
         c => bail!("unknown class {c}"),

@@ -1,6 +1,6 @@
 //! Host-dispatched regime graphs (Option A) vs one conditional graph
 //! (Option B, `grout::cuda_graph_cond`) with realistic body sizes
-//! (plans/PLAN_NEMOTRON_DECISION_ZERO_WARMUP_GRAPHS.md Phase 3).
+//! (plans/done/PLAN_NEMOTRON_DECISION_ZERO_WARMUP_GRAPHS.md Phase 3).
 //!
 //! Each regime body is `nodes` dependent launches of a trivial cuTile
 //! kernel over the regime's cap (grid cap/64). Per launch it measures host

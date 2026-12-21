@@ -1,5 +1,7 @@
 # Nemotron-3.5-Decision: Short-Read Single-Request Latency Optimization Plan
 
+Status: **done 2026-12-17** (results and rejected tracks: `src/nemotron_decision/TODO.md`, "Short-read latency").
+
 Target workload: **1 short read per request** (`T = 128..1024` tokens, sequential / low-concurrency latency) in the default **`native` (W4A4 / W8A8)** mode on RTX 5090 (170 SMs, ~1.7 TB/s DRAM, 96 MiB L2).
 
 ## 1. Baseline & Roofline

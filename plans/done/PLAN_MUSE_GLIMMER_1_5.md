@@ -1,6 +1,7 @@
 # Muse-Glimmer-1.5-30B-NVFP4 in grout: implementation plan
 
-Status 2026-12-18: draft, awaiting CHECKPOINT 0 decisions (§2).
+Status: **done 2026-12-19** (text, images, DFlash-2, server; video deferred). Rulings and results: `src/glimmer/TODO.md`. The text below is
+the draft of 2026-12-18.
 
 Checkpoints:
 - Main model: `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (ModelOpt 0.39.0 `MIXED_PRECISION`, 5 shards, 17.40 GB / 16.21 GiB, rev `10be8b0abc62`).
@@ -219,7 +220,7 @@ Every figure in binary GiB/MiB (1 GiB = 1024³ B):
 
 ## 4. Phased implementation plan, gates & checkpoints
 
-Conventions: as `PLAN_NEMOTRON_DECISION.md` / `PLAN_QWEN3_5.md`:
+Conventions: as `PLAN_NEMOTRON_DECISION.md`:
 - `jj` workspaces per agent, changes described `glimmer P<n> <area>: ...`, no bookmarks.
 - Build outside the GPU lock; run GPU tests/benchmarks under `scripts/gpu-run`.
 - Python reference scripts: check `free -g` first and run one >8 GB job at a time (`flock /tmp/ram.lock`).

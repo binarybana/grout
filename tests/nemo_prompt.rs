@@ -1,4 +1,4 @@
-//! Gate 2 (plans/PLAN_NEMOTRON_DECISION.md): prompt preparation and answer decoding against Python goldens.
+//! Gate 2 (plans/done/PLAN_NEMOTRON_DECISION.md): prompt preparation and answer decoding against Python goldens.
 //!
 //! Goldens come from `scripts/decision_prompt_reference.py` (the checkpoint's own `prepare_decisions`,
 //! transformers 5.26). CPU only. Tests that need `tokenizer.json` read it from `$GROUT_NEMO_MODEL`

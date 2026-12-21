@@ -1,6 +1,7 @@
 # Muse Glimmer: faster prefill attention over the NVFP4 KV cache
 
-Status: proposal, 2026-12-19. Nothing here is implemented. Written for an independent review; see
+Status: **done 2026-12-19** (expanded KV, then MXFP8 attention; results in `src/glimmer/TODO.md`, "Attention and KV"). The text below is the
+original proposal. Written for an independent review; see
 [Questions for the reviewer](#questions-for-the-reviewer).
 
 Numbers marked **measured** come from `src/glimmer/TODO.md` and the benchmark logs behind it (RTX 5090, final or

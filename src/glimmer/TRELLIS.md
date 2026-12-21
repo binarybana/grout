@@ -295,7 +295,7 @@ Logs: `~/.cache/grout-glimmer/trellis/fp8`.
 
 ## 5e. File formats, quantizer, mixed bitrates, fused FP8 prefill, verify GEMV (integrated 2026-12-21)
 
-Merged from `plans/PLAN_GLIMMER_TRELLIS_FUSED_PREFILL.md` (0a, 0b, Phase 1) and tracks 1-4 of `plans/PLAN_GLIMMER_TRELLIS_OPTIMIZATIONS.md`.
+Merged from `plans/done/PLAN_GLIMMER_TRELLIS_FUSED_PREFILL.md` (0a, 0b, Phase 1) and tracks 1-4 of `plans/done/PLAN_GLIMMER_TRELLIS_OPTIMIZATIONS.md`.
 
 **File formats** (all little endian; every packed format still loads):
 

@@ -2,7 +2,7 @@
 
 ## Plan vs review: rulings (orchestrator, 2026-12-18)
 
-The plan (`plans/PLAN_MUSE_GLIMMER_1_5.md`) and the external review (`plans/PLAN_MUSE_GLIMMER_1_5_REVIEW.md`) were weighed on their
+The plan (`plans/done/PLAN_MUSE_GLIMMER_1_5.md`) and the external review (`plans/done/PLAN_MUSE_GLIMMER_1_5_REVIEW.md`) were weighed on their
 merits; neither wins by default. "Checked" means the claim was confirmed in this repo's code or by arithmetic.
 
 | Topic | Ruling | Why |
@@ -384,13 +384,21 @@ the cache and the drafter together, and any error resets both.
 - Tests: `scripts/glimmer_server_stop_test.py` (real server), `glimmer_http_*` (scripted engine).
 
 ### Startup time (2026-12-21, `run_glimmer.sh` defaults)
-- Warm caches: 5.6 s with every weight read from the disk (15.6 GB at 3.5 GB/s, the limit of the M.2 slot), measured before the
-  next point; it takes 0.5 s off (A/B with half the weights in the page cache: 4.1 -> 3.55 s). The loader reads with O_DIRECT, so the page cache does not fill.
+- Warm caches, weights read from the disk: 4.24 s to listening (median of 12; 4.14-4.52), 990 EVO Plus in a PCIe 4.0 x4
+  slot. NVFP4 MLPs (`--no-trellis-mlp`): 4.83 s. In the PCIe 3.0 x4 slot it was 5.6 s before the next point, which takes
+  about 0.5 s off (A/B with half the weights in the page cache: 4.1 -> 3.55 s), so the slot is worth about 0.9 s.
+- Weight read in the loader (13.72 GB; the drafter is read apart): 3.9 -> 3.1 s. Raw O_DIRECT in bytes from the drive:
+  3.5 -> about 5.0 GB/s (file bytes go higher, btrfs zstd). A startup reads 14.46 GB from the drive (/proc/diskstats).
+  The loader reads with O_DIRECT, so the page cache does not fill.
 - The engine thread starts before the tokenizer is parsed (0.4 s); the worker gets it with `Pending::ready`.
 - Driver PTX cache cold (after each kernel edit): 12.1 -> 4.6 s, by embedding the cubin `ptxas` makes in build.rs. Loading the PTX on a
   thread during the weight load does not help: the driver holds a lock while it compiles and the uploads wait (11.5 s).
   Same speed as the driver's code (step blocks, 512-token prefill, decode); `GROUT_SIMT_CUBIN=0` compares.
 - No JIT cache or manifest at all: 31 -> 4.8 s, by the seed `jit_seed.json` (`scripts/glimmer_jit_seed.sh` after kernel edits).
+
+Compression/fragmentation A/B (2026-12-21, cache evicted per run, originals against a `chattr +m` copy): raw read of 29 GB
+7.6-8.6 -> 5.1 s, startup median 4.8 -> 3.9 s, loader read 3.4 -> 2.75 s. The times above had some page cache helping.
+The model and drafter files were then rewritten uncompressed (`chattr +m` on both folders): 4.23 s, cache evicted (median of 5).
 
 ### Memory plan
 - On what CUDA reports as free, before the weights are read (fail early) and again after them. Order of concessions: prefill

@@ -1,5 +1,7 @@
 # Follow-Up Optimization Plan: Trellis Beyond Fused Prefill
 
+Status: **done 2026-12-21** (tracks 1-4 merged, track 5 measured and dropped; results in `src/glimmer/TRELLIS.md` §5e).
+
 This plan covers high-leverage optimization opportunities for Muse Glimmer 1.5 trellis quantization **beyond** the prefill pipeline in `PLAN_GLIMMER_TRELLIS_FUSED_PREFILL.md`.
 
 Context from `src/glimmer/TRELLIS.md` and the current implementation (`oxide-kernels/src/glimmer.rs`, `src/glimmer/trellis.rs`, `src/glimmer/engine.rs`, `src/glimmer/weights.rs`):

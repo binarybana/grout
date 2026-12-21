@@ -37,7 +37,7 @@ Before you build on it, note:
   reference dumps and KL-divergence gates, not a release process. The
   design notes, measurements and dead ends are in the per-model notes
   (`src/inkling/TODO.md`, `src/inkling/NUMERICS.md`, `src/qwen4/TODO.md`,
-  `plans/PLAN_QWEN4.md`, `src/qwen4/REFERENCE.md`, `src/qwen4/CODEBASE_MAP.md`).
+  `plans/done/PLAN_QWEN4.md`, `src/qwen4/REFERENCE.md`, `src/qwen4/CODEBASE_MAP.md`).
   Read those before changing a kernel; most of the obvious alternatives
   have been tried there.
 - **Tests need local data.** Many tests and examples read checkpoints from
@@ -521,7 +521,7 @@ send images; start the server with `--image` for that, or use `["text"]`.
 Text-only Qwen4-35B-A3B (hybrid GDN / QSA attention, 256-expert MoE, hyper-connections,
 engram/PLE) from the RadixArk NVFP4 checkpoint: NVFP4 experts, BF16 dense weights converted
 to Q8_0 at load (20.17 GiB on the device). Status, gates and numbers: `src/qwen4/TODO.md`;
-next phases: `plans/PLAN_QWEN4_NEXT.md`.
+next phases: `plans/done/PLAN_QWEN4_NEXT.md`.
 
 ```bash
 cargo run --release --bin grout-download -- RadixArk/Qwen4-35B-A3B-NVFP4 \

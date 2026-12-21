@@ -1,6 +1,7 @@
 # Muse Glimmer: trellis prefill optimization (L2 staging, stream overlap, and optional fused GEMM)
 
-Status: revised after independent review, 2026-12-20. Nothing here is implemented. See
+Status: **done 2026-12-21** (0a, 0b and Phase 1 merged; 0c, the second stream, gave nothing and was dropped; results in
+`src/glimmer/TRELLIS.md` §5e). The text below is the plan as revised after independent review, 2026-12-20. See
 [Review decisions](#review-decisions) for answers to the original review questions and why Phase 0 was expanded ahead of a new fused kernel.
 
 Numbers marked **measured** are from an RTX 5090 (logs: `~/.cache/grout-glimmer/trellis/fp8/out`, tables in

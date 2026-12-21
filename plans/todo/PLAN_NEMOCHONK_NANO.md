@@ -22,7 +22,7 @@ Inputs surveyed (2026-12-18):
   and Q8_0-MXFP4 fidelity receipts.
 - Existing grout engines and kernels: `src/qwen4/` (GDN, QSA + streaming top-k indexer, MoE, MTP, vision),
   `src/inkling/` (MXFP8/NVFP4 experts, Q8_0 GEMVs, CUDA graphs, SIMT), `src/server/`, `src/tok.rs`,
-  `PLAN_QWEN3_5.md`, `PLAN_NEMOTRON_DECISION.md`.
+  `../done/PLAN_NEMOTRON_DECISION.md`.
 
 When this plan and the pinned Python reference (`mistral/Mistral5-NemoChonk-Preview` / `modeling_nemochonk.py`)
 disagree on model or tokenizer semantics, the reference wins. Facts marked *(verify P0)* come from the survey
@@ -312,7 +312,7 @@ Adopting the proven `chonk.cpp` offload architecture directly into grout's Rust/
 
 ## 4. Phases, gates, and checkpoints
 
-Conventions: follow `PLAN_QWEN3_5.md` / `PLAN_NEMOTRON_DECISION.md`:
+Conventions: follow `../done/PLAN_NEMOTRON_DECISION.md`:
 - jj workspaces per agent, changes described `nemochonk P<n> <area>: …`.
 - Build outside the GPU lock; run GPU tests/benchmarks under `scripts/gpu-run`.
 - Python reference scripts: check `free -g` first and run one >8 GB job at a time (`flock /tmp/ram.lock`).

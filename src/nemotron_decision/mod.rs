@@ -1,5 +1,5 @@
 //! Nemotron-3.5-Decision-8B (NVFP4): a bidirectional prefill-only classifier.
-//! See `plans/PLAN_NEMOTRON_DECISION.md` and `REFERENCE.md` in this directory.
+//! See `plans/done/PLAN_NEMOTRON_DECISION.md` and `REFERENCE.md` in this directory.
 //!
 //! File ownership during the parallel phases (one agent per file group):
 //! - `config.rs`, `weights.rs`, `dequant.rs`, `quant_emu.rs`: loader agent (P1 A)

@@ -183,7 +183,7 @@ impl PackedBatch {
 
 /// Row alignment of a packed forward's gathered rope tables (`T` rounded up;
 /// the padding rows hold position 0's values and are never used). 128 = the
-/// short-read capacity alignment of `plans/PLAN_NEMOTRON_DECISION_ZERO_WARMUP_GRAPHS.md`, so a
+/// short-read capacity alignment of `plans/done/PLAN_NEMOTRON_DECISION_ZERO_WARMUP_GRAPHS.md`, so a
 /// capacity view of the tables stays in bounds.
 pub const TABLE_ALIGN: usize = 128;
 

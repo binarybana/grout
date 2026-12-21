@@ -1,5 +1,5 @@
 //! Dense block-scaled low-precision GEMMs for prefill (shared; first user:
-//! Nemotron-Decision `ArithMode::Native`, plans/PLAN_NEMOTRON_DECISION.md §3 P4).
+//! Nemotron-Decision `ArithMode::Native`, plans/done/PLAN_NEMOTRON_DECISION.md §3 P4).
 //!
 //! # NVFP4 W4A4 ([`Nvfp4Weight`], [`quantize_nvfp4`], [`gemm_nvfp4`])
 //! `out[m, n] (+)= alpha * sum_k a[m, k] * w[n, k]` where both operands are

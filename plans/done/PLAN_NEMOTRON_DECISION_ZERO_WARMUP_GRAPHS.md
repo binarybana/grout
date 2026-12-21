@@ -1,5 +1,7 @@
 # Nemotron-3.5-Decision: Length-Independent CUDA Graphs & Zero-DivHint JIT Warmup Plan
 
+Status: **done 2026-12-18** (host-dispatched regime graphs, not conditional ones; results: `src/nemotron_decision/TODO.md`).
+
 ## 1. Problem Statement & Motivation
 
 Today `grout-decision` pays two separate length-dependent warmup costs:

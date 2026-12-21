@@ -1,4 +1,4 @@
-//! Gate 3 end to end (plans/PLAN_NEMOTRON_DECISION.md Phase 3): the real `grout-decision` binary on the GPU answers the
+//! Gate 3 end to end (plans/done/PLAN_NEMOTRON_DECISION.md Phase 3): the real `grout-decision` binary on the GPU answers the
 //! golden accuracy cases like the selected-mode reference (`<ref>/<mode>/<case>.json` sidecars written by the P0
 //! reference script: `answers` = upstream `Question.answer`).
 //!

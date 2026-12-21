@@ -1,6 +1,6 @@
 //! Muse-Glimmer-1.5-30B (`model_type = "muse_glimmer"`), NVFP4 checkpoint: 52 dense layers,
 //! 13 x [3 x sliding-window-2048 RoPE attention, 1 x global NoPE attention], vision tower, DFlash-2 drafter.
-//! Plan: `plans/PLAN_MUSE_GLIMMER_1_5.md` amended by `plans/PLAN_MUSE_GLIMMER_1_5_REVIEW.md`;
+//! Plan: `plans/done/PLAN_MUSE_GLIMMER_1_5.md` amended by `plans/done/PLAN_MUSE_GLIMMER_1_5_REVIEW.md`;
 //! semantics and numerical contract: `REFERENCE.md`; status and measurements: `TODO.md`.
 //!
 //! Owners (agents edit only their own files):

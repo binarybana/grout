@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B: status
 
-Plan: `plans/PLAN_QWEN4.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the end); next phases: `plans/PLAN_QWEN4_NEXT.md`
+Plan: `plans/done/PLAN_QWEN4.md` (§3 phases/gates, §4 interfaces, "Interface changes" at the end); next phases: `plans/done/PLAN_QWEN4_NEXT.md`
 (approved 2026-12-05). Architecture: `RESEARCH.md`. Numerics / gate rationale: `NUMERICS.md`.
 
 ## Milestone closed (2026-12-05, change `tlktosll`)
