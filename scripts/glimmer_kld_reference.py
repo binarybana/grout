@@ -21,6 +21,8 @@ to fit in memory. KL is computed on the GPU over all 202048 logits at every posi
     check    the emulated quantizers and the MXFP8 attention on small tensors
     report   G2 table from the results of one or more tags
     audit    max-abs / f16 overflow / underflow / quantizer saturation per op (W4A16 forward)
+    long     BF16 references of the long sets code, tools, prose (131,072 tokens) in <hf_models>/muse_glimmer_ref/kld_long,
+             logits at sampled rows around 8K, 32K, 64K, 96K and the end, and densely where decode mode reads them
 
 Variants (weights / MLP activations / K,V of the 13 global layers):
     bf16        BF16 checkpoint, f32 arithmetic: the reference P in KL(P || Q)
@@ -370,6 +372,181 @@ def run(args):
     print(f"total {time.time() - t0:.0f}s")
 
 
+# ---- long references ---------------------------------------------------------------------------------------------
+
+LONG = lib.REF_DIR / "kld_long"
+LONG_N = 131072
+# The tool conversation is made of public crate sources from the local cargo registry (nothing of it is committed).
+LONG_CRATES = ("tokio-1.54.2", "regex-automata-0.4.19", "hyper-1.13.1", "syn-2.0.119")
+
+
+def long_tool_chat(chars: int, seed: int = 7) -> tuple[list[dict], list[dict]]:
+    """A synthetic coding-agent session of about `chars` characters over real source files."""
+    import random
+    from pathlib import Path
+
+    rng = random.Random(seed)
+    files = []
+    for c in LONG_CRATES:
+        root = next((Path.home() / ".cargo/registry/src").glob(f"*/{c}"))
+        files += [(f"{c}/{p.relative_to(root)}", p.read_text().splitlines()) for p in sorted((root / "src").rglob("*.rs"))]
+    files = [f for f in files if len(f[1]) > 80]
+    rng.shuffle(files)
+    _, tools = tool_chat("\n" * 3000)
+    msgs: list[dict] = [{"role": "system", "content": "You are a careful coding agent working in a Rust repository."},
+                        {"role": "user", "content": "Audit the vendored crates for places that could panic on bad input, "
+                                                    "and fix the ones that are clearly wrong."}]
+    size, n = 0, 0
+
+    def call(think, name, result, **a):
+        nonlocal size, n
+        n += 1
+        msgs.append({"role": "assistant", "reasoning_content": think, "content": None, "tool_calls": [
+            {"id": f"call_{n}", "type": "function", "function": {"name": name, "arguments": a}}]})
+        msgs.append({"role": "tool", "tool_call_id": f"call_{n}", "content": result})
+        size += len(think) + len(result) + sum(len(str(x)) for x in a.values()) + 60
+
+    def numbered(lines, a, k):
+        return "\n".join(f"{i + 1:5d}\t{x}" for i, x in enumerate(lines[a:a + k], a))
+
+    words = ["unwrap()", "expect(", "panic!", "unsafe", "as usize", "debug_assert", "unreachable!", "[..", "checked_"]
+    k = 0
+    while size < chars:
+        path, lines = files[k % len(files)]
+        k += 1
+        word = rng.choice(words)
+        hits = [f"{path}:{i + 1}:{x.strip()}" for i, x in enumerate(lines) if word in x]
+        if rng.random() < 0.7:
+            call(f"Next file is {path}. I will first look for `{word}` in it.", "grep",
+                 "\n".join(hits[:25]) or "no matches", pattern=word, path=path)
+        at = int(hits[0].split(":")[1]) - 1 if hits else rng.randrange(len(lines))
+        for _ in range(rng.choice((1, 1, 2, 3))):
+            a, m = max(0, at - rng.randrange(10, 40)), rng.choice((60, 80, 120, 200))
+            call(rng.choice((f"Reading {path} around line {at + 1} to see the context.",
+                             f"I need the surrounding code before I can judge line {at + 1}.",
+                             "The callers matter here, so I will read a larger block.")),
+                 "read_file", numbered(lines, a, m), path=path, offset=a + 1, limit=m)
+            at = min(len(lines) - 1, a + m + 20)
+        r = rng.random()
+        cand = [x for x in lines if ".unwrap()" in x]
+        if r < 0.2 and cand:
+            old = rng.choice(cand)
+            call("This one can fail on bad input. Propagate a message instead of a bare unwrap.", "edit_file",
+                 "ok: 1 replacement", path=path, old=old, new=old.replace(".unwrap()", '.expect("checked above")', 1))
+            call("Check that the crate still builds and the tests pass.", "bash",
+                 f"   Compiling {path.split('/')[0]}\n    Finished `test` profile in {rng.uniform(2, 40):.2f}s\n"
+                 f"test result: ok. {rng.randrange(20, 900)} passed; 0 failed; {rng.randrange(9)} ignored",
+                 command=f"cargo test -p {path.split('-')[0]} 2>&1 | tail -3")
+        if rng.random() < 0.15:
+            note = (f"I have looked at {k} files so far. In `{path}` the {len(hits)} uses of `{word}` are guarded by the "
+                    "checks above them, apart from what I already changed. Should I continue with the next module?")
+            msgs.append({"role": "assistant", "content": note})
+            msgs.append({"role": "user", "content": rng.choice((
+                "Yes, continue. Keep the changes small.", "Go on, and tell me if anything looks unsound.",
+                "Continue, but do not touch public signatures."))})
+            size += len(note) + 80
+    return msgs, tools
+
+
+def long_tokens(n: int, sets) -> dict[str, list[int]]:
+    """`code` starts as the set `long` and `prose` as the set `prose`, so their heads can be checked against short runs."""
+    tok = lib.tokenizer()
+    out = {}
+    for s in sets:
+        if s == "tools":
+            msgs, tools = long_tool_chat(int(n * 4.6))
+            ids = chat_ids(tok, msgs, tools=tools)
+        else:
+            name, at = {"code": ("rust_long.txt", 100000), "prose": ("wikitext2_test.txt", 150000)}[s]
+            ids = [200000] + tok.encode((CORPORA / name).read_text()[at:], add_special_tokens=False)
+        assert len(ids) >= n, (s, len(ids))
+        out[s] = ids[:n]
+    return out
+
+
+def long_rows(n: int) -> torch.Tensor:
+    rows = set()
+    for c in (8192, 32768, 65536, 98304, n - 1200):
+        rows |= set(range(c - 1200, c + 1200, 8))
+    for a in (32768, 65536, 122880):
+        rows |= set(range(a, a + 1024, 2))
+    return torch.tensor(sorted(r for r in rows if 0 <= r < n))
+
+
+def install_long_attention(block: int = 256):
+    """`glimmer_long`: softmax attention in blocks of query rows, against only the keys each block can see (the whole
+    prefix on global layers, the window on local ones), so that 131K keys need no mask or score matrix of that size."""
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    def attn(module, q, k, v, mask, scaling=None, sliding_window=None, **kw):
+        q, k, v = q[0], k[0], v[0]
+        nq, nk, per = q.shape[1], k.shape[1], q.shape[0] // k.shape[0]
+        out = torch.empty_like(q)
+        for a in range(0, nq, block):
+            b = min(a + block, nq)
+            pos = torch.arange(nk - nq + a, nk - nq + b, device=q.device)
+            lo = max(0, int(pos[0]) - sliding_window + 1) if sliding_window else 0
+            hi = int(pos[-1]) + 1
+            d = pos[:, None] - torch.arange(lo, hi, device=q.device)[None]
+            hide = d < 0
+            if sliding_window:
+                hide |= d >= sliding_window
+            del d
+            for g in range(k.shape[0]):
+                h = slice(g * per, (g + 1) * per)
+                s = (q[h, a:b] @ k[g, lo:hi].T).mul_(scaling).masked_fill_(hide, -torch.inf)
+                s = s.sub_(s.amax(-1, keepdim=True)).exp_()
+                out[h, a:b] = (s @ v[g, lo:hi]) / s.sum(-1, keepdim=True)
+        return out.transpose(0, 1)[None], None
+
+    ALL_ATTENTION_FUNCTIONS["glimmer_long"] = attn
+
+
+@torch.inference_mode()
+def long_refs(args):
+    n = args.length
+    toks = long_tokens(n, args.sets or ["code", "tools", "prose"])
+    install_long_attention()
+    f = lib.TextOracle(lib.BF16_DIR, resident=False, round_f16=False, attn="glimmer_long")
+    LONG.mkdir(parents=True, exist_ok=True)
+    rows = long_rows(n)
+    for s, ids in toks.items():
+        t0 = time.time()
+        ids = torch.tensor(ids, dtype=torch.int64)
+        h = f.embed_ids(ids)
+        for i in range(f.cfg.num_hidden_layers):
+            mod = f.layer(i)
+            cache = LayerCache()
+            for a in range(0, n, CHUNK):  # in place: a chunk reads its own rows and the cache only
+                h[a:a + CHUNK] = f.run_layer(mod, i, h[a:a + CHUNK], torch.arange(a, min(a + CHUNK, n), device=DEV), cache)
+            f.release(i)
+            del cache
+            if i % 13 in (0, 1):
+                print(f"{s} layer {i} {time.time() - t0:.0f}s, GPU peak {torch.cuda.max_memory_allocated() / 2**30:.1f} "
+                      f"GiB", flush=True)
+        head = f.head.w
+        logits = torch.empty(len(rows), head.shape[0])
+        nlp = torch.empty(n - 1)
+        for a in range(0, n, 256):
+            x = f.final(h[a:a + 256])
+            lg = lib.TextOracle.softcap(torch.cat([x @ head[b:b + 25256].float().T for b in range(0, head.shape[0], 25256)], -1))
+            nx = ids[a + 1:a + 257].to(DEV)
+            nlp[a:a + len(nx)] = lg[:len(nx)].log_softmax(-1).gather(1, nx[:, None])[:, 0].cpu()
+            at = torch.nonzero((rows >= a) & (rows < a + 256))[:, 0]
+            if len(at):
+                logits[at] = lg[(rows[at] - a).to(DEV)].cpu()
+        f._head = None
+        del head, h
+        torch.cuda.empty_cache()
+        name = f"{s}.bf16.safetensors" if n == LONG_N else f"{s}{n}.bf16.safetensors"
+        save_file({"input_ids": ids, "rows": rows.contiguous(), "logits": logits, "next_logprob": nlp}, LONG / name)
+        del logits
+        import resource
+        print(f"{s}: {n} tokens, {len(rows)} rows, loss {-float(nlp.mean()):.4f}, {time.time() - t0:.0f}s, GPU peak "
+              f"{torch.cuda.max_memory_allocated() / 2**30:.1f} GiB, host peak "
+              f"{resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.1f} GiB", flush=True)
+
+
 def report(tags):
     """G2 per variant. Every ratio is against the w4a16 (and kvown) of the variant's own run or, for kvown, any run."""
     runs = [json.loads((OUT / f"{t}.json").read_text())["table"] for t in tags]
@@ -579,6 +756,9 @@ def main():
     sp.add_parser("audit")
     sp.add_parser("check")
     sp.add_parser("report").add_argument("tags", nargs="+")
+    lp = sp.add_parser("long")
+    lp.add_argument("--sets", nargs="*", choices=["code", "tools", "prose"])
+    lp.add_argument("--length", type=int, default=LONG_N)
     r = sp.add_parser("run")
     r.add_argument("--variants", nargs="*")
     r.add_argument("--sets", nargs="*")
@@ -594,6 +774,8 @@ def main():
         report(args.tags)
     elif args.cmd == "check":
         check()
+    elif args.cmd == "long":
+        long_refs(args)
     else:
         {"run": run, "audit": audit}[args.cmd](args)
 
