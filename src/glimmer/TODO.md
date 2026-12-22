@@ -412,6 +412,38 @@ The model and drafter files were then rewritten uncompressed (`chattr +m` on bot
   drafter is dropped last, so memory pressure costs the prefill chunk first.
 - Snapshots: at most 78 MiB each, `GROUT_GLIMMER_SNAPSHOT_MIB` (320) in the plan.
 
+### Parked sessions (2026-12-21, plan `plans/todo/PLAN_GLIMMER_AGENTIC_CODING.md` item 1)
+One sequence is on the device; other conversations wait in pinned host memory (`park.rs`, the table and the choice in
+`glimmer_worker.rs`). A session is one copy of its global rows (appended to when parked again) and ring copies (local rings
++ drafter context) at the pinned system prefix, the last prompt's end and the reply's end. A prompt takes whichever of the
+live context and the parked sessions leaves least to prefill (a parked one must save more than 64 tokens).
+
+- **When the live context is parked**: a reset, another session loaded over it, or a cut below the last prompt that
+  discards >= 2048 tokens (a retry or a dropped reply keeps the prompt, so it does not park). Contexts under 4096 tokens
+  are not kept (titles; their ring copies would cost more than prefilling them). A session loaded below its last prompt is
+  a fork and stays as it was. At most 16 sessions, LRU.
+- **Budget**: `GROUT_GLIMMER_SESSION_MIB`, default 2048 (0: off; `--no-prefix-cache`: off). Pinned in 256 MiB segments as
+  first needed and never returned; nothing is pinned while only one conversation is served. Kept only while the host has
+  4 GiB available (the default is cut at startup, an explicit value refused). No device memory.
+- **Sizes** (62K tokens, NVFP4): 221 MiB of global rows, 78 MiB per ring copy, 40 MiB of drafter context per ring copy;
+  two sessions with two ring copies each: 928 MiB. The default holds four to five of that size.
+- **Gate** (`tests/glimmer_sessions.rs`): restored sessions give the logits, the next 200 tokens and the tokens per round of
+  never-parked ones: 160 of 160 comparisons, f16 and NVFP4 KV, with and without the drafter, cuts 500, 2047-2049,
+  4095-4097, 6100, after a re-park, after the rows above the cut were rewritten, and from a device snapshot.
+- **Server** (`scripts/glimmer_session_bench.py`, sessions of 62-68K tokens): first token of a switched-back turn
+  81-92 ms when the turn adds ~90 tokens and 139-152 ms when it adds ~500 (the same turns without a switch: 69-91 and
+  129-152 ms), so the switch itself costs 10-20 ms; without parking 7.1-7.9 s. Parking 62K tokens for the first time takes
+  108 ms (most of it pinning), again 7 ms; loading it 10-11 ms.
+- **Misses the 150 ms gate**: the first switch back after a new session (190 ms with ~90 new tokens, 249 ms with ~500),
+  which waits for the other session's pages to be pinned; and four of six later ones at ~500 new tokens took 150-152 ms, which
+  is the prefill of those tokens. Pinning after the reply instead only moves the wait onto a client that asks at once
+  (tried: 238 / 297 ms). Pinning the whole budget at startup would remove it (about 0.4 s of startup and 2 GiB of RAM for
+  every server).
+- **Single session**, ABBA x2 against the build before (vpwrskrz), 13 turns: first token 133.2 / 133.5 ms (base / new), decode
+  431.4 / 431.7 tok/s, 62K cold prefill 8.58-8.77 s in both, the same 767 tokens.
+- Open: ring copies of equal system prefixes are not shared between sessions (78 MiB + drafter each); the parked pool is
+  never unpinned; images of parked sessions are kept as encoded files outside the budget.
+
 ### Resume (G3), `tests/glimmer_backend.rs`, real weights, f16 and NVFP4 KV, engine base 1759148c
 - Truncated, restored (twice, after > 4500 other tokens) and continued contexts at cuts 500, 2047-2049, 4095-4097, 6100: all 200
   rows per format bit-identical to a cold run with the same block partition.

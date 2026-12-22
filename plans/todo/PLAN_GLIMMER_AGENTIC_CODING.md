@@ -1,6 +1,11 @@
 # Muse Glimmer 1.5: faster agentic coding
 
-Status: proposal, 2026-12-21. Nothing here is implemented.
+Status: 2026-12-21, item 1 implemented (all three steps); items 2-4 are a proposal.
+Item 1, measured: restored sessions bit-identical to never-parked ones (160 of 160 comparisons, tokens per round equal);
+no measurable single-session cost (ABBA: first token 133.2 / 133.5 ms, decode 431.4 / 431.7 tok/s); first token of a
+switched-back turn at 62K 81-92 ms with ~90 new tokens, 139-152 ms with ~500, against 7.1-7.9 s without parking.
+Missed: under 150 ms on the first switch back after a new session (190-249 ms, pinning). Details: src/glimmer/TODO.md,
+"Parked sessions".
 
 Numbers marked **measured** were taken on 2026-12-21 (RTX 5090, `run_glimmer.sh` formats: R7_hm trellis MLPs, NVFP4 KV, DFlash-2 drafter).
 Numbers marked **est.** are arithmetic and have not been tested.
