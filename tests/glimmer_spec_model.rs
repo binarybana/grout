@@ -570,7 +570,8 @@ fn heads(ids: &[&[u32]], long: usize) -> (Vec<usize>, Vec<(usize, usize)>) {
 struct Snapshot(Option<(KvSnapshot, dflash::DraftSnapshot)>);
 
 impl Snapshot {
-    fn new(e: &mut Engine, d: &mut dflash::Drafter, ids: &[u32]) -> Result<Self> {
+    /// `full`: keeps the global rows too (on the host), for when another prefix is prefilled over them.
+    fn new(e: &mut Engine, d: &mut dflash::Drafter, ids: &[u32], full: bool) -> Result<Self> {
         e.reset();
         d.reset();
         if ids.is_empty() {
@@ -580,7 +581,7 @@ impl Snapshot {
         feed(e, &mut a, ids, None, false, &dflash::TAPS, 0)?;
         a.idle(e)?;
         let stream = e.stream().clone();
-        Ok(Self(Some((e.kv().snapshot(&stream, Place::Device, Scope::Local)?, d.snapshot()?))))
+        Ok(Self(Some((e.kv().snapshot(&stream, if full { Place::Host } else { Place::Device }, if full { Scope::Full } else { Scope::Local })?, d.snapshot()?))))
     }
 
     fn restore(&self, e: &mut Engine, d: &mut dflash::Drafter) -> Result<()> {
@@ -653,7 +654,7 @@ fn dflash_fixed_texts() -> Result<()> {
         let mut f = std::fs::File::create(&path)?;
         let all = prompts(&m)?;
         let (of, groups) = heads(&all.iter().map(|x| &x.1[..]).collect::<Vec<_>>(), long);
-        let bases = groups.iter().map(|&(j, n)| Snapshot::new(&mut m.engine, &mut d, &all[j].1[..n])).collect::<Result<Vec<_>>>()?;
+        let bases = groups.iter().map(|&(j, n)| Snapshot::new(&mut m.engine, &mut d, &all[j].1[..n], groups.len() > 1)).collect::<Result<Vec<_>>>()?;
         for (i, (set, ids)) in all.iter().enumerate() {
             let (head, base) = (groups[of[i]].1, &bases[of[i]]);
             ensure!(head >= long, "prompt {i} shares {head} tokens of its head only");
@@ -682,7 +683,7 @@ fn dflash_fixed_texts() -> Result<()> {
     for &(j, n) in &groups {
         ensure!(long == 0 || n >= long, "a group of prompts shares {n} tokens only, the document has {long}");
         let ids: &[u32] = if long == 0 { &[] } else { &all[j][..n] };
-        bases.push((ids.to_vec(), Snapshot::new(&mut m.engine, &mut d, ids)?));
+        bases.push((ids.to_vec(), Snapshot::new(&mut m.engine, &mut d, ids, groups.len() > 1)?));
     }
     for path in texts.split(',') {
         let (mut rounds, mut acc) = (0usize, 0usize);
