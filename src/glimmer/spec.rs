@@ -1296,6 +1296,31 @@ mod tests {
         assert_eq!(format!("{p:?}"), format!("{:?}", Policy::new(Mode::Adaptive, true)));
     }
 
+    /// Siblings share the block with the main line: none without a tree target or a limit, and never a row too many or a
+    /// sibling whose main row is not verified.
+    #[test]
+    fn siblings_are_chosen_with_the_main_line() {
+        let mut x = d(0.55);
+        x.alts = vec![[(2, 0.4), (3, 0.03), (4, 0.0)]; DRAFTS_MAX];
+        let mut p = Policy::new(Mode::Adaptive, true);
+        p.set_siblings(4);
+        assert!(p.keep(&x) > 0 && p.siblings(DRAFTS_MAX).is_empty(), "a target without trees");
+        p.set_trees(true);
+        let k = p.keep(&x);
+        let s = p.siblings(DRAFTS_MAX - k);
+        assert!(!s.is_empty() && s.len() <= 4, "{k} drafts, {s:?}");
+        assert!(s.iter().all(|&(j, id)| j <= k && id != 4), "{k} drafts, {s:?}");
+        assert!(s.iter().any(|&(j, id)| j == 0 && id == 2), "the likeliest sibling: {s:?}");
+        let mut f = Policy::new(Mode::Fixed(12), true);
+        f.set_siblings(8);
+        f.set_trees(true);
+        assert_eq!(f.keep(&x), 15);
+        assert!(f.siblings(DRAFTS_MAX).is_empty(), "a full main line leaves no row");
+        p.set_siblings(0);
+        p.keep(&x);
+        assert!(p.siblings(DRAFTS_MAX).is_empty());
+    }
+
     #[test]
     fn ngram_copies_the_latest_match() {
         let mut g = NgramDrafter::default();

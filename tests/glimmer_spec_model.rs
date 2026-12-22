@@ -353,7 +353,10 @@ fn speculative_distribution() -> Result<()> {
         m.engine.reset();
         m.engine.prefill(&ids)?;
         let l0 = m.engine.last_logits()?;
-        let mut arm = |spec: bool, base: u64, always_accept: bool| -> Result<[BTreeMap<Vec<u32>, u64>; LEN + 1]> {
+        let trees = m.engine.rows_independent();
+        let mut sib_hits = 0;
+        // `sibs`: draft wrong at every second position, with the greedy token as an alternative there.
+        let mut arm = |spec: bool, base: u64, always_accept: bool, sibs: usize| -> Result<[BTreeMap<Vec<u32>, u64>; LEN + 1]> {
             let mut c: [BTreeMap<Vec<u32>, u64>; LEN + 1] = Default::default();
             for k in 0..N {
                 m.engine.kv_mut().truncate(p0)?;
@@ -361,10 +364,20 @@ fn speculative_distribution() -> Result<()> {
                 let first = sample_host(&l0, &SampleParams::new(Some(&sp), seed), p0).token;
                 smp.set(m.engine.stream(), Some(&sp), seed)?;
                 let mut d = ReplayDrafter { text: full.clone(), wrong: |_| false, vocab: VOCAB as u32 };
-                let mode = if spec { Mode::Fixed(LEN - 1) } else { Mode::Plain };
+                let mut ds = SiblingReplay { text: full.clone(), from: p0 };
+                // Room for two sibling rows beside one draft.
+                let mode = if spec { Mode::Fixed(if sibs > 0 { 1 } else { LEN - 1 }) } else { Mode::Plain };
+                let mut policy = Policy::new(mode, true);
+                policy.set_siblings(sibs);
                 let lim = Limits { max_new: LEN, stop: &[], vocab: VOCAB };
                 let mut target = EngineTarget::new(&mut m.engine, &smp, &[]);
-                let mut t = run(&mut target, &mut d, &mut Policy::new(mode, true), &mut ids.clone(), first, lim, &mut |_| true)?.tokens;
+                let o = if sibs > 0 {
+                    run(&mut target, &mut ds, &mut policy, &mut ids.clone(), first, lim, &mut |_| true)?
+                } else {
+                    run(&mut target, &mut d, &mut policy, &mut ids.clone(), first, lim, &mut |_| true)?
+                };
+                sib_hits += o.stats.sib_hits;
+                let mut t = o.tokens;
                 if always_accept && k % 4 == 0 {
                     // A rule that takes the second token's draft unseen one time in four.
                     t[1] = full[p0 + 1];
@@ -374,7 +387,16 @@ fn speculative_distribution() -> Result<()> {
             }
             Ok(c)
         };
-        let (a, b, w) = (arm(false, 1 << 32, false)?, arm(true, 2 << 32, false)?, arm(true, 3 << 32, true)?);
+        let (a, b, w) = (arm(false, 1 << 32, false, 0)?, arm(true, 2 << 32, false, 0)?, arm(true, 3 << 32, true, 0)?);
+        if trees {
+            let c = arm(true, 4 << 32, false, 4)?;
+            println!("prompt {i}: {sib_hits} siblings taken in {N} replies");
+            ensure!(sib_hits > N as usize / 10, "too few siblings taken to test their rule");
+            for j in 0..=LEN {
+                let name = if j == LEN { format!("prompt {i}, tokens 0-1") } else { format!("prompt {i}, token {j}") };
+                tests.push(gate::two_sample(&format!("{name} (siblings)"), &a[j], &c[j]));
+            }
+        }
         for j in 0..=LEN {
             let name = if j == LEN { format!("prompt {i}, tokens 0-1") } else { format!("prompt {i}, token {j}") };
             tests.push(gate::two_sample(&name, &a[j], &b[j]));
@@ -385,6 +407,28 @@ fn speculative_distribution() -> Result<()> {
     gate::verdict(&tests, gate::ALPHA / 3.0)?;
     ensure!(gate::verdict(&broken, gate::ALPHA / 3.0).is_err(), "the gate did not notice a broken acceptance rule");
     Ok(())
+}
+
+/// Drafts `text` (`text[i]` = token at context position `i`), wrong at position `from + 1` and every second after it, where the
+/// text's token is the first alternative.
+struct SiblingReplay {
+    text: Vec<u32>,
+    from: usize,
+}
+
+impl<C: ?Sized> Drafter<C> for SiblingReplay {
+    fn draft(&mut self, _: &C, hist: &[u32], max: usize) -> Result<Draft> {
+        let mut d = Draft::default();
+        for p in hist.len()..(hist.len() + max).min(self.text.len()) {
+            let y = self.text[p];
+            let other = |k: u32| ((y + k) % VOCAB as u32, 0.1);
+            let wrong = (p - self.from) % 2 == 1;
+            d.tokens.push(if wrong { other(1).0 } else { y });
+            d.conf.push(0.5);
+            d.alts.push(if wrong { [(y, 0.5), other(2), other(3)] } else { [other(1), other(2), other(3)] });
+        }
+        Ok(d)
+    }
 }
 
 /// (set, rendered prompt) of the real-drafter test: the selected [`PROMPTS`], or every line of the JSONL file
@@ -452,10 +496,21 @@ fn dflash_text_is_plain_text() -> Result<()> {
             totals.entry(format!("{set} {kind} plain")).or_default().add(&plain.stats);
             println!("{set} {i} ({} prompt tokens) {kind} plain: {}", ids.len(), plain.stats.line());
             let rq = Request { taps: &dflash::TAPS, ..rq };
-            for (name, mode, fixed) in [("M16", Mode::Fixed(DRAFTS_MAX), true), ("adaptive", Mode::Adaptive, false)] {
+            // With draft siblings where the engine takes trees (`GLIMMER_ARITH=w4a4x2` and the like).
+            let arms: [(&str, Mode, bool, usize); 4] = [
+                ("M16", Mode::Fixed(DRAFTS_MAX), true, 0),
+                ("adaptive", Mode::Adaptive, false, 0),
+                ("M8+sib4", Mode::Fixed(8), true, 4),
+                ("adaptive+sib4", Mode::Adaptive, false, 4),
+            ];
+            let trees = m.engine.rows_independent();
+            for (name, mode, fixed, sibs) in arms.into_iter().filter(|a| a.3 == 0 || trees) {
                 m.engine.reset();
                 d.reset();
-                let o = generate(&mut m.engine, &mut smp, &mut DflashDrafter::new(&mut d), &mut Policy::new(mode, fixed), &rq, &mut |_| true)?;
+                let mut policy = Policy::new(mode, fixed);
+                policy.set_siblings(sibs);
+                let o = generate(&mut m.engine, &mut smp, &mut DflashDrafter::new(&mut d), &mut policy, &rq, &mut |_| true)?;
+                ensure!(sibs == 0 || o.stats.total_rounds() == 0 || o.stats.sib_rows > 0, "{set} {i} {kind} {name}: no sibling was verified");
                 ensure!(d.len() == m.engine.len(), "drafter context {}, target {}", d.len(), m.engine.len());
                 println!("{set} {i} ({} prompt tokens) {kind} {name}: {}", ids.len(), o.stats.line());
                 totals.entry(format!("{set} {kind} dflash {name}")).or_default().add(&o.stats);
