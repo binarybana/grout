@@ -540,10 +540,30 @@ fn dflash_text_is_plain_text() -> Result<()> {
     Ok(())
 }
 
-/// Positions every list shares, less one: each prompt keeps at least its last token to feed.
-fn common_head(ids: &[&[u32]]) -> usize {
-    let n = ids.iter().map(|x| x.len()).min().unwrap_or(1) - 1;
-    (0..n).find(|&i| ids.iter().any(|x| x[i] != ids[0][i])).unwrap_or(n)
+/// Prompts with the same first `long` tokens form a group (they differ in the system turn ahead of the document). For each
+/// prompt its group, and for each group a member and the positions all members share, less one: each prompt keeps at
+/// least its last token to feed. `long` = 0: one group with an empty head.
+fn heads(ids: &[&[u32]], long: usize) -> (Vec<usize>, Vec<(usize, usize)>) {
+    if long == 0 {
+        return (vec![0; ids.len()], vec![(0, 0)]);
+    }
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let of = ids
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let g = groups.iter().position(|&(j, _)| x.get(..long).is_some_and(|h| ids[j].get(..long) == Some(h)));
+            let g = g.unwrap_or_else(|| {
+                groups.push((i, x.len() - 1));
+                groups.len() - 1
+            });
+            let (j, n) = groups[g];
+            let n = n.min(x.len() - 1);
+            groups[g].1 = (0..n).find(|&k| x[k] != ids[j][k]).unwrap_or(n);
+            g
+        })
+        .collect();
+    (of, groups)
 }
 
 /// Target KV and drafter context after a prefix (empty: the empty state).
@@ -581,8 +601,8 @@ impl Snapshot {
 /// selections. The sampling noise differs from the one the texts were written with. Skips without either.
 ///
 /// Long context: `GLIMMER_FIXED_PREFIX=FILE` with `GLIMMER_FIXED_PREFIX_TOKENS=N` puts the first N tokens of that file into
-/// every user turn, ahead of the question. The common head of the prompts is prefilled once and every text starts from a
-/// snapshot of it, so all prompts need the same system turn.
+/// every user turn, ahead of the question. The head that prompts with the same system turn share is prefilled once and
+/// every text starts from a snapshot of it.
 #[test]
 fn dflash_fixed_texts() -> Result<()> {
     use std::io::Write;
@@ -632,9 +652,11 @@ fn dflash_fixed_texts() -> Result<()> {
     if let Some(path) = generate_to {
         let mut f = std::fs::File::create(&path)?;
         let all = prompts(&m)?;
-        let head = if long > 0 { common_head(&all.iter().map(|x| &x.1[..]).collect::<Vec<_>>()) } else { 0 };
-        let base = Snapshot::new(&mut m.engine, &mut d, &all[0].1[..head])?;
-        for (i, (set, ids)) in all.into_iter().enumerate() {
+        let (of, groups) = heads(&all.iter().map(|x| &x.1[..]).collect::<Vec<_>>(), long);
+        let bases = groups.iter().map(|&(j, n)| Snapshot::new(&mut m.engine, &mut d, &all[j].1[..n])).collect::<Result<Vec<_>>>()?;
+        for (i, (set, ids)) in all.iter().enumerate() {
+            let (head, base) = (groups[of[i]].1, &bases[of[i]]);
+            ensure!(head >= long, "prompt {i} shares {head} tokens of its head only");
             for (kind, sp) in kinds {
                 base.restore(&mut m.engine, &mut d)?;
                 let rq = Request { cached: &ids[..head], prompt: &ids[head..], sampling: sp, seed: 7000 + i as u64, max_new: 384, stop: &STOP, taps: &dflash::TAPS };
@@ -646,21 +668,22 @@ fn dflash_fixed_texts() -> Result<()> {
     }
     let mut f = std::fs::File::create(std::env::var("GLIMMER_FIXED_OUT").context("GLIMMER_FIXED_OUT")?)?;
     let texts = texts.unwrap();
-    // The head every prompt of every file shares; prefilled once.
-    let (head, base) = if long > 0 {
-        let mut all = Vec::new();
-        for path in texts.split(',') {
-            for l in std::fs::read_to_string(path).with_context(|| path.to_owned())?.lines() {
-                let v: serde_json::Value = serde_json::from_str(l)?;
-                all.push(serde_json::from_value::<Vec<u32>>(v["prompt"].clone())?);
-            }
+    // The heads the prompts of all files share, each prefilled once.
+    let mut all = Vec::new();
+    for path in texts.split(',').filter(|_| long > 0) {
+        for l in std::fs::read_to_string(path).with_context(|| path.to_owned())?.lines() {
+            let v: serde_json::Value = serde_json::from_str(l)?;
+            all.push(serde_json::from_value::<Vec<u32>>(v["prompt"].clone())?);
         }
-        let head = common_head(&all.iter().map(|x| &x[..]).collect::<Vec<_>>());
-        ensure!(head >= long, "the prompts share {head} tokens only, the document has {long}");
-        (head, Snapshot::new(&mut m.engine, &mut d, &all[0][..head])?)
-    } else {
-        (0, Snapshot::new(&mut m.engine, &mut d, &[])?)
-    };
+    }
+    let all: Vec<&[u32]> = all.iter().map(|x| &x[..]).collect();
+    let (_, groups) = heads(&all, long);
+    let mut bases = Vec::new();
+    for &(j, n) in &groups {
+        ensure!(long == 0 || n >= long, "a group of prompts shares {n} tokens only, the document has {long}");
+        let ids: &[u32] = if long == 0 { &[] } else { &all[j][..n] };
+        bases.push((ids.to_vec(), Snapshot::new(&mut m.engine, &mut d, ids)?));
+    }
     for path in texts.split(',') {
         let (mut rounds, mut acc) = (0usize, 0usize);
         for l in std::fs::read_to_string(path).with_context(|| path.to_owned())?.lines() {
@@ -669,6 +692,8 @@ fn dflash_fixed_texts() -> Result<()> {
             let (prompt, out) = (ids("prompt")?, ids("out")?);
             let (kind, sp) = *kinds.iter().find(|k| Some(k.0) == v["kind"].as_str()).context("kind")?;
             let text = [&prompt[..], &out[..]].concat();
+            let (head, base) = bases.iter().find(|b| prompt.starts_with(&b.0)).context("a prompt without a head")?;
+            let head = head.len();
             base.restore(&mut m.engine, &mut d)?;
             smp.set(&stream, sp, 9000 + v["i"].as_u64().context("i")?)?;
             let mut a = DflashDrafter::new(&mut d);

@@ -455,6 +455,26 @@ Prefill, pooled, at 8K / 32K / 64K / 96K / 128K: R7_hm 1.07 / 0.93 / 0.76 / 0.84
 1.14 / 1.02 / 0.82 / 0.99 / 0.99 (only R6 at 8K has its interval, 1.04-1.31, above 1.00, and it includes 1.05). Decode from 120K: R7_hm 0.73
 (0.63-0.82), mix_8.28g 0.79, R6 0.89. So NVFP4 KV hides no disadvantage of the trellis files.
 
+### Needles
+
+`glimmer_needle --trellis-mlp`, five facts, document of 32,992 / 131,296 / 300,224 tokens (public wikitext and Rust), global KV
+`nvfp4,own,fp8`, chunk 8192: NVFP4 and all five trellis files find 5 of 5 at every length.
+
+### Image gate (`multimodal_end_to_end`, `GLIMMER_TRELLIS`)
+
+It fails with every MLP format, NVFP4 included (NVFP4 KV, limit 1e-3). Mean KL over its 12 cases, against the oracle:
+
+| arithmetic | KV | NVFP4 MLPs | R7_hm MLPs |
+|---|---|---:|---:|
+| reference | f16 | 1.1e-4 (2 top-1 flips) | 1.14e-2 (15) |
+| reference | nvfp4,own | 1.7e-3 (6) | 1.36e-2 (15) |
+| w4a4x2 | f16 | 1.3e-4 (1) | 1.17e-2 (15) |
+| w4a4x2 | nvfp4,own,fp8 | 1.8e-3 (4) | 1.43e-2 (15) |
+
+**This does not rate R7_hm.** The oracle is the torch forward with the checkpoint's NVFP4 weights, so R7_hm's column is its distance from
+NVFP4, not an error; there is no BF16 image reference. It does show that R7_hm moves image prompts about as far from NVFP4 as two
+quantizations of the MLPs differ on text, with no sign of breakage.
+
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
 ### Workspace & rules
