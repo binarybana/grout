@@ -516,6 +516,35 @@ pi's thinking "off" disable thinking instead of leaving the template default (0.
 Then `pi --model grout/inkling-2-mini --thinking low`. `"image"` in `input` lets pi
 send images; start the server with `--image` for that, or use `["text"]`.
 
+Nemotron decision model, as a `classifier` entry on its own provider (different
+port and API from the chat server above; pi 1.11+ declares decision models with
+`"type": "classifier"` in `models.json`). Start it with `./run_decision.sh`
+(default `127.0.0.1:8090`, `--max-seq` 32768):
+
+```json
+"grout-decision": {
+  "name": "Local Nemotron Decision",
+  "baseUrl": "http://127.0.0.1:8090/v1",
+  "apiKey": "local",
+  "models": [{
+    "type": "classifier",
+    "id": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4",
+    "name": "Nemotron 3.5 Decision 8B (local grout)",
+    "api": "typesafe-system-one", "input": ["text"], "contextWindow": 32768,
+    "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+  }]
+}
+```
+
+pi's `typesafe-system-one` API posts to `<baseUrl>/systemone`, which is
+grout-decision's vLLM-native route (`src/nemotron_decision/API.md`); `bool`
+questions go out as `noul`. The `id` must match the server's
+`--served-model-name` (the default above), and `contextWindow` should track
+`--max-seq`. `input` stays `["text"]`: grout-decision rejects image inputs.
+Decision models never appear in `/model`; they are reached from `codemode`
+scripts via `models.getAvailableOfType("classifier")` / `models.classify()`, so
+enable codemode in `~/.pi/agent/settings.json` (`"defaultTools": ["+codemode"]`).
+
 ## Qwen4-35B-A3B
 
 Text-only Qwen4-35B-A3B (hybrid GDN / QSA attention, 256-expert MoE, hyper-connections,
