@@ -96,6 +96,8 @@ fn turn(b: &mut Backend, suffix: &[u32]) -> Result<Turn> {
 
 struct Check {
     what: String,
+    parks: usize,
+    parks_after_siblings: usize,
     seen: usize,
     bad: Vec<String>,
 }
@@ -116,11 +118,12 @@ impl Check {
     }
 }
 
-/// The turn before a park must have committed sibling paths, or the park says nothing about them.
-fn took_siblings(b: &Backend, t: &Turn, what: &str) -> Result<()> {
-    ensure!(b.drafter().is_none() || t.sibs > 0, "{what}: no sibling was taken before the park");
-    println!("{what}: {} sibling paths committed before the park", t.sibs);
-    Ok(())
+/// Counts the parks that follow a turn and those whose turn committed sibling paths: the others (predictable text,
+/// where no draft position is uncertain) say nothing about siblings.
+fn after_turn(c: &mut Check, t: &Turn, what: &str) {
+    c.parks += 1;
+    c.parks_after_siblings += usize::from(t.sibs > 0);
+    println!("{what}: {} sibling paths committed before the park, {:.2} tokens per round", t.sibs, t.rate);
 }
 
 fn feed(b: &mut Backend, ids: &[u32]) -> Result<()> {
@@ -140,7 +143,7 @@ fn disturb(b: &mut Backend, junk: &[u32]) -> Result<()> {
 
 fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
     let junk: Vec<u32> = ids.iter().rev().copied().collect();
-    let mut c = Check { what, seen: 0, bad: Vec::new() };
+    let mut c = Check { what, parks: 0, parks_after_siblings: 0, seen: 0, bad: Vec::new() };
     for cut in [500, 2047, 2048, 2049, 4095, 4096, 4097, 6100] {
         let (s1, s2, s3) = (&ids[cut..cut + 300], &ids[cut + 300..cut + 400], &ids[cut + 600..cut + 700]);
         // Never parked.
@@ -162,7 +165,7 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         ensure!(b.pos() == cut && b.tokens() == &ids[..cut], "restored context");
         let t = turn(b, s1)?;
         c.same(&format!("cut {cut}: restored"), &r1, &t);
-        took_siblings(b, &t, &format!("cut {cut}: re-park"))?;
+        after_turn(&mut c, &t, &format!("cut {cut}: re-park"));
         let end = b.pos();
         let p = b.park(Some(id), &[], &[cut])?.context("no room")?;
         ensure!(p.rings == [cut, end], "ring copies {:?}", p.rings);
@@ -173,7 +176,7 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         b.restore_parked(id, cut)?;
         let t = turn(b, s3)?;
         c.same(&format!("cut {cut}: another turn from the cut"), &r3, &t);
-        took_siblings(b, &t, &format!("cut {cut}: rewrite park"))?;
+        after_turn(&mut c, &t, &format!("cut {cut}: rewrite park"));
         // The global rows above the cut were rewritten: parking must copy them again.
         let end = b.pos();
         let p = b.park(Some(id), &[], &[cut])?.context("no room")?;
@@ -188,7 +191,7 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         feed(b, &ids[..cut])?;
         let snap = b.snapshot()?;
         let t = turn(b, s1)?;
-        took_siblings(b, &t, &format!("cut {cut}: snapshot park"))?;
+        after_turn(&mut c, &t, &format!("cut {cut}: snapshot park"));
         let p = b.park(None, &[snap], &[])?.context("no room")?;
         b.free_snapshot(snap);
         ensure!(p.rings == [cut, b.pos()], "ring copies {:?}", p.rings);
@@ -198,6 +201,8 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         b.free_parked(p.id);
         println!("{}: cut {cut} done, {} comparisons, {} bad", c.what, c.seen, c.bad.len());
     }
+    println!("{}: {} of {} parks followed sibling paths", c.what, c.parks_after_siblings, c.parks);
+    ensure!(b.drafter().is_none() || 2 * c.parks_after_siblings >= c.parks, "too few parks after sibling paths");
     Ok(c.bad)
 }
 
