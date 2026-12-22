@@ -152,12 +152,13 @@ pub mod glimmer_sample_kernels {
         logits: &Tensor<f32, { [-1, -1] }>,
         par: &Tensor<i32, { [-1] }>,
         step: &Tensor<i32, { [-1] }>,
+        shift: &Tensor<i32, { [-1] }>,
         r0: f32,
         vocab: f32,
         lists: f32,
     ) {
         let gtok: Token = unsafe { gdc_wait_tko(None) };
-        unsafe { cand_v.set_token(gtok); cand_i.set_token(gtok); logits.set_token(gtok); par.set_token(gtok); step.set_token(gtok); }
+        unsafe { cand_v.set_token(gtok); cand_i.set_token(gtok); logits.set_token(gtok); par.set_token(gtok); step.set_token(gtok); shift.set_token(gtok); }
         let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let b: i32 = pid.0;
@@ -179,7 +180,7 @@ pub mod glimmer_sample_kernels {
                 k = top_k;
             } else {
                 let inv_t: f32 = wordf(par, 2i32);
-                let p: i32 = word(step, 0i32) + r0 + j + 1i32;
+                let p: i32 = word(step, 0i32) + r0 + j + 1i32 + word(shift, r0 + j);
                 let g: Tile<f32, { [BS] }> = gumbel::<BS>(idx, p, word(par, 5i32), word(par, 6i32));
                 score = x * broadcast_scalar(inv_t, const_shape![BS]) + g;
             }
@@ -241,10 +242,11 @@ pub mod glimmer_sample_kernels {
         cand_i: &Tensor<i32, { [-1, -1] }>,
         par: &Tensor<i32, { [-1] }>,
         step: &Tensor<i32, { [-1] }>,
+        shift: &Tensor<i32, { [-1] }>,
         r0: f32,
     ) {
         let gtok: Token = unsafe { gdc_wait_tko(None) };
-        unsafe { out.set_token(gtok); host.set_token(gtok); cand_v.set_token(gtok); cand_i.set_token(gtok); par.set_token(gtok); step.set_token(gtok); }
+        unsafe { out.set_token(gtok); host.set_token(gtok); cand_v.set_token(gtok); cand_i.set_token(gtok); par.set_token(gtok); step.set_token(gtok); shift.set_token(gtok); }
         let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pid: (i32, i32, i32) = get_tile_block_id();
         let j: i32 = pid.0;
@@ -289,7 +291,7 @@ pub mod glimmer_sample_kernels {
             let in_p: Tile<bool, { [KS] }> = lt_tile(before, broadcast_scalar(top_p * tot_s, const_shape![KS]));
             let in_min: Tile<bool, { [KS] }> = ge_tile(e, broadcast_scalar(min_p, const_shape![KS]));
             let keep: Tile<bool, { [KS] }> = valid & (first | (in_p & in_min));
-            let p: i32 = word(step, 0i32) + r0 + j + 1i32;
+            let p: i32 = word(step, 0i32) + r0 + j + 1i32 + word(shift, r0 + j);
             let g: Tile<f32, { [KS] }> = gumbel::<KS>(si, p, word(par, 5i32), word(par, 6i32));
             score = select(keep, d + g, neg);
         }
@@ -463,6 +465,9 @@ pub struct Sampler {
     out: D<i32>,
     host: PinnedHostBuffer<i32>,
     host_view: D<i32>,
+    /// Position of each row minus its index (draft trees), and the device copy's value.
+    shift: D<i32>,
+    shift_host: std::cell::Cell<Option<[i32; ROWS_MAX]>>,
 }
 
 impl Sampler {
@@ -475,18 +480,19 @@ impl Sampler {
         let c1 = lists(ROWS_MAX * N2 * FAN)?;
         let c2 = lists(ROWS_MAX * FAN)?;
         let out: D<i32> = a.zeros(&[ROWS_MAX])?;
+        let shift: D<i32> = a.zeros(&[ROWS_MAX])?;
         let par = a.zeros(&[PAR_WORDS])?;
         let host = PinnedHostBuffer::<i32>::zeroed(stream.context(), ROWS_MAX).map_err(|e| anyhow!("pinned host alloc failed: {e:?}"))?;
         // SAFETY: page-locked host memory is device-accessible at the same address; `host` lives next to the view.
         let host_view =
             Arc::new(unsafe { Tensor::<i32>::borrow_raw_parts(host.as_ptr() as u64, out.context().clone(), vec![ROWS_MAX as i32], vec![1]) });
-        let mut s = Self { step: StepBuf::new(stream)?, par, params: SampleParams::new(None, 0), on_device: true, c1, c2, out, host, host_view };
+        let mut s = Self { step: StepBuf::new(stream)?, par, params: SampleParams::new(None, 0), on_device: true, shift, shift_host: std::cell::Cell::new(Some([0; ROWS_MAX])), c1, c2, out, host, host_view };
         s.set(stream, None, 0)?;
         Ok(s)
     }
 
     pub fn bytes() -> usize {
-        2 * nbytes::<f32>(ROWS_MAX * (N2 + 1) * FAN * K_MAX) + nbytes::<i32>(ROWS_MAX) + nbytes::<i32>(PAR_WORDS) + StepBuf::bytes()
+        2 * nbytes::<f32>(ROWS_MAX * (N2 + 1) * FAN * K_MAX) + 2 * nbytes::<i32>(ROWS_MAX) + nbytes::<i32>(PAR_WORDS) + StepBuf::bytes()
     }
 
     /// Parameters of the next launches (one stream-ordered upload per request).
@@ -530,7 +536,7 @@ impl Sampler {
         let (bs, fan, ks) = (BLOCK.to_string(), FAN.to_string(), K_MAX.to_string());
         unsafe {
             go!(
-                glm_cands(&*self.c1.0, &*self.c1.1, logits, &*self.par, step, r0, hint_free(VOCAB), hint_free(N2 * FAN))
+                glm_cands(&*self.c1.0, &*self.c1.1, logits, &*self.par, step, &*self.shift, r0, hint_free(VOCAB), hint_free(N2 * FAN))
                     .generics(vec![bs.clone(), ks.clone()])
                     .grid((N1 as u32, n, 1)),
                 "glm_cands"
@@ -542,7 +548,7 @@ impl Sampler {
                 "glm_merge"
             );
             go!(
-                glm_pick(&*self.out, &*self.host_view, &*self.c2.0, &*self.c2.1, &*self.par, step, r0)
+                glm_pick(&*self.out, &*self.host_view, &*self.c2.0, &*self.c2.1, &*self.par, step, &*self.shift, r0)
                     .generics(vec![bs, fan, ks])
                     .grid((n, 1, 1)),
                 "glm_pick"
@@ -568,7 +574,16 @@ impl Sampler {
     /// Blocking selection for `logits` rows `0..rows`, row `j` being the output of the token at position `pos + j`, by
     /// whichever path the parameters need.
     pub fn select(&self, stream: &Arc<Stream>, logits: &Tensor<f32>, rows: usize, pos: usize) -> Result<Vec<u32>> {
+        self.select_tree(stream, logits, rows, pos, None)
+    }
+
+    /// [`Self::select`] for the rows of a draft tree: row `j` is at position `pos + depth[j]`.
+    pub fn select_tree(&self, stream: &Arc<Stream>, logits: &Tensor<f32>, rows: usize, pos: usize, depth: Option<&[u8]>) -> Result<Vec<u32>> {
+        ensure!(depth.is_none_or(|d| d.len() == rows) && rows <= ROWS_MAX, "selection of {rows} rows");
+        let at = |j: usize| pos + depth.map_or(j, |d| d[j] as usize);
         if self.on_device {
+            let shift: [i32; ROWS_MAX] = std::array::from_fn(|j| depth.and_then(|d| d.get(j)).map_or(0, |&d| d as i32 - j as i32));
+            self.set_shift(stream, shift)?;
             self.step.set(stream, &StepParams::chunk(pos, rows))?;
             let ctx = ExecutionContext::new(stream.clone());
             self.launch(&ctx, logits, rows, &self.step.dev, 0, false)?;
@@ -578,7 +593,20 @@ impl Sampler {
         let mut l = vec![0f32; rows * VOCAB];
         read_into(stream, logits, 0, &mut l)?;
         ensure!(l.iter().all(|x| !x.is_nan()), "NaN logits");
-        Ok(l.chunks(VOCAB).enumerate().map(|(j, l)| sample_host(l, &self.params, pos + j + 1).token).collect())
+        Ok(l.chunks(VOCAB).enumerate().map(|(j, l)| sample_host(l, &self.params, at(j) + 1).token).collect())
+    }
+
+    /// Position of each row minus its index, as the kernels read it (stream-ordered; zeros outside tree blocks).
+    fn set_shift(&self, stream: &Arc<Stream>, shift: [i32; ROWS_MAX]) -> Result<()> {
+        if self.shift_host.get() == Some(shift) {
+            return Ok(());
+        }
+        self.shift_host.set(None);
+        // SAFETY: `shift` holds ROWS_MAX words; a pageable source is staged before the call returns.
+        unsafe { cutile::cuda_core::memcpy_htod_async(dptr(&self.shift), shift.as_ptr(), ROWS_MAX, stream) }
+            .map_err(|e| anyhow!("shift H2D: {e:?}"))?;
+        self.shift_host.set(Some(shift));
+        Ok(())
     }
 }
 

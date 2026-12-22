@@ -27,6 +27,8 @@ const SW_ANCHOR: usize = 4;
 /// First tap row to append.
 const SW_ROW0: usize = 5;
 
+/// Alternative choices kept per draft position (`src/glimmer/dflash.rs`).
+const ALTS: usize = 3;
 const HID: usize = 6656;
 /// 8 channels per lane.
 const ROW_THREADS: usize = HID / 8;
@@ -882,6 +884,8 @@ pub unsafe fn dfl_select_k(
     b: *const u8,
     step: *const i32,
     rows: u32,
+    alt_ids: *mut u32,
+    alt_p: *mut f32,
 ) {
     static mut SC: SharedArray<f32, TOPK> = SharedArray::UNINIT;
     let sc = unsafe { SharedArray::as_raw_mut_ptr(&raw mut SC) };
@@ -925,6 +929,28 @@ pub unsafe fn dfl_select_k(
             unsafe {
                 *ids.add(i + 1) = prev as u32;
                 *conf.add(i) = div_rn_f32(1.0, z);
+            }
+            // The next best choices, in the walk's order (alternative drafts). Loops, not unrolled: one thread, and
+            // cuda-oxide's passes take superlinear time in unrolled branches.
+            let mut taken = 1u32 << best;
+            let mut r = 0usize;
+            while r < ALTS {
+                let mut at = 0usize;
+                let mut v = NEG;
+                let mut k = 0usize;
+                while k < TOPK {
+                    let x = unsafe { *sc.add(k) };
+                    if (taken >> k) & 1 == 0 && x > v {
+                        (at, v) = (k, x);
+                    }
+                    k += 1;
+                }
+                taken |= 1 << at;
+                unsafe {
+                    *alt_ids.add(i * ALTS + r) = ldg_i32(cand.add(i * TOPK + at) as *const i32) as u32;
+                    *alt_p.add(i * ALTS + r) = div_rn_f32(ex2_approx_f32((v - bs) * LOG2E), z);
+                }
+                r += 1;
             }
         }
         thread::sync_threads();

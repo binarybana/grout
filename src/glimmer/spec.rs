@@ -18,6 +18,14 @@
 //! `0..=i` are committed. The cache always holds the prompt and every emitted token but the last, as after plain
 //! decoding. Blocks are never longer than the tokens still wanted or the room left in the context.
 //!
+//! # Siblings (draft trees)
+//! The block may also hold alternative drafts: rows that follow the main line's row `j` with another token the drafter
+//! ranked for draft `j` ([`Draft::alts`]), at position `P + j + 1` like the main line's next row ([`super::tree`]). If the
+//! first rejected draft is `j` and the target's token `y_j` is that alternative, its row has been verified too: the round
+//! emits `y_0..=y_j` and the sibling row's selection, and commits the main rows `0..=j` and the sibling. The draft tree is
+//! a deterministic function of the context (and of the policy's state, which holds no target noise of the future), and a
+//! sibling's row has the bits plain decoding would give, so the text is the plain text as before.
+//!
 //! # Block length
 //! [`Policy`] decides per round whether to draft and how many drafts to verify. Anything it does changes speed only.
 
@@ -46,6 +54,18 @@ pub trait Target {
     fn verify(&mut self, ids: &[u32]) -> Result<Vec<u32>>;
     /// Closes the block, keeping its first `n` rows.
     fn commit(&mut self, n: usize) -> Result<()>;
+    /// Whether [`Self::verify_tree`] works.
+    fn trees(&self) -> bool {
+        false
+    }
+    /// [`Self::verify`] of a draft tree: row `r >= 1` follows row `parents[r] < r` ([`super::tree::Tree`]).
+    fn verify_tree(&mut self, _ids: &[u32], _parents: &[u8]) -> Result<Vec<u32>> {
+        anyhow::bail!("this target takes no draft trees")
+    }
+    /// Closes a tree block, keeping main rows `0..main` and row `sib`, a child of row `main - 1`.
+    fn commit_path(&mut self, _main: usize, _sib: usize) -> Result<()> {
+        anyhow::bail!("this target takes no draft trees")
+    }
     /// Seconds of the last `verify`: (forward, selection).
     fn times(&self) -> (f64, f64) {
         (0.0, 0.0)
@@ -57,6 +77,9 @@ pub struct Draft {
     pub tokens: Vec<u32>,
     /// Estimated probability that each token is right given the ones before it; empty when the drafter has none.
     pub conf: Vec<f32>,
+    /// Per token, other choices for its place with the same kind of estimate, best first; empty when the drafter has
+    /// none.
+    pub alts: Vec<[(u32, f32); dflash::ALTS]>,
 }
 
 /// Proposes tokens. `C` is the target's [`Target::Ctx`].
@@ -131,6 +154,7 @@ pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
     ensure!(lim.max_new > 0, "max_new = 0");
     ensure!(hist.len() == target.len(), "{} context tokens, {} in the cache", hist.len(), target.len());
     policy.new_request();
+    policy.set_trees(target.trees());
     let t_run = Instant::now();
     // Emits one token; the reason to stop after it, if any.
     let mut emit = |y: u32, tokens: &mut Vec<u32>, hist: &mut Vec<u32>| -> Option<End> {
@@ -161,21 +185,38 @@ pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
         if want > 0 {
             draft = drafter.draft(target.ctx(), hist, want)?;
             draft.tokens.truncate(want);
+            draft.alts.truncate(want);
             // Nothing after a stop token can be emitted.
             let good = draft.tokens.iter().take_while(|&&d| (d as usize) < lim.vocab).count();
             let stop = draft.tokens[..good].iter().position(|d| lim.stop.contains(d)).map_or(good, |i| i + 1);
             draft.tokens.truncate(stop);
+            draft.alts.truncate(stop);
+            // A sibling gives a token beyond its own: not after a stop token.
+            for a in draft.alts.iter_mut().flatten() {
+                if a.0 as usize >= lim.vocab || lim.stop.contains(&a.0) {
+                    a.1 = 0.0;
+                }
+            }
         } else {
             drafter.idle(target.ctx())?;
         }
         let made = draft.tokens.len();
         let kept = policy.keep(&draft);
+        // At most `room` rows, as without siblings: a sibling row is one position of the cache until the block closes.
+        let sibs = policy.siblings(room - 1 - kept);
         let t1 = Instant::now();
         let mut ids = vec![hist[hist.len() - 1]];
         ids.extend_from_slice(&draft.tokens[..kept]);
-        let ys = target.verify(&ids)?;
+        let ys = if sibs.is_empty() {
+            target.verify(&ids)?
+        } else {
+            let mut parents: Vec<u8> = (0..=kept).map(|r| r.saturating_sub(1) as u8).collect();
+            parents.extend(sibs.iter().map(|x| x.0 as u8));
+            ids.extend(sibs.iter().map(|x| x.1));
+            target.verify_tree(&ids, &parents)?
+        };
         let t2 = Instant::now();
-        let n = accepted(&ids[1..], &ys);
+        let n = accepted(&ids[1..=kept], &ys);
         let mut rows = 0;
         for &y in &ys[..=n] {
             rows += 1;
@@ -184,14 +225,32 @@ pub fn run<T: Target, D: Drafter<T::Ctx> + ?Sized>(
                 break;
             }
         }
+        // The sibling of the first rejected draft that is the target's token.
+        let hit = if end.is_none() { sibs.iter().position(|x| x.0 == n && x.1 == ys[n]).map(|i| kept + 1 + i) } else { None };
+        if let Some(r) = hit {
+            end = emit(ys[r], &mut tokens, hist);
+        }
         let t3 = Instant::now();
-        target.commit(rows)?;
+        match hit {
+            Some(r) => {
+                target.commit_path(rows, r)?;
+                rows += 1;
+            }
+            None => target.commit(rows)?,
+        }
         last_rows = Some(rows);
         drafter.committed(target.ctx(), rows)?;
         let t4 = Instant::now();
         let (draft_s, verify_s, commit_s) = ((t1 - t0).as_secs_f64(), (t2 - t1).as_secs_f64(), (t4 - t3).as_secs_f64());
-        policy.observe(want > 0, kept, n, draft_s, verify_s + commit_s);
+        policy.observe_round(want > 0, kept, sibs.len(), n, hit.is_some(), draft_s, verify_s + commit_s);
+        if want > 0 {
+            // The target's token at every draft up to the first rejection, verified as a sibling or not.
+            policy.observe_alts(&draft, &ys[..=n.min(kept)]);
+        }
         st.round(want > 0, made, kept, n, rows);
+        st.sib_rounds += usize::from(!sibs.is_empty());
+        st.sib_rows += sibs.len();
+        st.sib_hits += usize::from(hit.is_some());
         st.draft_s += draft_s;
         st.sample_s += target.times().1;
         st.verify_s += verify_s - target.times().1;
@@ -252,6 +311,29 @@ impl Target for EngineTarget<'_> {
 
     fn commit(&mut self, n: usize) -> Result<()> {
         self.engine.commit(n)
+    }
+
+    fn trees(&self) -> bool {
+        self.engine.rows_independent() && self.engine.chunk() >= ROWS_MAX
+    }
+
+    fn verify_tree(&mut self, ids: &[u32], parents: &[u8]) -> Result<Vec<u32>> {
+        let t0 = Instant::now();
+        let mut opts = BlockOpts { taps: self.taps, tree: Some(parents), ..Default::default() };
+        let pos0 = self.engine.forward_block(ids, BlockKind::Step, &mut opts)?;
+        let t1 = Instant::now();
+        let r = self.engine.tree().context("tree block").map(|t| t.depth().to_vec()).and_then(|depth| {
+            self.sampler.select_tree(self.engine.stream(), self.engine.logits(0, ids.len())?, ids.len(), pos0, Some(&depth))
+        });
+        if r.is_err() {
+            self.engine.rollback()?;
+        }
+        self.times = ((t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
+        r
+    }
+
+    fn commit_path(&mut self, main: usize, sib: usize) -> Result<()> {
+        self.engine.commit_path(main, sib)
     }
 
     fn times(&self) -> (f64, f64) {
@@ -343,6 +425,10 @@ pub struct SpecStats {
     pub plain: usize,
     /// Drafts made, verified or not.
     pub drafted: usize,
+    /// Rounds that verified siblings, the sibling rows, and the rounds that took one.
+    pub sib_rounds: usize,
+    pub sib_rows: usize,
+    pub sib_hits: usize,
     /// Tokens emitted by rounds (the first token comes from the prefill).
     pub tokens: usize,
     pub draft_s: f64,
@@ -397,6 +483,9 @@ impl SpecStats {
         }
         self.plain += o.plain;
         self.drafted += o.drafted;
+        self.sib_rounds += o.sib_rounds;
+        self.sib_rows += o.sib_rows;
+        self.sib_hits += o.sib_hits;
         self.tokens += o.tokens;
         self.draft_s += o.draft_s;
         self.verify_s += o.verify_s;
@@ -408,8 +497,13 @@ impl SpecStats {
     /// One log line.
     pub fn line(&self) -> String {
         let r = self.total_rounds().max(1) as f64;
+        let sibs = if self.sib_rounds == 0 {
+            String::new()
+        } else {
+            format!("; siblings {} rows in {} rounds, {} taken", self.sib_rows, self.sib_rounds, self.sib_hits)
+        };
         format!(
-            "spec: {:.1} tok/s, {} rounds ({} plain), {:.2} tok/round, accepted {:.2}/round of {:.1} verified, {:.1} drafted; ms/round draft {:.2} verify {:.2} sample {:.2} commit {:.3}",
+            "spec: {:.1} tok/s, {} rounds ({} plain), {:.2} tok/round, accepted {:.2}/round of {:.1} verified, {:.1} drafted; ms/round draft {:.2} verify {:.2} sample {:.2} commit {:.3}{sibs}",
             self.tps(),
             self.total_rounds(),
             self.plain,
@@ -468,6 +562,8 @@ const RATE_DECAY: f64 = 0.9;
 const RATE_W: f64 = 2.0;
 const RATE_PRIOR_ACC: f64 = 3.0;
 const COST_EMA: f64 = 0.1;
+/// Bins of the alternatives' predicted probabilities (by their square root: most are small).
+const ALT_BINS: usize = 12;
 /// A sample further than this factor from the estimate is clamped (first use of a size, desktop hiccups).
 const CLAMP: f64 = 2.5;
 /// Plain runs last this many rounds, doubling while the probes after them lose.
@@ -515,6 +611,13 @@ pub struct Policy {
     probe_left: usize,
     /// The current round is a probe.
     probing: bool,
+    /// Most siblings a round verifies (0: none), and whether the target takes trees.
+    max_siblings: usize,
+    trees: bool,
+    /// (hit, seen) of the alternatives, per rank and predicted probability.
+    alt_cal: [[(f64, f64); ALT_BINS]; dflash::ALTS],
+    /// The siblings chosen by the last [`Policy::keep`]: (draft index, token), likeliest first.
+    chosen: Vec<(usize, u32)>,
 }
 
 impl Policy {
@@ -531,9 +634,32 @@ impl Policy {
             plain_run: PLAIN_MIN,
             probe_left: 0,
             probing: false,
+            max_siblings: 0,
+            trees: false,
+            alt_cal: [[(0.0, 0.0); ALT_BINS]; dflash::ALTS],
+            chosen: Vec::new(),
         };
         p.reset_rate();
         p
+    }
+
+    /// Most siblings a round may verify (0, the default: none).
+    pub fn set_siblings(&mut self, k: usize) {
+        self.max_siblings = k.min(DRAFTS_MAX);
+    }
+
+    pub fn max_siblings(&self) -> usize {
+        self.max_siblings
+    }
+
+    /// Whether the target takes draft trees.
+    pub fn set_trees(&mut self, on: bool) {
+        self.trees = on;
+    }
+
+    /// The siblings the last [`Self::keep`] chose, at most `room` of them.
+    pub fn siblings(&self, room: usize) -> Vec<(usize, u32)> {
+        self.chosen[..self.chosen.len().min(room)].to_vec()
     }
 
     pub fn mode(&self) -> Mode {
@@ -562,7 +688,9 @@ impl Policy {
 
     pub fn new_request(&mut self) {
         if self.deterministic {
+            let max_siblings = self.max_siblings;
             *self = Self::new(self.mode, true);
+            self.max_siblings = max_siblings;
         } else {
             // Another text: keep what is known about costs, confidences and losing probes, restart the rate.
             self.reset_rate();
@@ -633,34 +761,114 @@ impl Policy {
         }
     }
 
-    /// How many of the drafts to verify.
-    pub fn keep(&mut self, d: &Draft) -> usize {
-        self.conf = d.conf.iter().map(|&c| if c.is_finite() { c } else { 0.0 }).collect();
-        let n = d.tokens.len().min(DRAFTS_MAX);
-        if self.mode != Mode::Adaptive {
-            return n;
+    fn alt_bin(p: f32) -> usize {
+        ((p.clamp(0.0, 1.0).sqrt() * ALT_BINS as f32) as usize).min(ALT_BINS - 1)
+    }
+
+    /// Chance that the alternative of rank `r` with predicted probability `p` is the target's token.
+    fn p_alt(&self, r: usize, p: f32) -> f64 {
+        let p = p.clamp(0.0, 1.0);
+        let (ok, n) = self.alt_cal[r][Self::alt_bin(p)];
+        (ok + CAL_W * p as f64) / (n + CAL_W)
+    }
+
+    /// Possible siblings, likeliest first: (probability, draft index, token). `reach[j]`: chance that drafts `0..=j` are
+    /// right.
+    fn sibling_list(&self, d: &Draft, reach: &[f64]) -> Vec<(f64, usize, u32)> {
+        let mut v = Vec::new();
+        if self.max_siblings == 0 || !self.trees {
+            return v;
         }
-        let r = self.spec_rate().max(self.plain_rate());
-        let (mut best, mut at) = (1.0 - r * self.costs.verify[1], 0);
-        let (mut gain, mut all) = (1.0, 1.0);
-        for j in 0..n {
-            all *= self.p(j, self.conf.get(j).copied());
-            gain += all;
-            let v = gain - r * self.costs.verify[j + 2];
-            if v > best {
-                (best, at) = (v, j + 1);
+        for (j, a) in d.alts.iter().enumerate().take(reach.len()) {
+            let before = if j == 0 { 1.0 } else { reach[j - 1] };
+            for (r, &(id, p)) in a.iter().enumerate() {
+                if p > 0.0 && p.is_finite() {
+                    v.push((before * self.p_alt(r, p), j, id));
+                }
             }
         }
-        if self.probing { at.max(n.min(PROBE_KEEP)) } else { at }
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v
+    }
+
+    /// The `at most` likeliest siblings of `list` a main line of `k` drafts has a parent for.
+    fn fitting(list: &[(f64, usize, u32)], k: usize, at_most: usize) -> impl Iterator<Item = &(f64, usize, u32)> {
+        list.iter().filter(move |x| x.1 <= k).take(at_most.min(DRAFTS_MAX - k))
+    }
+
+    /// How many of the drafts to verify; the siblings chosen with them are in [`Self::siblings`].
+    pub fn keep(&mut self, d: &Draft) -> usize {
+        self.conf = d.conf.iter().map(|&c| if c.is_finite() { c } else { 0.0 }).collect();
+        self.chosen.clear();
+        let n = d.tokens.len().min(DRAFTS_MAX);
+        let mut reach = Vec::with_capacity(n);
+        let mut all = 1.0;
+        for j in 0..n {
+            all *= self.p(j, self.conf.get(j).copied());
+            reach.push(all);
+        }
+        let list = self.sibling_list(d, &reach);
+        if self.mode != Mode::Adaptive {
+            self.chosen = Self::fitting(&list, n, self.max_siblings).map(|x| (x.1, x.2)).collect();
+            return n;
+        }
+        // Main line and siblings together: each row against the rate, at the block's cost.
+        let r = self.spec_rate().max(self.plain_rate());
+        let (mut best, mut at, mut sibs) = (f64::NEG_INFINITY, 0, 0);
+        let mut main = 1.0;
+        for k in 0..=n {
+            if k > 0 {
+                main += reach[k - 1];
+            }
+            let mut gain = main;
+            let v = gain - r * self.costs.verify[k + 1];
+            if v > best {
+                (best, at, sibs) = (v, k, 0);
+            }
+            for (s, x) in Self::fitting(&list, k, self.max_siblings).enumerate() {
+                gain += x.0;
+                let v = gain - r * self.costs.verify[k + s + 2];
+                if v > best {
+                    (best, at, sibs) = (v, k, s + 1);
+                }
+            }
+        }
+        if self.probing && at < n.min(PROBE_KEEP) {
+            (at, sibs) = (n.min(PROBE_KEEP), 0);
+        }
+        self.chosen = Self::fitting(&list, at, sibs).map(|x| (x.1, x.2)).collect();
+        at
+    }
+
+    /// The target's tokens at drafts `0..truth.len()` of `d`: what each alternative's prediction was worth.
+    pub fn observe_alts(&mut self, d: &Draft, truth: &[u32]) {
+        if self.max_siblings == 0 {
+            return;
+        }
+        for (a, &y) in d.alts.iter().zip(truth) {
+            for (r, &(id, p)) in a.iter().enumerate() {
+                if p > 0.0 && p.is_finite() {
+                    let c = &mut self.alt_cal[r][Self::alt_bin(p)];
+                    *c = (c.0 * CAL_DECAY + f64::from(u8::from(id == y)), c.1 * CAL_DECAY + 1.0);
+                }
+            }
+        }
     }
 
     /// A round that asked for drafts (or not), verified `kept`, accepted `n`, and took this long.
     pub fn observe(&mut self, asked: bool, kept: usize, n: usize, draft_s: f64, verify_s: f64) {
+        self.observe_round(asked, kept, 0, n, false, draft_s, verify_s);
+    }
+
+    /// [`Self::observe`] of a round with `sibs` sibling rows, one of which gave a token if `hit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_round(&mut self, asked: bool, kept: usize, sibs: usize, n: usize, hit: bool, draft_s: f64, verify_s: f64) {
+        let rows = kept + sibs + 1;
         if !self.deterministic {
             // The sizes share their speed: an error at one moves them all a little.
-            let rel = (verify_s / self.costs.verify[kept + 1]).clamp(1.0 / CLAMP, CLAMP);
+            let rel = (verify_s / self.costs.verify[rows]).clamp(1.0 / CLAMP, CLAMP);
             for (m, v) in self.costs.verify.iter_mut().enumerate() {
-                let w = if m == kept + 1 { COST_EMA } else { COST_EMA / 10.0 };
+                let w = if m == rows { COST_EMA } else { COST_EMA / 10.0 };
                 *v *= 1.0 + w * (rel - 1.0);
             }
             if asked {
@@ -679,8 +887,8 @@ impl Policy {
             };
             *c = (c.0 * keep + ok, c.1 * keep + 1.0);
         }
-        self.rate.0 = self.rate.0 * RATE_DECAY + (1 + n) as f64;
-        self.rate.1 = self.rate.1 * RATE_DECAY + self.costs.draft + self.costs.verify[kept + 1];
+        self.rate.0 = self.rate.0 * RATE_DECAY + (1 + n + usize::from(hit)) as f64;
+        self.rate.1 = self.rate.1 * RATE_DECAY + self.costs.draft + self.costs.verify[rows];
     }
 }
 
@@ -709,7 +917,7 @@ impl<C: ?Sized> Drafter<C> for NgramDrafter {
             let tail = &hist[hist.len() - n..];
             if let Some(i) = (0..hist.len() - n).rev().find(|&i| &hist[i..i + n] == tail) {
                 let from = i + n;
-                return Ok(Draft { tokens: hist[from..hist.len().min(from + max)].to_vec(), conf: Vec::new() });
+                return Ok(Draft { tokens: hist[from..hist.len().min(from + max)].to_vec(), ..Default::default() });
             }
         }
         Ok(Draft::default())
@@ -732,7 +940,7 @@ impl RandomDrafter {
 
 impl<C: ?Sized> Drafter<C> for RandomDrafter {
     fn draft(&mut self, _: &C, _: &[u32], max: usize) -> Result<Draft> {
-        Ok(Draft { tokens: (0..max).map(|_| self.next()).collect(), conf: Vec::new() })
+        Ok(Draft { tokens: (0..max).map(|_| self.next()).collect(), ..Default::default() })
     }
 }
 
@@ -748,7 +956,7 @@ impl<C: ?Sized, F: FnMut(usize) -> bool> Drafter<C> for ReplayDrafter<F> {
         let from = hist.len().min(self.text.len());
         let to = (from + max).min(self.text.len());
         let tokens = (from..to).map(|p| if (self.wrong)(p) { (self.text[p] + 1) % self.vocab } else { self.text[p] }).collect();
-        Ok(Draft { tokens, conf: Vec::new() })
+        Ok(Draft { tokens, ..Default::default() })
     }
 }
 
@@ -785,7 +993,8 @@ impl Drafter<Engine> for DflashDrafter<'_> {
         let mut r = self.d.read()?;
         r.tokens.truncate(max);
         r.conf.truncate(max);
-        Ok(Draft { tokens: r.tokens, conf: r.conf })
+        r.alts.truncate(max);
+        Ok(Draft { tokens: r.tokens, conf: r.conf, alts: r.alts })
     }
 
     fn committed(&mut self, _: &Engine, n: usize) -> Result<()> {
@@ -1015,7 +1224,7 @@ mod tests {
     }
 
     fn d(conf: f32) -> Draft {
-        Draft { tokens: vec![1; DRAFTS_MAX], conf: vec![conf; DRAFTS_MAX] }
+        Draft { tokens: vec![1; DRAFTS_MAX], conf: vec![conf; DRAFTS_MAX], ..Default::default() }
     }
 
     #[test]

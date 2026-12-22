@@ -242,7 +242,11 @@ impl Backend {
             sampler: Sampler::new(&stream)?,
             host_sampler_noted: false,
             draft,
-            policy: spec::Policy::new(mode, opts.deterministic),
+            policy: {
+                let mut p = spec::Policy::new(mode, opts.deterministic);
+                p.set_siblings(siblings_env()?);
+                p
+            },
             stats: None,
             engine,
             tokens: Vec::new(),
@@ -396,6 +400,17 @@ impl Backend {
         self.policy = p;
     }
 }
+
+/// `GROUT_GLIMMER_SIBLINGS`: the most alternative drafts a round verifies beside its main line ([`spec`]); 0 turns them
+/// off.
+fn siblings_env() -> Result<usize> {
+    match std::env::var("GROUT_GLIMMER_SIBLINGS").as_deref() {
+        Err(_) | Ok("") => Ok(SIBLINGS_DEFAULT),
+        Ok(v) => v.parse().with_context(|| format!("GROUT_GLIMMER_SIBLINGS={v:?}: expected a number")),
+    }
+}
+
+const SIBLINGS_DEFAULT: usize = 0;
 
 /// Prefill lengths of the warmup: step blocks, the cuBLAS path with the small-block attention (a last chunk of up to 16
 /// rows after a full one is the only way there, so it is not warmed), and with the large one, also behind committed

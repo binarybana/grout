@@ -26,6 +26,7 @@
 //! ascending absolute position, so a row's output does not depend on which other rows share its block. Values of keys
 //! no row of the CTA sees are zeroed before the MMA: their P is 0, but the rows may hold stale NaN / inf.
 
+use super::tree::TreeBuf;
 use super::kv::{GlimmerKv, KV_BLOCKS, KV_TILE, KvFormat, LayerKind, OwnBlock};
 use crate::inkling::simt_gemv;
 use crate::qwen4::{Alloc, D, dptr, hint_free, nbytes};
@@ -124,6 +125,8 @@ pub struct AttnScratch {
     pub inv_freq: D<f32>,
     /// Partials of the split kernels, `[BLOCK_MAX, 2, splits, 16, 130]`.
     part: D<f32>,
+    /// Positions of the open block's rows, plain unless it is a draft tree.
+    pub tree: TreeBuf,
     t_max: usize,
 }
 
@@ -152,6 +155,7 @@ impl AttnScratch {
             q: a.zeros(&[t_max, Q_DIM])?,
             inv_freq: a.upload(rope_inv_freq().to_vec(), &[HEAD_DIM / 2])?,
             part: a.zeros(&[Self::part_len()])?,
+            tree: TreeBuf::new(&mut a, t_max)?,
             t_max,
         };
         ensure!(a.bytes == Self::bytes(t_max), "attention scratch accounting");
@@ -163,7 +167,7 @@ impl AttnScratch {
     }
 
     pub fn bytes(t_max: usize) -> usize {
-        nbytes::<f16>(t_max.next_multiple_of(ROW_PAD) * Q_DIM) + nbytes::<f32>(HEAD_DIM / 2 + Self::part_len())
+        nbytes::<f16>(t_max.next_multiple_of(ROW_PAD) * Q_DIM) + nbytes::<f32>(HEAD_DIM / 2 + Self::part_len()) + TreeBuf::bytes(t_max.next_multiple_of(ROW_PAD))
     }
 }
 
@@ -615,6 +619,7 @@ fn prep_cols(
             proj,
             &*sc.inv_freq,
             sp,
+            &*sc.tree.shift,
             hint_free(l.rows),
             hint_free(x_rows),
             hint_free(x_pos),
@@ -675,12 +680,12 @@ fn attend_block(
         KvFormat::F16 => (&k.split_f16, dptr(&l.kv)),
         KvFormat::Nvfp4 => (&k.split_nvfp4, dptr(&l.kv4)),
     };
-    let args = (dptr(&sc.part), dptr(&sc.q), codes, dptr(&l.kv4s), dptr(sp), l.rows as u32, window as u32, softmax_scale());
+    let args = (dptr(&sc.part), dptr(&sc.q), codes, dptr(&l.kv4s), dptr(sp), dptr(&sc.tree.words), l.rows as u32, window as u32, softmax_scale());
     let grid = (t as u32, splits as u32, NUM_KV_HEADS as u32);
     // SAFETY: the tensors outlive the launch (they belong to the caller's engine state); shapes checked in `attention`.
     unsafe { simt_gemv::launch(ctx, f, grid, 128, pdl(), |b| { b.push_args(args); }) }?;
     let gate = dptr(proj) + nbytes::<f32>(QKVG_ROWS - Q_DIM) as u64;
-    let args = (dptr(out), dptr(&sc.part), gate, dptr(sp), QKVG_ROWS as u32, splits as u32);
+    let args = (dptr(out), dptr(&sc.part), gate, dptr(sp), dptr(&sc.tree.words), QKVG_ROWS as u32, splits as u32);
     // SAFETY: as above.
     unsafe { simt_gemv::launch(ctx, &k.merge, (t as u32, (NUM_HEADS / 4) as u32, 1), 128, pdl(), |b| { b.push_args(args); }) }
 }
@@ -932,13 +937,14 @@ pub mod glimmer_attn_kernels {
         proj: &Tensor<f32, { [-1, -1] }>,
         inv_freq: &Tensor<f32, { [-1] }>,
         step: &Tensor<i32, { [-1] }>,
+        shift: &Tensor<i32, { [-1] }>,
         cache_rows: f32,
         x_rows: f32,
         x_pos: f32,
         col0: f32,
     ) {
         let gtok: Token = unsafe { gdc_wait_tko(None) };
-        unsafe { q_out.set_token(gtok); own.set_token(gtok); proj.set_token(gtok); step.set_token(gtok); }
+        unsafe { q_out.set_token(gtok); own.set_token(gtok); proj.set_token(gtok); step.set_token(gtok); shift.set_token(gtok); }
         let _go: Token = unsafe { gdc_launch_dependents_tko(Some(gtok)) };
         let pos0: i32 = sp_get(step, 0i32);
         let t_len: i32 = sp_get(step, 1i32);
@@ -954,7 +960,9 @@ pub mod glimmer_attn_kernels {
         if j < 34i32 {
             x = rms_rows::<BT>(x);
             if LOCAL == 1i32 {
-                x = rope_rows::<BT>(x, p, inv_freq);
+                // Rows of a draft tree share positions (`super::tree`).
+                let d: Tile<i32, { [BT] }> = shift.partition(const_shape![BT]).load([tb]);
+                x = rope_rows::<BT>(x, p + d, inv_freq);
             }
         }
         let x16: Tile<f16, { [BT, 128] }> = convert_tile(x);

@@ -85,12 +85,37 @@ struct Vals {
     vs: [u32; 4],
 }
 
+/// Where the 16-key block's keys lie. A block of a draft tree (`src/glimmer/tree.rs`) has rows that share positions, so
+/// the key at position `pos0 + d` of a query is the staging row `pos0 + map[d]` of its ancestor at depth `d` (the block's
+/// rows are staged in row order). Positions before `pos0`, and past the block, are where they are. Only the address
+/// changes: tiles, warps and summation order follow the position.
+#[derive(Clone, Copy)]
+struct Staged {
+    first: usize,
+    pos0: usize,
+    /// `pos0 % rows`.
+    base: usize,
+    rows: usize,
+    map: *const i32,
+}
+
+/// Ring row of key `k` of the block, whose contiguous rows start at `row`.
 #[device]
-unsafe fn load_k<const NV: bool>(kb: *const u8, sb: *const u8, row: usize, g: usize, c: usize) -> Keys {
+unsafe fn key_row(row: usize, k: usize, s: Staged) -> usize {
+    // No branches: cuda-oxide's passes take superlinear time in the blocks of the unrolled loads.
+    let d = (s.first + k).wrapping_sub(s.pos0);
+    let r = s.base + unsafe { ldg_i32(s.map.add(d & (TREE_ROWS - 1))) } as usize;
+    let r = r - (s.rows & ((r >= s.rows) as usize).wrapping_neg());
+    let tree = ((d < TREE_ROWS) as usize).wrapping_neg();
+    (r & tree) | ((row + k) & !tree)
+}
+
+#[device]
+unsafe fn load_k<const NV: bool>(kb: *const u8, sb: *const u8, row: usize, g: usize, c: usize, st: Staged) -> Keys {
     let mut r = Keys { k: [[[0; 4]; 4]; 2], ks: [[0; 2]; 2] };
     #[unroll]
     for nt in 0..2usize {
-        let key = row + 8 * nt + g;
+        let key = unsafe { key_row(row, 8 * nt + g, st) };
         if NV {
             r.k[nt][0] = unsafe { ldnc_v4(kb.add(key * 64 + 16 * c)) };
             let s = unsafe { sb.add(key * 8 + 2 * c) };
@@ -106,11 +131,11 @@ unsafe fn load_k<const NV: bool>(kb: *const u8, sb: *const u8, row: usize, g: us
 }
 
 #[device]
-unsafe fn load_v<const NV: bool>(vb: *const u8, sb: *const u8, row: usize, g: usize, c: usize) -> Vals {
+unsafe fn load_v<const NV: bool>(vb: *const u8, sb: *const u8, row: usize, g: usize, c: usize, st: Staged) -> Vals {
     let mut r = Vals { v: [[[0; 4]; 2]; 4], vs: [0; 4] };
     #[unroll]
     for i in 0..4usize {
-        let key = row + (i / 2) * 8 + 2 * c + (i % 2);
+        let key = unsafe { key_row(row, (i / 2) * 8 + 2 * c + (i % 2), st) };
         if NV {
             let w = unsafe { ldnc_v2(vb.add(key * 64 + 8 * g)) };
             r.v[i][0][0] = w[0];
@@ -138,6 +163,16 @@ fn splits_at(p: usize, max: usize) -> usize {
     if s < max { s } else { max }
 }
 
+/// Rows of a block a draft tree can have.
+pub const TREE_ROWS: usize = 16;
+
+/// Position of block row `tok`: `pos0 + depth[tok]`. `tree` is `[TREE_ROWS]` depths then `[TREE_ROWS][TREE_ROWS]` maps;
+/// a plain block has `depth[r] = r` and identity maps.
+#[device]
+unsafe fn row_pos(tree: *const i32, step: *const i32, tok: usize) -> usize {
+    unsafe { ldg_i32(step) as usize + ldg_i32(tree.add(tok)) as usize }
+}
+
 /// Partials: `part[(t * 2 + kvh) * max_splits + split]` = `[16 rows, 130]` f32 (acc, m in log2 units, l).
 pub const PART_ROW: usize = 130;
 
@@ -149,6 +184,7 @@ unsafe fn split_body<const NV: bool>(
     kv: *const u8,
     kvs: *const u8,
     step: *const i32,
+    tree: *const i32,
     cache_rows: u32,
     window: u32,
     scale: f32,
@@ -167,7 +203,8 @@ unsafe fn split_body<const NV: bool>(
     // PDL: the step words and rows before `pos0` were written by earlier steps; the queries and the block's own rows
     // come from the preceding kernels.
     let pos0 = unsafe { ldg_i32(step) } as usize;
-    let p = pos0 + tok;
+    let p = unsafe { row_pos(tree, step, tok) };
+    let map = unsafe { tree.add(TREE_ROWS + tok * TREE_ROWS) };
     let splits = splits_at(p, max_splits);
     if split >= splits {
         unsafe { pdl_launch() };
@@ -190,14 +227,15 @@ unsafe fn split_body<const NV: bool>(
     let mut vr = Vals { v: [[[0; 4]; 2]; 4], vs: [0; 4] };
     let first = jt * 64 + 16 * wi;
     let early = jt < t_end && first + 16 <= pos0;
+    let mut st = Staged { first, pos0, base: pos0 % rows, rows, map };
     if early {
-        kr = unsafe { load_k::<NV>(kb, ksb, first % rows, g, c) };
-        vr = unsafe { load_v::<NV>(vb, vsb, first % rows, g, c) };
+        kr = unsafe { load_k::<NV>(kb, ksb, first % rows, g, c, st) };
+        vr = unsafe { load_v::<NV>(vb, vsb, first % rows, g, c, st) };
     }
     unsafe { pdl_wait() };
     if jt < t_end && !early {
-        kr = unsafe { load_k::<NV>(kb, ksb, first % rows, g, c) };
-        vr = unsafe { load_v::<NV>(vb, vsb, first % rows, g, c) };
+        kr = unsafe { load_k::<NV>(kb, ksb, first % rows, g, c, st) };
+        vr = unsafe { load_v::<NV>(vb, vsb, first % rows, g, c, st) };
     }
 
     // Q A fragments: rows g and g + 8, k-step j takes channels 32 c + 4 j + (0, 1 | 2, 3).
@@ -256,8 +294,9 @@ unsafe fn split_body<const NV: bool>(
         }
         // The next block's keys into the freed registers.
         let next = (jt + splits) * 64 + 16 * wi;
+        st.first = next;
         if jt + splits < t_end {
-            kr = unsafe { load_k::<NV>(kb, ksb, next % rows, g, c) };
+            kr = unsafe { load_k::<NV>(kb, ksb, next % rows, g, c, st) };
         }
 
         let mut valid = [[true; 2]; 2];
@@ -341,7 +380,7 @@ unsafe fn split_body<const NV: bool>(
             }
         }
         if jt + splits < t_end {
-            vr = unsafe { load_v::<NV>(vb, vsb, next % rows, g, c) };
+            vr = unsafe { load_v::<NV>(vb, vsb, next % rows, g, c, st) };
         }
         jt += splits;
     }
@@ -423,13 +462,14 @@ pub unsafe fn glm_attn_split_f16(
     kv: *const u8,
     kvs: *const u8,
     step: *const i32,
+    tree: *const i32,
     cache_rows: u32,
     window: u32,
     scale: f32,
 ) {
     static mut RED_F: cuda_device::SharedArray<f32, RED_LEN> = cuda_device::SharedArray::UNINIT;
     let red = unsafe { cuda_device::SharedArray::as_raw_mut_ptr(&raw mut RED_F) };
-    unsafe { split_body::<false>(red, part, q, kv, kvs, step, cache_rows, window, scale) }
+    unsafe { split_body::<false>(red, part, q, kv, kvs, step, tree, cache_rows, window, scale) }
 }
 
 /// NVFP4 cache: codes `kv` `[4, cache_rows, 64]`, scales `kvs` `[4, cache_rows, 8]`. Grid as the f16 kernel.
@@ -441,13 +481,14 @@ pub unsafe fn glm_attn_split_nvfp4(
     kv: *const u8,
     kvs: *const u8,
     step: *const i32,
+    tree: *const i32,
     cache_rows: u32,
     window: u32,
     scale: f32,
 ) {
     static mut RED_N: cuda_device::SharedArray<f32, RED_LEN> = cuda_device::SharedArray::UNINIT;
     let red = unsafe { cuda_device::SharedArray::as_raw_mut_ptr(&raw mut RED_N) };
-    unsafe { split_body::<true>(red, part, q, kv, kvs, step, cache_rows, window, scale) }
+    unsafe { split_body::<true>(red, part, q, kv, kvs, step, tree, cache_rows, window, scale) }
 }
 
 /// Combines the splits of head `blockIdx.y` (4 heads per CTA, a warp each) of token `blockIdx.x` in split order, times
@@ -455,14 +496,14 @@ pub unsafe fn glm_attn_split_nvfp4(
 /// stride `stride`). Grid: (t, 8), 128 threads.
 #[kernel]
 #[launch_bounds(128, 4)]
-pub unsafe fn glm_attn_merge(out: *mut u8, part: *const f32, gate: *const u8, step: *const i32, stride: u32, max_splits: u32) {
+pub unsafe fn glm_attn_merge(out: *mut u8, part: *const f32, gate: *const u8, step: *const i32, tree: *const i32, stride: u32, max_splits: u32) {
     unsafe { pdl_wait() };
     let tid = thread::threadIdx_x() as usize;
     let lane = tid % 32;
     let tok = thread::blockIdx_x() as usize;
     let head = thread::blockIdx_y() as usize * 4 + tid / 32;
     let max_splits = max_splits as usize;
-    let splits = splits_at(unsafe { ldg_i32(step) } as usize + tok, max_splits);
+    let splits = splits_at(unsafe { row_pos(tree, step, tok) }, max_splits);
     let (kvh, row) = (head / 16, head % 16);
     let base = unsafe { part.add((tok * 2 + kvh) * max_splits * 16 * PART_ROW + row * PART_ROW) };
     // Each lane reads (m, l) of splits lane, lane + 32, ..: the row's maximum and sum.
@@ -502,5 +543,20 @@ pub unsafe fn glm_attn_merge(out: *mut u8, part: *const f32, gate: *const u8, st
         *op = cvt_f16x2_f32(y[0], y[1]);
         *op.add(1) = cvt_f16x2_f32(y[2], y[3]);
         pdl_launch();
+    }
+}
+
+/// Moves one cache row of position `src` to position `dst` in each plane of `table`: entry `(base, row bytes, rows)`
+/// (a row lies at `base + (pos % rows) * row_bytes`; row bytes a multiple of 8, at most 256). The commit of a draft
+/// sibling: its K / V rows go to their position (`src/glimmer/tree.rs`). Grid: (entries,), 32 threads.
+#[kernel]
+#[launch_bounds(32, 1)]
+pub unsafe fn glm_kv_move(table: *const u64, src: u32, dst: u32) {
+    let e = thread::blockIdx_x() as usize;
+    let lane = thread::threadIdx_x() as usize;
+    let (base, bytes, rows) = unsafe { (*table.add(3 * e), *table.add(3 * e + 1) as usize, *table.add(3 * e + 2)) };
+    if lane * 8 < bytes {
+        let at = |p: u32| (base as usize + (p as u64 % rows) as usize * bytes + lane * 8) as *mut u64;
+        unsafe { core::ptr::write_volatile(at(dst), core::ptr::read_volatile(at(src))) };
     }
 }

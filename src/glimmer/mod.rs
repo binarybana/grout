@@ -27,6 +27,7 @@ pub mod memplan;
 pub mod sample;
 pub mod simt_gemv;
 pub mod spec;
+pub mod tree;
 pub mod trellis;
 pub mod trellis_quant;
 pub mod vision;

@@ -303,7 +303,7 @@ impl Drafter<Vec<u32>> for Best {
             }
             h.push(argmax(&l));
         }
-        Ok(Draft { tokens: h.split_off(hist.len()), conf: Vec::new() })
+        Ok(Draft { tokens: h.split_off(hist.len()), ..Default::default() })
     }
 }
 

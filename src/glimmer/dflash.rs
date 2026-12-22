@@ -52,6 +52,11 @@ pub const TAPS: [usize; DRAFT_LAYERS] = [1, 13, 25, 37, 49];
 /// Rows of a full block: the anchor and 15 drafts.
 pub const BLOCK: usize = 16;
 pub const MASK_TOKEN: u32 = 201_818;
+/// Next best choices reported per draft position.
+pub const ALTS: usize = 3;
+/// Words of the draft output: ids and confidences `[BLOCK]` each, then `[BLOCK - 1, ALTS]` alternative ids and their
+/// probabilities.
+const OUT_WORDS: usize = 2 * BLOCK + 2 * (BLOCK - 1) * ALTS;
 const KVH: usize = 8;
 /// q | k | v of the fused projection.
 const QKV: usize = Q_WIDTH + 2 * KVH * HEAD_DIM;
@@ -160,6 +165,8 @@ pub struct Draft {
     /// Softmax probability of each among its 16 candidates given the one before (a cheap acceptance estimate; it has no
     /// influence on correctness).
     pub conf: Vec<f32>,
+    /// Per proposal, the next [`ALTS`] best candidates given the same predecessor, with their probabilities.
+    pub alts: Vec<[(u32, f32); ALTS]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -421,7 +428,7 @@ impl Buffers {
             unary: alloc(s, &[b - 1, TOPK])?,
             cand: alloc(s, &[b - 1, TOPK])?,
             g: alloc(s, &[b - 1, RANK])?,
-            out: alloc(s, &[2 * b])?,
+            out: alloc(s, &[OUT_WORDS])?,
             bytes: 0,
         };
         // Tiles at the ends of the context read rows nothing has written: weight 0, but an Inf or NaN there would still
@@ -437,7 +444,7 @@ impl Buffers {
                 .sum::<usize>()
             + n(out.part.shape(), 4)
             + n(out.cand.shape(), 4)
-            + 4 * (2 * b + STEP_WORDS);
+            + 4 * (OUT_WORDS + STEP_WORDS);
         Ok(out)
     }
 }
@@ -617,10 +624,11 @@ impl Rec<'_> {
         }?;
         self.f16_proj(&w.hproj, dptr(&u1), &b.g, n)?;
         let f = simt::function("dfl_select_k")?;
+        let alts = dptr(&b.out) + (2 * BLOCK * 4) as u64;
         unsafe {
             launch(self.ctx, &f, (1, 1, 1), 512, self.pdl(), |k| {
                 k.push_args((dptr(&b.out), dptr(&b.out) + 64, dptr(&b.unary), dptr(&b.cand), dptr(&b.g), dptr(&w.pred)));
-                k.push_args((dptr(&w.succ), dptr(&b.step), n as u32));
+                k.push_args((dptr(&w.succ), dptr(&b.step), n as u32, alts, alts + ((BLOCK - 1) * ALTS * 4) as u64));
             })
         }
     }
@@ -638,7 +646,7 @@ impl Drafter {
         memlog::mark("drafter start");
         let w = Weights::load(dir, stream)?;
         let b = Buffers::new(stream, ring)?;
-        let host = PinnedHostBuffer::zeroed(stream.context(), 2 * BLOCK).map_err(|e| anyhow!("pinned alloc: {e:?}"))?;
+        let host = PinnedHostBuffer::zeroed(stream.context(), OUT_WORDS).map_err(|e| anyhow!("pinned alloc: {e:?}"))?;
         sync(stream)?;
         memlog::mark("drafter ready");
         Ok(Self {
@@ -809,7 +817,7 @@ impl Drafter {
         Ok(())
     }
 
-    /// Device ids of the last draft, u32 `[32]`: `[anchor, d_1 .. d_{rows-1}]` first, i.e. the verify block's input.
+    /// Device ids of the last draft, u32 `[OUT_WORDS]`: `[anchor, d_1 .. d_{rows-1}]` first, i.e. the verify block's input.
     pub fn ids(&self) -> &Tensor<u32> {
         &self.b.out
     }
@@ -819,14 +827,16 @@ impl Drafter {
         ensure!(self.last_rows > 0, "no draft was launched");
         let n = self.last_rows - 1;
         if n == 0 {
-            return Ok(Draft { tokens: Vec::new(), conf: Vec::new() });
+            return Ok(Draft::default());
         }
-        // SAFETY: both hold 2 * BLOCK words; drained before the read.
-        unsafe { memcpy_dtoh_async(self.host.as_mut_ptr(), dptr(&self.b.out), 2 * BLOCK, &self.stream) }.map_err(|e| anyhow!("draft D2H: {e:?}"))?;
+        // SAFETY: both hold OUT_WORDS words; drained before the read.
+        unsafe { memcpy_dtoh_async(self.host.as_mut_ptr(), dptr(&self.b.out), OUT_WORDS, &self.stream) }.map_err(|e| anyhow!("draft D2H: {e:?}"))?;
         sync(&self.stream)?;
-        // SAFETY: the buffer holds 2 * BLOCK initialized words and the copy is done.
-        let w = unsafe { std::slice::from_raw_parts(self.host.as_ptr(), 2 * BLOCK) };
-        Ok(Draft { tokens: w[1..=n].to_vec(), conf: w[BLOCK..BLOCK + n].iter().map(|&b| f32::from_bits(b)).collect() })
+        // SAFETY: the buffer holds OUT_WORDS initialized words and the copy is done.
+        let w = unsafe { std::slice::from_raw_parts(self.host.as_ptr(), OUT_WORDS) };
+        let (ids, p) = w[2 * BLOCK..].split_at((BLOCK - 1) * ALTS);
+        let alts = (0..n).map(|i| std::array::from_fn(|r| (ids[i * ALTS + r], f32::from_bits(p[i * ALTS + r])))).collect();
+        Ok(Draft { tokens: w[1..=n].to_vec(), conf: w[BLOCK..BLOCK + n].iter().map(|&b| f32::from_bits(b)).collect(), alts })
     }
 
     /// Lowers the number of positions (tests of the end of the context).

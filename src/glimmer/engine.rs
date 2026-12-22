@@ -23,6 +23,7 @@ use super::{fp4x2, fp8};
 use super::trellis::{PackedTrellisWeight, TrellisInfo};
 use super::kernels::{self as k, ROWS_PAD};
 use super::kv::{GlimmerKv, KvConfig};
+use super::tree::{MoveTable, Tree};
 use super::weights::{self, GlimmerWeights, LayerWeights, LoadOptions, MlpWeight, NvLinear, alloc, dptr};
 use crate::cublas::gemm_f16_f32out_ldbc_raw;
 use crate::dense_fp4::{Nvfp4Weight, RowLimit, gemm_nvfp4_lim, unbounded_d_t};
@@ -252,6 +253,9 @@ pub struct BlockOpts<'a> {
     /// Layers whose output residual is kept for [`Engine::tap`].
     pub taps: &'a [usize],
     pub probe: Option<Probe<'a>>,
+    /// Parent row of every row: the block is a draft tree ([`super::tree`]). Step blocks only; needs
+    /// [`Engine::rows_independent`]. `None`: the rows follow each other.
+    pub tree: Option<&'a [u8]>,
 }
 
 struct Arena {
@@ -392,6 +396,8 @@ pub struct Engine {
     graphs: Option<std::collections::HashMap<(usize, Vec<usize>), RawGraph>>,
     /// Whether `a.logits[1]` holds the logits of all rows of the last block.
     step_logits: Cell<bool>,
+    /// The K / V copy of [`Engine::commit_path`], loaded at the first tree block.
+    moves: Option<MoveTable>,
     /// `GROUT_GLIMMER_CHECK_FINITE=1`: every layer's output residual and next norm output must be finite (slow: host
     /// readback). The f16 activation range was audited on a sample of text (largest value 1459), which is no bound.
     check_finite: bool,
@@ -500,6 +506,7 @@ impl Engine {
                 .is_ok_and(|v| v == "1")
                 .then(|| std::cell::RefCell::new(Prof { last: Instant::now(), stages: Default::default() })),
             fp8_plan: [None; 2],
+            moves: None,
             staged_only: Cell::new(false),
             _jit_record: crate::jit_prewarm::RecordOnDrop::new(),
         })
@@ -567,6 +574,36 @@ impl Engine {
 
     pub fn rollback(&mut self) -> Result<()> {
         self.kv.rollback()
+    }
+
+    /// The tree of the last block, if it was one.
+    pub fn tree(&self) -> Option<&Tree> {
+        self.attn.tree.current()
+    }
+
+    /// Closes a tree block, keeping rows `0..main` of the main line and then `sib`, a row whose parent is row
+    /// `main - 1`: its K / V rows move to position `main` in every layer, and its taps and hidden row to row `main`, so
+    /// that the block's outputs read as those of a plain block of `main + 1` rows. Asynchronous (stream-ordered).
+    pub fn commit_path(&mut self, main: usize, sib: usize) -> Result<()> {
+        let (pos0, t) = self.kv.block().context("commit_path without a block")?;
+        let tree = self.attn.tree.current().context("commit_path after a plain block")?;
+        ensure!(main >= 1 && main <= sib && sib < t && tree.depth()[sib] as usize == main, "row {sib} does not follow {main} main rows");
+        ensure!(tree.path(sib)[..main].iter().copied().eq(0..main), "row {sib} is not a child of the main line");
+        if sib != main {
+            let ctx = ExecutionContext::new(self.stream.clone());
+            self.moves.as_ref().context("no move table")?.launch(&ctx, pos0 + sib, pos0 + main)?;
+            for &l in &self.tapped {
+                let d = dptr(self.tap_buffer(l).context("tap buffer")?);
+                self.copy_f32(d + (main * HIDDEN * 4) as u64, d + (sib * HIDDEN * 4) as u64, HIDDEN)?;
+            }
+            let x = dptr(&self.a.x);
+            unsafe { cutile::cuda_core::memcpy_dtod_async::<f16>(x + (main * HIDDEN * 2) as u64, x + (sib * HIDDEN * 2) as u64, HIDDEN, &self.stream) }
+                .map_err(|e| anyhow!("D2D copy: {e:?}"))?;
+            // The context is dropped with an idle stream (releases its leases).
+            self.sync()?;
+            self.step_logits.set(false);
+        }
+        self.kv.commit(main + 1)
     }
 
     fn sync(&self) -> Result<()> {
@@ -812,6 +849,14 @@ impl Engine {
         if let Some(&bad) = ids.iter().find(|&&i| i as usize >= VOCAB) {
             bail!("token id {bad} outside the vocabulary ({VOCAB})");
         }
+        let tree = opts.tree.map(Tree::new).transpose()?;
+        if let Some(tree) = &tree {
+            ensure!(tree.len() == t, "a tree of {} rows for a block of {t}", tree.len());
+            ensure!(kind == BlockKind::Step && self.rows_independent(), "draft trees need the fast step kernels");
+            if self.moves.is_none() {
+                self.moves = Some(MoveTable::new(&self.stream, &self.kv)?);
+            }
+        }
         self.last_t = 0;
         self.tapped.clear();
         for &l in opts.taps {
@@ -820,6 +865,7 @@ impl Engine {
                 self.taps.push((l, alloc(&self.stream, &[self.a.cap, HIDDEN])?));
             }
         }
+        self.attn.tree.set(&self.stream, tree.as_ref())?;
         let pos0 = self.kv.begin_block(t)?;
         self.step_logits.set(false);
         let r = if kind == BlockKind::Step && self.simt_step(t) { self.run_step(ids, pos0, opts) } else { self.run_layers(ids, pos0, kind, opts) };
@@ -1178,7 +1224,7 @@ impl Engine {
         ensure!(!ids.is_empty(), "empty prefill");
         ensure!(self.len() + ids.len() <= self.max_seq, "context overflow: {} + {} > {}", self.len(), ids.len(), self.max_seq);
         for c in ids.chunks(self.chunk) {
-            let pos0 = self.forward_block(c, BlockKind::Prefill, &mut BlockOpts { embeds, taps, probe: None })?;
+            let pos0 = self.forward_block(c, BlockKind::Prefill, &mut BlockOpts { embeds, taps, ..Default::default() })?;
             self.commit(c.len())?;
             each(self, pos0, c.len())?;
         }
