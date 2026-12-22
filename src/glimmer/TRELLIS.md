@@ -390,6 +390,71 @@ Short prefill is now within 0.1-1.6 ms of NVFP4 up to 48 tokens and 2 ms at 128;
 NVFP4. The 16-row verify block is 4-5% faster than before (track 1), which gives DFlash about +1%. The texts differ between NVFP4 and trellis
 runs, so DFlash speeds compare builds of one format, not formats (§5b, fixed-text acceptance).
 
+## 5f. MLP formats at long context (2026-12-21/22, plan `plans/todo/PLAN_GLIMMER_TRELLIS_COMPARISON.md`)
+
+Base: the merged stack `vunswwmp` (sibling drafts on by default, FP8 step attention off). References: BF16 logits of three 131,072-token sets
+(`scripts/glimmer_kld_reference.py long`, `muse_glimmer_ref/kld_long`): `code` (Rust, starts as the set `long`), `tools` (a synthetic coding
+session over public crate sources) and `prose` (wikitext, starts as `prose`). At 12,288 tokens the reference path matches the stock-path
+reference `long` (KL 6e-10 mean, same top-1 on every row). Engine: server defaults (`nvfp4,own,fp8` KV, chunk 8192; prefill `--arith w4a4x2`,
+decode `--arith fast --block 16`). Intervals: 95%, resampled stretches, paired (`scripts/glimmer_kld_depth.py`, whose bands were fixed
+before measuring). Logs, rows and analyses: `~/.cache/grout-glimmer/agentic/trellis_depth`.
+
+**Read the pooled numbers with care.** `tools` carries almost all of the pooled KL (NVFP4: 0.91 against 0.011 for `code` and 0.028 for
+`prose`; median row 0.05, p99 7.5) and all of the trellis files' loss advantage. Its read_file results are numbered listings, on which the
+NVFP4 checkpoint is at times certain and wrong (BF16 loss 0.01, NVFP4 15 nats). One synthetic session is weak evidence about real ones.
+
+### Prefill KL, ratio to NVFP4 MLPs (three sets pooled, 900 rows per band)
+
+| depth | NVFP4 KL | R7_hm | mix_8.28g | R6 | mix_7.38g | R5 |
+|---|---:|---|---|---|---|---|
+| 8K | 0.202 | 1.000 (0.85-1.18) | 1.117 (1.01-1.23) | 1.114 (0.98-1.35) | 1.334 (1.19-1.59) | 1.367 (1.16-1.76) |
+| 32K | 0.233 | 0.993 (0.83-1.16) | 1.108 (0.97-1.30) | 1.168 (1.01-1.39) | 1.131 (0.97-1.33) | 1.222 (1.06-1.45) |
+| 64K | 0.406 | 0.846 (0.68-1.00) | 0.998 (0.83-1.20) | 0.943 (0.84-1.06) | 1.038 (0.87-1.25) | 1.117 (0.94-1.36) |
+| 96K | 0.325 | 0.987 (0.90-1.08) | 1.082 (0.96-1.27) | 1.093 (0.91-1.29) | 1.043 (0.83-1.27) | 1.169 (1.00-1.36) |
+| 128K | 0.208 | 0.815 (0.71-0.92) | 0.881 (0.73-1.13) | 0.910 (0.78-1.11) | 0.934 (0.74-1.24) | 1.196 (1.03-1.41) |
+| all | 0.275 | 0.922 (0.86-0.99) | 1.037 (0.96-1.12) | 1.037 (0.97-1.12) | 1.083 (0.99-1.19) | 1.196 (1.11-1.30) |
+
+By set, all depths:
+
+| set (NVFP4 KL) | R7_hm | mix_8.28g | R6 | mix_7.38g | R5 |
+|---|---:|---:|---:|---:|---:|
+| code (0.011) | 1.27 (1.11-1.47) | 1.35 | 1.72 | 2.02 | 2.83 |
+| tools (0.78) | 0.90 (0.84-0.98) | 1.02 | 1.00 | 1.03 | 1.11 |
+| prose (0.028) | 1.28 (1.07-1.57) | 1.43 | 1.87 | 2.07 | 2.89 |
+
+The ratios on `code` and `prose` do not grow steadily with depth (R7_hm `code`: 1.36, 1.50, 1.01, 1.06, 1.59 from 8K to 128K), and their
+absolute KL stays small (0.01-0.05).
+
+### Prefill loss minus NVFP4's, nats/token (every token of 4K-16K, 16K-48K, 48K-80K, 80K-112K, 112K-end)
+
+| depth | R7_hm | mix_8.28g | R6 |
+|---|---:|---:|---:|
+| 8K | -0.032 | -0.013 | -0.081 |
+| 32K | -0.029 | -0.026 | -0.049 |
+| 64K | -0.063 | -0.057 | -0.066 |
+| 96K | -0.080 | -0.086 | -0.086 |
+| 128K | -0.083 | -0.099 | -0.087 |
+
+All five files are better than NVFP4 on pooled loss at every depth (R5 -0.070 to -0.111). That is `tools`: R7_hm by set over all depths is
+`code` +0.0046 (+0.0034 to +0.0059), `prose` +0.0027, `tools` -0.182. R7_hm on `code` is over the 0.005 limit at 8K (+0.0109) and 32K
+(+0.0062).
+
+### Decode KL, ratio to NVFP4 MLPs (1,024 tokens from each start, three sets pooled)
+
+| from | NVFP4 KL | R7_hm | mix_8.28g | R6 | R7_hm loss - NVFP4 |
+|---|---:|---|---|---|---|
+| 32K | 0.310 | 0.976 (0.89-1.08) | 1.019 (0.85-1.18) | 1.011 (0.87-1.13) | -0.019 (-0.052 +0.011) |
+| 64K | 0.412 | 0.907 (0.87-0.98) | 1.049 (0.96-1.15) | 0.966 (0.88-1.07) | -0.092 (-0.138 -0.055) |
+| 120K | 0.402 | 0.754 (0.67-0.83) | 0.730 (0.65-0.79) | 0.879 (0.77-0.97) | -0.197 (-0.235 -0.158) |
+
+R7_hm on `code` in decode: 1.03, 1.09, 1.06; on `prose`: 1.05, 1.21 (1.06-1.39), 1.09.
+
+### The same with f16 global KV
+
+Prefill, pooled, at 8K / 32K / 64K / 96K / 128K: R7_hm 1.07 / 0.93 / 0.76 / 0.84 / 0.79, mix_8.28g 1.18 / 0.97 / 0.97 / 0.96 / 0.90, R6
+1.14 / 1.02 / 0.82 / 0.99 / 0.99 (only R6 at 8K has its interval, 1.04-1.31, above 1.00, and it includes 1.05). Decode from 120K: R7_hm 0.73
+(0.63-0.82), mix_8.28g 0.79, R6 0.89. So NVFP4 KV hides no disadvantage of the trellis files.
+
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
 ### Workspace & rules

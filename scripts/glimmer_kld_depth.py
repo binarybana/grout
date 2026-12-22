@@ -92,6 +92,7 @@ def main():
     ap.add_argument("names", nargs="+")
     ap.add_argument("--base", default="nvfp4")
     ap.add_argument("--starts", type=int, nargs="*", default=[32768, 65536, 122880])
+    ap.add_argument("--per-set", action="store_true", help="also every set on its own, with intervals")
     ap.add_argument("--tag", default="", help="suffix of the file names, e.g. _f16")
     args = ap.parse_args()
     if args.mode == "prefill":
@@ -121,11 +122,18 @@ def main():
                     a = np.array([kl[k][0] for k in keys])
                     c = np.array([base_kl[k][0] for k in keys])
                     print(f"{b:>12s} {kl_line(keys, a, c, width)}")
+                    for s in dict.fromkeys(k[0] for k in keys) if args.per_set else ():
+                        m = np.array([k[0] == s for k in keys])
+                        sub = [k for k in keys if k[0] == s]
+                        print(f"{b:>12s} {s:6s} {kl_line(sub, a[m], c[m], width).split('  | ')[0]}")
             for b, keys in lbands:
                 if keys:
                     d = np.array([loss[k][0] - base_loss[k][0] for k in keys])
                     ref = np.mean([loss[k][0] - loss[k][1] for k in keys])
                     print(f"{b:>12s} {loss_line(keys, d, width)}  (against BF16 {ref:+.4f})")
+                    for s in dict.fromkeys(k[0] for k in keys) if args.per_set else ():
+                        m = np.array([k[0] == s for k in keys])
+                        print(f"{b:>12s} {s:6s} {loss_line([k for k in keys if k[0] == s], d[m], width)}")
 
 
 if __name__ == "__main__":
