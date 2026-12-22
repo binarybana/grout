@@ -488,6 +488,38 @@ contexts per depth; no siblings in this test). Tokens per round against NVFP4, 9
 
 So the drafter fits R7_hm, mix_8.28g and R6 as well as NVFP4 at depth; R5 loses about 2%. (`an.py` in the logs' `fixed/`.)
 
+### Speed at depth
+
+`glimmer_bench`, chunk 8192, `--policy w4a4x2`, `nvfp4,own,fp8`, one process per run, ABBA over the six formats (mean of the two runs;
+the pairs differ by at most 0.6%, except NVFP4's prefill at 1K and 64K, 2.9% and 1.3%). Block times in ms (rows with attention and logits):
+
+| rows @ depth | NVFP4 | R7_hm | mix_8.28g | R6 | mix_7.38g | R5 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 @ 1K / 64K / 128K | 10.79 / 11.19 / 11.55 | 9.60 / 9.98 / 10.34 | 9.19 / 9.59 / 9.94 | 8.90 / 9.31 / 9.66 | 8.72 / 9.13 / 9.48 | 8.42 / 8.83 / 9.19 |
+| 8 @ 1K / 64K / 128K | 11.35 / 12.72 / 13.89 | 10.06 / 11.43 / 12.60 | 9.71 / 11.06 / 12.27 | 9.39 / 10.75 / 11.97 | 9.24 / 10.63 / 11.87 | 9.00 / 10.43 / 11.67 |
+| 16 @ 1K / 64K / 128K | 13.07 / 15.40 / 17.47 | 11.48 / 13.96 / 16.03 | 11.21 / 13.66 / 15.72 | 10.96 / 13.43 / 15.48 | 10.86 / 13.31 / 15.37 | 10.75 / 13.21 / 15.27 |
+| prefill 8192 @ 1K / 64K / 128K, tok/s | 8110 / 6274 / 5045 | 7816 / 6117 / 4971 | 7816 / 6125 / 4977 | 7824 / 6110 / 4975 | 7822 / 6118 / 4980 | 7820 / 6119 / 4984 |
+| prefill 300,000, tok/s | 4865 | 4800 | 4805 | 4808 | 4811 | 4810 |
+
+R7_hm's blocks are 11-12% faster than NVFP4's at 1 row and 9-10% at 8 and 16 rows at 128K (13-14% at 1K with 16 rows): the gap narrows with
+depth, as expected. Its prefill is 1.3-3.6% slower (FP8 trellis GEMMs against two-term FP4).
+
+### Verdict against the plan's rules (fixed before measuring)
+
+The plan does not say how to combine the three sets. Both readings:
+
+- **Pooled over the three sets** (as the earlier gates did): R7_hm meets the KL limit at every prefill and decode depth (ratios 0.75-1.00)
+  and its loss is lower than NVFP4's everywhere. mix_8.28g and R6 meet it too, partly through wide intervals (R6 at 32K: 1.17, 1.01-1.39).
+  mix_7.38g and R5 miss at 8K.
+- **On `code` and `prose` only** (without the synthetic tool session): **R7_hm misses** the KL limit in prefill at 96K (1.37, 1.08-1.71) and
+  128K (1.90, 1.33-2.83), and the loss limit in prefill at 8K (+0.0054) and in decode at 32K (+0.013, interval -0.003 to +0.030). At 8K and
+  32K prefill and at 32K-120K decode its KL ratio is 0.98-1.20, each interval reaching 1.05 or below. mix_8.28g (1.22-1.88 in prefill) and
+  R6 (1.59-1.99) miss clearly. The absolute KL stays small (NVFP4 about 0.02 on these two sets).
+
+Needles and draft acceptance show no loss at depth; the image gate fails for NVFP4 too and cannot rate R7_hm; **agent tasks (step 4) were
+not run**. The default is unchanged (R7_hm, `run_glimmer.sh`). Whether the `code` / `prose` misses matter is open: agent tasks or a tool set
+from real-looking sessions would tell more than further KL on these texts.
+
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
 ### Workspace & rules

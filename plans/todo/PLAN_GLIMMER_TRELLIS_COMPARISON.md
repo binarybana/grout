@@ -1,6 +1,7 @@
 # Muse Glimmer 1.5: compare the MLP formats at long context
 
-Status: proposal, 2026-12-21. Nothing here has been run.
+Status: steps 1, 2, 3 and 5 run 2026-12-21/22, results and verdict in `src/glimmer/TRELLIS.md` §5f. Step 4 (agent tasks) is open; the
+default is unchanged.
 
 ## Question
 
