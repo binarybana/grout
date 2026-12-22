@@ -7,6 +7,8 @@
 //! token), `truncate` and `restore` change it, each in one place. A part that follows the context hooks in there:
 //! - **Images** ([`ImageRows`], implemented by the vision modules): `prepare` on the host before a job changes anything,
 //!   `encode` right before the rows are prefilled, `release` after the job.
+//! - **Parked sessions** (`park`): [`GlimmerBackend::park`] copies the context to host memory and `restore_parked`
+//!   brings one back, drafter included.
 //! - **The drafter** (`dflash`, optional): its context holds the same tokens as the cache after every call here. It
 //!   follows in `feed`, `generate`, `truncate` and `reset`, and has a snapshot next to each [`KvSnapshot`]. Text and
 //!   distribution do not depend on it (`spec`): without it the same loop runs with plain rounds.
@@ -16,13 +18,14 @@ use super::dflash::{self, DraftSnapshot};
 use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, Policy};
 use super::kv::{KvSnapshot, Place, Scope};
 use super::memplan::{self, DrafterBytes, Needs, Plan, VisionBytes};
+use super::park::{self, Snapshotted, Store};
 use super::sample::Sampler;
 use super::trellis::{PackedTrellisReader, TrellisInfo};
 use super::spec::{self, DflashDrafter, EngineTarget, Limits, Mode, RandomDrafter, SpecStats};
 use super::weights;
 use crate::inkling::engine::SamplingParams;
 use crate::qwen4::memlog;
-use crate::server::glimmer_worker::{GlimmerBackend, PromptImage, SnapshotId};
+use crate::server::glimmer_worker::{GlimmerBackend, ParkId, ParkedCopy, PromptImage, SnapshotId};
 use anyhow::{Context as _, Result, anyhow, ensure};
 use cutile::cuda_core::{Context, Stream};
 use cutile::tensor::Tensor;
@@ -58,6 +61,9 @@ pub struct BackendOptions {
     pub trellis_mlp: Option<PathBuf>,
     /// Device bytes the worker may spend on snapshots (0: none are taken).
     pub snapshots: usize,
+    /// Pinned host memory for parked sessions, in MiB (0: none are parked; `None`: the default, see
+    /// [`park::session_budget`]).
+    pub session_mib: Option<usize>,
     /// Requests without a seed use seed 0.
     pub deterministic: bool,
     /// Compile everything a first request needs before serving.
@@ -118,6 +124,7 @@ impl Default for BackendOptions {
             policy: Policy::reference(),
             trellis_mlp: None,
             snapshots: 0,
+            session_mib: Some(0),
             deterministic: false,
             warmup: false,
             drafter: None,
@@ -164,6 +171,7 @@ pub struct Backend {
     stats: Option<SpecStats>,
     snaps: HashMap<SnapshotId, Snap>,
     next_snap: SnapshotId,
+    parked: Store,
     images: Option<Box<dyn ImageRows + Send>>,
     plan: Plan,
     deterministic: bool,
@@ -212,6 +220,10 @@ impl Backend {
         };
         // A request that cannot fit fails here, not after reading the weights.
         memplan::plan(&needs)?;
+        let (session_bytes, note) = park::session_budget(opts.session_mib, park::host_available())?;
+        if let Some(n) = note {
+            eprintln!("grout-server: {n}");
+        }
         let w = weights::load_with(dir, &stream, &weights::LoadOptions { trellis_mlp: opts.trellis_mlp.clone(), ..Default::default() })?;
         (needs.weights, needs.free) = (0, free_bytes()?);
         let plan = memplan::plan(&needs)?;
@@ -252,6 +264,7 @@ impl Backend {
             tokens: Vec::new(),
             snaps: HashMap::new(),
             next_snap: 0,
+            parked: Store::new(stream.clone(), session_bytes),
             images: opts.images.map(|i| i.0),
             plan,
             deterministic: opts.deterministic,
@@ -268,6 +281,9 @@ impl Backend {
             if let Err(e) = crate::jit_prewarm::record() {
                 eprintln!("grout-server: JIT manifest not written: {e:#}");
             }
+        }
+        if session_bytes > 0 {
+            eprintln!("grout-server: parked sessions: up to {} MiB of pinned host memory, pinned as they come", session_bytes >> 20);
         }
         b.jit_seen = cutile::tile_kernel::jit_compile_count();
         b.warm_free = free_bytes()?;
@@ -561,6 +577,55 @@ impl GlimmerBackend for Backend {
         self.snaps.remove(&id);
     }
 
+    fn parking(&self) -> bool {
+        self.parked.budget() > 0
+    }
+
+    fn park(&mut self, into: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> Result<Option<ParkedCopy>> {
+        let t = Instant::now();
+        let snaps = snaps
+            .iter()
+            .map(|id| {
+                let s = self.snaps.get(id).with_context(|| format!("snapshot {id}"))?;
+                Ok(Snapshotted { kv: &s.kv, draft: s.draft.as_ref() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let r = self.parked.park(self.engine.kv(), self.draft.as_ref(), &self.tokens, into, &snaps, keep)?;
+        Ok(r.map(|(copy, c)| {
+            let (used, pinned) = self.parked.used();
+            let m = |b: usize| b as f64 / (1 << 20) as f64;
+            eprintln!(
+                "grout-server: parked {} tokens in {:.1} ms: {} new rows, {:.0} MiB, ring copies at {:?}; {} sessions use {:.0} of {:.0} MiB pinned",
+                self.tokens.len(),
+                t.elapsed().as_secs_f64() * 1e3,
+                c.rows,
+                m(c.bytes),
+                copy.rings,
+                self.parked.sessions(),
+                m(used),
+                m(pinned)
+            );
+            copy
+        }))
+    }
+
+    fn restore_parked(&mut self, id: ParkId, pos: usize) -> Result<()> {
+        let t = Instant::now();
+        let tokens = self.parked.tokens(id).and_then(|t| t.get(..pos)).with_context(|| format!("parked session {id} at {pos}"))?.to_vec();
+        // Gone if this fails: the worker resets.
+        self.rows = 0;
+        self.tokens.clear();
+        self.engine.reset();
+        let bytes = self.parked.restore(self.engine.kv_mut(), self.draft.as_mut(), id, pos)?;
+        self.tokens = tokens;
+        eprintln!("grout-server: restored {pos} parked tokens ({:.0} MiB) in {:.1} ms", bytes as f64 / (1 << 20) as f64, t.elapsed().as_secs_f64() * 1e3);
+        Ok(())
+    }
+
+    fn free_parked(&mut self, id: ParkId) {
+        self.parked.free(id);
+    }
+
     fn stats_line(&self) -> Option<String> {
         self.draft.as_ref().and(self.stats.as_ref()).map(SpecStats::line)
     }
@@ -583,13 +648,17 @@ impl GlimmerBackend for Backend {
         {
             let m = |b: usize| b as f64 / (1 << 20) as f64;
             let snaps: usize = self.snaps.values().map(|s| s.kv.bytes()).sum();
+            let (used, pinned) = self.parked.used();
             eprintln!(
-                "memlog: glimmer pos {}: free {:.0} MiB, {:+.0} MiB since warmup, {} snapshots hold {:.0} MiB",
+                "memlog: glimmer pos {}: free {:.0} MiB, {:+.0} MiB since warmup, {} snapshots hold {:.0} MiB; {} parked sessions {:.0} of {:.0} MiB pinned host",
                 self.pos(),
                 m(free),
                 m(self.warm_free) - m(free),
                 self.snaps.len(),
-                m(snaps)
+                m(snaps),
+                self.parked.sessions(),
+                m(used),
+                m(pinned)
             );
         }
     }

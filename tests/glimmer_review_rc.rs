@@ -104,7 +104,7 @@ fn rig() -> Result<Rig> {
 
 impl Rig {
     fn worker(&self, prefix_cache: bool) -> Worker {
-        Worker::new(self.tok.clone(), self.sp.clone(), WorkerOptions { prefix_cache, snapshot_budget: 320 << 20 })
+        Worker::new(self.tok.clone(), self.sp.clone(), WorkerOptions { prefix_cache, snapshot_budget: 320 << 20, park: Default::default() })
     }
 
     fn prompt(&self, pictures: &[&str], text: &str) -> Result<(Vec<u32>, Vec<PromptImage>)> {
@@ -235,7 +235,7 @@ fn state_and_memory_after_mixed_jobs() -> Result<()> {
             next.0.extend(r.tok.encode_ids("<|eot|><|start|>user<|message|>And then?<|eot|><|start|>assistant", false).map_err(|e| anyhow!("{e}"))?);
             let o = r.run(&mut w, &next, 30, None, Cut::No)?;
             ensure!(o.error.is_none(), "{:?}", o.error);
-            kinds[match w.last_resume { Resume::Append(_) => 1, Resume::Truncate(_) => 2, Resume::Restore(_) => 3, Resume::Reset => 4 }] += 1;
+            kinds[match w.last_resume { Resume::Append(_) => 1, Resume::Truncate(_) => 2, Resume::Restore(_) => 3, Resume::Reset => 4, Resume::Parked(_) => unreachable!("no parking here") }] += 1;
         }
         jobs += 1;
     }

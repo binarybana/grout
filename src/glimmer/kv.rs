@@ -17,6 +17,10 @@
 //!   which holds copies of those rows. Global rows below `n` survive until a block is begun below `n` (tracked per
 //!   snapshot by `KvState::intact`).
 //!
+//! Parked sessions (`park`) keep copies in host memory and add to them: global rows `[0, intact_prefix)` are
+//! unchanged since a given [`GlimmerKv::serial`], because they are only rewritten by a block begun below the previous
+//! end of the history, which is recorded as a cut.
+//!
 //! Rows outside these ranges (rejected drafts, keys older than the window, a previous sequence) hold arbitrary stale
 //! values; the attention kernels mask their scores and zero their values, so even NaN there has no effect.
 
@@ -294,6 +298,17 @@ impl KvState {
         self.cuts.iter().find(|c| c.0 > serial).is_none_or(|c| c.1 >= len)
     }
 
+    /// How many of the first `len` global rows are as they were at `serial`.
+    fn intact_prefix(&self, serial: u64, len: usize) -> usize {
+        self.cuts.iter().find(|c| c.0 > serial).map_or(len, |c| len.min(c.1))
+    }
+
+    /// After another context of `n` tokens was copied in: its global rows and its live ring rows.
+    fn loaded(&mut self, n: usize) {
+        self.block = None;
+        self.restored(n, true);
+    }
+
     /// After a snapshot of `n` tokens was copied back (`globals`: the global rows too).
     fn restored(&mut self, n: usize, globals: bool) {
         if globals {
@@ -347,6 +362,14 @@ impl KvSnapshot {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// The device copy, if it is one. A [`Scope::Local`] snapshot is laid out like [`GlimmerKv::ring_segments`].
+    pub fn device_ptr(&self) -> Option<u64> {
+        match &self.buf {
+            SnapBuf::Device(d) => Some(dptr(d)),
+            _ => None,
+        }
+    }
 }
 
 /// One layer's cache tensors. `kv4` / `kv4s` are dummies in f16 layers, `kv` is one in NVFP4 layers.
@@ -370,11 +393,16 @@ pub struct GlimmerKv {
 }
 
 /// A copy between a cache and a snapshot buffer.
-struct Seg {
-    dev: u64,
-    off: usize,
-    bytes: usize,
+pub struct Seg {
+    /// Device address.
+    pub dev: u64,
+    /// Offset in the buffer.
+    pub off: usize,
+    pub bytes: usize,
 }
+
+/// Rows per chunk of the parked global rows ([`GlimmerKv::global_segments`]).
+pub const PARK_ROWS: usize = 2048;
 
 impl GlimmerKv {
     pub fn new(stream: &Arc<Stream>, cfg: KvConfig) -> Result<Self> {
@@ -489,6 +517,68 @@ impl GlimmerKv {
             }
         }
         (segs, off)
+    }
+
+    /// The local rings' live rows of a context of `n` tokens.
+    pub fn ring_segments(&self, n: usize) -> Vec<Seg> {
+        self.segments(n, false).0
+    }
+
+    pub fn ring_copy_bytes(&self, n: usize) -> usize {
+        self.segments(n, false).1
+    }
+
+    /// Bytes that hold the global rows `[0, n)` in the layout of [`Self::global_segments`].
+    pub fn global_stream_bytes(&self, n: usize) -> usize {
+        n.next_multiple_of(PARK_ROWS) * self.cfg.bytes_per_token()
+    }
+
+    /// The global rows `[a, b)` in a layout that only grows at its end: chunks of [`PARK_ROWS`] rows, each holding
+    /// every layer's and row block's arrays for its rows.
+    pub fn global_segments(&self, a: usize, b: usize) -> Vec<Seg> {
+        let mut segs = Vec::new();
+        let chunk_bytes = PARK_ROWS * self.cfg.bytes_per_token();
+        for c in a / PARK_ROWS..b.div_ceil(PARK_ROWS) {
+            let start = c * PARK_ROWS;
+            let (lo, hi) = (a.max(start), b.min(start + PARK_ROWS));
+            let mut off = c * chunk_bytes;
+            let mut push = |base: u64, row_bytes: usize, block: usize, rows: usize| {
+                if hi > lo {
+                    let dev = base + ((block * rows + lo) * row_bytes) as u64;
+                    segs.push(Seg { dev, off: off + (lo - start) * row_bytes, bytes: (hi - lo) * row_bytes });
+                }
+                off += PARK_ROWS * row_bytes;
+            };
+            for l in self.layers.iter().filter(|l| l.kind == LayerKind::Global) {
+                for block in 0..KV_BLOCKS {
+                    match l.format {
+                        KvFormat::F16 => push(dptr(&l.kv), 2 * HEAD_DIM, block, l.rows),
+                        KvFormat::Nvfp4 => {
+                            push(dptr(&l.kv4), HEAD_DIM / 2, block, l.rows);
+                            push(dptr(&l.kv4s), HEAD_DIM / 16, block, l.rows);
+                        }
+                    }
+                }
+            }
+        }
+        segs
+    }
+
+    /// See [`Self::intact_prefix`].
+    pub fn serial(&self) -> u64 {
+        self.state.serial
+    }
+
+    /// How many of the first `len` global rows are as they were at `serial`.
+    pub fn intact_prefix(&self, serial: u64, len: usize) -> usize {
+        self.state.intact_prefix(serial, len)
+    }
+
+    /// The global rows `[0, n)` and the ring rows of a context of `n` tokens have been copied in from elsewhere.
+    pub fn loaded(&mut self, n: usize) -> Result<()> {
+        ensure!(self.state.block.is_none() && n <= self.cfg.max_seq, "KV: load of {n} tokens");
+        self.state.loaded(n);
+        Ok(())
     }
 
     /// Bytes a snapshot taken now would hold.
@@ -661,6 +751,32 @@ mod tests {
         assert!(s.intact(snap.0, 4000));
         s.begin(1).unwrap();
         assert!(!s.intact(snap.0, 1));
+    }
+
+    /// Rows a parked copy does not have to copy again.
+    #[test]
+    fn intact_prefix_follows_rewrites() {
+        let mut s = st(2048);
+        feed(&mut s, 5000, 2048);
+        let at = s.serial;
+        assert_eq!(s.intact_prefix(at, 5000), 5000);
+        feed(&mut s, 100, 16);
+        assert_eq!(s.intact_prefix(at, 5000), 5000);
+        s.truncate(4000).unwrap();
+        assert_eq!(s.intact_prefix(at, 5000), 5000, "nothing written yet");
+        feed(&mut s, 1, 1);
+        assert_eq!(s.intact_prefix(at, 5000), 4000);
+        feed(&mut s, 3000, 2048);
+        assert_eq!(s.intact_prefix(at, 5000), 4000);
+        s.reset();
+        assert_eq!(s.intact_prefix(at, 5000), 4000);
+        feed(&mut s, 1, 1);
+        assert_eq!(s.intact_prefix(at, 5000), 0);
+        s.loaded(700);
+        assert_eq!((s.len(), s.intact_prefix(at, 5000)), (700, 0));
+        assert_eq!(s.intact_prefix(s.serial, 700), 700);
+        feed(&mut s, 1, 1);
+        assert_eq!(s.intact_prefix(s.serial, 701), 701);
     }
 
     #[test]

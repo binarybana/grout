@@ -24,6 +24,7 @@ pub mod fp8;
 pub mod kernels;
 pub mod kv;
 pub mod memplan;
+pub mod park;
 pub mod sample;
 pub mod simt_gemv;
 pub mod spec;

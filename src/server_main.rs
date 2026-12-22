@@ -328,6 +328,7 @@ async fn run_glimmer(args: Args) -> Result<()> {
         policy,
         trellis_mlp: args.trellis_mlp,
         snapshots: if args.no_prefix_cache { 0 } else { grout::server::glimmer_worker::snapshot_budget_from_env()? },
+        session_mib: if args.no_prefix_cache { Some(0) } else { grout::glimmer::memplan::env_mib("GROUT_GLIMMER_SESSION_MIB")? },
         deterministic: args.deterministic,
         warmup: !args.skip_prefill_warmup,
         drafter: draft_choice(&args.model, args.mtp.then_some(true).or(args.no_mtp.then_some(false)), draft_model, policy)?,

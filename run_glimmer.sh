@@ -57,7 +57,12 @@
 #      KV_DTYPE (nvfp4, the default, or f16), TRELLIS_MLP (default
 #      ../hf_models/muse_glimmer_trellis/mlp_l16_r7_hm.trellis, or none), PREFILL_CHUNK (default: the
 #      largest of 8192 .. 1024 that fits), GROUT_GLIMMER_SNAPSHOT_MIB
-#      (prefix snapshots, default 320), GROUT_GLIMMER_RESERVE_MB (device memory
+#      (prefix snapshots, default 320), GROUT_GLIMMER_SESSION_MIB (pinned host
+#      memory for parked sessions, default 2048; 0: off. A request of another
+#      conversation parks the cached one there, and its next turn loads it back
+#      instead of reading it again. Pinned as it is used, never swapped; the
+#      default is cut, and an explicit value refused, when the host would be left
+#      with less than 4 GiB), GROUT_GLIMMER_RESERVE_MB (device memory
 #      left to other programs, default 512), GROUT_GLIMMER_ATTN_FP8 (0:
 #      prefill attention in f16, 1: in MXFP8; default: MXFP8 unless --arith
 #      asks for something else; NVFP4 KV only), GROUT_GLIMMER_SIBLINGS (most

@@ -194,6 +194,20 @@ impl DraftSnapshot {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+
+    /// First key it holds.
+    pub fn lo(&self) -> usize {
+        self.lo
+    }
+
+    /// Its copy, [`DraftSnapshot::bytes`] long.
+    pub fn data(&self) -> &[u8] {
+        match &self.buf {
+            // SAFETY: the buffer holds `bytes` initialized bytes and nothing writes to it any more.
+            Some(h) => unsafe { std::slice::from_raw_parts(h.as_ptr(), self.bytes) },
+            None => &[],
+        }
+    }
 }
 
 /// The host-side position bookkeeping (see the module docs).
@@ -965,6 +979,21 @@ impl Drafter {
 
     pub fn snapshot_bytes(&self) -> usize {
         self.s.visible() * DRAFT_LAYERS * 2 * KVH * HEAD_DIM * 2
+    }
+
+    /// What [`Drafter::snapshot`] would copy, for a caller with its own host memory: the first key and (device address,
+    /// offset, bytes) of each piece, [`Drafter::snapshot_bytes`] in all.
+    pub fn context_segments(&self) -> (usize, Vec<(u64, usize, usize)>) {
+        let lo = self.s.len - self.s.visible();
+        (lo, self.segments(lo, self.s.len))
+    }
+
+    /// Takes the position of a context of `len` tokens holding keys from `lo` on, and returns where the caller has to
+    /// copy them (laid out as [`Drafter::context_segments`]) before the next launch.
+    pub fn load_context(&mut self, len: usize, lo: usize) -> Result<Vec<(u64, usize, usize)>> {
+        ensure!(lo <= len && len - lo < WINDOW && len <= self.max_pos, "drafter context {lo}..{len}");
+        (self.s.len, self.s.lo) = (len, lo);
+        Ok(self.segments(lo, len))
     }
 
     /// Copies the visible context to pinned host memory (20 KiB per key, 40 MiB at most; waits).
