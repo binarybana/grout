@@ -869,6 +869,31 @@ impl Drafter {
         Ok((v, c))
     }
 
+    /// What the selector read for the last draft's rows: top-16 unary logits, candidate ids (`[n, 16]` each) and the
+    /// projected hidden states `[n, 256]` (measurement: the pairwise scores can be recomputed on the host).
+    #[doc(hidden)]
+    pub fn selector_inputs(&self) -> Result<(Vec<f32>, Vec<u32>, Vec<f32>)> {
+        let (u, c) = self.candidates()?;
+        let mut g = vec![0f32; (self.last_rows.max(1) - 1) * RANK];
+        // SAFETY: `b.g` holds 15 * 256 values; drained before return.
+        unsafe { memcpy_dtoh_async(g.as_mut_ptr(), dptr(&self.b.g), g.len(), &self.stream) }.map_err(|e| anyhow!("D2H: {e:?}"))?;
+        sync(&self.stream)?;
+        Ok((u, c, g))
+    }
+
+    /// The selector's predecessor and successor codebooks, f16 bits `[VOCAB, 256]` (measurement).
+    #[doc(hidden)]
+    pub fn selector_codebooks(&self) -> Result<(Vec<u16>, Vec<u16>)> {
+        let read = |t: &Tensor<f16>| -> Result<Vec<u16>> {
+            let mut v = vec![0u16; VOCAB * RANK];
+            // SAFETY: the codebook holds `VOCAB * RANK` f16; drained before return.
+            unsafe { memcpy_dtoh_async(v.as_mut_ptr(), dptr(t), v.len(), &self.stream) }.map_err(|e| anyhow!("D2H: {e:?}"))?;
+            sync(&self.stream)?;
+            Ok(v)
+        };
+        Ok((read(&self.w.pred)?, read(&self.w.succ)?))
+    }
+
     /// Context K / V rows of positions `[a, b)`, f16 bits `[5 * 16, b - a, 128]` (tests).
     pub fn context_rows(&self, a: usize, b: usize) -> Result<Vec<u16>> {
         ensure!(a >= self.s.lo && b <= self.s.len && a <= b, "rows {a}..{b} of {}..{}", self.s.lo, self.s.len);
