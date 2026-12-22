@@ -392,6 +392,17 @@ Limits fixed before the KL runs: decode KL against BF16 at most 1.15x the switch
 The kernel was written before the draft trees of item 2 and did not take their position map; it does now (section 8). The kernel
 and block times above were measured without the map.
 
+### FP8 against FP16 at 200K-300K (2026-12-22)
+
+**Limits, fixed before any run of this round.** Arms: switch off (FP16 operands, the default) and on, NVFP4 KV, the server's
+MLPs (R7_hm) and KV (`nvfp4,own,fp8`), prefill `w4a4x2`, decode `fast`, 16-row step blocks.
+- Decode KL against BF16 over 4,096 rows from 131,072 / 204,800 / 262,144 / 299,008 tokens, sets `code`, `prose`, `tools`:
+  KL(on) / KL(off) at most 1.15 and loss(on) - loss(off) at most +0.005 nats/token, **at every depth, pooled and in every set**.
+  Judged on the point estimate; an interval (95%, resampled 128-token stretches, paired) that reaches past the limit is called
+  out as not settled.
+- Needles at 200K and 300K: on finds no fewer facts than off.
+- Speed has no limit; it is what is being bought.
+
 Not tested with the switch on: the image gate, the server on recorded sessions, sampled answers or task success, speculative rounds
 end to end at long context (the block times stand for them), and the adaptive policy's cost table was not re-measured.
 
