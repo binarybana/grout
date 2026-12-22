@@ -17,7 +17,7 @@ Numbers marked **est.** are arithmetic and have not been tested.
 | 1 | Keep several sessions cached | a turn after another client's request: 8.4 s -> tens of ms (est.) | build it |
 | 2 | Verify alternative drafts in unused rows | modelled: +11.6% on thinking, +8.6% on all output | measured 2026-12-21: go (small margin), build step 2 |
 | 3 | Fine-tune the drafter on agent traces | selector only: none (measured 2026-12-21); five layers: unmeasured, at most about +33% (model) | selector: stopped; layers: not started |
-| 4 | Cheaper verify attention at depth | about 5% decode at typical depth (est.) | profile, then prototype |
+| 4 | Cheaper verify attention at depth | 2% at 64K, 5% at 128K (measured; default off) | decide on adoption |
 
 Item 1 and the measurement of item 2 are independent and can run in parallel.
 
@@ -315,12 +315,78 @@ committed, the engine loads only the released checkpoint, and weights trained on
 
 ## 5. Item 4: cheaper verify attention at depth
 
-- From 1K to 96K, 8 rows cost 1.8 ms more and 16 rows 3.1 ms more, against 0.5 ms for 1 row. So this is arithmetic per row, not reading the KV.
-- Halving the growth saves about 0.7 ms of a 13.4 ms round at 64K, 5% (est.); more if item 2 fills the rows.
-- First profile `glm_attn_split_nvfp4` at 1, 8 and 16 rows. Then the candidate: `Q K^T` and `P V` with FP8 operands, as prefill has them (456-536
-  against about 190 TFLOP/s).
-- Decode and verify must change together, or a verified row differs from a decoded one. It is lossy, so it needs the decode-mode KL against BF16 and
-  long decodes at 64K and 128K, not only the prefill KL.
+Status, 2026-12-21: profiled and prototyped, **default off**, adoption undecided.
+`GROUT_GLIMMER_ATTN_STEP_FP8=1` switches decode and verify of the 13 global layers (NVFP4 KV only) to
+`glm_attn_split_nvfp4_fp8` (`oxide-kernels/src/glimmer_attn.rs`). Numbers below are **measured** (RTX 5090).
+
+### Profile of `glm_attn_split_nvfp4`
+One global layer (`glimmer_attn_bench --graph 1`, us), split + merge + prep:
+
+| depth | 1 row | 4 | 8 | 16 |
+|---|--:|--:|--:|--:|
+| 1K | 10.0 | 12.8 | 13.5 | 21.9 |
+| 32K | 29.1 | 34.4 | 61.6 | 102 |
+| 64K | 31.5 | 64.0 | 107 | 184 |
+| 128K | 50.9 | 106 | 181 | 313 |
+
+- At 64K, 13 layers x (184 - 31) us = 2.0 ms from 1 to 16 rows, of the 3.7 ms a step block grows. The other half is there at 1K too.
+- `ncu` on the split launch at 64K, 1 / 8 / 16 rows: 30.9 / 119 / 209 us; tensor pipe busy 18 / 38 / 43% of the elapsed time; heavy
+  ALU (NVFP4 decode, `exp`) about a quarter; executed IPC 0.50 / 1.03 / 1.17; L2 hit rate 7 / 85 / 91%; DRAM throughput 35 / 10 / 5%.
+- So the growth is neither DRAM nor L2 bandwidth (L2 throughput 23%) nor spilling (none). Each token is its own CTA and streams all keys
+  from L2 itself (306 MB per launch at 16 rows), and 191 registers plus 33 KB of shared memory allow 2 CTAs, 8 warps, per SM: the MMAs
+  are the busiest pipe but the warps cannot keep it busy.
+- f16 KV is slower than NVFP4 (211 against 184 us at 16 rows): reading fewer bytes outweighs the decode.
+- Halving the MMA count alone in the f16 kernel (an ablation with wrong results) saved 15% at 16 rows.
+
+### FP8 operands
+Q K^T and P V on the MXFP8 `mma.sync.m16n8k32` (the plain e4m3 MMA has half its rate), 128-key tiles, 32 keys per warp. Q and K are
+rounded to e4m3 at unit scale, P is `e4m3(256 P)`, V has one power-of-two scale per 32 keys and 16-channel group, taken from the
+NVFP4 scales of the keys the row sees. Every operand depends on the row's position alone, so verified rows equal decoded ones.
+
+Kernel time per layer (two ABBA sessions agree to 0.4%; the switch off reproduces the untouched build):
+
+| depth | 1 row | 8 | 16 |
+|---|--:|--:|--:|
+| 1K | 9.6 (-5%) | 13.7 (+2%) | 19.3 (-12%) |
+| 64K | 25.1 (-20%) | 80.4 (-25%) | 141 (-23%) |
+| 128K | 37.1 (-27%) | 131 (-28%) | 230 (-27%) |
+
+Step block with trellis MLPs, chunk 8192 (`glimmer_bench --blocks`, ms, ABBA against the untouched build):
+
+| depth | 1 row | 8 rows | 16 rows |
+|---|--:|--:|--:|
+| 1K | 9.54 -> 9.55 | 10.00 -> 10.02 | 11.36 -> 11.35 |
+| 64K | 9.93 -> 9.86 (-0.8%) | 11.32 -> 11.01 (-2.7%) | 13.66 -> 13.23 (-3.1%) |
+| 128K | 10.30 -> 10.11 (-1.8%) | 12.45 -> 11.82 (-5.1%) | 15.57 -> 14.66 (-5.8%) |
+
+That is about 2% of a round at 64K and 4-5% at 128K, short of the estimate (5% at 64K): the growth falls by a quarter, not by half.
+With e4m3 operands the tensor pipe is 13% busy and the heavy ALU pipe is the busiest (forming the operands); 245 registers, still 2
+CTAs per SM. A cheaper NVFP4 -> e4m3 conversion is the next lever; not tried.
+
+### Quality
+Limits fixed before the KL runs: decode KL against BF16 at most 1.15x the switch-off run's, loss at most +0.005 nats/token above it.
+
+- Decode mode, all KLD sets after 1024 tokens of prefill (`--arith fast`, R7_hm MLPs, NVFP4 KV, 3411 rows): mean KL against BF16
+  6.43e-2 -> 6.97e-2 (**1.08x**; 0.98x without tool chat, whose few large rows carry the difference: +5.3e-3 +- 4.2e-3 per row
+  paired). Loss +0.0001 nats/token. **Pass.**
+- Long decodes, 4096 tokens after the prefill (`--mode kv`, NVFP4 MLPs, against f16 KV without FP8), off -> on:
+
+  | text, depth | KL to f16 KV | top-1 miss | loss minus f16 KV |
+  |---|---|---|---|
+  | Rust, 64K | 6.2e-3 -> 6.7e-3 | 1.17 -> 1.07% | +0.0006 -> +0.0010 |
+  | Rust, 128K | 3.4e-3 -> 4.1e-3 | 1.20 -> 1.20% | +0.0034 -> +0.0039 |
+  | Wikitext, 64K | 3.0e-3 -> 3.5e-3 | 2.27 -> 2.15% | +0.0005 -> -0.0010 |
+  | Wikitext, 128K | 2.9e-3 -> 3.3e-3 | 2.12 -> 2.73% | +0.0025 -> -0.0009 |
+
+  Loss on minus off, pooled: -0.001 (each +- 0.0015 to 0.0020). **Pass.**
+- Bit identity with the switch on: `rows_do_not_depend_on_block_size`, `graph_replay_equals_eager`, and in `glimmer_spec_model`
+  (`GLIMMER_ARITH=fast`) `blocks_match_serial_decoding`, `speculative_text_is_plain_text`, `dflash_text_is_plain_text` (strict,
+  40 of 40 runs identical) all pass.
+- Against the f64 reference on synthetic inputs a global row's relative L2 is up to 0.16 (test limit with the switch on: 0.25). On real
+  projections the NVFP4 KV error dominates: median 3.9e-2 -> 4.9e-2 (layer 3), 1.0e-1 -> 1.1e-1 (layer 51).
+
+Not tested with the switch on: the image gate, the server on recorded sessions, sampled answers or task success, speculative rounds
+end to end at long context (the block times stand for them), and the adaptive policy's cost table was not re-measured.
 
 ## 6. Owed checks of the default (R7_hm)
 
