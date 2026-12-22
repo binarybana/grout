@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5: Weight-Only Trellis Quantization (`3inst`, Rust cuTile)
 
-Workspace: `/home/jason/src/grout-trellis` (jj change `lonwtywz`, parent `sytvytwv`).
+Workspace: `../grout-trellis` (jj change `lonwtywz`, parent `sytvytwv`).
 All GPU runs executed under `scripts/gpu-run` (and `systemd-inhibit --what=sleep` for long runs) on RTX 5090 (32 GiB).
 
 ## 1. Motivation & Target Scope
@@ -523,7 +523,7 @@ from real-looking sessions would tell more than further KL on these texts.
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
 ### Workspace & rules
-- **Workspace:** merged into `/home/jason/src/grout` (2026-12-21, `rtpotykk`); the agent workspaces are gone. The text below the file list is the
+- **Workspace:** merged into the main workspace (2026-12-21, `rtpotykk`); the agent workspaces are gone. The text below the file list is the
   original handoff and names old paths.
 - **GPU lock:** Run all GPU binaries under `scripts/gpu-run` (exclusive `/tmp/gpu.lock`) and hold `systemd-inhibit --what=sleep` for multi-minute quantization runs.
 - **Files on disk** in `../hf_models/muse_glimmer_trellis`, all importance-weighted (§5e table "Options"): `mlp_l16_r7_hm.trellis`,
@@ -543,7 +543,7 @@ from real-looking sessions would tell more than further KL on these texts.
 
 ### Repro commands
 ```bash
-cd /home/jason/src/grout-trellis
+cd ../grout-trellis
 # 1. Verify quantizer + RHT + staged dequant:
 scripts/gpu-run -m "trellis selftest" -M 12 -- target/release/examples/glimmer_trellis --selftest
 # 2. Verify + benchmark packed oxide-kernels MMA GEMV (R=5,6,7 vs NVFP4):
