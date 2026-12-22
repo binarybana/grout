@@ -405,6 +405,7 @@ fn last_block() -> Result<()> {
 /// Full multimodal prompts through the text engine (reference arithmetic, or `GLIMMER_ARITH`), teacher-forced along the oracle's greedy
 /// continuation: once with the oracle's own image embeddings (isolates the text engine) and once from the image files.
 /// G1's rule, for both KV formats (`GLIMMER_KV`: only one): mean KL <= 1e-3 nats, and the top-1 token differs only where the oracle's top-2 gap is below 0.1.
+/// `GLIMMER_TRELLIS`: with these MLPs.
 #[test]
 fn multimodal_end_to_end() -> Result<()> {
     use grout::glimmer::engine::{EmbedOverride, Engine, EngineOptions, Policy, argmax, kv_default, user_kv_format};
@@ -424,7 +425,9 @@ fn multimodal_end_to_end() -> Result<()> {
         Ok(k) => vec![user_kv_format(&k, &policy)?],
         Err(_) => vec!["f16".into(), kv_default(&policy).into()],
     };
-    let opts = |kv: &String| EngineOptions { max_seq: 8192, reserve, policy, kv: Some(kv.clone()), ..Default::default() };
+    let trellis_mlp = std::env::var_os("GLIMMER_TRELLIS").map(std::path::PathBuf::from);
+    println!("MLP {}", trellis_mlp.as_ref().map_or("NVFP4".into(), |p| p.display().to_string()));
+    let opts = |kv: &String| EngineOptions { max_seq: 8192, reserve, policy, kv: Some(kv.clone()), trellis_mlp: trellis_mlp.clone(), ..Default::default() };
     let mut eng = Engine::load(&dir, &opts(&formats[0]))?;
     let enc = VisionEncoder::load(&dir, eng.stream())?;
     let mut failed = vec![];
