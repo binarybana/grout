@@ -58,6 +58,9 @@ struct Args {
     /// Writes `set position KL` of every row here, for paired comparisons of two runs.
     #[arg(long)]
     dump_rows: Option<PathBuf>,
+    /// Writes `set position loss reference_loss` of every position here (not only those with reference logits).
+    #[arg(long)]
+    dump_loss: Option<PathBuf>,
     #[arg(long, default_value_t = 1024)]
     decode_from: usize,
     #[arg(long, default_value_t = 256)]
@@ -129,6 +132,8 @@ struct Stats {
     loss: f64,
     ref_loss: f64,
     n: usize,
+    /// (position, loss, reference loss) of every row with a next token.
+    tok: Vec<(usize, f64, f64)>,
 }
 
 impl Stats {
@@ -159,6 +164,7 @@ impl Stats {
         self.loss += o.loss;
         self.ref_loss += o.ref_loss;
         self.n += o.n;
+        self.tok.extend(&o.tok);
     }
 }
 
@@ -225,6 +231,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
                     loss: zb - b[next] as f64,
                     ref_loss: za - a[next] as f64,
                     n: 1,
+                    tok: Vec::new(),
                 }
             })
             .collect();
@@ -244,7 +251,7 @@ fn kv_formats(args: &Args, policy: Policy) -> Result<()> {
 /// Scores every set with the engine as it is.
 fn score_sets(e: &mut Engine, args: &Args, sets: &[(String, Set)], decode: bool, first: Option<&First>, dump_rows: Option<&Path>) -> Result<()> {
     let mut total = Stats::default();
-    let mut dump = String::new();
+    let (mut dump, mut losses) = (String::new(), String::new());
     for (si, (name, set)) in sets.iter().enumerate() {
         let ids: Vec<u32> = set.ints("input_ids")?.into_iter().map(|x| x as u32).collect();
         let mut row_at = vec![usize::MAX; ids.len()];
@@ -267,6 +274,7 @@ fn score_sets(e: &mut Engine, args: &Args, sets: &[(String, Set)], decode: bool,
                             s.loss = zq - q[ids[p + 1] as usize] as f64;
                             s.ref_loss = -ref_lp[p] as f64;
                             s.n = 1;
+                            s.tok.push((p, s.loss, s.ref_loss));
                         }
                         if row_at[p] != usize::MAX {
                             let f = set.floats("logits", row_at[p] * VOCAB..(row_at[p] + 1) * VOCAB)?;
@@ -289,7 +297,9 @@ fn score_sets(e: &mut Engine, args: &Args, sets: &[(String, Set)], decode: bool,
         };
         e.reset();
         if decode {
-            let from = args.decode_from.min(ids.len() / 2);
+            // Past the middle only if the whole decode fits behind it.
+            let fits = args.decode_from + args.decode_n <= ids.len();
+            let from = if fits { args.decode_from } else { args.decode_from.min(ids.len() / 2) };
             e.prefill(&ids[..from])?;
             ensure!(args.block == 1 || e.rows_independent(), "--block > 1 needs --arith fast");
             let mut p = from;
@@ -307,6 +317,9 @@ fn score_sets(e: &mut Engine, args: &Args, sets: &[(String, Set)], decode: bool,
             let first = st.kl_first.get(i).map_or(String::new(), |k| format!(" {k:e}"));
             dump.push_str(&format!("{name} {p} {k:e}{first}\n"));
         }
+        for (p, l, r) in &st.tok {
+            losses.push_str(&format!("{name} {p} {l} {r}\n"));
+        }
         if args.worst > 0 {
             st.at.sort_by(|a, b| b.0.total_cmp(&a.0));
             let v: Vec<String> = st.at.iter().take(args.worst).map(|(k, p)| format!("{p}: {k:.2e}")).collect();
@@ -316,6 +329,9 @@ fn score_sets(e: &mut Engine, args: &Args, sets: &[(String, Set)], decode: bool,
     }
     if let Some(p) = dump_rows {
         std::fs::write(p, dump)?;
+    }
+    if let Some(p) = &args.dump_loss {
+        std::fs::write(p, losses)?;
     }
     println!("{}", total.line("TOTAL"));
     Ok(())
