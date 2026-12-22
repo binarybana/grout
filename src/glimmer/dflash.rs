@@ -891,6 +891,19 @@ impl Drafter {
         Ok((u, c, g))
     }
 
+    /// The hidden states the last draft's selector projected: rows `1..` of the block, f16 bits `[n, HIDDEN]`
+    /// (measurement and selector fine-tuning).
+    #[doc(hidden)]
+    pub fn selector_hidden(&self) -> Result<Vec<u16>> {
+        let n = (self.last_rows.max(1) - 1) * HIDDEN;
+        let mut v = vec![0u16; n];
+        // SAFETY: `b.u` holds `BLOCK * HIDDEN` f16, row 0 the anchor's; drained before return.
+        unsafe { memcpy_dtoh_async(v.as_mut_ptr(), dptr(&self.b.u) + (HIDDEN * 2) as u64, n, &self.stream) }
+            .map_err(|e| anyhow!("D2H: {e:?}"))?;
+        sync(&self.stream)?;
+        Ok(v)
+    }
+
     /// The selector's predecessor and successor codebooks, f16 bits `[VOCAB, 256]` (measurement).
     #[doc(hidden)]
     pub fn selector_codebooks(&self) -> Result<(Vec<u16>, Vec<u16>)> {

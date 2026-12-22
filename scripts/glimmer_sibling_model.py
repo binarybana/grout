@@ -65,9 +65,9 @@ class Cal:
 
 
 def simulate(replies, cost, arm, K, stats=None, overhead=0.0):
-    """Per document: {kind: [tokens, ms]} and [rounds, tokens]."""
+    """Per document: {kind: [tokens, ms, rounds]} (a round's time and count shared out over its tokens) and [rounds, tokens]."""
     cal = Cal()
-    out = collections.defaultdict(lambda: collections.defaultdict(lambda: [0.0, 0.0]))
+    out = collections.defaultdict(lambda: collections.defaultdict(lambda: [0.0, 0.0, 0.0]))
     rounds = collections.defaultdict(lambda: [0, 0])
     for rep in replies:
         v = cost[str(rep["depth"])]
@@ -135,6 +135,7 @@ def simulate(replies, cost, arm, K, stats=None, overhead=0.0):
                 e = out[rep["doc"]][KINDS[kinds[t]]]
                 e[0] += 1
                 e[1] += ms / got
+                e[2] += 1 / got
             c = rounds[rep["doc"]]
             c[0] += 1
             c[1] += got
@@ -145,7 +146,7 @@ def simulate(replies, cost, arm, K, stats=None, overhead=0.0):
 def total(per_doc, docs, kind):
     t = ms = 0.0
     for d in docs:
-        for k, (a, b) in per_doc.get(d, {}).items():
+        for k, (a, b, _) in per_doc.get(d, {}).items():
             if kind is None or k == kind:
                 t, ms = t + a, ms + b
     return t, ms
