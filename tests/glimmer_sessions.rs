@@ -1,6 +1,7 @@
 //! Gate of the parked sessions on real weights: a session brought back from host memory gives the bits of one that was
 //! never parked (logits and the next 200 tokens, at the cuts of tests/glimmer_backend.rs), also after it was parked
-//! again, from a device snapshot, and with the drafter's tokens per round unchanged.
+//! again, from a device snapshot, and with the drafter's tokens per round unchanged. With the drafter the turns verify
+//! draft siblings, and every park after a turn follows rounds that committed a sibling path.
 //!
 //! Needs the checkpoint and `muse_glimmer_ref/text/p9000`; skips otherwise, or fails with `GLIMMER_REQUIRE=1`.
 //! `gpu-run -m "glimmer sessions" -M 16 -- <test binary> --nocapture --test-threads 1`
@@ -71,12 +72,16 @@ struct Turn {
     logits: Vec<f32>,
     tokens: Vec<u32>,
     rate: f64,
+    /// Rounds that committed a sibling path.
+    sibs: usize,
 }
 
 const NEW: usize = 200;
 
 fn turn(b: &mut Backend, suffix: &[u32]) -> Result<Turn> {
-    b.set_policy(spec::Policy::new(if b.drafter().is_some() { Mode::Adaptive } else { Mode::Plain }, true));
+    let mut policy = spec::Policy::new(if b.drafter().is_some() { Mode::Adaptive } else { Mode::Plain }, true);
+    policy.set_siblings(4);
+    b.set_policy(policy);
     b.prefill(suffix, &[], 0)?;
     let logits = b.engine().last_logits()?;
     let mut tokens = Vec::new();
@@ -85,7 +90,8 @@ fn turn(b: &mut Backend, suffix: &[u32]) -> Result<Turn> {
         true
     })?;
     ensure!(tokens.len() == NEW, "{} tokens", tokens.len());
-    Ok(Turn { logits, tokens, rate: b.spec_stats().map_or(0.0, |s| s.tokens_per_round()) })
+    let st = b.spec_stats();
+    Ok(Turn { logits, tokens, rate: st.map_or(0.0, |s| s.tokens_per_round()), sibs: st.map_or(0, |s| s.sib_hits) })
 }
 
 struct Check {
@@ -99,12 +105,22 @@ impl Check {
         self.seen += 1;
         let bits = want.logits.iter().zip(&got.logits).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         let text = want.tokens.iter().zip(&got.tokens).position(|(a, b)| a != b);
-        if bits != 0 || text.is_some() || want.rate != got.rate {
-            let line = format!("{} {case}: {bits} logits differ, first other token {text:?}, tok/round {:.3} / {:.3}", self.what, want.rate, got.rate);
+        if bits != 0 || text.is_some() || want.rate != got.rate || want.sibs != got.sibs {
+            let line = format!(
+                "{} {case}: {bits} logits differ, first other token {text:?}, tok/round {:.3} / {:.3}, siblings taken {} / {}",
+                self.what, want.rate, got.rate, want.sibs, got.sibs
+            );
             println!("{line}");
             self.bad.push(line);
         }
     }
+}
+
+/// The turn before a park must have committed sibling paths, or the park says nothing about them.
+fn took_siblings(b: &Backend, t: &Turn, what: &str) -> Result<()> {
+    ensure!(b.drafter().is_none() || t.sibs > 0, "{what}: no sibling was taken before the park");
+    println!("{what}: {} sibling paths committed before the park", t.sibs);
+    Ok(())
 }
 
 fn feed(b: &mut Backend, ids: &[u32]) -> Result<()> {
@@ -144,7 +160,9 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         disturb(b, &junk)?;
         b.restore_parked(id, cut)?;
         ensure!(b.pos() == cut && b.tokens() == &ids[..cut], "restored context");
-        c.same(&format!("cut {cut}: restored"), &r1, &turn(b, s1)?);
+        let t = turn(b, s1)?;
+        c.same(&format!("cut {cut}: restored"), &r1, &t);
+        took_siblings(b, &t, &format!("cut {cut}: re-park"))?;
         let end = b.pos();
         let p = b.park(Some(id), &[], &[cut])?.context("no room")?;
         ensure!(p.rings == [cut, end], "ring copies {:?}", p.rings);
@@ -153,7 +171,9 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         c.same(&format!("cut {cut}: the turn after, re-parked"), &r2, &turn(b, s2)?);
         disturb(b, &junk)?;
         b.restore_parked(id, cut)?;
-        c.same(&format!("cut {cut}: another turn from the cut"), &r3, &turn(b, s3)?);
+        let t = turn(b, s3)?;
+        c.same(&format!("cut {cut}: another turn from the cut"), &r3, &t);
+        took_siblings(b, &t, &format!("cut {cut}: rewrite park"))?;
         // The global rows above the cut were rewritten: parking must copy them again.
         let end = b.pos();
         let p = b.park(Some(id), &[], &[cut])?.context("no room")?;
@@ -167,7 +187,8 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         b.reset()?;
         feed(b, &ids[..cut])?;
         let snap = b.snapshot()?;
-        let _ = turn(b, s1)?;
+        let t = turn(b, s1)?;
+        took_siblings(b, &t, &format!("cut {cut}: snapshot park"))?;
         let p = b.park(None, &[snap], &[])?.context("no room")?;
         b.free_snapshot(snap);
         ensure!(p.rings == [cut, b.pos()], "ring copies {:?}", p.rings);
