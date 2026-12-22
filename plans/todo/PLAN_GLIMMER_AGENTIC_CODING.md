@@ -1,25 +1,20 @@
 # Muse Glimmer 1.5: faster agentic coding
 
-Status: 2026-12-21, item 1 implemented (all three steps); items 2-4 are a proposal.
-Item 1, measured: restored sessions bit-identical to never-parked ones (160 of 160 comparisons, tokens per round equal);
-no measurable single-session cost (ABBA: first token 133.2 / 133.5 ms, decode 431.4 / 431.7 tok/s); first token of a
-switched-back turn at 62K 81-92 ms with ~90 new tokens, 139-152 ms with ~500, against 7.1-7.9 s without parking.
-Missed: under 150 ms on the first switch back after a new session (190-249 ms, pinning). Details: src/glimmer/TODO.md,
-"Parked sessions".
+Status: 2026-12-21. Items 1 and 2 are implemented and on by default. Item 3: the selector-only fine-tune gave nothing (stopped);
+the five-layer fine-tune is not started. Item 4 is built, off by default, adoption undecided. The four branches are integrated in
+one stack and measured together (section 8).
 
 Numbers marked **measured** were taken on 2026-12-21 (RTX 5090, `run_glimmer.sh` formats: R7_hm trellis MLPs, NVFP4 KV, DFlash-2 drafter).
 Numbers marked **est.** are arithmetic and have not been tested.
 
 ## Summary
 
-| # | item | expected gain | first step |
+| # | item | gain | status |
 |---|---|---|---|
-| 1 | Keep several sessions cached | a turn after another client's request: 8.4 s -> tens of ms (est.) | build it |
-| 2 | Verify alternative drafts in unused rows | modelled: +11.6% on thinking, +8.6% on all output | measured 2026-12-21: go (small margin), build step 2 |
-| 3 | Fine-tune the drafter on agent traces | selector only: none (measured 2026-12-21); five layers: unmeasured, at most about +33% (model) | selector: stopped; layers: not started |
-| 4 | Cheaper verify attention at depth | 2% at 64K, 5% at 128K (measured; default off) | decide on adoption |
-
-Item 1 and the measurement of item 2 are independent and can run in parallel.
+| 1 | Keep several sessions cached | a turn after another client's request at 62K: 9.2 s -> 140-155 ms with ~500 new tokens (measured) | built, on by default |
+| 2 | Verify alternative drafts in unused rows | decode on the session replay +9 to +12% (measured) | built, on by default |
+| 3 | Fine-tune the drafter on agent traces | selector only: none (measured); five layers: unmeasured, at most about +33% (model) | selector: stopped; layers: not started |
+| 4 | Cheaper verify attention at depth | 2% of a round at 64K, 4-5% at 128K (measured) | built, off by default; decide on adoption |
 
 ## 1. Where the time goes
 
@@ -96,6 +91,15 @@ copies, the pool, and the session table in `glimmer_worker.rs`.
 - Tokens per round after a restore equal those without a switch.
 - At 62K: first token of a switched-back turn below 150 ms. No measurable cost for a single session (ABBA against the build before).
 - Failed or cancelled requests leave parked sessions usable. The host budget is never exceeded.
+
+### Results (2026-12-21): built, on by default (`GROUT_GLIMMER_SESSION_MIB`, default 2048; 0 turns it off)
+
+- Restored sessions are bit-identical to never-parked ones (160 of 160 comparisons, tokens per round equal).
+- No measurable single-session cost (ABBA: first token 133.2 / 133.5 ms, decode 431.4 / 431.7 tok/s).
+- First token of a switched-back turn at 62K: 81-92 ms with ~90 new tokens, 139-152 ms with ~500, against 7.1-7.9 s without parking.
+- **Missed:** under 150 ms on the first switch back after a new session (190-249 ms, pinning).
+
+Details: src/glimmer/TODO.md, "Parked sessions". Numbers with the other items on top: section 8.
 
 ## 3. Item 2: verify alternative drafts
 
@@ -385,6 +389,9 @@ Limits fixed before the KL runs: decode KL against BF16 at most 1.15x the switch
 - Against the f64 reference on synthetic inputs a global row's relative L2 is up to 0.16 (test limit with the switch on: 0.25). On real
   projections the NVFP4 KV error dominates: median 3.9e-2 -> 4.9e-2 (layer 3), 1.0e-1 -> 1.1e-1 (layer 51).
 
+The kernel was written before the draft trees of item 2 and did not take their position map; it does now (section 8). The kernel
+and block times above were measured without the map.
+
 Not tested with the switch on: the image gate, the server on recorded sessions, sampled answers or task success, speculative rounds
 end to end at long context (the block times stand for them), and the adaptive policy's cost table was not re-measured.
 
@@ -399,3 +406,42 @@ Quality at long context, decode-mode KL, the image gate, a 300K prefill, and suc
   practice, because DFlash is already good at copies.
 - **More prefill kernels**: a typical turn adds about 560 tokens, 0.1 s.
 - **More trellis formats** (comparing the existing ones is planned, section 6): the next smaller file gains 5% on plain decode for 18% more KL.
+
+## 8. The four branches combined (2026-12-21)
+
+Order on vpwrskrz: draft siblings, selector experiment, parked sessions, FP8 step attention. Fixed while integrating:
+- `glm_attn_split_nvfp4_fp8` did not take the tree argument of the split kernels, so with `GROUT_GLIMMER_ATTN_STEP_FP8=1` its launch
+  was wrong. It now reads keys through the position map.
+- `cargo test --lib glimmer`: the two `kernels_compile` tests did not pass the new `shift` tensor.
+- The parked-session gate ran without siblings. It now drafts them and reports the parks that followed a committed sibling path.
+
+**Tests** (all pass): `cargo test --lib glimmer` (99, 1 ignored); `glimmer_attn`, `glimmer_backend`, `glimmer_kv`, `glimmer_tree`,
+`glimmer_review_spec`, `glimmer_review_rc` (`REVIEW_CFG=image,mtp`), `glimmer_sessions`; in `glimmer_spec_model` the block and
+drafted-text tests, the sampling distribution on three prompts and the resume / drafter tests.
+- Sessions with siblings: bit-identical, f16 and NVFP4 KV, NVFP4 and R7_hm MLPs; 22 to 24 of 24 parks per run followed rounds that
+  had committed a sibling path.
+- FP8 step attention with siblings (switch on): random trees equal serial decoding (`w4a4x2` and `fast`), drafted text with siblings
+  equals plain, sessions bit-identical.
+
+**Session bench** (`scripts/glimmer_session_bench.py`, 62K, two sessions, ABBA against vpwrskrz), medians of the two runs:
+
+| first token of a turn | vpwrskrz | combined |
+|---|--:|--:|
+| after the session's own turn, ~500 new | 129-131 ms | 129 ms |
+| after a title request | 9.2-9.3 s | 142-143 ms |
+| after the other session | 9.2-9.3 s | 152-153 ms |
+| the same, ~90 new tokens (one run) | | 84-95 ms |
+
+The first switch back after a new session: 252-254 ms (192 ms with ~90 new), at or above the 190-249 ms of item 1 alone and
+still over its 150 ms target. With ~500 new tokens the median after the other session is just over 150 ms.
+
+**Session replay** (`scripts/agent_replay.sh`, ABBA, 60K target, decode tok/s; same output counts in every turn):
+
+| | vpwrskrz | combined | |
+|---|--:|--:|--:|
+| agent, T 1 | 216.7 / 220.8 | 244.3 / 246.8 | +12.3% |
+| agent, greedy | 262.3 / 264.6 | 287.4 / 291.5 | +9.9% |
+| chat, T 1 | 239.8 / 237.2 | 259.7 / 261.1 | +9.2% |
+
+Wall time -7%, -4%, -8%. The first turn of a new conversation on a server that holds another one takes 0.12-0.15 s longer: the
+old one is parked, pinning its memory for the first time. Other turns' first token is unchanged.
