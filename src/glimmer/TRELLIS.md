@@ -472,8 +472,8 @@ It fails with every MLP format, NVFP4 included (NVFP4 KV, limit 1e-3). Mean KL o
 | w4a4x2 | nvfp4,own,fp8 | 1.8e-3 (4) | 1.43e-2 (15) |
 
 **This does not rate R7_hm.** The oracle is the torch forward with the checkpoint's NVFP4 weights, so R7_hm's column is its distance from
-NVFP4, not an error; there is no BF16 image reference. It does show that R7_hm moves image prompts about as far from NVFP4 as two
-quantizations of the MLPs differ on text, with no sign of breakage.
+NVFP4, not an error; there is no BF16 image reference. A mean KL of about 1e-2 with top-1 changes at gaps up to 1.2 shows no sign of
+breakage, and no more than that.
 
 ### Draft acceptance on fixed texts at 64K and 100K
 
