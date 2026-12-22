@@ -60,7 +60,9 @@
 #      (prefix snapshots, default 320), GROUT_GLIMMER_RESERVE_MB (device memory
 #      left to other programs, default 512), GROUT_GLIMMER_ATTN_FP8 (0:
 #      prefill attention in f16, 1: in MXFP8; default: MXFP8 unless --arith
-#      asks for something else; NVFP4 KV only).
+#      asks for something else; NVFP4 KV only), GROUT_GLIMMER_SIBLINGS (most
+#      alternative drafts a speculative round verifies beside its main line,
+#      default 4; 0 turns them off).
 # Reasoning: the model's default effort is xhigh, which can spend 1500+ tokens on
 # a simple question, and max_tokens counts them: a client that allows ~1000 may
 # get finish_reason "length" and no content. Lower it for all requests with

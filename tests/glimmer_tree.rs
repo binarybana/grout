@@ -271,7 +271,7 @@ fn sibling_speculation_is_plain_text() -> Result<()> {
 #[test]
 fn tree_overhead() -> Result<()> {
     if std::env::var_os("GLIMMER_OVERHEAD").is_none() {
-        skip("GLIMMER_OVERHEAD unset");
+        println!("GLIMMER_OVERHEAD unset: nothing measured");
         return Ok(());
     }
     let depths: Vec<usize> = std::env::var("GLIMMER_DEPTHS").unwrap_or_else(|_| "10000,60000".into()).split(',').map(|s| s.parse().unwrap()).collect();

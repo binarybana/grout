@@ -194,6 +194,50 @@ In thinking text the second choice is the target's token 33 / 27 / 26% of the ti
 quarter (20-26% by kind, more at depth for thinking and tool arguments). So the larger part is ranking, the smaller part candidates the five layers do not
 produce. How much of the ranking part a selector-only fine-tune can win is not measured: under sampling, many rejections are the target's own draw.
 
+### Step 2 results (2026-12-21): built, **on by default** (`GROUT_GLIMMER_SIBLINGS`, default 4; 0 turns it off)
+
+All design points are in (`src/glimmer/tree.rs`, "Siblings" in `spec.rs`). Decode on the session replay is **+9.5 to
++12%**, with the same output counts in every turn.
+
+**Overhead** (`tests/glimmer_tree.rs` `tree_overhead`, at 10K and 60K): verify and select of a tree against the plain
+block -0.001..+0.003 ms, the commit of a sibling row +0.014 ms; together 0.012-0.016 ms per sibling round (limit 0.15).
+The drafter's alternatives and the host's choice are not in this figure; they are in the replay.
+
+**Plain blocks are slightly slower**: the split kernels load the map entry for every key row. `glimmer_bench --blocks`,
+ABBA against the parent (vpwrskrz), `w4a4x2`, NVFP4 KV, R7_hm:
+
+| block, ms: parent / new | 1 row | 8 | 9 | 16 |
+|---|--:|--:|--:|--:|
+| 10K | 9.73 / 9.75 | 10.37 / 10.38 | 11.16 / 11.24 | 11.92 / 11.90 |
+| 60K | 10.15 / 10.17 | 11.18 / 11.24 | 12.00 / 12.12 | 13.45 / 13.56 |
+
+That is 0.2-0.9% at 60K. It is inside the replay figures below (the replay's parent arm does not pay it).
+
+**Session replay** (`scripts/agent_replay.sh`, ABBA, parent against siblings on, 60K target, `MAX_SEQ_LEN` 131072,
+chunk 8192), decode tok/s:
+
+| | parent | siblings | |
+|---|--:|--:|--:|
+| agent, T 1 | 222.1 / 220.9 | 248.4 / 248.3 | +12.1% |
+| agent, greedy | 267.6 / 266.6 | 293.2 / 291.8 | +9.5% |
+| chat, T 1 | 240.6 / 240.3 | 263.5 / 264.0 | +9.6% |
+
+Wall time -7%, -4%, -9%. TTFT and prefill are unchanged within the spread of the two parent runs. Of 37 turns one is
+slower (-0.5%, greedy, 113 tokens); none of the three scenarios is. Tokens per round 3.10 to 3.52 (+14%). A round with
+siblings verifies 2.8 of them on average and a sibling is taken in about every third round.
+
+The model of step 1 was not pessimistic here: these are the replay's synthetic sessions, not the recorded ones, so the
+two figures are not the same measurement.
+
+**Gates** (all with `w4a4x2` and R7_hm unless noted):
+- Block against serial, random trees (`glimmer_tree`): 12 trees, 386 rows, at positions 200, 2040 and 4089: logits,
+  tokens, drafter taps, K / V and the next step bit-identical. Also `blocks_match_serial_decoding`.
+- Sibling loop with a replayed drafter: the text is plain decoding's, greedy and sampled.
+- `dflash_text_is_plain_text`: identical with and without siblings.
+- Statistical gate (`speculative_distribution`, three prompts, 1000 replies each): the sibling arm passes (lowest
+  p 0.19 over 15 tests, 315-459 siblings taken per prompt) and the broken rule is still rejected.
+- Replay: no scenario slower (above).
+
 ## 4. Item 3: fine-tune the drafter
 
 - **Why**: from 3.8 to 4.8 tokens per round at the same cost would be 27% (est.). No other item has that much room, and none is less certain.

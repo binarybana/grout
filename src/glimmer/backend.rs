@@ -410,7 +410,7 @@ fn siblings_env() -> Result<usize> {
     }
 }
 
-const SIBLINGS_DEFAULT: usize = 0;
+const SIBLINGS_DEFAULT: usize = 4;
 
 /// Prefill lengths of the warmup: step blocks, the cuBLAS path with the small-block attention (a last chunk of up to 16
 /// rows after a full one is the only way there, so it is not warmed), and with the large one, also behind committed

@@ -474,6 +474,24 @@ Server: `Sampler::set` per request, `spec::feed` for every part of a prompt, `sp
 Open: top-k above 64, or top-p / min-p without top-k, sample on the host (through the server, one prompt, 60 tokens: 126 tok/s
 with top-k 200, 45-54 with top-p or min-p over the whole vocabulary, 176 on the device; logged once); costs above 4K of context come from the running measurement only; no presence penalty; the sampler stays outside the step graph (gain below 0.5% of a round, estimated).
 
+## Draft siblings (`tree.rs`, `spec.rs` "Siblings"; 2026-12-21, on by default)
+
+A speculative round verifies up to `GROUT_GLIMMER_SIBLINGS` (default 4, 0 off) second choices of the drafter beside its
+main line, chosen with the main line's length by expected tokens per time. Results and gates: item 2 of
+`plans/todo/PLAN_GLIMMER_AGENTIC_CODING.md` (decode +9.5 to +12% on the session replay).
+
+- Rows of a tree are staged in ring rows `pos0 + row` as before; the split kernels of both layer kinds redirect only
+  the **load** of a key at a position of the block through a `[depth][row]` map (`key_row`). Tiles, warps and summation
+  order stay functions of the absolute position, so a sibling's logits are bit-identical to serial decoding.
+- A hit on a sibling copies its K / V row (52 layers, one kernel `glm_kv_move`), taps row and final hidden row to the
+  position after the main line (`Engine::commit_path`).
+- Needs `Engine::rows_independent` and a chunk of 16 or more; otherwise rounds are chains as before.
+- Cost: plain step blocks are 0.2-0.9% slower at 60K (the map load per key row).
+- Open: a sibling gets one token; its descendants are not verified. Only the first 3 alternatives per position come
+  from the drafter (`dflash::ALTS`); n-gram drafts have none. The kernel's unrolled branches make
+  `rustc` superlinear (20+ min, 9 GB): `key_row` and the alternative selection of `dfl_select_k` are written to avoid
+  that; keep them branchless / plain loops.
+
 ## Images (`vision.rs`, `vision_encoder.rs`, `scripts/glimmer_vision_reference.py`, `tests/glimmer_vision.rs`)
 Preprocessing equals Pillow for every fixture except JPEG. The tower runs f16 GEMMs on weights dequantized layer by layer; fc2 output
 and the residual stream stay f32. `grout --image` and `VisionEncoder::total_bytes` (for `EngineOptions::reserve`) are in place; video is not
