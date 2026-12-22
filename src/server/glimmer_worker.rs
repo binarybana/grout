@@ -178,6 +178,12 @@ pub trait GlimmerBackend {
         false
     }
 
+    /// Whether [`Self::park`] with the same arguments can succeed with no other session parked. False: evicting for it
+    /// would only lose them.
+    fn park_fits(&self, _into: Option<ParkId>, _snaps: &[SnapshotId], _keep: &[usize]) -> bool {
+        true
+    }
+
     /// Copies the context to host memory: the global rows below `pos()` and a ring copy of the current state and of
     /// each of `snaps` (usable snapshots). `into` is a session parked earlier that is updated: only global rows written
     /// since are copied, and of its ring copies those at positions in `keep` stay, if the rows below them are unchanged.
@@ -577,6 +583,10 @@ impl Worker {
         let mut keep: Vec<usize> = pin.into_iter().collect();
         keep.extend(protect.filter(|p| Some(p.0) == self.linked).map(|p| p.1));
         let protect = protect.map(|p| p.0);
+        if !engine.park_fits(self.linked, &snaps, &keep) {
+            eprintln!("grout-server: a session of {} tokens does not fit in the session budget", self.history.len());
+            return;
+        }
         while self.linked.is_none() && self.parked.len() >= self.opts.park.max_sessions {
             if !self.evict(engine, protect) {
                 return;
@@ -1190,6 +1200,13 @@ pub(crate) mod fake {
         fn parking(&self) -> bool {
             self.park_budget > 0
         }
+        fn park_fits(&self, into: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> bool {
+            let old = into.map(|id| &self.parked[&id]);
+            let from = old.map_or(0, |h| h.clean.min(h.global.len()).min(self.pos));
+            let kept = old.into_iter().flat_map(|h| h.rings.keys().copied()).filter(|p| keep.contains(p) && *p <= from);
+            let rings: std::collections::BTreeSet<usize> = kept.chain(snaps.iter().map(|id| self.snaps[id].pos)).chain([self.pos]).collect();
+            Host::cost(self.pos, rings.into_iter()) <= self.park_budget
+        }
         fn park(&mut self, into: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> Result<Option<ParkedCopy>> {
             ensure!(!self.script.lock().unwrap().fail_park, "scripted park failure");
             let old = into.map(|id| &self.parked[&id]);
@@ -1578,6 +1595,25 @@ mod tests {
         assert!(r.turn_ids(p[0].clone(), vec![], end).0 < 100 && r.worker.parked().is_empty());
     }
 
+    /// A session larger than the whole budget is given up on: the others stay.
+    #[test]
+    fn glimmer_worker_session_too_large_for_the_budget() {
+        let Some(mut r) = sessions(4, 3400) else { return };
+        let end = vec![r.sp.eot];
+        let a = start(&r, "A.", "alpha", 600);
+        let b = start(&r, "B.", "beta", 600);
+        let huge = start(&r, "C.", "gamma", 5000);
+        r.turn_ids(a.clone(), vec![], end.clone());
+        r.turn_ids(b.clone(), vec![], end.clone());
+        r.turn_ids(huge, vec![], end.clone());
+        assert_eq!(r.worker.parked().len(), 2);
+        // Loses the large one.
+        r.turn_ids(start(&r, "Name it.", "title", 5), vec![], end.clone());
+        assert_eq!(r.worker.parked().len(), 2, "parked sessions evicted for one that can never fit");
+        let more = [&a[..], &end, &r.ids(&format!("{}{GEN}", user("more")))].concat();
+        assert!(r.turn_ids(more, vec![], end).0 >= a.len());
+    }
+
     /// Interleaved clients with edits, retries, forks, failures and cancellations, at several budgets: the model sees
     /// exactly the prompt, the fake checks the KV rows after every load and park, and the budget holds.
     #[test]
@@ -1669,6 +1705,32 @@ mod tests {
         let cut = ids[..340].to_vec();
         assert!(r.turn_ids(cut, vec![img(90, 250, 2)], end).0 <= 90);
         assert_eq!(r.script.lock().unwrap().image_bytes, [[1], [2], [2]]);
+    }
+
+    /// Parked sessions of equal text and different pictures stay apart.
+    #[test]
+    fn glimmer_worker_sessions_images() {
+        let Some(mut r) = sessions(4, 100_000) else { return };
+        let p = r.sp.patch;
+        let ids = [vec![1; 90], vec![p; 250], vec![2; 200]].concat();
+        let other = [vec![7; 300]].concat();
+        let end = vec![r.sp.eot];
+        let more = |n: u32| [&ids[..], &end, &[n; 4]].concat();
+        for pic in [1, 2] {
+            r.turn_ids(ids.clone(), vec![img(90, 250, pic)], end.clone());
+            r.turn_ids(other.clone(), vec![], end.clone());
+        }
+        // Both pictures' sessions and the text one.
+        assert_eq!(r.worker.parked().len(), 3);
+        // Each picture finds its own session, the older one first.
+        for pic in [1, 2] {
+            let (cached, _) = r.turn_ids(more(10 + pic as u32), vec![img(90, 250, pic)], end.clone());
+            assert!(cached >= ids.len(), "picture {pic}: {cached}");
+            r.turn_ids(other.clone(), vec![], end.clone());
+        }
+        // A third picture reuses the text before it only.
+        assert!(r.turn_ids(more(20), vec![img(90, 250, 3)], end).0 <= 90);
+        assert_eq!(r.script.lock().unwrap().image_bytes, [[1], [2], [3]]);
     }
 
     /// An image that does not decode fails its own request only: the cached

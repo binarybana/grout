@@ -581,6 +581,11 @@ impl GlimmerBackend for Backend {
         self.parked.budget() > 0
     }
 
+    fn park_fits(&self, into: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> bool {
+        let snaps: Vec<Snapshotted> = snaps.iter().filter_map(|id| self.snaps.get(id)).map(|s| Snapshotted { kv: &s.kv, draft: s.draft.as_ref() }).collect();
+        self.parked.fits(self.engine.kv(), self.draft.as_ref(), into, &snaps, keep)
+    }
+
     fn park(&mut self, into: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> Result<Option<ParkedCopy>> {
         let t = Instant::now();
         let snaps = snaps

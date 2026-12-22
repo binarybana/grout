@@ -443,6 +443,10 @@ live context and the parked sessions leaves least to prefill (a parked one must 
   431.4 / 431.7 tok/s, 62K cold prefill 8.58-8.77 s in both, the same 767 tokens.
 - Open: ring copies of equal system prefixes are not shared between sessions (78 MiB + drafter each); the parked pool is
   never unpinned; images of parked sessions are kept as encoded files outside the budget.
+- Review (misses that cost a re-read, never wrong text): the same request resent after another client's reads everything
+  past the pin again (the ring copy at its prompt's end is one token too far), as does an edit of anything before the
+  last prompt's end; a re-park drops the older ring copies, also when the turn was cancelled; a context that was restored
+  once has no pin snapshot, so a new entry parked from it has no ring copy there.
 
 ### Resume (G3), `tests/glimmer_backend.rs`, real weights, f16 and NVFP4 KV, engine base 1759148c
 - Truncated, restored (twice, after > 4500 other tokens) and continued contexts at cuts 500, 2047-2049, 4095-4097, 6100: all 200

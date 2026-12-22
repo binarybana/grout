@@ -202,6 +202,16 @@ pub struct Snapshotted<'a> {
     pub draft: Option<&'a DraftSnapshot>,
 }
 
+struct Layout<'a, 'b> {
+    /// Global rows below this are not copied again.
+    from: usize,
+    /// Positions of the ring copies that stay.
+    kept: Vec<usize>,
+    /// Snapshots that get one.
+    new: Vec<&'b Snapshotted<'a>>,
+    pages: usize,
+}
+
 /// What one [`Store::park`] copied (for the log).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Copied {
@@ -244,6 +254,11 @@ impl Store {
         }
     }
 
+    /// Whether [`Store::park`] with the same arguments could succeed with no other session parked.
+    pub fn fits(&self, kv: &GlimmerKv, drafter: Option<&Drafter>, into: Option<ParkId>, snaps: &[Snapshotted], keep: &[usize]) -> bool {
+        self.layout(kv, drafter, into, snaps, keep).is_ok_and(|l| l.pages <= self.pool.max)
+    }
+
     /// See [`GlimmerBackend::park`](crate::server::glimmer_worker::GlimmerBackend::park). `tokens` are the context's.
     #[allow(clippy::too_many_arguments)]
     pub fn park(
@@ -267,15 +282,15 @@ impl Store {
         r
     }
 
-    fn park_in(
-        &mut self,
+    /// What a park copies and keeps, and the pages the entry then holds.
+    fn layout<'a, 'b>(
+        &self,
         kv: &GlimmerKv,
         drafter: Option<&Drafter>,
-        tokens: &[u32],
         into: Option<ParkId>,
-        snaps: &[Snapshotted],
+        snaps: &'b [Snapshotted<'a>],
         keep: &[usize],
-    ) -> Result<Option<(ParkedCopy, Copied)>> {
+    ) -> Result<Layout<'a, 'b>> {
         let pos = kv.len();
         let old = match into {
             Some(id) => Some(self.sessions.get(&id).context("park into a freed session")?),
@@ -294,17 +309,29 @@ impl Store {
             }
         }
         kept.retain(|&p| p != pos);
-
-        // Room for all of it, before anything is written.
-        let have = old.map_or(0, Entry::pages);
         let kept_pages: usize = old.map_or(0, |e| {
             let rings = e.rings.iter().filter(|r| kept.contains(&r.pos));
             rings.map(|r| r.kv.pages.len() + r.draft.as_ref().map_or(0, |d| d.data.pages.len())).sum()
         });
-        let globals = pages_for(kv.global_stream_bytes(pos));
         let new_pages: usize = new.iter().map(|s| pages_for(s.kv.bytes()) + s.draft.map_or(0, |d| pages_for(d.bytes()))).sum();
         let live = pages_for(kv.ring_copy_bytes(pos)) + drafter.map_or(0, |d| pages_for(d.snapshot_bytes()));
-        let want = globals + kept_pages + new_pages + live;
+        let pages = pages_for(kv.global_stream_bytes(pos)) + kept_pages + new_pages + live;
+        Ok(Layout { from, kept, new, pages })
+    }
+
+    fn park_in(
+        &mut self,
+        kv: &GlimmerKv,
+        drafter: Option<&Drafter>,
+        tokens: &[u32],
+        into: Option<ParkId>,
+        snaps: &[Snapshotted],
+        keep: &[usize],
+    ) -> Result<Option<(ParkedCopy, Copied)>> {
+        let pos = kv.len();
+        let Layout { from, kept, new, pages: want } = self.layout(kv, drafter, into, snaps, keep)?;
+        // Room for all of it, before anything is written.
+        let have = into.and_then(|id| self.sessions.get(&id)).map_or(0, Entry::pages);
         if want > have && !self.pool.reserve(want - have)? {
             return Ok(None);
         }
