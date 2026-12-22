@@ -11,7 +11,7 @@ Numbers marked **est.** are arithmetic and have not been tested.
 |---|---|---|---|
 | 1 | Keep several sessions cached | a turn after another client's request: 8.4 s -> tens of ms (est.) | build it |
 | 2 | Verify alternative drafts in unused rows | modelled: +11.6% on thinking, +8.6% on all output | measured 2026-12-21: go (small margin), build step 2 |
-| 3 | Fine-tune the drafter on agent traces | up to 27% decode per extra accepted token (est.) | after the measurement of item 2 |
+| 3 | Fine-tune the drafter on agent traces | selector only: none (measured 2026-12-21); five layers: unmeasured, at most about +33% (model) | selector: stopped; layers: not started |
 | 4 | Cheaper verify attention at depth | about 5% decode at typical depth (est.) | profile, then prototype |
 
 Item 1 and the measurement of item 2 are independent and can run in parallel.
@@ -248,6 +248,65 @@ two figures are not the same measurement.
 - **Constraint**: 32 GB of device memory for target and training together; probably alternating phases. The assistant's license and training
   recipe have to be checked first.
 - **Gate**: accepted tokens per round on held-out sessions, thinking and tool arguments apart, no category worse. Exactness does not depend on the drafter.
+
+### Selector-only experiment (2026-12-21): **no gain**, not worth it
+
+Fine-tuning only the candidate selector (`hidden_projection` and both codebooks, the released weights as the start)
+does not change accepted tokens per round on held-out sessions.
+
+**Method** (`examples/glimmer_selector_dump.rs`, `scripts/glimmer_selector_{data,train,eval}.py`):
+- Data: the 360 Glimmer replies of item 2, replayed teacher forced; at every position the drafter's hidden states, top-16
+  unary logits and candidate ids are dumped (108K positions, 21 GB, private, `~/.cache/grout-glimmer/agentic/selector/`).
+- Split by session with a hash fixed before training: 58 train (60K positions), 9 validation, 27 test.
+- Teacher-forced cross-entropy over the 16 candidates, pulled towards the released weights (L2 to the start). Uniform,
+  decayed and reach-weighted (D-PACE-like) positions; all three matrices, `hidden_projection` alone, a shared 256 x 256 map
+  per matrix, and a single scale on the pairwise term. Settings and epoch chosen on validation.
+- Test: once, with the round model of item 2. The released selector's walk on the dumps reproduces the engine's records on
+  all 37,627 test anchors (same accepted length, rank and continuation; confidence within 1e-5).
+
+**Test sessions, trained against released** (change in percent [95% over sessions]):
+
+| kind | tokens/round, released -> trained | change | tok/s change |
+|---|---|---|---|
+| thinking | 2.12 -> 2.12 | +0.1 [-0.5, +0.7] | +0.2 [-0.3, +0.7] |
+| tool arguments | 5.81 -> 5.81 | -0.0 [-0.5, +0.4] | -0.1 [-0.6, +0.4] |
+| text | 3.61 -> 3.62 | +0.3 [-1.2, +1.4] | +0.5 [-1.4, +1.4] |
+| all | 3.74 -> 3.74 | +0.0 [-0.4, +0.4] | +0.0 [-0.3, +0.4] |
+
+- In tok/s: 270.0 -> 270.1. **The gate is not met.** At 10K of context alone thinking is worse (-1.3% [-3.2, -0.3]).
+- With up to 4 verified siblings (item 2) the trained selector changes all output by -0.2% [-0.6, +0.2] (text -1.4%).
+  Siblings with the released selector give +12.8% tokens per round and +8.8% tok/s on these test sessions.
+- Validation says why. The training loss falls (0.67 -> 0.58-0.65) while the held-out cross-entropy moves by about 1% at most and the
+  mean correct draft prefix by 0.3% at most, for every setting. Higher rates make both worse.
+- More data is unlikely to change it: with 14, 29 and 58 training sessions the validation prefix is 4.692, 4.690 and
+  4.692 (released 4.687) and the cross-entropy 0.814, 0.810, 0.809 (released 0.815). Sets orders of magnitude larger were
+  not tried.
+
+**Headroom: what the target itself would draft** (`glimmer_selector_dump --greedy`, `scripts/glimmer_selector_ceiling.py`;
+27 sessions, 30K positions). A deterministic drafter's best proposal is the target's most likely token.
+
+| kind | first draft right: drafter | target's argmax | mean correct run: drafter | argmax | rejections where the sampled token was the argmax |
+|---|--:|--:|--:|--:|--:|
+| thinking | 0.596 | 0.682 | 1.75 | 3.04 | 0.39 |
+| tool arguments | 0.910 | 0.950 | 8.24 | 10.98 | 0.67 |
+| text | 0.770 | 0.833 | 3.53 | 5.23 | 0.51 |
+
+- With every draft replaced by the argmax the round model gives 3.78 -> 5.25 tokens per round, **+33% tok/s** (thinking +27%).
+  That is a perfect drafter. The 3.8 -> 4.8 of the estimate above would need most of this gap.
+- In thinking, 6 of 10 rejections are the target sampling something other than its own first choice. No drafter removes those.
+
+**What a full-layer fine-tune would need** (est., none of it tried):
+- Data: millions of positions. Teacher-forced taps come at 16 rows a block, so replaying is cheap next to generating replies.
+  Taps are 66 KB a token; storing the `fc` output (13 KB) instead freezes `fc`.
+- The five layers plus `fc` are about 2.7B weights: with Adam in f32 they do not fit beside the target on 32 GB. Either low-rank
+  adapters, or training from stored taps without the target loaded.
+- A differentiable torch drafter (`scripts/glimmer_dflash_reference.py` has the forward pass), then re-quantisation to
+  W4A16 NVFP4, checked with the quantised weights, since that step may undo a small gain.
+- Before starting: a small adapter run that shows any held-out gain at all. The selector shows none.
+
+**License.** The drafter is Apache 2.0. Distributing modified weights needs the license, its notices, and a prominent
+statement that the files were changed (section 4); Meta's usage policy also applies. No weights are distributed or
+committed, the engine loads only the released checkpoint, and weights trained on private sessions stay private.
 
 ## 5. Item 4: cheaper verify attention at depth
 

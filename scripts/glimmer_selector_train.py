@@ -24,9 +24,9 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from glimmer_selector_data import NAMES, ROWS, replies, scores, shipped  # noqa: E402
+from glimmer_selector_data import NAMES, RANK, ROWS, replies, scores, shipped  # noqa: E402
 
-DEV = "cuda"
+DEV = os.environ.get("SELECTOR_DEVICE", "cuda")
 
 
 def load_rows(reps, budget, seed, sh):
@@ -83,36 +83,83 @@ def weights_of(mode, d):
 
 
 @torch.no_grad()
-def val_stats(params, val):
-    """Mean length of the correct draft prefix per anchor (what bounds a round), and first-row accuracy."""
-    w, a, b = params
-    n_sum, anchors, first = 0, 0, 0
+def val_stats(mats, val):
+    """(mean length of the correct draft prefix per anchor, which bounds a round; first-row accuracy; cross-entropy of
+    the rows whose truth is a candidate)."""
+    w, a, b = mats
+    n_sum, anchors, first, ce, rows = 0, 0, 0, 0.0, 0
     for r, u, un, cand in val:
         prev, truth, valid = r.tokens()
         alive = torch.ones(r.n, dtype=torch.bool, device=DEV)
-        cg = cand.to(DEV)
-        ung = un.to(DEV)
+        cg, ung = cand.to(DEV), un.to(DEV)
         for j in range(ROWS):
             s = scores(w, a, b, u[:, j].to(DEV).float(), ung[:, j], torch.from_numpy(prev[:, j]).to(DEV), cg[:, j])
+            t = torch.from_numpy(truth[:, j]).to(DEV)
+            v = torch.from_numpy(valid[:, j]).to(DEV)
+            hit = (cg[:, j] == t[:, None]) & v[:, None]
+            ok = hit.any(1)
+            ce += float(-(s.log_softmax(1)[ok] * hit[ok]).sum())
+            rows += int(ok.sum())
             pick = cg[:, j].gather(1, s.argmax(1, keepdim=True))[:, 0]
-            alive = alive & (pick == torch.from_numpy(truth[:, j]).to(DEV)) & torch.from_numpy(valid[:, j]).to(DEV)
+            alive = alive & (pick == t) & v
             if j == 0:
                 first += int(alive.sum())
             n_sum += int(alive.sum())
         anchors += r.n
-    return n_sum / anchors, first / anchors
+    return n_sum / anchors, first / anchors, ce / rows
+
+
+class Selector:
+    """The released matrices and what is trained on top of them, per `mode`:
+    scale: one factor on the pairwise term; rot: a 256 x 256 map on each of the three matrices (shared by all tokens);
+    w: hidden_projection; all: all three matrices."""
+
+    def __init__(self, sh, cfg):
+        self.mode = cfg["mode"]
+        self.w0, self.a0, self.b0 = (sh[n].to(DEV) for n in NAMES)
+        lr, lr_c = cfg["lr"], cfg.get("lr_c", cfg["lr"])
+        if self.mode == "scale":
+            p = [(torch.zeros((), device=DEV), 0.0, lr)]
+        elif self.mode == "rot":
+            eye = torch.eye(RANK, device=DEV)
+            p = [(eye.clone(), eye, lr) for _ in range(3)]
+        elif self.mode == "w":
+            p = [(self.w0.clone(), self.w0, lr)]
+        else:
+            p = [(self.w0.clone(), self.w0, lr), (self.a0.clone(), self.a0, lr_c), (self.b0.clone(), self.b0, lr_c)]
+        self.params = [q.requires_grad_(True) for q, _, _ in p]
+        self.start = [q0 for _, q0, _ in p]
+        self.groups = [{"params": [q], "lr": r} for q, _, r in p]
+
+    def rows(self, prev, cand):
+        """(W, A rows of `prev`, B rows of `cand`)."""
+        if self.mode == "scale":
+            return self.w0 * self.params[0].exp(), self.a0[prev], self.b0[cand]
+        if self.mode == "rot":
+            mw, ma, mb = self.params
+            return mw @ self.w0, self.a0[prev] @ ma, self.b0[cand] @ mb
+        if self.mode == "w":
+            return self.params[0], self.a0[prev], self.b0[cand]
+        w, a, b = self.params
+        return w, a[prev], b[cand]
+
+    @torch.no_grad()
+    def matrices(self):
+        """(W, A, B) as a checkpoint would hold them."""
+        if self.mode == "scale":
+            return self.w0 * self.params[0].exp(), self.a0, self.b0
+        if self.mode == "rot":
+            mw, ma, mb = self.params
+            return mw @ self.w0, self.a0 @ ma, self.b0 @ mb
+        if self.mode == "w":
+            return self.params[0].detach(), self.a0, self.b0
+        return tuple(q.detach() for q in self.params)
 
 
 def train(cfg, sh, data, val, epochs, log):
     torch.manual_seed(0)
-    params = [sh[n].to(DEV).clone() for n in NAMES]
-    init = [p.clone() for p in params]
-    groups = []
-    for name, p, lr in zip("wab", params, (cfg["lr_w"], cfg["lr_c"], cfg["lr_c"])):
-        if lr > 0:
-            p.requires_grad_(True)
-            groups.append({"params": [p], "lr": lr})
-    opt = torch.optim.Adam(groups, fused=True)
+    sel = Selector(sh, cfg)
+    opt = torch.optim.Adam(sel.groups, fused=DEV == "cuda")
     weight = weights_of(cfg["weight"], data).to(DEV)
     n = len(data["y"])
     h = torch.from_numpy(data["h"])
@@ -122,7 +169,7 @@ def train(cfg, sh, data, val, epochs, log):
     u, c, p, y = (torch.from_numpy(data[k]).to(DEV) for k in "ucpy")
     bs = cfg["batch"]
     steps = epochs * (n // bs)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, [g["lr"] for g in groups], total_steps=steps, pct_start=0.1)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, [g["lr"] for g in sel.groups], total_steps=steps, pct_start=0.1)
     best = None
     for ep in range(epochs):
         perm = torch.randperm(n, device=DEV)
@@ -130,33 +177,37 @@ def train(cfg, sh, data, val, epochs, log):
         for s in range(n // bs):
             ix = perm[s * bs : (s + 1) * bs]
             hb = h[ix] if on_dev else h[ix.cpu()].to(DEV, non_blocking=True)
-            w, a, b = params
-            logits = scores(w, a, b, hb.float(), u[ix], p[ix], c[ix])
+            w, a, b = sel.rows(p[ix], c[ix])
+            logits = u[ix] + torch.einsum("mr,mcr->mc", a * (hb.float() @ w.T), b)
             loss = (torch.nn.functional.cross_entropy(logits, y[ix], reduction="none") * weight[ix]).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             # Decoupled pull towards the released weights.
             with torch.no_grad():
-                for q, q0, g in [(q, q0, g) for q, q0 in zip(params, init) for g in opt.param_groups if g["params"][0] is q]:
-                    q.lerp_(q0, min(1.0, g["lr"] * cfg["l2sp"]))
+                for q, q0, g in zip(sel.params, sel.start, opt.param_groups):
+                    if isinstance(q0, torch.Tensor):
+                        q.lerp_(q0, min(1.0, g["lr"] * cfg["l2sp"]))
             sched.step()
             loss_sum += loss.item()
-        n_mean, first = val_stats(params, val)
-        log(f"{cfg['name']} epoch {ep + 1}: loss {loss_sum / max(n // bs, 1):.4f}, val prefix {n_mean:.4f}, first {first:.4f}, {time.time() - t0:.0f} s")
+        mats = sel.matrices()
+        n_mean, first, ce = val_stats(mats, val)
+        log(f"{cfg['name']} epoch {ep + 1}: loss {loss_sum / max(n // bs, 1):.4f}, val prefix {n_mean:.4f}, first {first:.4f}, "
+            f"ce {ce:.4f}, {time.time() - t0:.0f} s")
         if best is None or n_mean > best[0]:
-            best = (n_mean, ep + 1, [q.detach().cpu().clone() for q in params])
+            best = (n_mean, ep + 1, [q.cpu().clone() for q in mats])
     return best
 
 
+# name, what is trained, learning rate (of the codebooks: lr_c), position weighting, pull towards the start per step / lr
 CONFIGS = [
-    # name, learning rates of hidden_projection and of the codebooks, position weighting, pull towards the start
-    dict(name="w-only", lr_w=3e-4, lr_c=0.0, weight="uniform", l2sp=1.0),
-    dict(name="all-lo", lr_w=1e-4, lr_c=1e-4, weight="uniform", l2sp=10.0),
-    dict(name="all-mid", lr_w=3e-4, lr_c=3e-4, weight="uniform", l2sp=10.0),
-    dict(name="all-mid-decay", lr_w=3e-4, lr_c=3e-4, weight="decay", l2sp=10.0),
-    dict(name="all-mid-reach", lr_w=3e-4, lr_c=3e-4, weight="reach", l2sp=10.0),
-    dict(name="all-hi", lr_w=1e-3, lr_c=1e-3, weight="reach", l2sp=30.0),
+    dict(name="scale", mode="scale", lr=1e-2, weight="uniform", l2sp=0.0),
+    dict(name="rot-lo", mode="rot", lr=1e-4, weight="uniform", l2sp=10.0),
+    dict(name="rot-hi", mode="rot", lr=1e-3, weight="uniform", l2sp=10.0),
+    dict(name="w-lo", mode="w", lr=1e-5, weight="uniform", l2sp=100.0),
+    dict(name="w-hi", mode="w", lr=1e-4, weight="uniform", l2sp=100.0),
+    dict(name="all-lo", mode="all", lr=1e-5, weight="uniform", l2sp=100.0),
+    dict(name="all-hi", mode="all", lr=1e-4, weight="uniform", l2sp=300.0),
 ]
 
 
@@ -169,6 +220,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--batch", type=int, default=1024)
     ap.add_argument("--configs", nargs="*", help="names from CONFIGS")
+    ap.add_argument("--weighting", choices=["uniform", "decay", "reach"], help="override the position weighting")
     ap.add_argument("--train-fraction", type=float, default=1.0, help="of the training sessions, for a learning curve")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
@@ -195,12 +247,14 @@ def main():
         u, un, cand = r.arrays()
         val.append((r, torch.from_numpy(np.array(u)), torch.from_numpy(np.array(un)), torch.from_numpy(np.array(cand).astype(np.int64))))
     base = val_stats([sh[n].to(DEV) for n in NAMES], val)
-    log(f"released selector: val prefix {base[0]:.4f}, first {base[1]:.4f}")
+    log(f"released selector: val prefix {base[0]:.4f}, first {base[1]:.4f}, ce {base[2]:.4f}")
     results = []
     for cfg in CONFIGS:
         if args.configs and cfg["name"] not in args.configs:
             continue
         cfg = dict(cfg, batch=args.batch)
+        if args.weighting:
+            cfg["weight"], cfg["name"] = args.weighting, f"{cfg['name']}-{args.weighting}"
         n_mean, ep, params = train(cfg, sh, data, val, args.epochs, log)
         results.append({"name": cfg["name"], "val_prefix": n_mean, "epoch": ep})
         torch.save(dict(zip(NAMES, params)), os.path.join(args.out, f"{cfg['name']}.pt"))

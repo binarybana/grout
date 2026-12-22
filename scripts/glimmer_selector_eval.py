@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glimmer_sibling_model as sim  # noqa: E402
 from glimmer_selector_data import NAMES, ROWS, TOPK, replies, scores, shipped  # noqa: E402
 
-DEV = "cuda"
+DEV = os.environ.get("SELECTOR_DEVICE", "cuda")
 QS = 7
 
 

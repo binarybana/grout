@@ -46,6 +46,10 @@ struct Args {
     trellis_mlp: Option<PathBuf>,
     #[arg(long, default_value_t = 8192)]
     chunk: usize,
+    /// No drafts: write the target's most likely token at every reply position (`.greedy.json`). The share of reply
+    /// tokens equal to it is what the best deterministic drafter would have accepted at one position.
+    #[arg(long)]
+    greedy: bool,
 }
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
@@ -61,8 +65,7 @@ fn prompt_of(chat: &GlimmerChat, doc: &Value, messages: &[Value], turn: usize) -
         reasoning_effort: Some("high".into()),
         ..Default::default()
     };
-    let msgs =
-        normalize_messages(&messages[..turn], false).map_err(|e| anyhow::anyhow!("{}", e.0))?;
+    let msgs = normalize_messages(&messages[..turn], false).map_err(|e| anyhow::anyhow!("{}", e.0))?;
     chat.encode(&chat.render(msgs, Some(tools), &opts)?)
 }
 
@@ -109,10 +112,7 @@ fn main() -> Result<()> {
         dflash::ring_for(m.engine.kv().config().ring_rows()),
     )?;
     let mut smp = Sampler::new(&stream)?;
-    let tok = Arc::new(
-        grout::tok::load(&m.dir.join("tokenizer.json"))
-            .map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?,
-    );
+    let tok = Arc::new(grout::tok::load(&m.dir.join("tokenizer.json")).map_err(|e| anyhow::anyhow!("tokenizer: {e}"))?);
     let chat = GlimmerChat::new(&m.dir, tok.clone())?;
     let sampled = SamplingParams {
         temperature: 1.0,
@@ -143,12 +143,7 @@ fn main() -> Result<()> {
                 "{id} turn {turn}: the prompt renders differently"
             );
             let reply: Vec<u32> = serde_json::from_value(rec["reply"].clone())?;
-            let common = fed
-                .iter()
-                .zip(&cut)
-                .take_while(|(x, y)| x == y)
-                .count()
-                .min(cut.len() - 1);
+            let common = fed.iter().zip(&cut).take_while(|(x, y)| x == y).count().min(cut.len() - 1);
             if common > 0 && m.engine.kv().can_truncate(common) {
                 m.engine.kv_mut().truncate(common)?;
                 if d.truncate(common)? < common.min(2047) {
@@ -160,19 +155,27 @@ fn main() -> Result<()> {
                 d.reset();
             }
             let have = m.engine.len();
-            smp.set(&stream, Some(&sampled), 1)?;
+            smp.set(&stream, (!a.greedy).then_some(&sampled), 1)?;
             let mut a_ = DflashDrafter::new(&mut d);
-            let rows = feed(
-                &mut m.engine,
-                &mut a_,
-                &cut[have..],
-                None,
-                false,
-                &dflash::TAPS,
-                0,
-            )?;
-            first_token(&mut m.engine, &smp, rows)?;
+            let rows = feed(&mut m.engine, &mut a_, &cut[have..], None, false, &dflash::TAPS, 0)?;
+            let first = first_token(&mut m.engine, &smp, rows)?;
             let mut hist = cut.clone();
+            if a.greedy {
+                // top[i]: the argmax at the position of reply[i].
+                let mut top = vec![first];
+                for block in reply[..reply.len() - 1].chunks(ROWS + 1) {
+                    hist.extend(block);
+                    let mut t = EngineTarget::new(&mut m.engine, &smp, &dflash::TAPS);
+                    top.extend(t.verify(block)?);
+                    t.commit(block.len())?;
+                    a_.committed(t.ctx(), block.len())?;
+                    a_.idle(&m.engine)?;
+                }
+                fed = hist;
+                let meta = json!({"doc": id, "depth": depth, "turn": turn, "kinds": rec["kinds"], "reply": reply, "top": top});
+                std::fs::write(a.out.join(format!("{depth}_{id}_{turn}.greedy.json")), meta.to_string())?;
+                continue;
+            }
             let (mut u, mut unary, mut cand) = (Vec::new(), Vec::new(), Vec::new());
             for &y in &reply[..reply.len() - 1] {
                 hist.push(y);
