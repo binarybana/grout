@@ -456,7 +456,7 @@ unsafe fn split_body<const NV: bool>(
 // ---------------------------------------------------------------------------
 // FP8 variant of the NVFP4 split (`glm_attn_split_nvfp4_fp8`, lossy, `GROUT_GLIMMER_ATTN_STEP_FP8=1`).
 //
-// Same grid, partials, merge and visibility rules as above, with both products on e4m3 operands on the MXFP8 MMA
+// Same grid, partials, merge, visibility rules and draft-tree position map as above, with both products on e4m3 operands on the MXFP8 MMA
 // (`m16n8k32`, twice the MACs per instruction of the f16 one). A key tile is 128 keys, a warp 32 of them.
 // - S = Q K^T: Q (f16) and K (NVFP4 code x scale, exact in f16) rounded to e4m3, unit block scales (both are unit
 //   RMS per head);
@@ -479,11 +479,11 @@ struct Vals8 {
 }
 
 #[device]
-unsafe fn load_k8(kb: *const u8, sb: *const u8, row: usize, g: usize, c: usize) -> Keys8 {
+unsafe fn load_k8(kb: *const u8, sb: *const u8, row: usize, g: usize, c: usize, st: Staged) -> Keys8 {
     let mut r = Keys8 { k: [[0; 4]; 4], ks: [[0; 2]; 4] };
     #[unroll]
     for nt in 0..4usize {
-        let key = row + 8 * nt + g;
+        let key = unsafe { key_row(row, 8 * nt + g, st) };
         r.k[nt] = unsafe { ldnc_v4(kb.add(key * 64 + 16 * c)) };
         let s = unsafe { sb.add(key * 8 + 2 * c) };
         r.ks[nt] = [unsafe { ldg_nc_u8(s) }, unsafe { ldg_nc_u8(s.add(1)) }];
@@ -492,11 +492,11 @@ unsafe fn load_k8(kb: *const u8, sb: *const u8, row: usize, g: usize, c: usize) 
 }
 
 #[device]
-unsafe fn load_v8(vb: *const u8, sb: *const u8, row: usize, g: usize, c: usize) -> Vals8 {
+unsafe fn load_v8(vb: *const u8, sb: *const u8, row: usize, g: usize, c: usize, st: Staged) -> Vals8 {
     let mut r = Vals8 { v: [[0; 2]; 8], vs: [0; 8] };
     #[unroll]
     for i in 0..8usize {
-        let key = row + 8 * (i / 2) + 2 * c + (i % 2);
+        let key = unsafe { key_row(row, 8 * (i / 2) + 2 * c + (i % 2), st) };
         r.v[i] = unsafe { ldnc_v2(vb.add(key * 64 + 8 * g)) };
         r.vs[i] = unsafe { ldg_nc_u8(sb.add(key * 8 + g)) };
     }
@@ -553,6 +553,7 @@ unsafe fn split_fp8_body(
     kv: *const u8,
     kvs: *const u8,
     step: *const i32,
+    tree: *const i32,
     cache_rows: u32,
     window: u32,
     scale: f32,
@@ -569,7 +570,8 @@ unsafe fn split_fp8_body(
     let rows = cache_rows as usize;
 
     let pos0 = unsafe { ldg_i32(step) } as usize;
-    let p = pos0 + tok;
+    let p = unsafe { row_pos(tree, step, tok) };
+    let map = unsafe { tree.add(TREE_ROWS + tok * TREE_ROWS) };
     let splits = splits_at(p, max_splits);
     if split >= splits {
         unsafe { pdl_launch() };
@@ -591,14 +593,15 @@ unsafe fn split_fp8_body(
     let mut vr = Vals8 { v: [[0; 2]; 8], vs: [0; 8] };
     let first = jt * 128 + 32 * wi;
     let early = jt < t_end && first + 32 <= pos0;
+    let mut st = Staged { first, pos0, base: pos0 % rows, rows, map };
     if early {
-        kr = unsafe { load_k8(kb, ksb, at(first), g, c) };
-        vr = unsafe { load_v8(vb, vsb, at(first), g, c) };
+        kr = unsafe { load_k8(kb, ksb, at(first), g, c, st) };
+        vr = unsafe { load_v8(vb, vsb, at(first), g, c, st) };
     }
     unsafe { pdl_wait() };
     if jt < t_end && !early {
-        kr = unsafe { load_k8(kb, ksb, at(first), g, c) };
-        vr = unsafe { load_v8(vb, vsb, at(first), g, c) };
+        kr = unsafe { load_k8(kb, ksb, at(first), g, c, st) };
+        vr = unsafe { load_v8(vb, vsb, at(first), g, c, st) };
     }
 
     // Q A fragments of the four k32 steps: rows g and g + 8, step j takes channels 32 c + 8 j + (0..4 | 4..8).
@@ -655,8 +658,9 @@ unsafe fn split_fp8_body(
             }
         }
         let next = (jt + splits) * 128 + 32 * wi;
+        st.first = next;
         if jt + splits < t_end {
-            kr = unsafe { load_k8(kb, ksb, at(next), g, c) };
+            kr = unsafe { load_k8(kb, ksb, at(next), g, c, st) };
         }
 
         let mut valid = [[true; 2]; 4];
@@ -754,7 +758,7 @@ unsafe fn split_fp8_body(
             }
         }
         if jt + splits < t_end {
-            vr = unsafe { load_v8(vb, vsb, at(next), g, c) };
+            vr = unsafe { load_v8(vb, vsb, at(next), g, c, st) };
         }
         jt += splits;
     }
@@ -943,11 +947,12 @@ pub unsafe fn glm_attn_split_nvfp4_fp8(
     kv: *const u8,
     kvs: *const u8,
     step: *const i32,
+    tree: *const i32,
     cache_rows: u32,
     window: u32,
     scale: f32,
 ) {
     static mut RED_8: cuda_device::SharedArray<f32, RED_LEN> = cuda_device::SharedArray::UNINIT;
     let red = unsafe { cuda_device::SharedArray::as_raw_mut_ptr(&raw mut RED_8) };
-    unsafe { split_fp8_body(red, part, q, kv, kvs, step, cache_rows, window, scale) }
+    unsafe { split_fp8_body(red, part, q, kv, kvs, step, tree, cache_rows, window, scale) }
 }
