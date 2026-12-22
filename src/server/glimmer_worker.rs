@@ -26,6 +26,18 @@
 //! prompts; 0 turns them off). The least recently used unpinned one goes
 //! first. The engine's memory accounting must reserve this budget.
 //!
+//! **Parked sessions** (several clients, or an agent's title requests, share the one sequence). A [`Session`] in the
+//! worker's table is a token history with its images and last reply; the engine holds, in host memory, one copy of its
+//! global rows and *ring copies* (local rings and drafter context) at a few positions ([`GlimmerBackend::park`]): the
+//! end of the pinned system prefix, the last prompt's end and the end of the reply. A prompt is compared with the live
+//! history and with every parked session, and the way that prefills least is taken; a parked one is loaded back with
+//! [`GlimmerBackend::restore_parked`]. The live context is parked when a request is about to lose it: a reset, another
+//! parked session loaded over it, or a cut that leaves the last prompt and discards at least [`ParkPolicy::discard`]
+//! tokens. Contexts shorter than [`ParkPolicy::min_len`] (titles, summaries) are not kept. The live context stays
+//! *linked* to the session it was parked to or restored from, so that parking it again copies only the global rows
+//! written since; loading a session below its last prompt is a fork and leaves it as it is. The engine owns the host
+//! budget (`GROUT_GLIMMER_SESSION_MIB`); the least recently used sessions go first.
+//!
 //! **Re-rendered replies.** Clients send the last reply back as parsed
 //! fields, which may not re-tokenize to the generated ids (other BPE splits,
 //! stripped whitespace, the template's `< |`, re-serialized arguments). When
@@ -44,6 +56,16 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 pub type SnapshotId = u64;
+/// A session parked in host memory.
+pub type ParkId = u64;
+
+/// What [`GlimmerBackend::park`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedCopy {
+    pub id: ParkId,
+    /// The positions it can be restored at, ascending.
+    pub rings: Vec<usize>,
+}
 
 /// An image of a prompt. `bytes` is the encoded file; it fills the
 /// `<|patch|>` run `start .. start + tokens`.
@@ -151,6 +173,29 @@ pub trait GlimmerBackend {
 
     fn free_snapshot(&mut self, _id: SnapshotId) {}
 
+    /// Whether sessions can be parked in host memory.
+    fn parking(&self) -> bool {
+        false
+    }
+
+    /// Copies the context to host memory: the global rows below `pos()` and a ring copy of the current state and of
+    /// each of `snaps` (usable snapshots). `into` is a session parked earlier that is updated: only global rows written
+    /// since are copied, and of its ring copies those at positions in `keep` stay, if the rows below them are unchanged.
+    /// The live context does not change. `None`: it does not fit in the host budget, and `into` is as it was. After an
+    /// error `into` is unusable (the worker frees it).
+    fn park(&mut self, _into: Option<ParkId>, _snaps: &[SnapshotId], _keep: &[usize]) -> Result<Option<ParkedCopy>> {
+        Err(anyhow!("this engine cannot park"))
+    }
+
+    /// Replaces the context with the first `pos` tokens of a parked session, `pos` one of its ring copies. The session
+    /// stays parked. Snapshots are released by the worker.
+    fn restore_parked(&mut self, _id: ParkId, _pos: usize) -> Result<()> {
+        Err(anyhow!("this engine cannot park"))
+    }
+
+    /// Unknown ids are ignored.
+    fn free_parked(&mut self, _id: ParkId) {}
+
     /// Called between jobs (JIT manifest, memory logs).
     fn after_job(&mut self) {}
 
@@ -195,12 +240,32 @@ pub fn snapshot_budget_from_env() -> Result<usize> {
     Ok(crate::glimmer::memplan::env_mib("GROUT_GLIMMER_SNAPSHOT_MIB")?.unwrap_or(SNAPSHOT_MIB_DEFAULT) << 20)
 }
 
+/// When contexts are parked, and when a parked one is taken.
+#[derive(Debug, Clone, Copy)]
+pub struct ParkPolicy {
+    /// Shorter contexts are not kept: prefilling 4096 tokens again takes under a second, and a session's ring copies
+    /// cost up to 100 MiB each however short it is.
+    pub min_len: usize,
+    /// A cut that leaves the last prompt parks the context when it discards at least this many tokens.
+    pub discard: usize,
+    /// A parked session is taken when it saves more than this many tokens of prefill over the live context.
+    pub margin: usize,
+    pub max_sessions: usize,
+}
+
+impl Default for ParkPolicy {
+    fn default() -> Self {
+        Self { min_len: 4096, discard: 2048, margin: 64, max_sessions: 16 }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerOptions {
     /// Reuse the KV state between jobs.
     pub prefix_cache: bool,
     /// Device bytes for snapshots.
     pub snapshot_budget: usize,
+    pub park: ParkPolicy,
 }
 
 /// How a prompt uses the KV state.
@@ -210,13 +275,15 @@ pub enum Resume {
     Append(usize),
     Truncate(usize),
     Restore(usize),
+    /// A parked session was loaded over the context.
+    Parked(usize),
     Reset,
 }
 
 impl Resume {
     pub fn cached(self) -> usize {
         match self {
-            Resume::Append(n) | Resume::Truncate(n) | Resume::Restore(n) => n,
+            Resume::Append(n) | Resume::Truncate(n) | Resume::Restore(n) | Resume::Parked(n) => n,
             Resume::Reset => 0,
         }
     }
@@ -249,6 +316,12 @@ pub fn plan_resume(hist: usize, shared: usize, len: usize, can_truncate: impl Fn
     } else {
         snaps.iter().copied().filter(|&p| p > 0 && p <= n).max().map_or(Resume::Reset, Resume::Restore)
     }
+}
+
+/// `shared`, unless an image of the new prompt of `len` tokens starts inside it and reaches the end: never resume
+/// inside an image.
+fn usable(images: &[PromptImage], shared: usize, len: usize) -> usize {
+    images.iter().find(|i| i.start < shared && i.end() >= len).map_or(shared, |i| i.start)
 }
 
 /// End of the leading system / developer messages (after `<|eot|>`), 0 when
@@ -308,6 +381,26 @@ fn splice_reply(ids: &[u32], last: &LastReply, sp: &GlimmerSpecial, same: impl F
     Some(([&last.prompt[..], &generated, &body[end..]].concat(), last.prompt.len() + end, shift))
 }
 
+/// A parked context (the engine holds its KV rows).
+struct Session {
+    id: ParkId,
+    history: Vec<u32>,
+    images: Vec<PromptImage>,
+    last: Option<LastReply>,
+    /// Where the last prompt ended: a prompt that shares less is another branch or another conversation.
+    prompt_end: usize,
+    /// Positions with a ring copy, ascending.
+    rings: Vec<usize>,
+    used: u64,
+}
+
+/// A job's prompt as one history sees it: its own reply spliced in.
+struct Prompt {
+    ids: Vec<u32>,
+    images: Vec<PromptImage>,
+    spliced: bool,
+}
+
 struct Snap {
     pos: usize,
     id: SnapshotId,
@@ -326,6 +419,11 @@ pub struct Worker {
     snaps: Vec<Snap>,
     clock: u64,
     last: Option<LastReply>,
+    /// Where the last prompt ended in `history`.
+    prompt_end: usize,
+    /// The parked session this context is the continuation of.
+    linked: Option<ParkId>,
+    parked: Vec<Session>,
     /// Whether the running job has changed the KV state (or what is known
     /// about it) yet. A job that fails before leaves it all usable.
     touched: bool,
@@ -345,6 +443,9 @@ impl Worker {
             snaps: Vec::new(),
             clock: 0,
             last: None,
+            prompt_end: 0,
+            linked: None,
+            parked: Vec::new(),
             touched: false,
             last_resume: Resume::Reset,
             last_spliced: false,
@@ -360,6 +461,11 @@ impl Worker {
         let mut v: Vec<usize> = self.snaps.iter().map(|s| s.pos).collect();
         v.sort_unstable();
         v
+    }
+
+    /// (tokens, ring copy positions) of every parked session.
+    pub fn parked(&self) -> Vec<(usize, Vec<usize>)> {
+        self.parked.iter().map(|s| (s.history.len(), s.rings.clone())).collect()
     }
 
     /// Runs a job to its end and reports it on its channel.
@@ -389,6 +495,8 @@ impl Worker {
     fn clear(&mut self, engine: &mut dyn GlimmerBackend) {
         self.keep_prefix(engine, 0);
         self.last = None;
+        // What it was parked as stays.
+        (self.linked, self.prompt_end) = (None, 0);
         if let Err(e) = engine.reset() {
             eprintln!("grout-server: engine reset failed: {e:#}");
         }
@@ -438,6 +546,117 @@ impl Worker {
         Ok(())
     }
 
+    fn forget(&mut self, engine: &mut dyn GlimmerBackend, id: ParkId) {
+        self.parked.retain(|s| s.id != id);
+        if self.linked == Some(id) {
+            self.linked = None;
+        }
+        engine.free_parked(id);
+    }
+
+    /// The least recently used session that is neither `protect` nor the one the context is linked to.
+    fn evict(&mut self, engine: &mut dyn GlimmerBackend, protect: Option<ParkId>) -> bool {
+        let keep = [protect, self.linked];
+        let lru = self.parked.iter().filter(|s| !keep.contains(&Some(s.id))).min_by_key(|s| s.used).map(|s| s.id);
+        if let Some(id) = lru {
+            self.forget(engine, id);
+        }
+        lru.is_some()
+    }
+
+    /// Parks the context, into the session it is linked to if any. `protect` (with `pos`, a ring copy the caller is
+    /// about to load) is not evicted. A failure costs only the session.
+    fn park(&mut self, engine: &mut dyn GlimmerBackend, protect: Option<(ParkId, usize)>) {
+        let pin = Some(system_prefix_len(&self.history, &self.sp)).filter(|&p| p >= MIN_PIN);
+        let snaps: Vec<SnapshotId> = self
+            .snaps
+            .iter()
+            .filter(|s| (Some(s.pos) == pin || s.pos == self.prompt_end) && s.pos < self.history.len() && engine.can_restore(s.id))
+            .map(|s| s.id)
+            .collect();
+        let mut keep: Vec<usize> = pin.into_iter().collect();
+        keep.extend(protect.filter(|p| Some(p.0) == self.linked).map(|p| p.1));
+        let protect = protect.map(|p| p.0);
+        while self.linked.is_none() && self.parked.len() >= self.opts.park.max_sessions {
+            if !self.evict(engine, protect) {
+                return;
+            }
+        }
+        loop {
+            match engine.park(self.linked, &snaps, &keep) {
+                Ok(Some(copy)) => {
+                    self.clock += 1;
+                    let session = Session {
+                        id: copy.id,
+                        history: self.history.clone(),
+                        images: self.images.clone(),
+                        last: self.last.clone(),
+                        prompt_end: self.prompt_end,
+                        rings: copy.rings,
+                        used: self.clock,
+                    };
+                    self.parked.retain(|s| s.id != copy.id);
+                    self.parked.push(session);
+                    self.linked = Some(copy.id);
+                    return;
+                }
+                Ok(None) => {
+                    if !self.evict(engine, protect) {
+                        eprintln!("grout-server: a session of {} tokens does not fit in the session budget", self.history.len());
+                        return;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("grout-server: parking {} tokens failed: {e:#}", self.history.len());
+                    if let Some(id) = self.linked {
+                        self.forget(engine, id);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `ids` (with `forced` to follow) as it extends a history that ended in the reply `last`.
+    #[allow(clippy::too_many_arguments)]
+    fn spliced(&self, engine: &dyn GlimmerBackend, ids: &[u32], images: &[PromptImage], forced: usize, history: (&[u32], &[PromptImage]), last: Option<&LastReply>, schemas: &Arc<ToolSchemas>) -> Prompt {
+        let mut p = Prompt { ids: ids.to_vec(), images: images.to_vec(), spliced: false };
+        if self.opts.prefix_cache
+            && let Some(last) = last
+            && shared_prefix(history, (ids, images)) < history.0.len()
+        {
+            let same = |a: &[u32], b: &[u32]| {
+                canonical(&parse_reply(&self.tok, &self.sp, schemas, a)) == canonical(&parse_reply(&self.tok, &self.sp, schemas, b))
+            };
+            // The generated ids can be more than their re-rendering: then the prompt that was accepted must still fit.
+            let fits = |n: usize| n + forced < engine.max_seq();
+            if let Some((spliced, at, shift)) = splice_reply(ids, last, &self.sp, same).filter(|s| fits(s.0.len())) {
+                p.ids = spliced;
+                p.images.iter_mut().filter(|i| i.start >= at).for_each(|i| i.start = i.start.wrapping_add_signed(shift));
+                p.spliced = true;
+            }
+        }
+        p
+    }
+
+    /// The parked session that saves the most prefill over `cost` tokens: (id, position, its prompt).
+    fn find_parked(&self, engine: &dyn GlimmerBackend, job: (&[u32], &[PromptImage], &[u32]), cost: usize, schemas: &Arc<ToolSchemas>) -> Option<(ParkId, usize, Prompt)> {
+        let (ids, images, forced) = job;
+        let mut best: Option<(usize, u64, ParkId, usize, Prompt)> = None;
+        for s in &self.parked {
+            let mut p = self.spliced(engine, ids, images, forced.len(), (&s.history, &s.images), s.last.as_ref(), schemas);
+            p.ids.extend_from_slice(forced);
+            let shared = shared_prefix((&s.history, &s.images), (&p.ids, &p.images));
+            let n = usable(&p.images, shared, p.ids.len()).min(p.ids.len().saturating_sub(1));
+            let Some(&q) = s.rings.iter().rev().find(|&&q| q > 0 && q <= n) else { continue };
+            let c = p.ids.len() - q;
+            if c + self.opts.park.margin < cost && best.as_ref().is_none_or(|b| (c, b.1) < (b.0, s.used)) {
+                best = Some((c, s.used, s.id, q, p));
+            }
+        }
+        best.map(|b| (b.2, b.3, b.4))
+    }
+
     /// Prefills `ids[history.len() .. to]` in chunks. False if the client
     /// went away; what was fed stays usable.
     fn feed(&mut self, engine: &mut dyn GlimmerBackend, ids: &[u32], images: &[PromptImage], to: usize, events: &mpsc::UnboundedSender<Event>) -> Result<bool> {
@@ -463,49 +682,74 @@ impl Worker {
 
     fn generate(&mut self, engine: &mut dyn GlimmerBackend, job: GlimmerJob) -> Result<Stats> {
         let queue_elapsed = job.queued.elapsed();
-        let GlimmerJob { mut ids, forced, mut images, events, .. } = job;
+        let GlimmerJob { ids: job_ids, forced, images: job_images, events, schemas, .. } = job;
         self.touched = false;
         self.last_spliced = false;
-        if self.opts.prefix_cache
-            && let Some(last) = &self.last
-            && shared_prefix((&self.history, &self.images), (&ids, &images)) < self.history.len()
-        {
-            let same = |a: &[u32], b: &[u32]| {
-                canonical(&parse_reply(&self.tok, &self.sp, &job.schemas, a)) == canonical(&parse_reply(&self.tok, &self.sp, &job.schemas, b))
-            };
-            // The generated ids can be more than their re-rendering: then the prompt that was accepted must still fit.
-            let fits = |n: usize| n + forced.len() < engine.max_seq();
-            if let Some((spliced, at, shift)) = splice_reply(&ids, last, &self.sp, same).filter(|s| fits(s.0.len())) {
-                ids = spliced;
-                images.iter_mut().filter(|i| i.start >= at).for_each(|i| i.start = i.start.wrapping_add_signed(shift));
-                self.last_spliced = true;
-            }
-        }
-        let base = ids.len();
-        ids.extend_from_slice(&forced);
-        ensure!(ids.len() < engine.max_seq(), "prompt of {} tokens does not fit the context of {}", ids.len(), engine.max_seq());
+        // The way through the live context.
+        let mut p = self.spliced(engine, &job_ids, &job_images, forced.len(), (&self.history, &self.images), self.last.as_ref(), &schemas);
+        p.ids.extend_from_slice(&forced);
+        ensure!(p.ids.len() < engine.max_seq(), "prompt of {} tokens does not fit the context of {}", p.ids.len(), engine.max_seq());
 
         let t0 = Instant::now();
         let hist = self.history.len();
-        let shared = if self.opts.prefix_cache { shared_prefix((&self.history, &self.images), (&ids, &images)) } else { 0 };
-        // Never resume inside an image of the new prompt.
-        let usable = images.iter().find(|i| i.start < shared && i.end() >= ids.len()).map_or(shared, |i| i.start);
+        let shared = if self.opts.prefix_cache { shared_prefix((&self.history, &self.images), (&p.ids, &p.images)) } else { 0 };
         let snaps: Vec<usize> = self.snaps.iter().filter(|s| engine.can_restore(s.id)).map(|s| s.pos).collect();
-        let resume = plan_resume(hist, usable, ids.len(), |n| engine.can_truncate(n), &snaps);
-        let fresh: Vec<PromptImage> = images.iter().filter(|i| i.end() > resume.cached()).cloned().collect();
+        let mut resume = plan_resume(hist, usable(&p.images, shared, p.ids.len()), p.ids.len(), |n| engine.can_truncate(n), &snaps);
+        // A parked session may be closer.
+        let parking = self.opts.prefix_cache && engine.parking();
+        let mut other = None;
+        if parking {
+            other = self.find_parked(engine, (&job_ids, &job_images, &forced), p.ids.len() - resume.cached(), &schemas);
+        }
+        let cached = other.as_ref().map_or(resume.cached(), |o| o.1);
+        let fresh: Vec<PromptImage> = other.as_ref().map_or(&p.images, |o| &o.2.images).iter().filter(|i| i.end() > cached).cloned().collect();
         if !fresh.is_empty() {
             engine.prepare_images(&fresh, &|| events.is_closed())?;
             if events.is_closed() {
                 // Nothing has changed yet.
-                return Ok(Stats { prompt_tokens: ids.len(), queue_elapsed, ..Default::default() });
+                return Ok(Stats { prompt_tokens: p.ids.len(), queue_elapsed, ..Default::default() });
             }
         }
+        // Whether this request takes the context away from its conversation.
+        let lost = hist > 0
+            && (other.is_some()
+                || match resume {
+                    Resume::Reset => true,
+                    Resume::Truncate(n) | Resume::Restore(n) => shared < self.prompt_end && hist - n >= self.opts.park.discard,
+                    Resume::Append(_) | Resume::Parked(_) => false,
+                });
+        if parking && lost && hist >= self.opts.park.min_len {
+            let protect = other.as_ref().map(|o| (o.0, o.1));
+            if let Some((id, q)) = protect
+                && self.linked == Some(id)
+                && self.parked.iter().any(|s| s.id == id && shared_prefix((&self.history, &self.images), (&s.history, &s.images)) < q)
+            {
+                // The parked state has a branch this context does not: keep it, park this one next to it.
+                self.linked = None;
+            }
+            self.park(engine, protect);
+            // It may have been this session's, and lost the copy.
+            other = other.filter(|o| self.parked.iter().any(|s| s.id == o.0 && s.rings.contains(&o.1)));
+        }
+        if let Some(o) = &other {
+            resume = Resume::Parked(o.1);
+        }
+        let from = other.map(|(id, _, prompt)| {
+            p = prompt;
+            id
+        });
+        let Prompt { mut ids, images, spliced } = p;
+        self.last_spliced = spliced;
+        let base = ids.len() - forced.len();
         if hist > 0 && self.opts.prefix_cache && !matches!(resume, Resume::Append(_)) {
             self.log_divergence(&ids, shared, resume);
         }
         // From here on the KV state changes.
         self.touched = true;
         self.last = None;
+        if lost {
+            self.linked = None;
+        }
         match resume {
             Resume::Append(_) => {}
             Resume::Truncate(n) => {
@@ -519,11 +763,30 @@ impl Worker {
                 engine.restore(s.id)?;
                 self.keep_prefix(engine, p);
             }
+            Resume::Parked(q) => {
+                let id = from.expect("planned session");
+                self.keep_prefix(engine, 0);
+                if let Err(e) = engine.restore_parked(id, q) {
+                    self.forget(engine, id);
+                    return Err(e.context("restoring a parked session"));
+                }
+                self.clock += 1;
+                let s = self.parked.iter_mut().find(|s| s.id == id).expect("planned session");
+                s.used = self.clock;
+                self.history = s.history[..q].to_vec();
+                self.images = s.images.iter().filter(|i| i.end() <= q).cloned().collect();
+                self.linked = (q >= s.prompt_end).then_some(id);
+                self.prompt_end = s.prompt_end.min(q);
+                if q >= MIN_PIN && system_prefix_len(&ids, &self.sp) == q {
+                    self.take_snapshot(engine, true)?;
+                }
+            }
             Resume::Reset => {
                 self.keep_prefix(engine, 0);
                 engine.reset()?;
             }
         }
+        self.prompt_end = self.prompt_end.min(self.history.len());
         ensure!(engine.pos() == self.history.len(), "engine resumed at {}, not {}", engine.pos(), self.history.len());
         self.last_resume = resume;
         let cached = self.history.len();
@@ -540,11 +803,14 @@ impl Worker {
         let pin = system_prefix_len(&ids, &self.sp);
         if pin >= MIN_PIN && pin > cached && pin < base {
             if !self.feed(engine, &ids, &images, pin, &events)? {
+                self.prompt_end = self.history.len();
                 return Ok(stats(0, t0.elapsed(), Instant::now()));
             }
             self.take_snapshot(engine, true)?;
         }
-        if !self.feed(engine, &ids, &images, ids.len(), &events)? {
+        let whole = self.feed(engine, &ids, &images, ids.len(), &events)?;
+        self.prompt_end = self.history.len();
+        if !whole {
             return Ok(stats(0, t0.elapsed(), Instant::now()));
         }
         self.take_snapshot(engine, false)?;
@@ -664,7 +930,7 @@ where
 #[cfg(test)]
 pub(crate) mod fake {
     use super::*;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -681,6 +947,9 @@ pub(crate) mod fake {
         Snapshot(usize),
         Restore(usize),
         Free,
+        /// Tokens, global rows copied, ring copy positions.
+        Park(usize, usize, Vec<usize>),
+        RestoreParked(usize),
     }
 
     /// Shared with the test.
@@ -699,13 +968,37 @@ pub(crate) mod fake {
         pub prefill_delay: Duration,
         pub image_delay: Duration,
         pub fail_generate: bool,
+        pub fail_park: bool,
+        pub fail_restore_parked: bool,
+        /// The client goes away after this many tokens of the next reply.
+        pub cancel: Option<(usize, mpsc::UnboundedReceiver<Event>)>,
         /// Emit in bursts of this many, as accepted drafts do.
         pub burst: usize,
     }
 
+    #[derive(Clone)]
     struct Saved {
         pos: usize,
         ring: Vec<Option<(usize, u32)>>,
+    }
+
+    /// A parked session: what the real engine keeps in host memory.
+    struct Host {
+        global: Vec<u32>,
+        rings: BTreeMap<usize, Vec<Option<(usize, u32)>>>,
+        /// Global rows below this have not been rewritten since it was last in step with the context.
+        clean: usize,
+    }
+
+    impl Host {
+        /// In units of one global row: the real sizes' shape.
+        fn cost(len: usize, rings: impl Iterator<Item = usize>) -> usize {
+            len + rings.map(|p| p.min(WINDOW - 1)).sum::<usize>()
+        }
+
+        fn bytes(&self) -> usize {
+            Self::cost(self.global.len(), self.rings.keys().copied())
+        }
     }
 
     pub struct FakeEngine {
@@ -722,6 +1015,9 @@ pub(crate) mod fake {
         prepared: Vec<Arc<Vec<u8>>>,
         pub truncates: bool,
         pub snap_bytes: usize,
+        parked: HashMap<ParkId, Host>,
+        /// Host units for parked sessions; 0 turns parking off.
+        pub park_budget: usize,
     }
 
     impl FakeEngine {
@@ -738,6 +1034,8 @@ pub(crate) mod fake {
                 prepared: Vec::new(),
                 truncates: true,
                 snap_bytes: 1 << 20,
+                parked: HashMap::new(),
+                park_budget: 0,
             }
         }
 
@@ -745,7 +1043,23 @@ pub(crate) mod fake {
             self.script.lock().unwrap().ops.push(op);
         }
 
+        pub fn parked_bytes(&self) -> usize {
+            self.parked.values().map(Host::bytes).sum()
+        }
+
+        pub fn parked_sessions(&self) -> usize {
+            self.parked.len()
+        }
+
+        /// Global rows from `pos` on are about to be rewritten.
+        fn cut(&mut self, pos: usize) {
+            self.parked.values_mut().for_each(|h| h.clean = h.clean.min(pos));
+        }
+
         fn push(&mut self, t: u32) {
+            if self.pos < self.global.len() {
+                self.cut(self.pos);
+            }
             self.global.truncate(self.pos);
             self.global.push(t);
             self.ring[self.pos % RING] = Some((self.pos, t));
@@ -775,6 +1089,7 @@ pub(crate) mod fake {
         }
         fn reset(&mut self) -> Result<()> {
             self.op(Op::Reset);
+            self.cut(0);
             self.pos = 0;
             self.global.clear();
             self.ring.fill(None);
@@ -825,7 +1140,13 @@ pub(crate) mod fake {
                 if i % burst == 0 {
                     std::thread::sleep(delay);
                 }
-                self.script.lock().unwrap().emitted += 1;
+                {
+                    let mut s = self.script.lock().unwrap();
+                    s.emitted += 1;
+                    if s.cancel.as_ref().is_some_and(|c| c.0 == i) {
+                        s.cancel = None;
+                    }
+                }
                 let open = emit(t);
                 if !open || stops.contains(&t) || i + 1 == max_new {
                     break;
@@ -865,6 +1186,54 @@ pub(crate) mod fake {
         fn free_snapshot(&mut self, id: SnapshotId) {
             assert!(self.snaps.remove(&id).is_some(), "snapshot freed twice");
             self.op(Op::Free);
+        }
+        fn parking(&self) -> bool {
+            self.park_budget > 0
+        }
+        fn park(&mut self, into: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> Result<Option<ParkedCopy>> {
+            ensure!(!self.script.lock().unwrap().fail_park, "scripted park failure");
+            let old = into.map(|id| &self.parked[&id]);
+            let from = old.map_or(0, |h| h.clean.min(h.global.len()).min(self.pos));
+            let mut rings: BTreeMap<usize, _> = BTreeMap::new();
+            if let Some(h) = old {
+                rings.extend(h.rings.iter().filter(|(p, _)| keep.contains(p) && **p <= from).map(|(p, r)| (*p, r.clone())));
+            }
+            for id in snaps {
+                let s = &self.snaps[id];
+                assert!(s.pos <= self.pos, "snapshot past the context");
+                rings.insert(s.pos, s.ring.clone());
+            }
+            rings.insert(self.pos, self.ring.clone());
+            let others = self.parked.iter().filter(|(id, _)| Some(**id) != into).map(|(_, h)| h.bytes()).sum::<usize>();
+            if others + Host::cost(self.pos, rings.keys().copied()) > self.park_budget {
+                return Ok(None);
+            }
+            let mut global = into.map_or(Vec::new(), |id| self.parked.remove(&id).unwrap().global);
+            global.truncate(from);
+            global.extend_from_slice(&self.global[from..self.pos]);
+            assert_eq!(global, self.global[..self.pos], "rows below {from} changed since the last park");
+            let id = into.unwrap_or_else(|| {
+                self.next += 1;
+                self.next
+            });
+            let positions: Vec<usize> = rings.keys().copied().collect();
+            self.op(Op::Park(self.pos, self.pos - from, positions.clone()));
+            self.parked.insert(id, Host { global, rings, clean: self.pos });
+            assert!(self.parked_bytes() <= self.park_budget, "over the session budget");
+            Ok(Some(ParkedCopy { id, rings: positions }))
+        }
+        fn restore_parked(&mut self, id: ParkId, pos: usize) -> Result<()> {
+            ensure!(!self.script.lock().unwrap().fail_restore_parked, "scripted restore failure");
+            self.cut(0);
+            let h = self.parked.get_mut(&id).expect("restore of a freed session");
+            (self.global, self.ring, self.pos) = (h.global[..pos].to_vec(), h.rings[&pos].clone(), pos);
+            h.clean = pos;
+            self.op(Op::RestoreParked(pos));
+            self.check();
+            Ok(())
+        }
+        fn free_parked(&mut self, id: ParkId) {
+            self.parked.remove(&id);
         }
     }
 }
@@ -917,7 +1286,8 @@ mod tests {
             let sp = GlimmerSpecial::from_tokenizer(&tok).unwrap();
             let script = Arc::new(Mutex::new(Script::default()));
             let engine = FakeEngine::new(script.clone(), 8192, 100);
-            let opts = WorkerOptions { prefix_cache: true, snapshot_budget: slots << 20 };
+            let park = ParkPolicy { min_len: 100, discard: 50, margin: 4, max_sessions: 4 };
+            let opts = WorkerOptions { prefix_cache: true, snapshot_budget: slots << 20, park };
             Some(Self { worker: Worker::new(tok.clone(), sp.clone(), opts), tok, sp, engine, script })
         }
 
@@ -1075,6 +1445,7 @@ mod tests {
                     Resume::Truncate(_) => 1,
                     Resume::Restore(_) => 2,
                     Resume::Reset => 3,
+                    Resume::Parked(_) => unreachable!("parking is off"),
                 }] += 1;
                 assert!(r.worker.snapshot_positions().len() <= slots);
                 convs.push([p, reply].concat());
@@ -1085,6 +1456,198 @@ mod tests {
             }
             eprintln!("slots {slots}: append {} truncate {} restore {} reset {}", kinds[0], kinds[1], kinds[2], kinds[3]);
             assert!(kinds[0] > 0 && kinds[1] > 0 && (slots == 0) == (kinds[2] == 0));
+        }
+    }
+
+    /// A conversation with `system` and one long user message.
+    fn start(r: &Rig, system: &str, word: &str, n: usize) -> Vec<u32> {
+        r.ids(&format!("<|begin_of_text|><|start|>system<|message|>{system}<|eot|>{}{GEN}", user(&format!("{word} ").repeat(n))))
+    }
+
+    fn sessions(slots: usize, budget: usize) -> Option<Rig> {
+        let mut r = Rig::new(slots)?;
+        r.engine.park_budget = budget;
+        Some(r)
+    }
+
+    fn parks(ops: &[Op]) -> Vec<(usize, usize, Vec<usize>)> {
+        ops.iter().filter_map(|o| if let Op::Park(a, b, c) = o { Some((*a, *b, c.clone())) } else { None }).collect()
+    }
+
+    /// Two conversations and a title request in turns: each comes back from host memory, parking again copies only the
+    /// new rows, the title is not kept, and a prompt that leaves at the last prompt's end finds the copy there.
+    #[test]
+    fn glimmer_worker_sessions() {
+        let Some(mut r) = sessions(4, 100_000) else { return };
+        let end = r.sp.eot;
+        // A reply that parses as one, so a different next turn is not taken for its re-rendering.
+        let answer = [r.ids(" to=user<|message|>"), vec![500; 200]].concat();
+        let reply = [answer.clone(), vec![end]].concat();
+        let n = answer.len();
+        let a1 = start(&r, "You help.", "alpha", 600);
+        let title = start(&r, "Name it.", "title", 5);
+        let b1 = start(&r, "Other.", "beta", 700);
+        r.turn_ids(a1.clone(), vec![], reply.clone());
+        let a_end = a1.len() + n;
+        r.ops();
+        // The title would lose A: it is parked, with copies at its prompt's end and its end.
+        let (cached, resume) = r.turn_ids(title.clone(), vec![], vec![end]);
+        assert!(cached < 10, "{resume:?}");
+        assert_eq!(parks(&r.ops()), [(a_end, a_end, vec![a1.len(), a_end])]);
+        // A continues; the title is too short to keep.
+        let next = |prev: &[u32], r: &Rig| [prev, &reply, &r.ids(&format!("{}{GEN}", user("more")))].concat();
+        let a2 = next(&a1, &r);
+        assert_eq!(r.turn_ids(a2.clone(), vec![], reply.clone()), (a_end, Resume::Parked(a_end)));
+        assert_eq!((r.worker.parked().len(), parks(&r.ops())), (1, vec![]));
+        // B loses A: only A's new rows are copied.
+        let a_end2 = a2.len() + n;
+        r.turn_ids(b1.clone(), vec![], reply.clone());
+        assert_eq!(parks(&r.ops()), [(a_end2, a_end2 - a_end, vec![a2.len(), a_end2])]);
+        // A again, leaving its history at the last prompt's end (the reply was dropped).
+        let mut edit = a2.clone();
+        edit.extend(r.ids(&format!("{}{GEN}", user("instead"))));
+        assert_eq!(r.turn_ids(edit.clone(), vec![], reply.clone()), (a2.len(), Resume::Parked(a2.len())));
+        assert_eq!(r.worker.parked().len(), 2);
+        // B again, then A once more.
+        let b2 = next(&b1, &r);
+        assert_eq!(r.turn_ids(b2, vec![], reply.clone()).0, b1.len() + n);
+        assert_eq!(r.turn_ids(next(&edit, &r), vec![], reply.clone()).0, edit.len() + n);
+        assert_eq!(r.worker.parked().len(), 2);
+        // A re-rendered reply of a parked session is spliced there too.
+        r.turn_ids(title, vec![], vec![end]);
+        let said = " to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>Hello! < |x<|eot|>";
+        let c1 = start(&r, "Third.", "gamma", 500);
+        let odd = [r.ids(" to=self<|message|>hm<|eom|><|start|>assistant to=user<|message|>Hel"), r.ids("lo! <|"), r.ids("x\n<|eot|>")].concat();
+        r.turn_ids(c1.clone(), vec![], odd.clone());
+        r.turn_ids(b1, vec![], reply.clone());
+        let c2 = [&c1[..], &r.ids(said), &r.ids(&format!("{}{GEN}", user("more")))].concat();
+        let (cached, resume) = r.turn_ids(c2, vec![], reply);
+        assert_eq!((cached, resume), (c1.len() + odd.len() - 1, Resume::Parked(c1.len() + odd.len() - 1)));
+        assert!(r.worker.last_spliced);
+    }
+
+    /// The budget holds the most recently used; failures and cancellations leave parked sessions usable.
+    #[test]
+    fn glimmer_worker_session_budget_and_errors() {
+        // Room for two sessions of ~1400 tokens (rows plus two ring copies of 63), not three.
+        let Some(mut r) = sessions(4, 3400) else { return };
+        let end = vec![r.sp.eot];
+        let p: Vec<Vec<u32>> = ["alpha", "beta", "gamma"].iter().map(|w| start(&r, w, w, 1400)).collect();
+        let more = |r: &Rig, i: usize| [&p[i][..], &[r.sp.eot], &r.ids(&format!("{}{GEN}", user("more")))].concat();
+        for x in &p {
+            r.turn_ids(x.clone(), vec![], end.clone());
+        }
+        // Alpha and beta are parked, gamma is live. Loading alpha parks gamma, which evicts beta.
+        assert_eq!(r.worker.parked().len(), 2);
+        let (cached, resume) = r.turn_ids(more(&r, 0), vec![], end.clone());
+        assert_eq!(resume, Resume::Parked(cached), "{resume:?}");
+        assert!(cached >= p[0].len());
+        assert!(r.engine.parked_bytes() <= 3400);
+        assert_eq!(r.engine.parked_sessions(), r.worker.parked().len());
+        assert!(r.turn_ids(more(&r, 1), vec![], end.clone()).0 < 100, "beta was evicted");
+        // A failed request leaves the parked sessions.
+        let held = r.worker.parked();
+        r.script.lock().unwrap().fail_generate = true;
+        let (job, mut rx) = r.job(more(&r, 1), vec![]);
+        r.worker.run(&mut r.engine, job);
+        assert!(matches!(rx.try_recv(), Ok(Event::Error(_))));
+        r.script.lock().unwrap().fail_generate = false;
+        assert_eq!(r.worker.parked(), held);
+        let again = [more(&r, 0), r.ids(&format!("{}{GEN}", user("again")))].concat();
+        let (cached, resume) = r.turn_ids(again, vec![], end.clone());
+        assert_eq!(resume, Resume::Parked(cached));
+        // A failed park costs the parked copy, not the request.
+        r.script.lock().unwrap().fail_park = true;
+        r.turn_ids(p[2].clone(), vec![], end.clone());
+        r.script.lock().unwrap().fail_park = false;
+        assert_eq!(r.engine.parked_sessions(), r.worker.parked().len());
+        // A failed restore drops that session and reports the error.
+        r.turn_ids(p[1].clone(), vec![], end.clone());
+        r.script.lock().unwrap().fail_restore_parked = true;
+        let n = r.worker.parked().len();
+        let (job, mut rx) = r.job(more(&r, 2), vec![]);
+        r.worker.run(&mut r.engine, job);
+        assert!(matches!(rx.try_recv(), Ok(Event::Error(e)) if e.contains("scripted")));
+        r.script.lock().unwrap().fail_restore_parked = false;
+        assert!(r.worker.parked().len() <= n && r.engine.parked_sessions() == r.worker.parked().len());
+        r.turn_ids(more(&r, 2), vec![], end.clone());
+        // No budget: no parking.
+        let Some(mut r) = sessions(4, 0) else { return };
+        r.turn_ids(p[0].clone(), vec![], end.clone());
+        r.turn_ids(p[1].clone(), vec![], end.clone());
+        assert!(r.turn_ids(p[0].clone(), vec![], end).0 < 100 && r.worker.parked().is_empty());
+    }
+
+    /// Interleaved clients with edits, retries, forks, failures and cancellations, at several budgets: the model sees
+    /// exactly the prompt, the fake checks the KV rows after every load and park, and the budget holds.
+    #[test]
+    fn glimmer_worker_random_resume_interleaved() {
+        use rand::{Rng, SeedableRng};
+        const CLIENTS: usize = 4;
+        for (seed, slots, budget) in [(1, 4, 100_000), (2, 4, 6000), (3, 1, 2500), (4, 0, 20_000), (5, 2, 900), (6, 4, 100_000)] {
+            let Some(mut r) = sessions(slots, budget) else { return };
+            let mut g = rand::rngs::StdRng::seed_from_u64(seed);
+            // Two clients share a preamble, two do not.
+            let heads: Vec<Vec<u32>> = ["S", "S", "other", "title"].iter().map(|s| r.ids(&format!("<|begin_of_text|><|start|>system<|message|>{}<|eot|>", s.repeat(if *s == "title" { 1 } else { 400 })))).collect();
+            let mut convs: Vec<Vec<Vec<u32>>> = heads.iter().map(|h| vec![h.clone()]).collect();
+            let (mut parked, mut hits, mut errors) = (0, 0, 0);
+            for _ in 0..600 {
+                let c = g.gen_range(0..CLIENTS);
+                let newest = convs[c].len() - 1;
+                let mut p = convs[c][if g.gen_bool(0.7) { newest } else { g.gen_range(0..=newest) }].clone();
+                if g.gen_bool(0.25) && p.len() > 1 {
+                    let from = if g.gen_bool(0.5) { 1 } else { p.len().saturating_sub(2 * RING).max(1) };
+                    p.truncate(g.gen_range(from..p.len()));
+                }
+                let words = if c == 3 { 5 } else { 150 };
+                p.extend((0..g.gen_range(1..words)).map(|_| g.gen_range(100..110)));
+                let n = [1, 5, WINDOW, RING + 3, 400][g.gen_range(0..5)];
+                let mut reply: Vec<u32> = (0..n).map(|_| g.gen_range(100..110)).collect();
+                reply.push(r.sp.eot);
+                let fault = g.gen_range(0..24);
+                {
+                    let mut s = r.script.lock().unwrap();
+                    (s.fail_generate, s.fail_park, s.fail_restore_parked) = (fault == 0, fault == 1, fault == 2);
+                    s.replies = [reply.clone()].into();
+                }
+                let (job, mut rx) = r.job(p.clone(), vec![]);
+                if fault == 3 {
+                    let at = g.gen_range(0..reply.len());
+                    r.script.lock().unwrap().cancel = Some((at, rx));
+                    r.worker.run(&mut r.engine, job);
+                    r.script.lock().unwrap().cancel = None;
+                } else {
+                    r.worker.run(&mut r.engine, job);
+                    let mut failed = false;
+                    while let Ok(e) = rx.try_recv() {
+                        failed |= matches!(e, Event::Error(_));
+                    }
+                    if failed {
+                        errors += 1;
+                    } else {
+                        // Spliced replies are the generated ids in place of text that means the same.
+                        if !r.worker.last_spliced {
+                            assert_eq!(r.script.lock().unwrap().prompts.last().unwrap(), &p);
+                        }
+                        hits += matches!(r.worker.last_resume, Resume::Parked(_)) as usize;
+                    }
+                }
+                assert_eq!(r.engine.pos(), r.worker.history().len());
+                assert!(r.engine.parked_bytes() <= budget);
+                assert_eq!(r.engine.parked_sessions(), r.worker.parked().len());
+                assert!(r.worker.parked().len() <= 4);
+                parked += r.ops().iter().filter(|o| matches!(o, Op::Park(..))).count();
+                convs[c].push([p, reply].concat());
+                convs[c].retain(|x| x.len() < 3000);
+                if convs[c].is_empty() {
+                    convs[c].push(heads[c].clone());
+                }
+                if convs[c].len() > 3 {
+                    convs[c].remove(0);
+                }
+            }
+            eprintln!("seed {seed} slots {slots} budget {budget}: {parked} parks, {hits} parked resumes, {errors} errors");
+            assert!(errors > 0 && (budget < 2000 || (parked > 0 && hits > 0)), "{parked} {hits} {errors}");
         }
     }
 

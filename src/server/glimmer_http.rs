@@ -848,7 +848,7 @@ where
         Some(e) => map_effort(&JsonValue::String(e.clone())).map_err(|e| anyhow!(e))?,
         None => None,
     };
-    let opts = WorkerOptions { prefix_cache: cfg.prefix_cache, snapshot_budget: glimmer_worker::snapshot_budget_from_env()? };
+    let opts = WorkerOptions { prefix_cache: cfg.prefix_cache, snapshot_budget: glimmer_worker::snapshot_budget_from_env()?, park: Default::default() };
     // The engine first: CUDA init and the weight stream are the critical path.
     let pending = glimmer_worker::spawn(load, opts)?;
     let text = || -> Result<_> {
@@ -934,7 +934,7 @@ mod tests {
             let script = Arc::new(Mutex::new(Script::default()));
             let special = GlimmerSpecial::from_tokenizer(&tok).unwrap();
             let s2 = script.clone();
-            let opts = WorkerOptions { prefix_cache: true, snapshot_budget: 4 << 20 };
+            let opts = WorkerOptions { prefix_cache: true, snapshot_budget: 4 << 20, park: Default::default() };
             let pending =
                 glimmer_worker::spawn(move || Ok(Box::new(FakeEngine::new(s2, 4096, 256)) as _), opts).unwrap();
             let engine = pending.ready(tok.clone(), special.clone()).unwrap();
