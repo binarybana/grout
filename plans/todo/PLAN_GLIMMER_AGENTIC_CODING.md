@@ -403,8 +403,78 @@ MLPs (R7_hm) and KV (`nvfp4,own,fp8`), prefill `w4a4x2`, decode `fast`, 16-row s
 - Needles at 200K and 300K: on finds no fewer facts than off.
 - Speed has no limit; it is what is being bought.
 
-Not tested with the switch on: the image gate, the server on recorded sessions, sampled answers or task success, speculative rounds
-end to end at long context (the block times stand for them), and the adaptive policy's cost table was not re-measured.
+**Results** (2026-12-22, base `sprvtlyk`; tools `scripts/glimmer_fp8_depth.sh`, `examples/glimmer_spec_forced.rs`; logs, rows and
+references in `~/.cache/grout-glimmer/fp8depth`). Speeds are means of ABBA runs, one process each; the two runs of an arm agree to
+0.5% unless noted. "300K" is 307,200 tokens for speed and the rows from 299,008 for KL.
+
+Attention kernel per global layer (`glimmer_attn_bench --graph 1`, split + merge + prep, us), off -> on:
+
+| depth | 1 row | 4 | 8 | 16 |
+|---|--:|--:|--:|--:|
+| 128K | 51.1 -> 38.8 (-24%) | 108.7 -> 85.4 (-21%) | 188 -> 145 (-23%) | 327 -> 258 (-21%) |
+| 200K | 73.2 -> 53.6 (-27%) | 159 -> 125 (-22%) | 278 -> 211 (-24%) | 481 -> 374 (-22%) |
+| 256K | 90.3 -> 64.9 (-28%) | 198 -> 154 (-22%) | 347 -> 262 (-25%) | 601 -> 464 (-23%) |
+| 300K | 104 -> 74.4 (-28%) | 227 -> 175 (-23%) | 401 -> 302 (-25%) | 696 -> 534 (-23%) |
+
+At 128K with 16 rows the sibling-tree argument costs the FP8 kernel 12% (230 -> 258 us) and the FP16 one 4% (313 -> 327), so the
+gain is smaller than first published (-27%).
+
+Whole step block (`glimmer_bench --blocks`, R7_hm, ms), off -> on:
+
+| depth | 1 row | 4 | 8 | 16 |
+|---|--:|--:|--:|--:|
+| 128K | 10.32 -> 10.15 (-1.7%) | 11.37 -> 11.09 (-2.4%) | 12.53 -> 12.00 (-4.2%) | 15.64 -> 14.90 (-4.7%) |
+| 200K | 10.63 -> 10.36 (-2.5%) | 12.06 -> 11.66 (-3.3%) | 13.80 -> 12.95 (-6.1%) | 17.91 -> 16.66 (-7.0%) |
+| 256K | 10.88 -> 10.52 (-3.3%) | 12.59 -> 12.06 (-4.2%) | 14.97 -> 13.67 (-8.7%) | 19.61 -> 17.96 (-8.4%) |
+| 300K | 11.05 -> 10.66 (-3.6%) | 12.98 -> 12.34 (-4.9%) | 15.47 -> 14.23 (-8.0%) | 20.88 -> 18.99 (-9.0%) |
+
+(The second run of the ABBA, an "on" run, was 12-20% slow throughout, prefill too, and was replaced by a fifth run; the cause
+is unknown. 256K, 8 rows, off: the two runs differ by 3%.)
+
+**Speculative decode, end to end** (`glimmer_spec_forced`: the real loop, DFlash drafter, up to 4 siblings, the deterministic
+policy, greedy replies of the switch-off run forced in both arms; three texts per depth, 414-768 tokens each), tok/s:
+
+| depth | all three, off -> on | code, explain | code, repeat 30 lines | prose, summary | tokens per round off / on | verify ms per round off -> on |
+|---|--:|--:|--:|--:|--:|--:|
+| 128K | 318 -> 333 (+4.6%) | +4.9% | +3.0% | +5.3% | 5.11 / 5.13 | 13.8 -> 13.2 |
+| 200K | 329 -> 351 (+7.0%) | +7.4% | +7.3% | +5.6% | 5.89 / 5.95 | 15.7 -> 14.7 |
+| 256K | 289 -> 312 (+7.8%) | +9.9% | +9.0% | +1.4% | 5.57 / 5.58 | 17.0 -> 15.7 |
+| 300K | 239 -> 254 (+6.2%) | +9.8% | +4.7% | +4.6% | 4.69 / 4.62 | 17.4 -> 16.0 |
+
+The spread between texts and depths is mostly drafts accepted (the drafter sees the arm's own hidden states). The draft step
+(2.2 ms a round) does not change.
+
+**Quality against BF16.** The references now reach 303,104 tokens (`glimmer_kld_reference.py long --length 303104 --windows ..
+--f16`; about 20 min a set, GPU peak 21 GiB); their first 131,072 tokens give the old sets' losses bit for bit. Past the old
+length, `code` continues with public crate sources and `prose` with wikitext's head and a crate's changelog. 4,096 rows per
+set and depth, KL(on) / KL(off) [95%]; in brackets after the pooled ratio the KL of off and on:
+
+| from | pooled | code | prose | tools |
+|---|---|---|---|---|
+| 128K | 1.042 [1.008, 1.082] (0.193, 0.201) | 1.037 [1.002, 1.077] | 1.027 [1.007, 1.045] | 1.043 [1.006, 1.086] |
+| 200K | 1.014 [0.958, 1.073] (0.221, 0.224) | 0.995 [0.955, 1.050] | 1.023 [1.010, 1.038] | 1.014 [0.952, 1.078] |
+| 256K | 1.013 [0.965, 1.058] (0.146, 0.148) | 1.009 [0.927, 1.098] | 1.026 [0.988, 1.062] | 1.012 [0.959, 1.061] |
+| 300K | 1.000 [0.962, 1.040] (0.188, 0.188) | 1.028 [0.989, 1.065] | 1.028 [0.921, 1.115] | 0.998 [0.957, 1.040] |
+
+Loss(on) - loss(off), nats/token [95%]:
+
+| from | pooled | code | prose | tools |
+|---|---|---|---|---|
+| 128K | -0.0127 [-0.025, -0.001] | +0.0013 [-0.001, +0.003] | -0.0004 [-0.003, +0.002] | -0.039 [-0.075, -0.004] |
+| 200K | -0.0019 [-0.015, +0.013] | -0.0021 [-0.005, +0.000] | +0.0003 [-0.002, +0.002] | -0.004 [-0.045, +0.039] |
+| 256K | **+0.0052** [-0.007, +0.017] | +0.0010 [-0.001, +0.003] | -0.0029 [-0.006, +0.001] | **+0.018** [-0.017, +0.054] |
+| 300K | -0.0160 [-0.025, -0.006] | -0.0007 [-0.003, +0.002] | +0.0026 [+0.000, +0.005] | -0.050 [-0.078, -0.020] |
+
+Against the limits: **KL passes everywhere** (no interval reaches 1.15). **Loss misses at 256K**, on the point estimate: pooled
+by 0.0002 and `tools` by 0.013, both inside an interval that includes zero; at the other three depths the same figures are
+negative, so this is noise of the `tools` set rather than a loss. `code` and `prose` pass at every depth; `prose` at 300K has
+an interval that ends at the limit. The KL increase of 1-4% is small but real where intervals exclude 1.
+
+**Needles** (`glimmer_needle`, five facts in the public Rust text and in the wikitext one, 205,024 and 307,424 tokens): 20 of
+20 found with the switch off and 20 of 20 with it on. **Pass** (the test is at its ceiling in both arms).
+
+Not run: the image gate, server sessions or task success, sampled replies, the adaptive policy with measured costs and its
+cost table with the switch on, and the bit-identity tests (they passed in section 8; the kernel has not changed since).
 
 ## 6. Owed checks of the default (R7_hm)
 

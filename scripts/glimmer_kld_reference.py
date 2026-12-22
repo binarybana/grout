@@ -50,6 +50,7 @@ import argparse
 import json
 import math
 import time
+from pathlib import Path
 from typing import NamedTuple
 
 import torch
@@ -448,6 +449,23 @@ def long_tool_chat(chars: int, seed: int = 7) -> tuple[list[dict], list[dict]]:
     return msgs, tools
 
 
+# Appended where a corpus ends, past 131,072 tokens: more public text. The first 131,072 tokens stay as they were.
+CODE_CRATES = ("clap_builder-4.6.10", "hashbrown-0.17.2", "serde_json-1.0.157", "indexmap-2.15.0")
+
+
+def long_text(name: str, at: int) -> str:
+    """The corpus from `at`, followed by public text for lengths beyond it."""
+    from pathlib import Path
+
+    reg = next((Path.home() / ".cargo/registry/src").glob("index.crates.io-*"))
+    text = (CORPORA / name).read_text()
+    if name == "rust_long.txt":
+        more = [p.read_text() for c in CODE_CRATES for p in sorted((reg / c / "src").rglob("*.rs"))]
+    else:
+        more = [text[:at], (reg / "tokio-1.54.2/CHANGELOG.md").read_text()]
+    return "\n".join([text[at:], *more])
+
+
 def long_tokens(n: int, sets) -> dict[str, list[int]]:
     """`code` starts as the set `long` and `prose` as the set `prose`, so their heads can be checked against short runs."""
     tok = lib.tokenizer()
@@ -458,7 +476,7 @@ def long_tokens(n: int, sets) -> dict[str, list[int]]:
             ids = chat_ids(tok, msgs, tools=tools)
         else:
             name, at = {"code": ("rust_long.txt", 100000), "prose": ("wikitext2_test.txt", 150000)}[s]
-            ids = [200000] + tok.encode((CORPORA / name).read_text()[at:], add_special_tokens=False)
+            ids = [200000] + tok.encode(long_text(name, at), add_special_tokens=False)
         assert len(ids) >= n, (s, len(ids))
         out[s] = ids[:n]
     return out
@@ -509,7 +527,9 @@ def long_refs(args):
     install_long_attention()
     f = lib.TextOracle(lib.BF16_DIR, resident=False, round_f16=False, attn="glimmer_long")
     LONG.mkdir(parents=True, exist_ok=True)
-    rows = long_rows(n)
+    rows = torch.tensor([r for a in args.windows for r in range(a, min(a + args.span, n))]) if args.windows else long_rows(n)
+    out_dir = Path(args.out) if args.out else LONG
+    out_dir.mkdir(parents=True, exist_ok=True)
     for s, ids in toks.items():
         t0 = time.time()
         ids = torch.tensor(ids, dtype=torch.int64)
@@ -525,7 +545,7 @@ def long_refs(args):
                 print(f"{s} layer {i} {time.time() - t0:.0f}s, GPU peak {torch.cuda.max_memory_allocated() / 2**30:.1f} "
                       f"GiB", flush=True)
         head = f.head.w
-        logits = torch.empty(len(rows), head.shape[0])
+        logits = torch.empty(len(rows), head.shape[0], dtype=torch.float16 if args.f16 else torch.float32)
         nlp = torch.empty(n - 1)
         for a in range(0, n, 256):
             x = f.final(h[a:a + 256])
@@ -534,12 +554,12 @@ def long_refs(args):
             nlp[a:a + len(nx)] = lg[:len(nx)].log_softmax(-1).gather(1, nx[:, None])[:, 0].cpu()
             at = torch.nonzero((rows >= a) & (rows < a + 256))[:, 0]
             if len(at):
-                logits[at] = lg[(rows[at] - a).to(DEV)].cpu()
+                logits[at] = lg[(rows[at] - a).to(DEV)].to(logits.dtype).cpu()
         f._head = None
         del head, h
         torch.cuda.empty_cache()
-        name = f"{s}.bf16.safetensors" if n == LONG_N else f"{s}{n}.bf16.safetensors"
-        save_file({"input_ids": ids, "rows": rows.contiguous(), "logits": logits, "next_logprob": nlp}, LONG / name)
+        name = f"{s}.bf16.safetensors" if n == LONG_N or args.out else f"{s}{n}.bf16.safetensors"
+        save_file({"input_ids": ids, "rows": rows.contiguous(), "logits": logits, "next_logprob": nlp}, out_dir / name)
         del logits
         import resource
         print(f"{s}: {n} tokens, {len(rows)} rows, loss {-float(nlp.mean()):.4f}, {time.time() - t0:.0f}s, GPU peak "
@@ -759,6 +779,10 @@ def main():
     lp = sp.add_parser("long")
     lp.add_argument("--sets", nargs="*", choices=["code", "tools", "prose"])
     lp.add_argument("--length", type=int, default=LONG_N)
+    lp.add_argument("--out", help="directory instead of kld_long")
+    lp.add_argument("--windows", type=int, nargs="*", help="store logits at every row of [a, a + span) instead")
+    lp.add_argument("--span", type=int, default=4096)
+    lp.add_argument("--f16", action="store_true", help="store the logits in f16 (ulp 0.016 at the softcap)")
     r = sp.add_parser("run")
     r.add_argument("--variants", nargs="*")
     r.add_argument("--sets", nargs="*")

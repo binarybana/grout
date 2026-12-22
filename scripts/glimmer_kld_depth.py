@@ -12,7 +12,7 @@ set (256 tokens in prefill, 128 in decode), the same draw for both formats. Defi
 
 - prefill KL bands: rows every 8 tokens within 1,200 of 8K, 32K, 64K, 96K and of the end.
 - prefill loss bands: every token of 4K-16K, 16K-48K, 48K-80K, 80K-112K, 112K-end.
-- decode: the 1,024 rows from each start, KL and loss.
+- decode: the `--span` rows from each start, KL and loss.
 """
 
 import argparse
@@ -92,6 +92,7 @@ def main():
     ap.add_argument("names", nargs="+")
     ap.add_argument("--base", default="nvfp4")
     ap.add_argument("--starts", type=int, nargs="*", default=[32768, 65536, 122880])
+    ap.add_argument("--span", type=int, default=1024, help="decode: rows from each start")
     ap.add_argument("--per-set", action="store_true", help="also every set on its own, with intervals")
     ap.add_argument("--tag", default="", help="suffix of the file names, e.g. _f16")
     args = ap.parse_args()
@@ -114,8 +115,8 @@ def main():
                 lbands.append(("all", [k for _, ks in lbands for k in ks]))
                 width = 256
             else:
-                bands = [(f"from {start}", [k for k in kl if start <= k[1] < start + 1024])]
-                lbands = [(f"from {start}", [k for k in loss if start <= k[1] < start + 1024])]
+                bands = [(f"from {start}", [k for k in kl if start <= k[1] < start + args.span])]
+                lbands = [(f"from {start}", [k for k in loss if start <= k[1] < start + args.span])]
                 width = 128
             for b, keys in bands:
                 if keys:
