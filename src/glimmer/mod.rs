@@ -18,6 +18,7 @@ pub mod backend;
 pub mod images;
 pub mod config;
 pub mod dflash;
+pub mod disk;
 pub mod engine;
 pub mod fp4x2;
 pub mod fp8;

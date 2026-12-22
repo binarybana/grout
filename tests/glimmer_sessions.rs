@@ -8,6 +8,7 @@
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use grout::glimmer::backend::{Backend, BackendOptions, draft_choice};
+use grout::glimmer::disk::Faults;
 use grout::glimmer::engine::Policy;
 use grout::glimmer::spec::{self, Mode};
 use grout::glimmer::weights;
@@ -49,7 +50,12 @@ fn unload(b: Backend) -> Result<()> {
     }
 }
 
-fn load(dir: &Path, kv: &str, drafter: bool, session_mib: usize) -> Result<Backend> {
+/// Not under /tmp: the disk tier refuses a tmpfs.
+fn disk_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-session-disk")
+}
+
+fn load(dir: &Path, kv: &str, drafter: bool, session_mib: usize, disk_mib: usize) -> Result<Backend> {
     let policy = Policy::parse("fast")?;
     let drafter = if drafter { draft_choice(dir, Some(true), None, policy)? } else { None };
     let opts = BackendOptions {
@@ -59,6 +65,8 @@ fn load(dir: &Path, kv: &str, drafter: bool, session_mib: usize) -> Result<Backe
         policy,
         snapshots: 320 << 20,
         session_mib: Some(session_mib),
+        session_disk_mib: disk_mib,
+        session_dir: Some(disk_dir()),
         warmup: true,
         drafter,
         trellis_mlp: trellis(),
@@ -96,6 +104,8 @@ fn turn(b: &mut Backend, suffix: &[u32]) -> Result<Turn> {
 
 struct Check {
     what: String,
+    /// Every load reads the file: the RAM copies are dropped first.
+    cold: bool,
     parks: usize,
     parks_after_siblings: usize,
     seen: usize,
@@ -141,9 +151,16 @@ fn disturb(b: &mut Backend, junk: &[u32]) -> Result<()> {
     Ok(())
 }
 
-fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
+fn load_back(b: &mut Backend, cold: bool, id: u64, pos: usize) -> Result<()> {
+    if cold {
+        b.drop_parked_ram();
+    }
+    b.restore_parked(id, pos)
+}
+
+fn cases(b: &mut Backend, what: String, cold: bool, ids: &[u32]) -> Result<Vec<String>> {
     let junk: Vec<u32> = ids.iter().rev().copied().collect();
-    let mut c = Check { what, parks: 0, parks_after_siblings: 0, seen: 0, bad: Vec::new() };
+    let mut c = Check { what, cold, parks: 0, parks_after_siblings: 0, seen: 0, bad: Vec::new() };
     for cut in [500, 2047, 2048, 2049, 4095, 4096, 4097, 6100] {
         let (s1, s2, s3) = (&ids[cut..cut + 300], &ids[cut + 300..cut + 400], &ids[cut + 600..cut + 700]);
         // Never parked.
@@ -161,7 +178,7 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         feed(b, &ids[..cut])?;
         let id = b.park(None, &[], &[])?.context("no room")?.id;
         disturb(b, &junk)?;
-        b.restore_parked(id, cut)?;
+        load_back(b, c.cold, id, cut)?;
         ensure!(b.pos() == cut && b.tokens() == &ids[..cut], "restored context");
         let t = turn(b, s1)?;
         c.same(&format!("cut {cut}: restored"), &r1, &t);
@@ -170,10 +187,10 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         let p = b.park(Some(id), &[], &[cut])?.context("no room")?;
         ensure!(p.rings == [cut, end], "ring copies {:?}", p.rings);
         disturb(b, &junk)?;
-        b.restore_parked(id, end)?;
+        load_back(b, c.cold, id, end)?;
         c.same(&format!("cut {cut}: the turn after, re-parked"), &r2, &turn(b, s2)?);
         disturb(b, &junk)?;
-        b.restore_parked(id, cut)?;
+        load_back(b, c.cold, id, cut)?;
         let t = turn(b, s3)?;
         c.same(&format!("cut {cut}: another turn from the cut"), &r3, &t);
         after_turn(&mut c, &t, &format!("cut {cut}: rewrite park"));
@@ -182,7 +199,7 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         let p = b.park(Some(id), &[], &[cut])?.context("no room")?;
         ensure!(p.rings == [cut, end], "ring copies {:?}", p.rings);
         disturb(b, &junk)?;
-        b.restore_parked(id, end)?;
+        load_back(b, c.cold, id, end)?;
         c.same(&format!("cut {cut}: after the rewrite"), &r32, &turn(b, s2)?);
         b.free_parked(id);
 
@@ -196,7 +213,7 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
         b.free_snapshot(snap);
         ensure!(p.rings == [cut, b.pos()], "ring copies {:?}", p.rings);
         disturb(b, &junk)?;
-        b.restore_parked(p.id, cut)?;
+        load_back(b, c.cold, p.id, cut)?;
         c.same(&format!("cut {cut}: from a snapshot"), &r3, &turn(b, s3)?);
         b.free_parked(p.id);
         println!("{}: cut {cut} done, {} comparisons, {} bad", c.what, c.seen, c.bad.len());
@@ -206,11 +223,12 @@ fn cases(b: &mut Backend, what: String, ids: &[u32]) -> Result<Vec<String>> {
     Ok(c.bad)
 }
 
-fn run(kv: &str, drafter: bool) -> Result<()> {
+/// `ram` and `disk` MiB of session budget.
+fn run(kv: &str, drafter: bool, ram: usize, disk: usize, cold: bool) -> Result<()> {
     let Some((dir, ids)) = inputs()? else { return Ok(()) };
-    let mut b = load(&dir, kv, drafter, 2048)?;
+    let mut b = load(&dir, kv, drafter, ram, disk)?;
     ensure!(b.drafter().is_some() == drafter, "drafter");
-    let bad = cases(&mut b, format!("{kv} drafter {drafter}"), &ids)?;
+    let bad = cases(&mut b, format!("{kv} drafter {drafter}, {ram} MiB RAM, {disk} MiB disk, cold {cold}"), cold, &ids)?;
     unload(b)?;
     assert!(bad.is_empty(), "{}", bad.join("\n"));
     Ok(())
@@ -218,22 +236,88 @@ fn run(kv: &str, drafter: bool) -> Result<()> {
 
 #[test]
 fn sessions_f16() -> Result<()> {
-    run("f16", false)
+    run("f16", false, 2048, 0, false)
 }
 
 #[test]
 fn sessions_f16_drafter() -> Result<()> {
-    run("f16", true)
+    run("f16", true, 2048, 0, false)
 }
 
 #[test]
 fn sessions_nvfp4() -> Result<()> {
-    run("nvfp4,own", false)
+    run("nvfp4,own", false, 2048, 0, false)
 }
 
 #[test]
 fn sessions_nvfp4_drafter() -> Result<()> {
-    run("nvfp4,own", true)
+    run("nvfp4,own", true, 2048, 0, false)
+}
+
+/// The disk tier, every load from the file: the gate of the RAM tier, with less RAM than one session takes.
+#[test]
+fn sessions_disk_f16_drafter_cold() -> Result<()> {
+    run("f16", true, 64, 2048, true)
+}
+
+#[test]
+fn sessions_disk_nvfp4_drafter_cold() -> Result<()> {
+    run("nvfp4,own", true, 64, 2048, true)
+}
+
+/// Loads that take some pages from RAM and the rest from the file.
+#[test]
+fn sessions_disk_nvfp4_mixed() -> Result<()> {
+    run("nvfp4,own", false, 160, 2048, false)
+}
+
+/// Failures of the disk tier: a session that cannot be read back fails to load and nothing else happens, a disk that
+/// cannot be written leaves parking in RAM.
+#[test]
+fn sessions_disk_faults() -> Result<()> {
+    let Some((dir, ids)) = inputs()? else { return Ok(()) };
+    let mut b = load(&dir, "nvfp4,own", true, 160, 1024)?;
+    let prompt = &ids[3000..3100];
+    feed(&mut b, &ids[..3000])?;
+    let first = turn(&mut b, prompt)?;
+    let same = |b: &mut Backend| -> Result<bool> {
+        let got = turn(b, prompt)?;
+        Ok(got.tokens == first.tokens && got.logits.iter().zip(&first.logits).all(|(a, b)| a.to_bits() == b.to_bits()))
+    };
+    b.reset()?;
+    feed(&mut b, &ids[..3000])?;
+    let id = b.park(None, &[], &[])?.context("no room")?.id;
+    b.drop_parked_ram();
+    for faults in [Faults { read: true, ..Default::default() }, Faults { corrupt: true, ..Default::default() }] {
+        b.set_disk_faults(faults);
+        let e = b.restore_parked(id, 3000).unwrap_err();
+        println!("{faults:?}: {e:#}");
+        b.set_disk_faults(Faults::default());
+        // What the worker does next: the context is read again.
+        b.reset()?;
+        feed(&mut b, &ids[..3000])?;
+        ensure!(same(&mut b)?, "after {faults:?}");
+    }
+    b.restore_parked(id, 3000)?;
+    ensure!(same(&mut b)?, "the file was fine");
+    b.free_parked(id);
+
+    // Full disk: the session stays in RAM.
+    b.set_disk_faults(Faults { write: true, ..Default::default() });
+    b.reset()?;
+    feed(&mut b, &ids[..3000])?;
+    let id = b.park(None, &[], &[])?.context("no room")?.id;
+    b.drop_parked_ram();
+    disturb(&mut b, &ids.iter().rev().copied().collect::<Vec<_>>())?;
+    b.restore_parked(id, 3000)?;
+    ensure!(same(&mut b)?, "parked with a full disk");
+    // Another that RAM cannot hold as well is refused, not half parked.
+    b.reset()?;
+    feed(&mut b, &ids[..8000])?;
+    ensure!(!b.park_fits(None, Some(id), &[], &[]) && b.park(None, &[], &[])?.is_none(), "over the RAM budget with a full disk");
+    b.restore_parked(id, 3000)?;
+    ensure!(same(&mut b)?, "after the refusal");
+    unload(b)
 }
 
 /// What does not fit is refused and leaves what is parked alone.
@@ -241,7 +325,7 @@ fn sessions_nvfp4_drafter() -> Result<()> {
 fn sessions_budget() -> Result<()> {
     let Some((dir, ids)) = inputs()? else { return Ok(()) };
     // Room for one session of a few thousand tokens.
-    let mut b = load(&dir, "nvfp4,own", true, 160)?;
+    let mut b = load(&dir, "nvfp4,own", true, 160, 0)?;
     feed(&mut b, &ids[..3000])?;
     let first = turn(&mut b, &ids[3000..3100])?;
     b.reset()?;

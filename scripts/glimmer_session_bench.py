@@ -8,12 +8,13 @@ between their turns, all generated here (no recorded text):
 
 Each turn appends a tool-result-sized piece and sends the earlier replies back as the client got them. It prints per
 turn the prompt and cached tokens, the time to the first streamed delta and the decode rate, and at the end the
-medians of the turns that came back after another request. --mode single runs one session alone (for comparisons of
-two builds).
+medians of the turns that came back after another request. --mode switch alternates the two sessions only (long
+contexts); --mode single runs one session alone (for comparisons of two builds).
 
   scripts/glimmer_session_bench.py --url http://127.0.0.1:8080 [--tokens 62000] [--cycles 3] [--out report.json]
 
-Start the server with GROUT_GLIMMER_SESSION_MIB=0 for the numbers without parking. Python 3 stdlib only.
+Start the server with GROUT_GLIMMER_SESSION_MIB=0 for the numbers without parking, and with a small
+GROUT_GLIMMER_SESSION_MIB and GROUT_GLIMMER_SESSION_DISK_MIB for sessions that come back from disk. Python 3 stdlib only.
 """
 
 import argparse
@@ -88,7 +89,7 @@ def main():
     p.add_argument("--step-chars", type=int, default=1500, help="size of each turn's addition")
     p.add_argument("--max-tokens", type=int, default=200)
     p.add_argument("--cycles", type=int, default=3)
-    p.add_argument("--mode", choices=["interleaved", "single"], default="interleaved")
+    p.add_argument("--mode", choices=["interleaved", "switch", "single"], default="interleaved")
     p.add_argument("--timeout", type=float, default=600)
     p.add_argument("--out")
     args = p.parse_args()
@@ -99,6 +100,13 @@ def main():
     if args.mode == "single":
         for i in range(1 + 4 * args.cycles):
             rows.append(row("A", "cold" if i == 0 else "itself", a.turn(args)))
+    elif args.mode == "switch":
+        # Every turn after the first two comes back to a session the other one displaced.
+        rows.append(row("A", "cold", a.turn(args)))
+        rows.append(row("B", "cold", b.turn(args)))
+        for _ in range(args.cycles):
+            rows.append(row("A", "other", a.turn(args)))
+            rows.append(row("B", "other", b.turn(args)))
     else:
         rows.append(row("A", "cold", a.turn(args)))
         rows.append(row("B", "cold", b.turn(args)))

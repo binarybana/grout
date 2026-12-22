@@ -62,7 +62,15 @@
 #      conversation parks the cached one there, and its next turn loads it back
 #      instead of reading it again. Pinned as it is used, never swapped; the
 #      default is cut, and an explicit value refused, when the host would be left
-#      with less than 4 GiB), GROUT_GLIMMER_RESERVE_MB (device memory
+#      with less than 4 GiB), GROUT_GLIMMER_SESSION_DISK_MIB (disk for parked
+#      sessions, default 0: off. With it, sessions share this much space in a
+#      file, and the pinned memory above is a cache of it, so sessions are no
+#      longer limited to what fits in RAM: at 200K-300K tokens one takes
+#      1-1.6 GiB. Written in the background. The file is readable by you only,
+#      has no name, and is gone when the server ends, however it ends),
+#      GROUT_GLIMMER_SESSION_DIR (where it goes, default
+#      ~/.cache/grout-glimmer; not a tmpfs such as /tmp),
+#      GROUT_GLIMMER_RESERVE_MB (device memory
 #      left to other programs, default 512), GROUT_GLIMMER_ATTN_FP8 (0:
 #      prefill attention in f16, 1: in MXFP8; default: MXFP8 unless --arith
 #      asks for something else; NVFP4 KV only), GROUT_GLIMMER_SIBLINGS (most

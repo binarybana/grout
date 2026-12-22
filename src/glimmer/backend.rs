@@ -18,6 +18,7 @@ use super::dflash::{self, DraftSnapshot};
 use super::engine::{self, BlockKind, BlockOpts, EmbedOverride, Engine, EngineOptions, Policy};
 use super::kv::{KvSnapshot, Place, Scope};
 use super::memplan::{self, DrafterBytes, Needs, Plan, VisionBytes};
+use super::disk::{self, DiskFile, Faults};
 use super::park::{self, Snapshotted, Store};
 use super::sample::Sampler;
 use super::trellis::{PackedTrellisReader, TrellisInfo};
@@ -64,6 +65,10 @@ pub struct BackendOptions {
     /// Pinned host memory for parked sessions, in MiB (0: none are parked; `None`: the default, see
     /// [`park::session_budget`]).
     pub session_mib: Option<usize>,
+    /// Disk for parked sessions, in MiB (0: none; see [`park::Store`]).
+    pub session_disk_mib: usize,
+    /// Where their file goes (`None`: [`disk::default_dir`]).
+    pub session_dir: Option<PathBuf>,
     /// Requests without a seed use seed 0.
     pub deterministic: bool,
     /// Compile everything a first request needs before serving.
@@ -125,6 +130,8 @@ impl Default for BackendOptions {
             trellis_mlp: None,
             snapshots: 0,
             session_mib: Some(0),
+            session_disk_mib: 0,
+            session_dir: None,
             deterministic: false,
             warmup: false,
             drafter: None,
@@ -224,6 +231,20 @@ impl Backend {
         if let Some(n) = note {
             eprintln!("grout-server: {n}");
         }
+        let session_disk = match opts.session_disk_mib {
+            mib if mib > 0 && session_bytes > 0 => {
+                let dir = opts.session_dir.clone().map_or_else(disk::default_dir, Ok)?;
+                let file = DiskFile::create(&dir).context("GROUT_GLIMMER_SESSION_DISK_MIB")?;
+                let how = if file.direct { "direct I/O" } else { "buffered I/O, the filesystem has no direct" };
+                eprintln!("grout-server: parked sessions: {} MiB of pinned RAM in front of up to {mib} MiB in {} ({how})", session_bytes >> 20, dir.display());
+                Some((file, mib << 20))
+            }
+            0 => None,
+            _ => {
+                eprintln!("grout-server: GROUT_GLIMMER_SESSION_DISK_MIB is ignored: parked sessions are off");
+                None
+            }
+        };
         let w = weights::load_with(dir, &stream, &weights::LoadOptions { trellis_mlp: opts.trellis_mlp.clone(), ..Default::default() })?;
         (needs.weights, needs.free) = (0, free_bytes()?);
         let plan = memplan::plan(&needs)?;
@@ -264,7 +285,7 @@ impl Backend {
             tokens: Vec::new(),
             snaps: HashMap::new(),
             next_snap: 0,
-            parked: Store::new(stream.clone(), session_bytes),
+            parked: Store::new(stream.clone(), session_bytes, session_disk),
             images: opts.images.map(|i| i.0),
             plan,
             deterministic: opts.deterministic,
@@ -407,6 +428,15 @@ impl Backend {
     }
 
     /// Of the last `generate`.
+    /// Parked sessions leave RAM for the disk tier, so that the next load reads the file (tests, timings).
+    pub fn drop_parked_ram(&mut self) {
+        self.parked.drop_ram();
+    }
+
+    pub fn set_disk_faults(&mut self, faults: Faults) {
+        self.parked.set_disk_faults(faults);
+    }
+
     pub fn spec_stats(&self) -> Option<&SpecStats> {
         self.stats.as_ref()
     }
@@ -597,18 +627,19 @@ impl GlimmerBackend for Backend {
             .collect::<Result<Vec<_>>>()?;
         let r = self.parked.park(self.engine.kv(), self.draft.as_ref(), &self.tokens, into, &snaps, keep)?;
         Ok(r.map(|(copy, c)| {
-            let (used, pinned) = self.parked.used();
+            let u = self.parked.usage();
             let m = |b: usize| b as f64 / (1 << 20) as f64;
             eprintln!(
-                "grout-server: parked {} tokens in {:.1} ms: {} new rows, {:.0} MiB, ring copies at {:?}; {} sessions use {:.0} of {:.0} MiB pinned",
+                "grout-server: parked {} tokens in {:.1} ms: {} new rows, {:.0} MiB, ring copies at {:?}; {} sessions use {:.0} MiB, {:.0} of them in RAM ({:.0} MiB pinned)",
                 self.tokens.len(),
                 t.elapsed().as_secs_f64() * 1e3,
                 c.rows,
                 m(c.bytes),
                 copy.rings,
                 self.parked.sessions(),
-                m(used),
-                m(pinned)
+                m(u.bytes),
+                m(u.resident),
+                m(u.pinned)
             );
             copy
         }))
@@ -653,17 +684,17 @@ impl GlimmerBackend for Backend {
         {
             let m = |b: usize| b as f64 / (1 << 20) as f64;
             let snaps: usize = self.snaps.values().map(|s| s.kv.bytes()).sum();
-            let (used, pinned) = self.parked.used();
+            let u = self.parked.usage();
             eprintln!(
-                "memlog: glimmer pos {}: free {:.0} MiB, {:+.0} MiB since warmup, {} snapshots hold {:.0} MiB; {} parked sessions {:.0} of {:.0} MiB pinned host",
+                "memlog: glimmer pos {}: free {:.0} MiB, {:+.0} MiB since warmup, {} snapshots hold {:.0} MiB; {} parked sessions {:.0} MiB, {:.0} MiB pinned host",
                 self.pos(),
                 m(free),
                 m(self.warm_free) - m(free),
                 self.snaps.len(),
                 m(snaps),
                 self.parked.sessions(),
-                m(used),
-                m(pinned)
+                m(u.bytes),
+                m(u.pinned)
             );
         }
     }

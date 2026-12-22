@@ -413,7 +413,7 @@ The model and drafter files were then rewritten uncompressed (`chattr +m` on bot
 - Snapshots: at most 78 MiB each, `GROUT_GLIMMER_SNAPSHOT_MIB` (320) in the plan.
 
 ### Parked sessions (2026-12-21, plan `plans/todo/PLAN_GLIMMER_AGENTIC_CODING.md` item 1)
-One sequence is on the device; other conversations wait in pinned host memory (`park.rs`, the table and the choice in
+One sequence is on the device; other conversations wait in pinned host memory and, if enabled, on disk (`park.rs`, the table and the choice in
 `glimmer_worker.rs`). A session is one copy of its global rows (appended to when parked again) and ring copies (local rings
 + drafter context) at the pinned system prefix, the last prompt's end and the reply's end. A prompt takes whichever of the
 live context and the parked sessions leaves least to prefill (a parked one must save more than 64 tokens).
@@ -447,6 +447,37 @@ live context and the parked sessions leaves least to prefill (a parked one must 
   past the pin again (the ring copy at its prompt's end is one token too far), as does an edit of anything before the
   last prompt's end; a re-park drops the older ring copies, also when the turn was cancelled; a context that was restored
   once has no pin snapshot, so a new entry parked from it has no ring copy there.
+
+### Disk tier of parked sessions (2026-12-22, `park.rs`, `disk.rs`)
+Sessions at 200K-300K tokens take 1-1.6 GiB, so the 2 GiB of pinned RAM holds one. `GROUT_GLIMMER_SESSION_DISK_MIB`
+(default 0: off; `GROUT_GLIMMER_SESSION_DIR`, default `~/.cache/grout-glimmer`, a tmpfs is refused) adds a file behind it.
+
+- **Design**: the pinned pool is a write-back cache of the file, page by page (2 MiB). Every parked page is queued for the
+  file at once and written by four threads in the background; its RAM can then be taken without waiting, so the
+  request that evicts does not write. A load takes resident pages from RAM and reads the rest into 64 MiB of pinned
+  staging pages (outside the budget); queued writes wait meanwhile. An update reads a page back only when it changes
+  part of it. A session larger than the RAM budget streams through it. Sessions share the disk budget (the worker drops
+  the least recently used); `GROUT_GLIMMER_SESSION_MIB=0` still turns parking off.
+- **Private**: `O_TMPFILE | O_EXCL`, mode 0600, directory 0700: no name, gone with the process. Nothing survives a restart.
+- **I/O**: `O_DIRECT`, `FS_NOCOW_FL`, four threads. NOCOW switches btrfs's compression and checksums off (without it
+  direct writes fall back to buffered), so every page carries a CRC32C, checked on each read.
+- **Why not mmap** (`examples/glimmer_disk_io.rs`, 1.5 GiB, page cache dropped, GB/s): `cuMemHostRegister` refuses a file
+  mapping (INVALID_VALUE read-write, NOT_SUPPORTED read-only), so copies from a mapping are staged by the driver, fault
+  on the calling thread and cannot be read ahead by us:
+
+  | method | read to the device | write |
+  |---|---|---|
+  | mmap (plain, MADV_SEQUENTIAL / MAP_POPULATE) | 4.3 / 3.2 | - |
+  | buffered, 1-8 threads | 2.4-3.2 | 3.5-5.3 with fdatasync |
+  | O_DIRECT, copy-on-write file, 4 threads | 4.8 | 1.8 |
+  | **O_DIRECT, NOCOW, 4 threads** | **5.55** | **4.2** |
+
+  io_uring was not needed: four blocking threads already give the drive's rate.
+- **Failures**: a failed write leaves the page in RAM and parking goes on in RAM only for 60 s (what does not fit there is
+  not parked); a failed read or checksum fails the load, the worker drops that session and reads the prompt.
+- **Gate**: pool tests with host buffers (`glimmer_session_tier*`, `glimmer_disk_*`) and `tests/glimmer_sessions.rs`
+  `sessions_disk_*`.
+- **Switch latency**: DISK_RESULTS
 
 ### Resume (G3), `tests/glimmer_backend.rs`, real weights, f16 and NVFP4 KV, engine base 1759148c
 - Truncated, restored (twice, after > 4500 other tokens) and continued contexts at cuts 500, 2047-2049, 4095-4097, 6100: all 200

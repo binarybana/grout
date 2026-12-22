@@ -35,7 +35,8 @@
 //! parked session loaded over it, or a cut that leaves the last prompt and discards at least [`ParkPolicy::discard`]
 //! tokens. Contexts shorter than [`ParkPolicy::min_len`] (titles, summaries) are not kept. The live context stays
 //! *linked* to the session it was parked to or restored from, so that parking it again copies only the global rows
-//! written since; loading a session below its last prompt is a fork and leaves it as it is. The engine owns the host
+//! written since; loading a session below its last prompt is a fork and leaves it as it is. A session that cannot be
+//! loaded back is dropped and the prompt read. The engine owns the host and disk
 //! budget (`GROUT_GLIMMER_SESSION_MIB`); the least recently used sessions go first.
 //!
 //! **Re-rendered replies.** Clients send the last reply back as parsed
@@ -777,18 +778,23 @@ impl Worker {
                 let id = from.expect("planned session");
                 self.keep_prefix(engine, 0);
                 if let Err(e) = engine.restore_parked(id, q) {
+                    // The copy is lost (a damaged or unreadable page, say): the prompt is read again.
+                    eprintln!("grout-server: restoring a parked session failed, reading the prompt again: {e:#}");
                     self.forget(engine, id);
-                    return Err(e.context("restoring a parked session"));
-                }
-                self.clock += 1;
-                let s = self.parked.iter_mut().find(|s| s.id == id).expect("planned session");
-                s.used = self.clock;
-                self.history = s.history[..q].to_vec();
-                self.images = s.images.iter().filter(|i| i.end() <= q).cloned().collect();
-                self.linked = (q >= s.prompt_end).then_some(id);
-                self.prompt_end = s.prompt_end.min(q);
-                if q >= MIN_PIN && system_prefix_len(&ids, &self.sp) == q {
-                    self.take_snapshot(engine, true)?;
+                    engine.reset()?;
+                    (self.linked, self.prompt_end) = (None, 0);
+                    resume = Resume::Reset;
+                } else {
+                    self.clock += 1;
+                    let s = self.parked.iter_mut().find(|s| s.id == id).expect("planned session");
+                    s.used = self.clock;
+                    self.history = s.history[..q].to_vec();
+                    self.images = s.images.iter().filter(|i| i.end() <= q).cloned().collect();
+                    self.linked = (q >= s.prompt_end).then_some(id);
+                    self.prompt_end = s.prompt_end.min(q);
+                    if q >= MIN_PIN && system_prefix_len(&ids, &self.sp) == q {
+                        self.take_snapshot(engine, true)?;
+                    }
                 }
             }
             Resume::Reset => {
@@ -1579,13 +1585,12 @@ mod tests {
         r.turn_ids(p[2].clone(), vec![], end.clone());
         r.script.lock().unwrap().fail_park = false;
         assert_eq!(r.engine.parked_sessions(), r.worker.parked().len());
-        // A failed restore drops that session and reports the error.
+        // A failed restore drops that session and the prompt is read instead.
         r.turn_ids(p[1].clone(), vec![], end.clone());
         r.script.lock().unwrap().fail_restore_parked = true;
         let n = r.worker.parked().len();
-        let (job, mut rx) = r.job(more(&r, 2), vec![]);
-        r.worker.run(&mut r.engine, job);
-        assert!(matches!(rx.try_recv(), Ok(Event::Error(e)) if e.contains("scripted")));
+        let back = more(&r, 2);
+        assert_eq!(r.turn_ids(back, vec![], end.clone()), (0, Resume::Reset));
         r.script.lock().unwrap().fail_restore_parked = false;
         assert!(r.worker.parked().len() <= n && r.engine.parked_sessions() == r.worker.parked().len());
         r.turn_ids(more(&r, 2), vec![], end.clone());
