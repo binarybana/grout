@@ -178,9 +178,9 @@ pub trait GlimmerBackend {
         false
     }
 
-    /// Whether [`Self::park`] with the same arguments can succeed with no other session parked. False: evicting for it
-    /// would only lose them.
-    fn park_fits(&self, _into: Option<ParkId>, _snaps: &[SnapshotId], _keep: &[usize]) -> bool {
+    /// Whether [`Self::park`] with the same arguments can succeed with no session parked but `into` and `protect` (which
+    /// is not evicted for it). False: evicting for it would only lose the others.
+    fn park_fits(&self, _into: Option<ParkId>, _protect: Option<ParkId>, _snaps: &[SnapshotId], _keep: &[usize]) -> bool {
         true
     }
 
@@ -583,7 +583,7 @@ impl Worker {
         let mut keep: Vec<usize> = pin.into_iter().collect();
         keep.extend(protect.filter(|p| Some(p.0) == self.linked).map(|p| p.1));
         let protect = protect.map(|p| p.0);
-        if !engine.park_fits(self.linked, &snaps, &keep) {
+        if !engine.park_fits(self.linked, protect, &snaps, &keep) {
             eprintln!("grout-server: a session of {} tokens does not fit in the session budget", self.history.len());
             return;
         }
@@ -1200,12 +1200,13 @@ pub(crate) mod fake {
         fn parking(&self) -> bool {
             self.park_budget > 0
         }
-        fn park_fits(&self, into: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> bool {
+        fn park_fits(&self, into: Option<ParkId>, protect: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> bool {
             let old = into.map(|id| &self.parked[&id]);
             let from = old.map_or(0, |h| h.clean.min(h.global.len()).min(self.pos));
             let kept = old.into_iter().flat_map(|h| h.rings.keys().copied()).filter(|p| keep.contains(p) && *p <= from);
             let rings: std::collections::BTreeSet<usize> = kept.chain(snaps.iter().map(|id| self.snaps[id].pos)).chain([self.pos]).collect();
-            Host::cost(self.pos, rings.into_iter()) <= self.park_budget
+            let held = protect.filter(|p| into != Some(*p)).and_then(|p| self.parked.get(&p)).map_or(0, Host::bytes);
+            held + Host::cost(self.pos, rings.into_iter()) <= self.park_budget
         }
         fn park(&mut self, into: Option<ParkId>, snaps: &[SnapshotId], keep: &[usize]) -> Result<Option<ParkedCopy>> {
             ensure!(!self.script.lock().unwrap().fail_park, "scripted park failure");
@@ -1612,6 +1613,26 @@ mod tests {
         assert_eq!(r.worker.parked().len(), 2, "parked sessions evicted for one that can never fit");
         let more = [&a[..], &end, &r.ids(&format!("{}{GEN}", user("more")))].concat();
         assert!(r.turn_ids(more, vec![], end).0 >= a.len());
+    }
+
+    /// The session about to be loaded stays; the others are not evicted for a context that cannot fit beside it.
+    #[test]
+    fn glimmer_worker_session_too_large_beside_the_one_to_load() {
+        let Some(mut r) = sessions(4, 7000) else { return };
+        let end = vec![r.sp.eot];
+        let more = |r: &Rig, p: &[u32]| [p, &[r.sp.eot], &r.ids(&format!("{}{GEN}", user("more")))].concat();
+        let a = start(&r, "A.", "alpha", 2500);
+        let b = start(&r, "B.", "beta", 600);
+        let c = start(&r, "C.", "gamma", 5000);
+        r.turn_ids(a.clone(), vec![], end.clone());
+        r.turn_ids(b.clone(), vec![], end.clone());
+        r.turn_ids(c, vec![], end.clone());
+        assert_eq!(r.worker.parked().len(), 2);
+        // Loading A loses C, which fits alone but not beside A.
+        let (cached, resume) = r.turn_ids(more(&r, &a), vec![], end.clone());
+        assert_eq!(resume, Resume::Parked(cached));
+        assert_eq!(r.worker.parked().len(), 2, "a session evicted for nothing");
+        assert!(r.turn_ids(more(&r, &b), vec![], end).0 >= b.len());
     }
 
     /// Interleaved clients with edits, retries, forks, failures and cancellations, at several budgets: the model sees

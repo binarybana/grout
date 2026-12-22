@@ -254,9 +254,10 @@ impl Store {
         }
     }
 
-    /// Whether [`Store::park`] with the same arguments could succeed with no other session parked.
-    pub fn fits(&self, kv: &GlimmerKv, drafter: Option<&Drafter>, into: Option<ParkId>, snaps: &[Snapshotted], keep: &[usize]) -> bool {
-        self.layout(kv, drafter, into, snaps, keep).is_ok_and(|l| l.pages <= self.pool.max)
+    /// Whether [`Store::park`] with the same arguments could succeed with no session parked but `into` and `protect`.
+    pub fn fits(&self, kv: &GlimmerKv, drafter: Option<&Drafter>, into: Option<ParkId>, protect: Option<ParkId>, snaps: &[Snapshotted], keep: &[usize]) -> bool {
+        let held = protect.filter(|p| into != Some(*p)).and_then(|p| self.sessions.get(&p)).map_or(0, Entry::pages);
+        self.layout(kv, drafter, into, snaps, keep).is_ok_and(|l| held + l.pages <= self.pool.max)
     }
 
     /// See [`GlimmerBackend::park`](crate::server::glimmer_worker::GlimmerBackend::park). `tokens` are the context's.

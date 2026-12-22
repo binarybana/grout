@@ -223,14 +223,14 @@ fn sessions_budget() -> Result<()> {
     let id = b.park(None, &[], &[])?.context("no room for one")?.id;
     b.reset()?;
     feed(&mut b, &ids[4000..8000])?;
-    ensure!(b.park_fits(None, &[], &[]), "4000 tokens fit in an empty pool");
+    ensure!(b.park_fits(None, None, &[], &[]), "4000 tokens fit in an empty pool");
     ensure!(b.park(None, &[], &[])?.is_none(), "two sessions in 160 MiB");
     b.restore_parked(id, 3000)?;
     let got = turn(&mut b, &ids[3000..3100])?;
     ensure!(got.tokens == first.tokens, "the parked session changed");
     // Its own update does not fit either once it has grown far enough.
     feed(&mut b, &ids[4000..8000])?;
-    ensure!(!b.park_fits(Some(id), &[], &[3000]) && b.park(Some(id), &[], &[3000])?.is_none(), "grown past the budget");
+    ensure!(!b.park_fits(Some(id), None, &[], &[3000]) && b.park(Some(id), &[], &[3000])?.is_none(), "grown past the budget");
     b.restore_parked(id, 3000)?;
     ensure!(turn(&mut b, &ids[3000..3100])?.tokens == first.tokens, "changed by a refused update");
     unload(b)
