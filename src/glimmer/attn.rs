@@ -636,6 +636,7 @@ fn prep_cols(
 struct Simt {
     split_f16: Arc<Function>,
     split_nvfp4: Arc<Function>,
+    split_nvfp4_fp8: Arc<Function>,
     merge: Arc<Function>,
 }
 
@@ -645,7 +646,7 @@ fn simt() -> Result<&'static Simt> {
         let load = || -> Result<Simt> {
             let module = simt_gemv::module()?;
             let f = |n: &str| module.load_function(n).map(Arc::new).map_err(|e| anyhow!("{n}: {e:?}"));
-            Ok(Simt { split_f16: f("glm_attn_split_f16")?, split_nvfp4: f("glm_attn_split_nvfp4")?, merge: f("glm_attn_merge")? })
+            Ok(Simt { split_f16: f("glm_attn_split_f16")?, split_nvfp4: f("glm_attn_split_nvfp4")?, split_nvfp4_fp8: f("glm_attn_split_nvfp4_fp8")?, merge: f("glm_attn_merge")? })
         };
         load().map_err(|e| format!("{e:#}"))
     })
@@ -678,6 +679,7 @@ fn attend_block(
     };
     let (f, codes) = match l.format {
         KvFormat::F16 => (&k.split_f16, dptr(&l.kv)),
+        KvFormat::Nvfp4 if l.kind == LayerKind::Global && step_fp8() => (&k.split_nvfp4_fp8, dptr(&l.kv4)),
         KvFormat::Nvfp4 => (&k.split_nvfp4, dptr(&l.kv4)),
     };
     let args = (dptr(&sc.part), dptr(&sc.q), codes, dptr(&l.kv4s), dptr(sp), dptr(&sc.tree.words), l.rows as u32, window as u32, softmax_scale());
@@ -688,6 +690,13 @@ fn attend_block(
     let args = (dptr(out), dptr(&sc.part), gate, dptr(sp), dptr(&sc.tree.words), QKVG_ROWS as u32, splits as u32);
     // SAFETY: as above.
     unsafe { simt_gemv::launch(ctx, &k.merge, (t as u32, (NUM_HEADS / 4) as u32, 1), 128, pdl(), |b| { b.push_args(args); }) }
+}
+
+/// `GROUT_GLIMMER_ATTN_STEP_FP8=1`: decode and verify blocks attend the global NVFP4 layers with e4m3 operands
+/// (`glm_attn_split_nvfp4_fp8`, lossy). Off by default. Fixed for the process: a verified row must equal a decoded one.
+pub fn step_fp8() -> bool {
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| std::env::var("GROUT_GLIMMER_ATTN_STEP_FP8").is_ok_and(|v| v == "1"))
 }
 
 /// Programmatic dependent launch of the fast path's kernels (`GROUT_GLIMMER_PDL=0`: off).

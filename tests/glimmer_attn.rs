@@ -13,9 +13,11 @@ use grout::glimmer::attn::*;
 const TOL: f64 = 1e-3;
 /// Against the oracle on real inputs (f32 arithmetic there).
 const TOL_REAL: f64 = 2e-3;
+/// Global NVFP4 blocks with `GROUT_GLIMMER_ATTN_STEP_FP8=1` (e4m3 operands, lossy): against the same reference.
+const TOL_STEP_FP8: f64 = 0.25;
 const FORMATS: [&str; 3] = ["f16", "nvfp4", "nvfp4,own"];
 
-fn check(r: &HostRef, out: &[Vec<f16>], first: usize, ps: &[usize], nv: bool, exact_from: impl Fn(usize) -> usize, what: &str) {
+fn check(r: &HostRef, out: &[Vec<f16>], first: usize, ps: &[usize], nv: bool, exact_from: impl Fn(usize) -> usize, tol: f64, what: &str) {
     let mut worst = (0.0f64, 0);
     for &p in ps {
         let e = rel_l2(&out[p - first], &r.out(p, 2048, nv, exact_from(p)));
@@ -24,7 +26,7 @@ fn check(r: &HostRef, out: &[Vec<f16>], first: usize, ps: &[usize], nv: bool, ex
         }
     }
     println!("{what}: worst rel L2 {:.2e} at {}", worst.0, worst.1);
-    assert!(worst.0 < TOL, "{what}: rel L2 {:.3e} at position {}", worst.0, worst.1);
+    assert!(worst.0 < tol, "{what}: rel L2 {:.3e} at position {}", worst.0, worst.1);
 }
 
 use cutile::core::f16;
@@ -43,8 +45,8 @@ fn prefill_matches_reference() -> Result<()> {
             let out = rig.feed(n, chunk)?;
             let nv = fmt != "f16";
             let own = move |p: usize| if fmt == "nvfp4,own" { p / chunk * chunk } else { usize::MAX };
-            check(&hosts[0], &out[0], 0, &ps, false, own, &format!("local {fmt} chunk {chunk}"));
-            check(&hosts[1], &out[1], 0, &ps, nv, own, &format!("global {fmt} chunk {chunk}"));
+            check(&hosts[0], &out[0], 0, &ps, false, own, TOL, &format!("local {fmt} chunk {chunk}"));
+            check(&hosts[1], &out[1], 0, &ps, nv, own, TOL, &format!("global {fmt} chunk {chunk}"));
         }
     }
     Ok(())
@@ -112,8 +114,9 @@ fn blocks_match_reference() -> Result<()> {
                 let out = rig.block(m, m)?;
                 let ps: Vec<usize> = (base..base + m).collect();
                 let own = |_| usize::MAX; // <= 16 rows: own keys quantized in every mode
-                check(&hosts[0], &out[0], base, &ps, false, own, &format!("{path:?} local {fmt} {base}+{m}"));
-                check(&hosts[1], &out[1], base, &ps, fmt != "f16", own, &format!("{path:?} global {fmt} {base}+{m}"));
+                check(&hosts[0], &out[0], base, &ps, false, own, TOL, &format!("{path:?} local {fmt} {base}+{m}"));
+                let tol = if fmt != "f16" && path == AttnPath::Fast && step_fp8() { TOL_STEP_FP8 } else { TOL };
+                check(&hosts[1], &out[1], base, &ps, fmt != "f16", own, tol, &format!("{path:?} global {fmt} {base}+{m}"));
             }
         }
     }
@@ -232,6 +235,8 @@ fn one_million_positions() -> Result<()> {
                         rig.kv.commit(b)?;
                     }
                     let out = rig.raw_block(1, &row.repeat(t))?;
+                    // With e4m3 operands the NVFP4 value 2.0625 of the needle rounds to 2 (3 mantissa bits).
+                    let want = if step_fp8() && path == AttnPath::Fast && fmt != "f16" && t <= BLOCK_MAX { 2.0 } else { want };
                     // Score of the needle: 3.87 * sqrt(128) = 43.8 nats against 1M zeros (13.9): weight 1 - 1e-13.
                     for (r, o) in out.iter().enumerate() {
                         assert!(o.iter().all(|x| (x.to_f64() - want).abs() < 0.01), "{path:?} {fmt} t {t}: needle at {at}, row {r}: {:?}", &o[..4]);
