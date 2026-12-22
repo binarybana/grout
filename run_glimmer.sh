@@ -91,6 +91,11 @@ set -euo pipefail
 SELF=$(realpath "$0")
 cd "$(dirname "$SELF")"
 
+# Parked sessions (see --help). Uncomment to change; a value set by the caller still wins.
+# export GROUT_GLIMMER_SESSION_MIB=${GROUT_GLIMMER_SESSION_MIB:-2048}      # RAM; 0: no parking, disk included
+# export GROUT_GLIMMER_SESSION_DISK_MIB=${GROUT_GLIMMER_SESSION_DISK_MIB:-8192}  # disk tier; 0 (default): off
+# export GROUT_GLIMMER_SESSION_DIR=${GROUT_GLIMMER_SESSION_DIR:-$HOME/.cache/grout-glimmer}  # not a tmpfs
+
 ARGS=() IMAGE=auto W4A4=
 while [ $# -gt 0 ]; do
     var=
