@@ -319,7 +319,8 @@ committed, the engine loads only the released checkpoint, and weights trained on
 
 ## 5. Item 4: cheaper verify attention at depth
 
-Status, 2026-12-21: profiled and prototyped, **default off**, adoption undecided.
+Status, 2026-12-22: **on by default** (user decision, after the 200K-300K check below); `GROUT_GLIMMER_ATTN_STEP_FP8=0` turns it off.
+The first prototype's status and numbers (2026-12-21) follow.
 `GROUT_GLIMMER_ATTN_STEP_FP8=1` switches decode and verify of the 13 global layers (NVFP4 KV only) to
 `glm_attn_split_nvfp4_fp8` (`oxide-kernels/src/glimmer_attn.rs`). Numbers below are **measured** (RTX 5090).
 

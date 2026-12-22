@@ -13,7 +13,7 @@ use grout::glimmer::attn::*;
 const TOL: f64 = 1e-3;
 /// Against the oracle on real inputs (f32 arithmetic there).
 const TOL_REAL: f64 = 2e-3;
-/// Global NVFP4 blocks with `GROUT_GLIMMER_ATTN_STEP_FP8=1` (e4m3 operands, lossy): against the same reference.
+/// Global NVFP4 blocks with e4m3 operands (the default; lossy; `GROUT_GLIMMER_ATTN_STEP_FP8=0`: f16): same reference.
 const TOL_STEP_FP8: f64 = 0.25;
 const FORMATS: [&str; 3] = ["f16", "nvfp4", "nvfp4,own"];
 

@@ -692,11 +692,12 @@ fn attend_block(
     unsafe { simt_gemv::launch(ctx, &k.merge, (t as u32, (NUM_HEADS / 4) as u32, 1), 128, pdl(), |b| { b.push_args(args); }) }
 }
 
-/// `GROUT_GLIMMER_ATTN_STEP_FP8=1`: decode and verify blocks attend the global NVFP4 layers with e4m3 operands
-/// (`glm_attn_split_nvfp4_fp8`, lossy). Off by default. Fixed for the process: a verified row must equal a decoded one.
+/// Decode and verify blocks attend the global NVFP4 layers with e4m3 operands (`glm_attn_split_nvfp4_fp8`, lossy).
+/// On by default (user decision, 2026-12-22); `GROUT_GLIMMER_ATTN_STEP_FP8=0` keeps f16 operands. Fixed for the
+/// process: a verified row must equal a decoded one.
 pub fn step_fp8() -> bool {
     static P: OnceLock<bool> = OnceLock::new();
-    *P.get_or_init(|| std::env::var("GROUT_GLIMMER_ATTN_STEP_FP8").is_ok_and(|v| v == "1"))
+    *P.get_or_init(|| std::env::var("GROUT_GLIMMER_ATTN_STEP_FP8").map_or(true, |v| v != "0"))
 }
 
 /// Programmatic dependent launch of the fast path's kernels (`GROUT_GLIMMER_PDL=0`: off).
