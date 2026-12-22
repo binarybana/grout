@@ -66,7 +66,7 @@
 #      sessions, default 0: off. With it, sessions share this much space in a
 #      file, and the pinned memory above is a cache of it, so sessions are no
 #      longer limited to what fits in RAM: at 200K-300K tokens one takes
-#      1-1.6 GiB. Written in the background. The file is readable by you only,
+#      1-1.4 GiB. Written in the background. The file is readable by you only,
 #      has no name, and is gone when the server ends, however it ends),
 #      GROUT_GLIMMER_SESSION_DIR (where it goes, default
 #      ~/.cache/grout-glimmer; not a tmpfs such as /tmp),

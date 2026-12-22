@@ -449,7 +449,7 @@ live context and the parked sessions leaves least to prefill (a parked one must 
   once has no pin snapshot, so a new entry parked from it has no ring copy there.
 
 ### Disk tier of parked sessions (2026-12-22, `park.rs`, `disk.rs`)
-Sessions at 200K-300K tokens take 1-1.6 GiB, so the 2 GiB of pinned RAM holds one. `GROUT_GLIMMER_SESSION_DISK_MIB`
+Sessions at 200K-300K tokens take 1-1.3 GiB (bench sessions; more with a third ring copy at a pinned system prefix), so the 2 GiB of pinned RAM holds one. `GROUT_GLIMMER_SESSION_DISK_MIB`
 (default 0: off; `GROUT_GLIMMER_SESSION_DIR`, default `~/.cache/grout-glimmer`, a tmpfs is refused) adds a file behind it.
 
 - **Design**: the pinned pool is a write-back cache of the file, page by page (2 MiB). Every parked page is queued for the
@@ -458,7 +458,7 @@ Sessions at 200K-300K tokens take 1-1.6 GiB, so the 2 GiB of pinned RAM holds on
   staging pages (outside the budget); queued writes wait meanwhile. An update reads a page back only when it changes
   part of it. A session larger than the RAM budget streams through it. Sessions share the disk budget (the worker drops
   the least recently used); `GROUT_GLIMMER_SESSION_MIB=0` still turns parking off.
-- **Private**: `O_TMPFILE | O_EXCL`, mode 0600, directory 0700: no name, gone with the process. Nothing survives a restart.
+- **Private**: `O_TMPFILE | O_EXCL`, mode 0600 (the directory is created 0700 if missing): no name, gone with the process. Nothing survives a restart.
 - **I/O**: `O_DIRECT`, `FS_NOCOW_FL`, four threads. NOCOW switches btrfs's compression and checksums off (without it
   direct writes fall back to buffered), so every page carries a CRC32C, checked on each read.
 - **Why not mmap** (`examples/glimmer_disk_io.rs`, 1.5 GiB, page cache dropped, GB/s): `cuMemHostRegister` refuses a file
@@ -477,7 +477,24 @@ Sessions at 200K-300K tokens take 1-1.6 GiB, so the 2 GiB of pinned RAM holds on
   not parked); a failed read or checksum fails the load, the worker drops that session and reads the prompt.
 - **Gate**: pool tests with host buffers (`glimmer_session_tier*`, `glimmer_disk_*`) and `tests/glimmer_sessions.rs`
   `sessions_disk_*`.
-- **Switch latency**: DISK_RESULTS
+- **Server** (`scripts/glimmer_session_bench.py --mode switch`, two sessions in turns, ~500 new tokens per turn, median
+  first token of 6 switches; disk is 8192 MiB; trellis MLPs, drafter on):
+
+  | session | RAM (6 GiB) | disk, 256 MiB RAM | default 2 GiB RAM + disk | read again |
+  |---|---|---|---|---|
+  | 62K (464 MiB) | 152 ms | 217 ms | 153 ms | 8.9 s |
+  | 200K (954 MiB) | 217 ms | 358 ms | 219 ms | 35.4 s |
+  | 300K (1.3 GiB) | 266 ms | 455 ms | 305 ms (269 / 338 by session) | 60.8 s |
+
+  From disk, loading takes 61-79 ms at 62K (339 MiB), ~160 ms at 200K (830 MiB) and ~225 ms at 300K (1.2 GiB), 5.4 GB/s,
+  and the park before it 15-27 ms against 7-10. The first switch is slower (296 / 562 / 703 ms from disk; 254 / 426 / 538
+  from RAM): the second session's first park copies all of it. Replies at temperature 0 were the same in the RAM, disk
+  and default runs (8 of 8 turns at each size).
+- **Single session**, ABBA x2 against e63563a5, 62K, 13 turns, disk on: first token 133-134 ms in both, decode median
+  454.2 / 454.5 tok/s (base / new), cold prefill 8.57-8.65 s in both.
+- Open: written behind, so every park is written whether or not it is evicted (238 MiB per switch of ring copies and new
+  rows; SSD wear); the file keeps its high-water size until the server ends; the RAM copy that goes is the least
+  recently used session's, so with two sessions it is often the one about to be loaded.
 
 ### Resume (G3), `tests/glimmer_backend.rs`, real weights, f16 and NVFP4 KV, engine base 1759148c
 - Truncated, restored (twice, after > 4500 other tokens) and continued contexts at cuts 500, 2047-2049, 4095-4097, 6100: all 200
