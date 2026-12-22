@@ -10,7 +10,7 @@ Numbers marked **est.** are arithmetic and have not been tested.
 | # | item | expected gain | first step |
 |---|---|---|---|
 | 1 | Keep several sessions cached | a turn after another client's request: 8.4 s -> tens of ms (est.) | build it |
-| 2 | Verify alternative drafts in unused rows | more tokens per round, mostly in thinking text; size unknown | measure candidate ranks, then decide |
+| 2 | Verify alternative drafts in unused rows | modelled: +11.6% on thinking, +8.6% on all output | measured 2026-12-21: go (small margin), build step 2 |
 | 3 | Fine-tune the drafter on agent traces | up to 27% decode per extra accepted token (est.) | after the measurement of item 2 |
 | 4 | Cheaper verify attention at depth | about 5% decode at typical depth (est.) | profile, then prototype |
 
@@ -123,6 +123,76 @@ bring about 0.3 tokens per round to break even.
 
 Gates: the block-against-serial bit tests with random trees; `dflash_text_is_plain_text`; the statistical gate of `spec.rs`; ABBA on the
 session replay, no category slower.
+
+### Step 1 results (2026-12-21): **go**, by a small margin
+
+The model gives **+11.6% [11.0, 12.3] on thinking text** with up to 4 siblings, over the
+gate of +10%. It assumes that verifying a sibling costs only its row. At 100K of context it gives +10.3% [9.4, 11.2], and 0.25 ms of extra
+work per round with a sibling would put the pooled figure at +9.5%, below the gate.
+
+**Method** (`examples/glimmer_sibling_ranks.rs`, `scripts/glimmer_sibling_model.py`, `scripts/glimmer_sibling_sessions.py`):
+- Contexts: recorded pi sessions (private, kept in `~/.cache/grout-glimmer/agentic/altdraft/`), re-rendered with Glimmer's template
+  (stand-in system prompt and tool declarations, reasoning effort high). Glimmer writes its own reply at 10K, 60K and 100K: T 1, top-k 64,
+  top-p 0.95, at most 600 tokens (59 of 360 replies cut there). Server defaults: `w4a4x2` prefill, NVFP4 KV, R7_hm trellis MLPs.
+- 94 sessions, 360 replies, 108,756 reply tokens. A full draft is made **at every position**, so the model restarts each round exactly where the
+  previous one would end. Candidates are ordered by the selector score given the predecessor, recomputed on the host (its first choice
+  differs from the drafter's at 1 of 1.6M positions).
+- Model: a round is draft 2.2 ms + sampling 0.2 ms + block(rows), block times measured by `glimmer_bench --blocks` (below). A round verifies the
+  anchor, `k` drafts and `s` siblings (at most 16 rows), chosen by the rule of `spec::Policy` with probabilities calibrated online. A sibling adds one
+  token when the first rejected draft is its position and the target's token is that choice. **Free in the model:** the attention position map, the
+  K / V copy of an accepted sibling row in 52 layers, the drafter's gather, choosing the siblings. No plain-decoding fallback in either arm.
+- The model's baseline (3.63 tokens per round, 255-313 tok/s) agrees with the replay of section 1 (3.8, 280). Scaling the policy's rate target by
+  0.5 to 1.5 changes the baseline by at most 1%, and verifying all 16 rows always is 13-16% slower: the baseline is not a weak one.
+
+| block, ms | 1 row | 2 | 4 | 8 | 9 | 12 | 16 |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| 10K | 9.66 | 9.91 | 10.16 | 10.30 | 11.04 | 11.41 | 11.71 |
+| 60K | 10.08 | 10.38 | 10.40 | 11.13 | 11.91 | 12.76 | 13.25 |
+| 100K | 10.06 | 10.34 | 10.91 | 11.86 | 12.87 | 13.54 | 14.45 |
+
+Four rows past 8 cost 1.1 / 1.6 / 1.7 ms (est. above: 1.1). Up to 4 siblings bring 0.45 tokens per round (3.63 to 4.08), over the 0.3 needed.
+
+**Rank of the target's token at the first rejected position** (share of rounds under the baseline's round boundaries, all depths):
+
+| kind | rounds (sessions) | 2nd | 3rd | 4th | 5th-7th | 8th-16th | not among 16 | among 16 [95% over sessions] |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| thinking | 18,104 (88) | 0.276 | 0.136 | 0.081 | 0.130 | 0.115 | 0.262 | 0.738 [0.722, 0.753] |
+| text | 1,638 (55) | 0.380 | 0.151 | 0.080 | 0.097 | 0.093 | 0.199 | 0.801 [0.773, 0.825] |
+| tool arguments | 7,857 (90) | 0.372 | 0.123 | 0.069 | 0.097 | 0.084 | 0.254 | 0.746 [0.731, 0.764] |
+
+| among 16, by depth | 10K | 60K | 100K |
+|---|--:|--:|--:|
+| thinking: rounds (sessions), share | 2,532 (41), 0.791 | 8,640 (45), 0.735 | 6,930 (40), 0.722 |
+| text | 444 (29), 0.838 | 507 (20), 0.755 | 687 (17), 0.811 |
+| tool arguments | 727 (46), 0.791 | 2,651 (47), 0.762 | 4,479 (43), 0.729 |
+
+In thinking text the second choice is the target's token 33 / 27 / 26% of the time at 10K / 60K / 100K (22% by the unary logits alone, pooled).
+
+**Modelled tok/s against the baseline**, percent [95% over sessions], up to K siblings chosen together with the main line:
+
+| | thinking | text | tool arguments | all output |
+|---|--:|--:|--:|--:|
+| K = 1 | +6.6 [6.2, 7.0] | +5.1 [3.6, 6.8] | +2.6 [2.1, 3.2] | +5.1 [4.7, 5.4] |
+| K = 2 | +9.6 [9.1, 10.1] | +7.3 [5.5, 9.3] | +3.5 [2.8, 4.3] | +7.2 [6.7, 7.7] |
+| K = 3 | +10.8 [10.3, 11.4] | +8.8 [6.9, 10.8] | +4.0 [3.2, 4.7] | +8.2 [7.6, 8.7] |
+| K = 4 | +11.6 [11.0, 12.3] | +8.9 [7.3, 10.7] | +4.0 [3.1, 4.8] | +8.6 [8.0, 9.2] |
+| K = 5 | +11.9 [11.2, 12.6] | +8.9 [7.1, 10.8] | +3.9 [3.1, 4.8] | +8.8 [8.1, 9.4] |
+| K = 6 | +11.8 [11.1, 12.5] | +8.5 [6.7, 10.4] | +3.9 [3.1, 4.7] | +8.7 [8.1, 9.3] |
+| K = 4, thinking at 10K / 60K / 100K | +13.6 / +12.1 / +10.3 | | | |
+| K = 4, +0.1 ms per round with a sibling | +10.7 | +7.5 | +3.2 | +7.7 |
+| K = 4, +0.25 ms | +9.5 | +6.7 | +2.6 | +6.8 |
+| K = 4, +0.5 ms | +7.7 | +4.9 | +1.6 | +5.2 |
+
+- Placing exactly K siblings after the main line was chosen is worse (at best +9.1% on thinking, K = 3): the siblings must be traded against main-line rows.
+- Upper bounds, not for the gate: if a hit sibling also got its descendants for free, K = 4 would give +22% on thinking; any of the six other choices at
+  every position at no cost, +31%.
+- Tool arguments gain little (4%), and in Glimmer's replies here they are half of the output (30-44% thinking), unlike the recorded 69% thinking.
+  The whole-output gain to expect is below 9%.
+- For step 2: the budget for attention map, commit copy and gather together is about 0.1-0.2 ms per round. Measure that first.
+
+**Item 3's question.** The right token is among the 16 candidates at about three quarters of the first rejections (table above), and missing at one
+quarter (20-26% by kind, more at depth for thinking and tool arguments). So the larger part is ranking, the smaller part candidates the five layers do not
+produce. How much of the ranking part a selector-only fine-tune can win is not measured: under sampling, many rejections are the target's own draw.
 
 ## 4. Item 3: fine-tune the drafter
 
