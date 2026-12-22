@@ -13,7 +13,7 @@ use grout::glimmer::weights::skip;
 use grout::glimmer::config::VOCAB;
 use grout::glimmer::dflash;
 use grout::glimmer::engine::{BlockKind, BlockOpts, Engine, EngineOptions, GlimmerModel, Policy as Arith};
-use grout::glimmer::kv::{KV_BLOCKS, KvFormat, LayerKind, Place, Scope};
+use grout::glimmer::kv::{KV_BLOCKS, KvFormat, KvSnapshot, LayerKind, Place, Scope};
 use grout::glimmer::sample::{SampleParams, Sampler, filtered, sample_host};
 use grout::glimmer::spec::*;
 use grout::glimmer::weights::test_checkpoint;
@@ -540,10 +540,49 @@ fn dflash_text_is_plain_text() -> Result<()> {
     Ok(())
 }
 
+/// Positions every list shares, less one: each prompt keeps at least its last token to feed.
+fn common_head(ids: &[&[u32]]) -> usize {
+    let n = ids.iter().map(|x| x.len()).min().unwrap_or(1) - 1;
+    (0..n).find(|&i| ids.iter().any(|x| x[i] != ids[0][i])).unwrap_or(n)
+}
+
+/// Target KV and drafter context after a prefix (empty: the empty state).
+struct Snapshot(Option<(KvSnapshot, dflash::DraftSnapshot)>);
+
+impl Snapshot {
+    fn new(e: &mut Engine, d: &mut dflash::Drafter, ids: &[u32]) -> Result<Self> {
+        e.reset();
+        d.reset();
+        if ids.is_empty() {
+            return Ok(Self(None));
+        }
+        let mut a = DflashDrafter::new(d);
+        feed(e, &mut a, ids, None, false, &dflash::TAPS, 0)?;
+        a.idle(e)?;
+        let stream = e.stream().clone();
+        Ok(Self(Some((e.kv().snapshot(&stream, Place::Device, Scope::Local)?, d.snapshot()?))))
+    }
+
+    fn restore(&self, e: &mut Engine, d: &mut dflash::Drafter) -> Result<()> {
+        let Some((kv, ds)) = &self.0 else {
+            e.reset();
+            d.reset();
+            return Ok(());
+        };
+        let stream = e.stream().clone();
+        e.kv_mut().restore(&stream, kv)?;
+        d.restore(ds)
+    }
+}
+
 /// Draft acceptance on fixed texts, so that MLP formats can be compared at the same contexts. `GLIMMER_FIXED_GEN=OUT.jsonl`
 /// writes this format's greedy and sampled answers to the prompts; `GLIMMER_FIXED_TEXTS=A.jsonl,B.jsonl,..` with
 /// `GLIMMER_FIXED_OUT=OUT.jsonl` drafts and verifies a full block every 8 tokens of those answers and writes drafts and
 /// selections. The sampling noise differs from the one the texts were written with. Skips without either.
+///
+/// Long context: `GLIMMER_FIXED_PREFIX=FILE` with `GLIMMER_FIXED_PREFIX_TOKENS=N` puts the first N tokens of that file into
+/// every user turn, ahead of the question. The common head of the prompts is prefilled once and every text starts from a
+/// snapshot of it, so all prompts need the same system turn.
 #[test]
 fn dflash_fixed_texts() -> Result<()> {
     use std::io::Write;
@@ -554,21 +593,51 @@ fn dflash_fixed_texts() -> Result<()> {
     }
     const STRIDE: usize = 8;
     const STOP: [u32; 2] = [200001, 200008];
-    let Some(mut m) = model(8192, 2048)? else { return Ok(()) };
+    let prefix = std::env::var("GLIMMER_FIXED_PREFIX").ok();
+    let long = match &prefix {
+        None => 0,
+        Some(_) => std::env::var("GLIMMER_FIXED_PREFIX_TOKENS").context("GLIMMER_FIXED_PREFIX_TOKENS")?.parse::<usize>()?,
+    };
+    let Some(mut m) = model(long + 8192, if long > 0 { 8192 } else { 2048 })? else { return Ok(()) };
     let dir = dflash::default_dir(&m.dir).filter(|_| dflash::available()).context("no DFlash checkpoint or no cuda-oxide kernels")?;
     let (stream, weights) = (m.engine.stream().clone(), m.engine.weights.clone());
     let mut d = dflash::Drafter::load(&dir, &stream, weights, dflash::ring_for(m.engine.kv().config().ring_rows()))?;
     let mut smp = Sampler::new(&stream)?;
     let sampled = SamplingParams { temperature: 1.0, top_k: 64, top_p: 0.95, min_p: 0.0, seed: None };
+    let doc = match &prefix {
+        None => String::new(),
+        Some(path) => {
+            let ids = m.encode(&std::fs::read_to_string(path).with_context(|| path.clone())?)?;
+            ensure!(ids.len() >= long, "{path}: {} tokens, {long} needed", ids.len());
+            m.decode_text(&ids[..long], false)?
+        }
+    };
+    // The prompts with the document in their user turn.
+    let prompts = |m: &GlimmerModel| -> Result<Vec<(String, Vec<u32>)>> {
+        dflash_prompts(m)?
+            .into_iter()
+            .map(|(set, text)| {
+                let text = if doc.is_empty() {
+                    text
+                } else {
+                    const USER: &str = "<|start|>user<|message|>";
+                    ensure!(text.contains(USER), "a prompt without a user turn");
+                    text.replacen(USER, &format!("{USER}{doc}\n\n"), 1)
+                };
+                Ok((set, m.encode(&text)?))
+            })
+            .collect()
+    };
     let kinds = [("greedy", None), ("sampled", Some(&sampled))];
     if let Some(path) = generate_to {
         let mut f = std::fs::File::create(&path)?;
-        for (i, (set, text)) in dflash_prompts(&m)?.into_iter().enumerate() {
-            let ids = m.encode(&text)?;
+        let all = prompts(&m)?;
+        let head = if long > 0 { common_head(&all.iter().map(|x| &x.1[..]).collect::<Vec<_>>()) } else { 0 };
+        let base = Snapshot::new(&mut m.engine, &mut d, &all[0].1[..head])?;
+        for (i, (set, ids)) in all.into_iter().enumerate() {
             for (kind, sp) in kinds {
-                m.engine.reset();
-                d.reset();
-                let rq = Request { cached: &[], prompt: &ids, sampling: sp, seed: 7000 + i as u64, max_new: 384, stop: &STOP, taps: &dflash::TAPS };
+                base.restore(&mut m.engine, &mut d)?;
+                let rq = Request { cached: &ids[..head], prompt: &ids[head..], sampling: sp, seed: 7000 + i as u64, max_new: 384, stop: &STOP, taps: &dflash::TAPS };
                 let o = generate(&mut m.engine, &mut smp, &mut DflashDrafter::new(&mut d), &mut Policy::new(Mode::Fixed(DRAFTS_MAX), true), &rq, &mut |_| true)?;
                 writeln!(f, "{}", serde_json::json!({"set": set, "i": i, "kind": kind, "prompt": ids, "out": o.tokens}))?;
             }
@@ -576,7 +645,23 @@ fn dflash_fixed_texts() -> Result<()> {
         return Ok(());
     }
     let mut f = std::fs::File::create(std::env::var("GLIMMER_FIXED_OUT").context("GLIMMER_FIXED_OUT")?)?;
-    for path in texts.unwrap().split(',') {
+    let texts = texts.unwrap();
+    // The head every prompt of every file shares; prefilled once.
+    let (head, base) = if long > 0 {
+        let mut all = Vec::new();
+        for path in texts.split(',') {
+            for l in std::fs::read_to_string(path).with_context(|| path.to_owned())?.lines() {
+                let v: serde_json::Value = serde_json::from_str(l)?;
+                all.push(serde_json::from_value::<Vec<u32>>(v["prompt"].clone())?);
+            }
+        }
+        let head = common_head(&all.iter().map(|x| &x[..]).collect::<Vec<_>>());
+        ensure!(head >= long, "the prompts share {head} tokens only, the document has {long}");
+        (head, Snapshot::new(&mut m.engine, &mut d, &all[0][..head])?)
+    } else {
+        (0, Snapshot::new(&mut m.engine, &mut d, &[])?)
+    };
+    for path in texts.split(',') {
         let (mut rounds, mut acc) = (0usize, 0usize);
         for l in std::fs::read_to_string(path).with_context(|| path.to_owned())?.lines() {
             let v: serde_json::Value = serde_json::from_str(l)?;
@@ -584,11 +669,10 @@ fn dflash_fixed_texts() -> Result<()> {
             let (prompt, out) = (ids("prompt")?, ids("out")?);
             let (kind, sp) = *kinds.iter().find(|k| Some(k.0) == v["kind"].as_str()).context("kind")?;
             let text = [&prompt[..], &out[..]].concat();
-            m.engine.reset();
-            d.reset();
+            base.restore(&mut m.engine, &mut d)?;
             smp.set(&stream, sp, 9000 + v["i"].as_u64().context("i")?)?;
             let mut a = DflashDrafter::new(&mut d);
-            feed(&mut m.engine, &mut a, &prompt, None, false, &dflash::TAPS, 0)?;
+            feed(&mut m.engine, &mut a, &prompt[head..], None, false, &dflash::TAPS, 0)?;
             let mut p = prompt.len();
             // `p` tokens are committed and `text[p]` is the anchor. Only whole strides, so every format sees the same blocks.
             while p + STRIDE < text.len() {
