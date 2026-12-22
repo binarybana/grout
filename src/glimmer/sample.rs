@@ -700,14 +700,14 @@ mod tests {
         // The engine's logits hold 16 rows, tests and prefill may pass one.
         for n in [1, ROWS_MAX as i32] {
             add(compile("glm_cands", &[BLOCK, K_MAX], &[
-                ("cand_v", c1.clone()), ("cand_i", c1.clone()), ("logits", vec![n, VOCAB as i32]), ("par", par.clone()), ("step", step.clone()),
+                ("cand_v", c1.clone()), ("cand_i", c1.clone()), ("logits", vec![n, VOCAB as i32]), ("par", par.clone()), ("step", step.clone()), ("shift", rows.clone()),
             ]));
         }
         add(compile("glm_merge", &[BLOCK, FAN, K_MAX], &[
             ("out_v", c2.clone()), ("out_i", c2.clone()), ("cand_v", c1.clone()), ("cand_i", c1.clone()), ("par", par.clone()),
         ]));
         add(compile("glm_pick", &[BLOCK, FAN, K_MAX], &[
-            ("out", rows.clone()), ("host", rows.clone()), ("cand_v", c2.clone()), ("cand_i", c2.clone()), ("par", par.clone()), ("step", step.clone()),
+            ("out", rows.clone()), ("host", rows.clone()), ("cand_v", c2.clone()), ("cand_i", c2.clone()), ("par", par.clone()), ("step", step.clone()), ("shift", rows.clone()),
         ]));
         assert!(failed.is_empty(), "{}", failed.join("\n"));
         Ok(())

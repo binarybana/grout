@@ -1568,7 +1568,7 @@ mod tests {
         let cache = [("kv", vec![4, 4096, 128], 2), ("kv4", vec![4, 4096, 64], 1), ("kv4s", vec![4, 4096, 8], 1), ("own", vec![4, r, 128], 2)];
         let mut prep = vec![("q_out", vec![r, 4096], 2)];
         prep.extend(cache.clone());
-        prep.extend([("proj", vec![r, 8704], 4), ("inv_freq", vec![64], 4), ("step", vec![8], 4)]);
+        prep.extend([("proj", vec![r, 8704], 4), ("inv_freq", vec![64], 4), ("step", vec![8], 4), ("shift", vec![r], 4)]);
         let mut att = vec![("out", vec![r, 4096], 2), ("q", vec![r, 4096], 2)];
         att.extend(cache);
         att.extend([("gate", vec![r, 4096], 4), ("step", vec![8], 4)]);
