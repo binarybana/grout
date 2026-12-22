@@ -475,6 +475,19 @@ It fails with every MLP format, NVFP4 included (NVFP4 KV, limit 1e-3). Mean KL o
 NVFP4, not an error; there is no BF16 image reference. It does show that R7_hm moves image prompts about as far from NVFP4 as two
 quantizations of the MLPs differ on text, with no sign of breakage.
 
+### Draft acceptance on fixed texts at 64K and 100K
+
+`dflash_fixed_texts` with `GLIMMER_FIXED_PREFIX` (64,000 or 100,000 tokens of public Rust ahead of each of the 24 questions), NVFP4, R7_hm,
+mix_8.28g and R6 writing the texts (192 per depth), every format drafting and verifying a full block every 8 tokens of all of them (about 8,180
+contexts per depth; no siblings in this test). Tokens per round against NVFP4, 95% from resampling prompts:
+
+| context | NVFP4 tok/round | R7_hm | mix_8.28g | R6 | mix_7.38g | R5 |
+|---|---:|---|---|---|---|---|
+| 64K | 4.73 | 0.992 (0.984-1.001) | 0.993 (0.982-1.004) | 0.992 (0.979-1.005) | 0.985 (0.972-0.998) | 0.977 (0.966-0.988) |
+| 100K | 4.78 | 0.997 (0.985-1.009) | 0.994 (0.983-1.006) | 1.001 (0.989-1.013) | 0.995 (0.981-1.006) | 0.982 (0.968-0.996) |
+
+So the drafter fits R7_hm, mix_8.28g and R6 as well as NVFP4 at depth; R5 loses about 2%. (`an.py` in the logs' `fixed/`.)
+
 ## 6. Saved Artifacts & Handoff Guide for Next Agent
 
 ### Workspace & rules
